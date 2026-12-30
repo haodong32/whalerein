@@ -254,6 +254,23 @@ final class ConversationScopedStateTests: XCTestCase {
                 to: .healthy(agentCount: nil)
             )
         )
+        XCTAssertEqual(
+            ConversationSubtitlePresentation.displayedPresentation(
+                current: .healthy(agentCount: nil),
+                incoming: .syncing,
+                gracePending: false
+            ),
+            .healthy(agentCount: nil),
+            "must hold the healthy subtitle on the synchronous frame before .task(id:) arms gracePending"
+        )
+        XCTAssertEqual(
+            ConversationSubtitlePresentation.displayedPresentation(
+                current: .reconnecting,
+                incoming: .syncing,
+                gracePending: false
+            ),
+            .syncing
+        )
     }
 
     func testSteadySubtitlePrefersAgentNameAndFallsBackToHostName() {

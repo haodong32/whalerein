@@ -75,6 +75,10 @@ struct ConversationView: View {
                 }
             }
             .task { StreamMarkdownEngine.warmUp() }
+            .onChange(of: sessionId) { _, _ in
+                syncingGracePending = false
+                visiblePresentation = nil
+            }
             .task(id: conversation?.connectionPresentation) {
                 let incoming = conversation?.connectionPresentation
                 guard let incoming else {
@@ -82,19 +86,13 @@ struct ConversationView: View {
                     visiblePresentation = nil
                     return
                 }
-                if ConversationSubtitlePresentation.shouldDeferSyncing(
-                    from: visiblePresentation,
-                    to: incoming
-                ) {
+                if ConversationSubtitlePresentation.shouldDeferSyncing(from: visiblePresentation, to: incoming) {
                     syncingGracePending = true
                     _ = try? await Task.sleep(for: ConversationSubtitlePresentation.syncingGrace)
                     guard !Task.isCancelled else { return }
-                    syncingGracePending = false
-                    visiblePresentation = incoming
-                } else {
-                    syncingGracePending = false
-                    visiblePresentation = incoming
                 }
+                syncingGracePending = false
+                visiblePresentation = incoming
             }
             .navigationTitle(resolvedTitle)
             .inlineNavigationTitle()
@@ -129,9 +127,11 @@ struct ConversationView: View {
             }
             return L10nKey.conversationConnecting.string
         }
-        let displayed = syncingGracePending
-            ? (visiblePresentation ?? conversation.connectionPresentation)
-            : conversation.connectionPresentation
+        let displayed = ConversationSubtitlePresentation.displayedPresentation(
+            current: visiblePresentation,
+            incoming: conversation.connectionPresentation,
+            gracePending: syncingGracePending
+        )
         return ConversationSubtitlePresentation.text(
             presentation: displayed,
             agentName: conversation.agentName,

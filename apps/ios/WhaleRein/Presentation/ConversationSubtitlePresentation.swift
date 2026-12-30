@@ -24,6 +24,20 @@ enum ConversationSubtitlePresentation {
         }
     }
 
+    /// Resolve the presentation shown on the current render frame. Deferring
+    /// synchronously when `shouldDeferSyncing` holds avoids a 1-frame flash of
+    /// "Syncing" before `.task(id:)` arms `gracePending`.
+    static func displayedPresentation(
+        current: SessionConnectionPresentation?,
+        incoming: SessionConnectionPresentation,
+        gracePending: Bool
+    ) -> SessionConnectionPresentation {
+        if gracePending || shouldDeferSyncing(from: current, to: incoming) {
+            return current ?? incoming
+        }
+        return incoming
+    }
+
     static func steadySubtitle(agentName: String?, hostDisplayName: String?) -> String? {
         if let name = agentName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
             return name
