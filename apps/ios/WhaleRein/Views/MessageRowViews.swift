@@ -101,17 +101,18 @@ struct MessageRowView: View {
         .accessibilityIdentifier("message.\(item.itemId)")
     }
 
-    /// Display segments for this row: consecutive image attachments merge into
-    /// one gallery, everything else keeps its authored position.
+    /// Display segments for assistant rows: consecutive image attachments merge
+    /// into one gallery, everything else keeps its authored position.
     private var displaySegments: [MessageDisplaySegment] {
         MessageDisplaySegments.segments(for: contentBlocks)
     }
 
+    private var userAttachments: [TimelineBlock] {
+        contentBlocks.filter { if case .attachment = $0.payload { return true }; return false }
+    }
+
     private var userRow: some View {
-        let segments = displaySegments
-        let images = segments.filter(\.isImageSegment)
-        let others = segments.filter { !$0.isImageSegment }
-        let hasContent = !segments.isEmpty
+        let hasContent = !fullText.isEmpty || !userAttachments.isEmpty
         return Group {
             if hasContent || isUncertain || item.state == .failed {
                 HStack(alignment: .center, spacing: 2) {
@@ -122,114 +123,62 @@ struct MessageRowView: View {
                         statusButton(symbol: "exclamationmark.circle.fill", color: .red)
                     }
                     if hasContent {
-                        userContent(images: images, others: others)
-                            .opacity(item.state == .pending && !isUncertain ? 0.65 : 1)
+                        VStack(alignment: .leading, spacing: 8) {
+                            if !userAttachments.isEmpty {
+                                VStack(spacing: 6) {
+                                    ForEach(userAttachments) { block in
+                                        userAttachmentView(block)
+                                    }
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.top, 8)
+                                .padding(.bottom, fullText.isEmpty ? 8 : 0)
+                            }
+                            if !fullText.isEmpty {
+                                Text(verbatim: fullText)
+                                    .font(.body)
+                                    .foregroundStyle(.primary)
+                                    .textSelection(.enabled)
+                                    .padding(.horizontal, 14)
+                                    .padding(.top, userAttachments.isEmpty ? 10 : 0)
+                                    .padding(.bottom, 10)
+                            }
+                        }
+                        .background(
+                            Color(.secondarySystemFill),
+                            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        )
+                        .opacity(item.state == .pending && !isUncertain ? 0.65 : 1)
                     }
                 }
             }
         }
     }
 
-    /// One visual bubble for the whole user message.
-    ///
-    /// Text, notices and file cards keep the gray bubble; images attach to it
-    /// as compact thumbnails (one bubble, one inset) instead of stretching the
-    /// bubble or becoming a second bubble. A message that only carries images
-    /// skips the gray bubble and shows the large image cluster instead.
     @ViewBuilder
-    private func userContent(
-        images: [MessageDisplaySegment],
-        others: [MessageDisplaySegment]
-    ) -> some View {
-        if others.isEmpty {
-            VStack(spacing: InlineImageGalleryLayout.spacing) {
-                ForEach(images) { userSegmentView($0) }
-            }
-        } else {
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(others) { userSegmentView($0) }
-                if !images.isEmpty {
-                    InlineImageThumbnailStrip(
-                        bridge: bridge,
-                        payloads: userImagePayloads(images),
-                        hostId: hostId,
-                        sessionId: sessionId
-                    )
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 10)
-                }
-            }
-            .background(userBubbleFill, in: userBubbleShape)
-        }
-    }
-
-    private func userImagePayloads(_ images: [MessageDisplaySegment]) -> [BlockPayload] {
-        images.flatMap { segment -> [BlockPayload] in
-            switch segment {
-            case .attachment(let block):
-                return [block.payload]
-            case .imageGallery(let payloads):
-                return payloads
-            case .block:
-                return []
-            }
-        }
-    }
-
-    private var userBubbleFill: Color {
-        Color(.secondarySystemFill)
-    }
-
-    private var userBubbleShape: RoundedRectangle {
-        RoundedRectangle(cornerRadius: 20, style: .continuous)
-    }
-
-    @ViewBuilder
-    private func userSegmentView(
-        _ segment: MessageDisplaySegment,
-        imageCornerRadius: CGFloat = InlineImageAttachmentModel.cornerRadius
-    ) -> some View {
-        switch segment {
-        case .block(let block):
-            switch block.payload {
-            case .text(let text):
-                Text(verbatim: text)
-                    .font(.body)
-                    .foregroundStyle(.primary)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-            case .notice(_, _, let summary):
-                if let summary, !summary.isEmpty {
-                    Text(verbatim: summary)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                }
-            default:
-                // File cards share the text inset inside the gray bubble.
-                blockView(block, embeddedInBubble: true)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
-            }
-        case .attachment(let block):
-            if let attachment = InlineImageAttachment(block.payload) {
-                InlineImageAttachmentView(
-                    bridge: bridge,
-                    attachment: attachment,
-                    hostId: hostId,
-                    sessionId: sessionId,
-                    cornerRadius: imageCornerRadius
-                )
-            }
-        case .imageGallery(let payloads):
-            InlineImageGalleryView(
+    private func userAttachmentView(_ block: TimelineBlock) -> some View {
+        if case .attachment(
+            let mediaType,
+            let name,
+            let size,
+            let available,
+            let reference,
+            let cacheKey,
+            _,
+            _,
+            _
+        ) = block.payload {
+            AttachmentBlockView(
                 bridge: bridge,
-                payloads: payloads,
+                mediaType: mediaType,
+                name: name,
+                size: size,
+                available: available,
+                attachmentRef: reference,
+                cacheKey: cacheKey,
                 hostId: hostId,
                 sessionId: sessionId,
-                cornerRadius: imageCornerRadius
+                embeddedInBubble: true
             )
         }
     }
@@ -435,7 +384,7 @@ struct MessageRowView: View {
             let size,
             let available,
             let reference,
-            _,
+            let cacheKey,
             _,
             _,
             _
@@ -447,6 +396,7 @@ struct MessageRowView: View {
                 size: size,
                 available: available,
                 attachmentRef: reference,
+                cacheKey: cacheKey,
                 hostId: hostId,
                 sessionId: sessionId,
                 embeddedInBubble: embeddedInBubble

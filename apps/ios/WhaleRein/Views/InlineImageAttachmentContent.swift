@@ -24,12 +24,13 @@ struct InlineImageAttachmentContent: View {
 
     @Environment(\.displayScale) private var displayScale
     @State private var decoded: UIImage?
+    @State private var decodedURL: URL?
 
     var body: some View {
         content
             .frame(width: frame.width, height: frame.height)
             .clipShape(shape)
-            .overlay { if embeddedInBubble { shape.strokeBorder(Color(.separator).opacity(0.35), lineWidth: 0.5) } }
+            .overlay { if cornerRadius > 0 { shape.strokeBorder(Color(.separator).opacity(0.35), lineWidth: 0.5) } }
             .contentShape(shape)
             .onTapGesture { if case .loaded = state { onOpen?() } }
             .accessibilityElement(children: .ignore)
@@ -90,9 +91,10 @@ struct InlineImageAttachmentContent: View {
     }
 
     private func loadedImage(_ url: URL) -> some View {
-        ZStack {
+        let currentImage = (decodedURL == url ? decoded : nil) ?? cachedImage(url)
+        return ZStack {
             Color(.tertiarySystemFill)
-            if let image = decoded ?? cachedImage(url) {
+            if let image = currentImage {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
@@ -104,7 +106,7 @@ struct InlineImageAttachmentContent: View {
             }
         }
         .clipped()
-        .animation(.easeOut(duration: 0.15), value: decoded != nil)
+        .animation(.easeOut(duration: 0.15), value: currentImage != nil)
         .task(id: url) { await decode(url) }
     }
 
@@ -117,14 +119,17 @@ struct InlineImageAttachmentContent: View {
     }
 
     private func decode(_ url: URL) async {
-        guard decoded == nil else { return }
+        guard decoded == nil || decodedURL != url else { return }
         if let image = await ImagePipeline.shared.displayImage(
             at: url,
             fitting: frame.width,
             scale: displayScale
         ) {
             guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.15)) { decoded = image }
+            withAnimation(.easeOut(duration: 0.15)) {
+                decoded = image
+                decodedURL = url
+            }
             return
         }
         // A process-wide purge (identity switch, memory warning) can fence the
@@ -137,7 +142,10 @@ struct InlineImageAttachmentContent: View {
                   scale: displayScale
               )
         else { return }
-        withAnimation(.easeOut(duration: 0.15)) { decoded = retried }
+        withAnimation(.easeOut(duration: 0.15)) {
+            decoded = retried
+            decodedURL = url
+        }
     }
 
     private func progressRing(_ progress: Double) -> some View {

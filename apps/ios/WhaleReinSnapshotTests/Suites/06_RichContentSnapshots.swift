@@ -462,7 +462,6 @@ final class RichContentInlineImageSnapshots: XCTestCase {
     private let galleryTwoCanvas = CGSize(width: 393, height: 192)
     private let galleryThreeCanvas = CGSize(width: 393, height: 252)
     private let galleryOverflowCanvas = CGSize(width: 393, height: 272)
-    private let userBubbleCanvas = CGSize(width: 393, height: 330)
 
     private func loadedAttachment(reference: String) throws -> (InlineImageAttachment, URL) {
         let url = try InlineImageFixtures.imageURL(reference)
@@ -562,97 +561,6 @@ final class RichContentInlineImageSnapshots: XCTestCase {
             component: "inline-image",
             state: "unavailable",
             canvas: singleCanvas
-        )
-    }
-
-    func test_userBubbleWithImage() async throws {
-        let url = try InlineImageFixtures.imageURL("user-bubble-inline")
-        await InlineImageFixtures.prewarmAnyScale([
-            (url, 300),
-            (url, InlineImageThumbnailStrip.thumbnailSize),
-        ])
-        let bridge = try ConversationFixtures.makeBridge()
-        assertSnapshotView(
-            InlineImageFixtures.userBubbleSurface(imageURL: url, bridge: bridge),
-            bucket: .richContent,
-            kind: .component,
-            component: "inline-image",
-            state: "user-bubble",
-            canvas: userBubbleCanvas,
-            settle: .async(seconds: 0.3)
-        )
-    }
-
-    func test_userBubbleWithMixedImages() async throws {
-        let first = try InlineImageFixtures.imageURL("user-mixed-a")
-        let second = try InlineImageFixtures.imageURL("user-mixed-b")
-        let frames = InlineImageGalleryLayout.cellFrames(count: 2)
-        await InlineImageFixtures.prewarmAnyScale(
-            [
-                (first, frames[0].width),
-                (second, frames[1].width),
-                (first, InlineImageThumbnailStrip.thumbnailSize),
-                (second, InlineImageThumbnailStrip.thumbnailSize),
-            ]
-        )
-        let bridge = try ConversationFixtures.makeBridge()
-        assertSnapshotView(
-            InlineImageFixtures.userBubbleMixedSurface(
-                imageURLs: [first, second],
-                bridge: bridge
-            ),
-            bucket: .richContent,
-            kind: .component,
-            component: "inline-image",
-            state: "user-bubble-mixed",
-            canvas: CGSize(width: 393, height: 380),
-            settle: .async(seconds: 0.3)
-        )
-    }
-
-    func test_userBubbleWithOverflowingImages() async throws {
-        let references = (0..<5).map { "user-overflow-\($0)" }
-        var urls: [URL] = []
-        for reference in references {
-            urls.append(try InlineImageFixtures.imageURL(reference))
-        }
-        await InlineImageFixtures.prewarmAnyScale(
-            urls.map { ($0, InlineImageThumbnailStrip.thumbnailSize) }
-        )
-        let bridge = try ConversationFixtures.makeBridge()
-        assertSnapshotView(
-            InlineImageFixtures.userBubbleMixedSurface(
-                imageURLs: urls,
-                bridge: bridge
-            ),
-            bucket: .richContent,
-            kind: .component,
-            component: "inline-image",
-            state: "user-bubble-overflow",
-            canvas: CGSize(width: 393, height: 300),
-            settle: .async(seconds: 0.3)
-        )
-    }
-
-    func test_userMessageWithImagesOnly() async throws {
-        let first = try InlineImageFixtures.imageURL("user-images-only-a")
-        let second = try InlineImageFixtures.imageURL("user-images-only-b")
-        let frames = InlineImageGalleryLayout.cellFrames(count: 2)
-        await InlineImageFixtures.prewarmAnyScale(
-            [(first, frames[0].width), (second, frames[1].width)]
-        )
-        let bridge = try ConversationFixtures.makeBridge()
-        assertSnapshotView(
-            InlineImageFixtures.userImagesOnlySurface(
-                imageURLs: [first, second],
-                bridge: bridge
-            ),
-            bucket: .richContent,
-            kind: .component,
-            component: "inline-image",
-            state: "user-images-only",
-            canvas: CGSize(width: 393, height: 260),
-            settle: .async(seconds: 0.3)
         )
     }
 
