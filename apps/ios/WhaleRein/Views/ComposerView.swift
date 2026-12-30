@@ -84,17 +84,13 @@ struct ComposerView: View {
                     onReconnect: { Task { await bridge.reconnectConversation() } }
                 )
             }
-            let activeSkill = bridge.activeDraftSkillName?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let hasActiveSkill = activeSkill?.isEmpty == false
-            if showsOptionsBar || hasActiveSkill || queueCount > 0 {
+            if showsOptionsBar || queueCount > 0 {
                 HStack(spacing: 8) {
                     if showsOptionsBar {
                         ComposerOptionsBar(bridge: bridge, hostId: hostId, sessionId: sessionId) { showsOptions = true }
+                    } else {
+                        Spacer(minLength: 0)
                     }
-                    if let activeSkill, !activeSkill.isEmpty {
-                        activeSkillChip(activeSkill)
-                    }
-                    Spacer(minLength: 0)
                     if queueCount > 0 {
                         PendingQueuePill(count: queueCount, expanded: $queueExpanded)
                     }
@@ -148,27 +144,6 @@ struct ComposerView: View {
         .padding(.horizontal, 16)
         .padding(.top, 6)
         .padding(.bottom, 10)
-    }
-
-    private func activeSkillChip(_ skill: String) -> some View {
-        HStack(spacing: 4) {
-            Text(verbatim: skill)
-                .font(.caption.monospaced().weight(.medium))
-                .lineLimit(1)
-            Button {
-                bridge.clearActiveSkill()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption2.weight(.bold))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(
-                String(format: L10nKey.composerDraftRemove.string, skill)
-            )
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(Color.accentColor.opacity(0.14), in: Capsule())
     }
 
     private var offlineLabel: String {

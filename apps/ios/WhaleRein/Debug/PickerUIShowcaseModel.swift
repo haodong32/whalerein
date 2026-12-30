@@ -166,8 +166,8 @@ final class PickerUIShowcaseModel {
     /// phrasing stays intact) while attaching a structured RemoteFileRef pill.
     func applyCompletion(_ item: ComposerCompletionItem, range: Range<String.Index>, trigger: ComposerCompletionTrigger) {
         if trigger == .slash {
-            draftText.removeSubrange(range)
-            activeSkill = item.title
+            draftText.replaceSubrange(range, with: "\(item.title) ")
+            activeSkill = nil
         } else {
             draftText.replaceSubrange(range, with: "\(item.title) ")
             if !draftItems.contains(where: { $0.id == "ref-\(item.id)" }) {

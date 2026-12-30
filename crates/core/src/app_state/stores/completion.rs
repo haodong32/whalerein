@@ -200,10 +200,21 @@ pub(crate) fn commit_item(
                 "",
             )?;
             match item.kind {
-                AppCompletionItemKind::Skill => Some(CompletionCommit::Skill {
-                    draft: cleared.trim_end().to_owned(),
-                    skill: trigger_name,
-                }),
+                AppCompletionItemKind::Skill => {
+                    // Insert the skill trigger inline (matching PC agents and
+                    // non-instant slash commands) so the draft tray stays
+                    // strictly for file attachments and remote references.
+                    let mut draft = cleared.trim_end().to_owned();
+                    if !draft.is_empty() {
+                        draft.push(' ');
+                    }
+                    draft.push_str(&trigger_name);
+                    draft.push(' ');
+                    Some(CompletionCommit::Skill {
+                        draft,
+                        skill: trigger_name,
+                    })
+                }
                 AppCompletionItemKind::Command if item.instant => Some(CompletionCommit::Instant {
                     draft: cleared.trim_end().to_owned(),
                     trigger: trigger_name,
@@ -446,7 +457,7 @@ mod tests {
                 "/revi"
             ),
             Some(CompletionCommit::Skill {
-                draft: String::new(),
+                draft: "/review ".to_owned(),
                 skill: "/review".to_owned()
             })
         );

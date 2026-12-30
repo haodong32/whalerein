@@ -1023,10 +1023,10 @@ fn picker_scenario(id: &str) -> Option<Scenario> {
             (
                 None,
                 None,
-                Some("Please check the attached logs".to_owned()),
+                Some("/review Please check the attached logs".to_owned()),
                 vec![remote],
                 vec![image, file],
-                Some("/review".to_owned()),
+                None,
             )
         }
     };

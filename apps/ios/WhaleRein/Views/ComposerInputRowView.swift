@@ -69,14 +69,13 @@ struct ComposerInputRowView: View {
         bridge.host(hostId)?.displayName ?? ""
     }
 
+    private var hasDraftTrayContent: Bool {
+        !bridge.composerDraftItems.isEmpty
+    }
+
     var body: some View {
         VStack(spacing: 6) {
             completionPopup
-            ComposerDraftTrayView(
-                items: bridge.composerDraftItems,
-                onPreview: { previewingItem = $0 },
-                onRemove: { bridge.removeDraftItem($0) }
-            )
             inputRow
         }
         .onChange(of: bridge.draftText) { _, text in
@@ -116,65 +115,80 @@ struct ComposerInputRowView: View {
     // MARK: - Input pill
 
     private var inputRow: some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            ComposerAttachAnchorView(
-                hostName: hostName,
-                isHostOnline: !isConfirmedOffline,
-                hasClipboardImage: PlatformPasteboard.hasImages,
-                isCameraAvailable: intake.isCameraAvailable,
-                isExpanded: $attachExpanded,
-                onSelectRemoteFiles: {
-                    bridge.openRemoteBrowserForSession(mode: .multiSelectReference)
-                    showsRemoteBrowser = true
-                },
-                onSelectPhotos: { intake.isShowingPhotos = true },
-                onSelectCamera: {
-                    Task { await intake.requestCamera() }
-                },
-                onSelectLocalFiles: { intake.isShowingFiles = true },
-                onPasteClipboardImage: {
-                    guard let image = PlatformPasteboard.image else { return }
-                    Task { await intake.stagePastedImage(image) }
-                }
-            )
-            .zIndex(5)
+        VStack(alignment: .leading, spacing: 0) {
+            if hasDraftTrayContent {
+                ComposerDraftTrayView(
+                    items: bridge.composerDraftItems,
+                    onPreview: { previewingItem = $0 },
+                    onRemove: { bridge.removeDraftItem($0) }
+                )
+                .padding(.horizontal, 8)
+                .padding(.top, 8)
+                .padding(.bottom, 6)
 
-            inputPill
-        }
-        .frame(minHeight: 44)
-    }
+                Divider()
+                    .opacity(0.45)
+                    .padding(.horizontal, 12)
+            }
 
-    private var inputPill: some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            ComposerTextView(
-                text: Binding(
-                    get: { bridge.draftText },
-                    set: {
-                        bridge.draftText = $0
-                        if bridge.conversationActionError != nil {
-                            bridge.conversationActionError = nil
-                        }
-                        bridge.saveDraftDebounced()
+            HStack(alignment: .bottom, spacing: 4) {
+                ComposerAttachAnchorView(
+                    hostName: hostName,
+                    isHostOnline: !isConfirmedOffline,
+                    hasClipboardImage: PlatformPasteboard.hasImages,
+                    isCameraAvailable: intake.isCameraAvailable,
+                    embedded: true,
+                    isExpanded: $attachExpanded,
+                    onSelectRemoteFiles: {
+                        bridge.openRemoteBrowserForSession(mode: .multiSelectReference)
+                        showsRemoteBrowser = true
+                    },
+                    onSelectPhotos: { intake.isShowingPhotos = true },
+                    onSelectCamera: {
+                        Task { await intake.requestCamera() }
+                    },
+                    onSelectLocalFiles: { intake.isShowingFiles = true },
+                    onPasteClipboardImage: {
+                        guard let image = PlatformPasteboard.image else { return }
+                        Task { await intake.stagePastedImage(image) }
                     }
-                ),
-                placeholder: isConfirmedOffline
-                    ? L10n.conversationOfflinePlaceholder.string
-                    : L10n.conversationDraftPlaceholder.string,
-                isFocused: $focused,
-                accessibilityIdentifier: "composer.input",
-                onSubmit: submit,
-                onEscape: { focused = false },
-                onPasteImage: { image in
-                    Task { await intake.stagePastedImage(image) }
-                },
-                onSelectionChange: { text, cursorUTF16 in
-                    bridge.updateComposerCursor(text: text, cursorUTF16: cursorUTF16)
-                }
-            )
-
-            actionButton
-                .padding(.trailing, 5)
+                )
+                .padding(.leading, 5)
                 .padding(.bottom, 5)
+                .zIndex(5)
+
+                ComposerTextView(
+                    text: Binding(
+                        get: { bridge.draftText },
+                        set: {
+                            bridge.draftText = $0
+                            if bridge.conversationActionError != nil {
+                                bridge.conversationActionError = nil
+                            }
+                            bridge.saveDraftDebounced()
+                        }
+                    ),
+                    placeholder: isConfirmedOffline
+                        ? L10n.conversationOfflinePlaceholder.string
+                        : L10n.conversationDraftPlaceholder.string,
+                    isFocused: $focused,
+                    textInsets: UIEdgeInsets(top: 10, left: 6, bottom: 10, right: 0),
+                    accessibilityIdentifier: "composer.input",
+                    onSubmit: submit,
+                    onEscape: { focused = false },
+                    onPasteImage: { image in
+                        Task { await intake.stagePastedImage(image) }
+                    },
+                    onSelectionChange: { text, cursorUTF16 in
+                        bridge.updateComposerCursor(text: text, cursorUTF16: cursorUTF16)
+                    }
+                )
+
+                actionButton
+                    .padding(.trailing, 5)
+                    .padding(.bottom, 5)
+            }
+            .frame(minHeight: 44)
         }
         .background {
             // Covers the remaining non-text area inside the pill (spacing before

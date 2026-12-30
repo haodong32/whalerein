@@ -804,8 +804,8 @@ mod picker_scenario_tests {
             .await
             .expect("commit");
         let snapshot = conversation(&controller);
-        assert_eq!(snapshot.draft_active_skill.as_deref(), Some("/review"));
-        assert!(snapshot.draft.is_none());
+        assert!(snapshot.draft_active_skill.is_none());
+        assert_eq!(snapshot.draft.as_deref(), Some("/review "));
         assert!(snapshot.completion.is_none());
 
         // A fresh cursor update reopens the popup and filters by the query.
@@ -885,7 +885,7 @@ mod picker_scenario_tests {
         let snapshot = conversation(&controller);
         assert_eq!(
             snapshot.draft.as_deref(),
-            Some("Please check the attached logs")
+            Some("/review Please check the attached logs")
         );
         assert_eq!(snapshot.draft_local_uploads.len(), 2);
         assert_eq!(
@@ -901,7 +901,7 @@ mod picker_scenario_tests {
             .iter()
             .all(|upload| upload.upload_state == AppDraftUploadState::Staged));
         assert_eq!(snapshot.draft_remote_refs.len(), 1);
-        assert_eq!(snapshot.draft_active_skill.as_deref(), Some("/review"));
+        assert!(snapshot.draft_active_skill.is_none());
 
         controller
             .dispatch(AppAction::RemoveDraftItem {

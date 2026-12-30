@@ -1206,9 +1206,9 @@ impl ConversationStore {
         let draft = self.draft.clone().unwrap_or_default();
         let commit = commit_item(&completion, &item, &draft);
         match &commit {
-            Some(CompletionCommit::Skill { draft: next, skill }) => {
+            Some(CompletionCommit::Skill { draft: next, .. }) => {
                 self.draft = projected_draft(next);
-                self.draft_active_skill = Some(skill.clone());
+                self.draft_active_skill = None;
             }
             Some(CompletionCommit::CommandArgs { draft: next, .. }) => {
                 self.draft = Some(next.clone());
@@ -7856,7 +7856,7 @@ mod tests {
     }
 
     #[test]
-    fn committing_a_skill_sets_the_active_skill_and_clears_the_token() {
+    fn committing_a_skill_inserts_the_trigger_inline_in_the_draft() {
         let mut store = opened();
         let catalog = vec![command_item("review", "/review", true, false)];
         store.update_composer(
@@ -7872,11 +7872,9 @@ mod tests {
             .expect("skill commit");
         assert!(matches!(commit, CompletionCommit::Skill { .. }));
         let snapshot = store.snapshot();
-        assert_eq!(snapshot.draft_active_skill.as_deref(), Some("/review"));
-        assert!(snapshot.draft.is_none());
+        assert!(snapshot.draft_active_skill.is_none());
+        assert_eq!(snapshot.draft.as_deref(), Some("/review "));
         assert!(snapshot.completion.is_none());
-        assert!(store.clear_active_skill());
-        assert!(!store.clear_active_skill());
     }
 
     #[test]

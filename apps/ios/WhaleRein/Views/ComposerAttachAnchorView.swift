@@ -10,6 +10,9 @@ struct ComposerAttachAnchorView: View {
     /// Whether this device has a camera. The Simulator and Mac Catalyst do not,
     /// and a dead Camera row must never appear in the menu.
     let isCameraAvailable: Bool
+    /// True when nested inside the full-width Liquid Glass composer container
+    /// (34pt circle symmetric with the send button).
+    let embedded: Bool
     @Binding var isExpanded: Bool
     let onSelectRemoteFiles: () -> Void
     let onSelectPhotos: () -> Void
@@ -24,6 +27,7 @@ struct ComposerAttachAnchorView: View {
         isHostOnline: Bool,
         hasClipboardImage: Bool = false,
         isCameraAvailable: Bool = true,
+        embedded: Bool = false,
         isExpanded: Binding<Bool>,
         onSelectRemoteFiles: @escaping () -> Void,
         onSelectPhotos: @escaping () -> Void,
@@ -35,6 +39,7 @@ struct ComposerAttachAnchorView: View {
         self.isHostOnline = isHostOnline
         self.hasClipboardImage = hasClipboardImage
         self.isCameraAvailable = isCameraAvailable
+        self.embedded = embedded
         self._isExpanded = isExpanded
         self.onSelectRemoteFiles = onSelectRemoteFiles
         self.onSelectPhotos = onSelectPhotos
@@ -49,12 +54,14 @@ struct ComposerAttachAnchorView: View {
             : .spring(response: 0.32, dampingFraction: 0.84)
     }
 
+    private var buttonSize: CGFloat { embedded ? 34 : 44 }
+
     var body: some View {
         ZStack(alignment: .bottomLeading) {
             if isExpanded {
                 menuCard
                     .liquidGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                    .offset(y: -52)
+                    .offset(x: embedded ? -5 : 0, y: embedded ? -48 : -52)
                     .transition(
                         reduceMotion
                             ? .opacity
@@ -69,14 +76,14 @@ struct ComposerAttachAnchorView: View {
                 }
             } label: {
                 Image(systemName: "plus")
-                    .font(.system(size: 18, weight: .semibold))
+                    .font(.system(size: embedded ? 16 : 18, weight: .semibold))
                     .foregroundStyle(.primary)
                     .rotationEffect(.degrees(isExpanded ? 45 : 0))
-                    .frame(width: 44, height: 44)
+                    .frame(width: buttonSize, height: buttonSize)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
-            .liquidGlass(in: Circle())
+            .modifier(AnchorCircleSurface(embedded: embedded))
             .accessibilityLabel(
                 isExpanded
                     ? L10nKey.composerAttachClose.string
@@ -84,7 +91,7 @@ struct ComposerAttachAnchorView: View {
             )
             .accessibilityIdentifier("composer.attach.button")
         }
-        .frame(width: 44, height: 44, alignment: .bottomLeading)
+        .frame(width: buttonSize, height: buttonSize, alignment: .bottomLeading)
         .animation(transitionAnimation, value: isExpanded)
     }
 
@@ -205,5 +212,18 @@ struct ComposerAttachAnchorView: View {
             isExpanded = false
         }
         action()
+    }
+}
+
+private struct AnchorCircleSurface: ViewModifier {
+    let embedded: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if embedded {
+            content.background(Color(.tertiarySystemFill), in: Circle())
+        } else {
+            content.liquidGlass(in: Circle())
+        }
     }
 }
