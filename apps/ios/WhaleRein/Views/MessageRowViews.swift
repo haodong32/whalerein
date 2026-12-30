@@ -108,8 +108,10 @@ struct MessageRowView: View {
     }
 
     private var userRow: some View {
-        let items = userBubbleItems
-        let hasContent = !items.isEmpty
+        let segments = displaySegments
+        let images = segments.filter(\.isImageSegment)
+        let others = segments.filter { !$0.isImageSegment }
+        let hasContent = !segments.isEmpty
         return Group {
             if hasContent || isUncertain || item.state == .failed {
                 HStack(alignment: .center, spacing: 2) {
@@ -120,82 +122,59 @@ struct MessageRowView: View {
                         statusButton(symbol: "exclamationmark.circle.fill", color: .red)
                     }
                     if hasContent {
-                        VStack(alignment: .trailing, spacing: 6) {
-                            ForEach(items) { bubble in
-                                userBubble(bubble)
-                            }
-                        }
-                        .opacity(item.state == .pending && !isUncertain ? 0.65 : 1)
+                        userContent(images: images, others: others)
+                            .opacity(item.state == .pending && !isUncertain ? 0.65 : 1)
                     }
                 }
             }
         }
     }
 
-    /// One visual bubble of a user message.
+    /// One visual bubble for the whole user message.
     ///
-    /// iMessage-style: text, notices and file cards share one gray bubble,
-    /// while images (a single image or a collapsed gallery of consecutive
-    /// images) form their own borderless rounded bubble. Authored order is
-    /// preserved, so a typed-then-attached message reads text above images.
-    private enum UserBubbleItem: Identifiable {
-        case content([MessageDisplaySegment])
-        case image(MessageDisplaySegment)
-
-        var id: String {
-            switch self {
-            case .content(let segments):
-                return "content:" + segments.map(\.id).joined(separator: "|")
-            case .image(let segment):
-                return "image:" + segment.id
-            }
-        }
-    }
-
-    private var userBubbleItems: [UserBubbleItem] {
-        var items: [UserBubbleItem] = []
-        var pendingContent: [MessageDisplaySegment] = []
-        func flushContent() {
-            guard !pendingContent.isEmpty else { return }
-            items.append(.content(pendingContent))
-            pendingContent.removeAll(keepingCapacity: true)
-        }
-        for segment in displaySegments {
-            if segment.isImageSegment {
-                flushContent()
-                items.append(.image(segment))
-            } else {
-                pendingContent.append(segment)
-            }
-        }
-        flushContent()
-        return items
-    }
-
+    /// Text, notices and file cards keep the gray bubble; images attach to it
+    /// as compact thumbnails (one bubble, one inset) instead of stretching the
+    /// bubble or becoming a second bubble. A message that only carries images
+    /// skips the gray bubble and shows the large image cluster instead.
     @ViewBuilder
-    private func userBubble(_ bubble: UserBubbleItem) -> some View {
-        switch bubble {
-        case .content(let segments):
+    private func userContent(
+        images: [MessageDisplaySegment],
+        others: [MessageDisplaySegment]
+    ) -> some View {
+        if others.isEmpty {
+            VStack(spacing: InlineImageGalleryLayout.spacing) {
+                ForEach(images) { userSegmentView($0) }
+            }
+        } else {
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(segments) { userSegmentView($0) }
+                ForEach(others) { userSegmentView($0) }
+                if !images.isEmpty {
+                    InlineImageThumbnailStrip(
+                        bridge: bridge,
+                        payloads: userImagePayloads(images),
+                        hostId: hostId,
+                        sessionId: sessionId
+                    )
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 10)
+                }
             }
             .background(userBubbleFill, in: userBubbleShape)
-        case .image(let segment):
-            if case .imageGallery = segment {
-                userSegmentView(
-                    segment,
-                    imageCornerRadius: Self.userImageBubbleInnerCorner
-                )
-                .clipShape(userBubbleShape)
-            } else {
-                userSegmentView(segment)
-            }
         }
     }
 
-    /// Inner cell radius for a grouped image bubble; the bubble clip supplies
-    /// the outer 20pt radius so consecutive photos read as one collage.
-    private static let userImageBubbleInnerCorner: CGFloat = 2
+    private func userImagePayloads(_ images: [MessageDisplaySegment]) -> [BlockPayload] {
+        images.flatMap { segment -> [BlockPayload] in
+            switch segment {
+            case .attachment(let block):
+                return [block.payload]
+            case .imageGallery(let payloads):
+                return payloads
+            case .block:
+                return []
+            }
+        }
+    }
 
     private var userBubbleFill: Color {
         Color(.secondarySystemFill)

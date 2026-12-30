@@ -567,7 +567,10 @@ final class RichContentInlineImageSnapshots: XCTestCase {
 
     func test_userBubbleWithImage() async throws {
         let url = try InlineImageFixtures.imageURL("user-bubble-inline")
-        await InlineImageFixtures.prewarmAnyScale([(url, 300)])
+        await InlineImageFixtures.prewarmAnyScale([
+            (url, 300),
+            (url, InlineImageThumbnailStrip.thumbnailSize),
+        ])
         let bridge = try ConversationFixtures.makeBridge()
         assertSnapshotView(
             InlineImageFixtures.userBubbleSurface(imageURL: url, bridge: bridge),
@@ -585,7 +588,12 @@ final class RichContentInlineImageSnapshots: XCTestCase {
         let second = try InlineImageFixtures.imageURL("user-mixed-b")
         let frames = InlineImageGalleryLayout.cellFrames(count: 2)
         await InlineImageFixtures.prewarmAnyScale(
-            [(first, frames[0].width), (second, frames[1].width)]
+            [
+                (first, frames[0].width),
+                (second, frames[1].width),
+                (first, InlineImageThumbnailStrip.thumbnailSize),
+                (second, InlineImageThumbnailStrip.thumbnailSize),
+            ]
         )
         let bridge = try ConversationFixtures.makeBridge()
         assertSnapshotView(

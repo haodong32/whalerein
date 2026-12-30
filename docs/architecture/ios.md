@@ -203,14 +203,14 @@ the configuration document no longer lists. `NetworkTierMonitor` maps
 cellular/low-data/expensive); Core alone owns the byte thresholds and the
 queue.
 
-On the user side each bubble owns one kind of content (iMessage-style): text,
-notices and file cards share the gray bubble at their 14pt/10pt inset, while a
-single image or a collapsed run of consecutive images forms its own borderless
-rounded bubble (outer 20pt radius, 4pt seams), so a photo is never framed twice
-and one container never mixes two insets. Authored block order is preserved, so
-a typed-then-attached message reads text bubble above image bubble. This is a
-product decision recorded after visual review; it supersedes the earlier
-"images flush inside the mixed bubble" paragraph.
+On the user side a message stays one visual bubble: text, notices and file
+cards keep the gray bubble at their 14pt/10pt inset, and images attach to it as
+a compact thumbnail row (64pt squares, up to four, then a `+N` overlay) inside
+the same inset, with a tap opening the full-screen viewer over the message's
+images. A message that only carries images skips the gray bubble and shows the
+large image cluster instead. This keeps one bubble boundary and one inset per
+message (product decision after visual review); it supersedes the earlier
+"images flush inside the mixed bubble" and "separate image bubble" layouts.
 Assistant rows render images in original block order through
 `Presentation/MessageDisplaySegment` (consecutive bitmap blocks become a gallery
 segment), `Views/InlineImageAttachmentView` (fixed frame locked before decode,
