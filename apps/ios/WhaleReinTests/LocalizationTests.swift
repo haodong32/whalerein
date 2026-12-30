@@ -199,4 +199,39 @@ struct LocalizationTests {
         let rawValues = L10nKey.allCases.map(\.rawValue)
         #expect(Set(rawValues).count == rawValues.count)
     }
+
+    @Test("notice text resolves typed categories, counts, and unknown fallbacks")
+    func noticeTextMapping() {
+        #expect(
+            L10nKey.noticeText(category: "RETRY", state: "SCHEDULED", summary: "raw", count: nil)
+                == L10n.conversationNoticeRetryScheduled.string
+        )
+        #expect(
+            L10nKey.noticeText(category: "RETRY", state: "STARTED", summary: "raw", count: 5)
+                == String(format: L10n.conversationNoticeRetryStartedCount.string, 5)
+        )
+        #expect(
+            L10nKey.noticeText(category: "TURN", state: "FAILED", summary: "Turn failed", count: nil)
+                == L10n.conversationNoticeTurnFailed.string
+        )
+        #expect(
+            L10nKey.noticeText(category: "TURN", state: "FAILED", summary: "Turn blocked", count: nil)
+                == L10n.conversationNoticeTurnBlocked.string
+        )
+        #expect(
+            L10nKey.noticeText(category: "TURN", state: "FAILED", summary: "Turn interrupted", count: nil)
+                == L10n.conversationNoticeTurnInterrupted.string
+        )
+        #expect(
+            L10nKey.noticeText(category: "TURN", state: "CANCELLED", summary: "Turn cancelled", count: nil)
+                == L10n.conversationNoticeTurnCancelled.string
+        )
+        #expect(
+            L10nKey.noticeText(category: "turn", state: "resumed", summary: "Custom summary", count: nil)
+                == "Custom summary"
+        )
+        #expect(L10nKey.isFailureNotice(category: "TURN", state: "FAILED") == true)
+        #expect(L10nKey.isFailureNotice(category: "RETRY", state: "STARTED") == false)
+        #expect(L10nKey.isFailureNotice(category: "TURN", state: "CANCELLED") == false)
+    }
 }

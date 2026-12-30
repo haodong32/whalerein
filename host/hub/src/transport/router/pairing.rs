@@ -3,6 +3,71 @@
 use super::*;
 
 impl HostRouter {
+    /// Bind the single invitation the local Pairing window is currently showing.
+    ///
+    /// `token_hash` is the lowercase hex SHA-256 of the Access invitation token,
+    /// which is exactly the value Access forwards as the claim's `token_hash`.
+    /// `None` invalidates the invitation: a closed or cancelled window must admit
+    /// no new claim.
+    pub fn set_active_pairing_token(&self, token_hash: Option<String>) {
+        *self
+            .active_pairing_token
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            token_hash.map(|value| value.to_ascii_lowercase());
+    }
+
+    /// Install (or clear) the local owner notification for a claim this Host
+    /// admitted without a manual approval.
+    pub fn set_pairing_completion_hook(&self, hook: Option<PairingCompletionHook>) {
+        *self
+            .pairing_completion
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+    }
+
+    /// Consume the active invitation when it matches `token_hash`.
+    ///
+    /// An invitation is single use: the match and the clear happen under one
+    /// lock, so two FINISH requests can never both be admitted from one window.
+    fn take_matching_pairing_token(&self, token_hash: &str) -> bool {
+        let mut active = self
+            .active_pairing_token
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let matches = active
+            .as_deref()
+            .is_some_and(|active| active.eq_ignore_ascii_case(token_hash));
+        if matches {
+            *active = None;
+        }
+        matches
+    }
+
+    /// Whether a local owner UI owns claim admission.
+    ///
+    /// The desktop shell installs [`Self::set_pairing_completion_hook`] with its
+    /// Pairing window, which switches admission to the displayed invitation. An
+    /// embedded relay (integration harness, CLI host) leaves it unset and keeps
+    /// the manual owner-decision API.
+    fn owner_window_attached(&self) -> bool {
+        self.pairing_completion
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    }
+
+    fn notify_pairing_completion(&self, completion: StandalonePairingCompletion) {
+        let hook = self
+            .pairing_completion
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(completion);
+        }
+    }
+
     pub(super) async fn pairing(&self, request: HostRequest) -> HostResult {
         use whalerein_proto::{
             PairingClaim, PairingClaimResult, PairingClaimStatus, PairingHello, PairingHelloReply,
@@ -341,6 +406,59 @@ impl HostRouter {
                         grant_id: String::new(),
                         grant_generation: 0,
                     };
+                    if self.owner_window_attached() {
+                        // The desktop Pairing window is the whole proof of
+                        // consent: the owner is displaying exactly one
+                        // invitation, so a FINISH that names any other one —
+                        // window already closed, newer invitation, kept QR —
+                        // is fenced before it can stage a claim nobody is
+                        // looking at. Consuming the value in the same step
+                        // keeps the invitation single use.
+                        if !self.take_matching_pairing_token(&intent.token_hash) {
+                            return self.reply(
+                                &request,
+                                OnlineStatus::Rejected,
+                                ErrorCode::PairingFenced,
+                                "pairing invitation is not active",
+                            );
+                        }
+                        let approved = StandaloneClaim {
+                            status: PairingClaimStatus::ApprovedPendingCommit,
+                            grant_id: crate::util::random_hex(16),
+                            ..intent
+                        };
+                        return match store.stage_auto_approved_standalone_claim(
+                            binding.authority.as_str(),
+                            &approved,
+                            now,
+                        ) {
+                            Ok(true) => {
+                                self.notify_pairing_completion(StandalonePairingCompletion {
+                                    device_id: approved.device_id.clone(),
+                                    display_name: approved.display_name.clone(),
+                                });
+                                self.standalone_pairing_response(
+                                    &request,
+                                    &approved,
+                                    approved.status,
+                                )
+                            }
+                            Ok(false) => self.reply(
+                                &request,
+                                OnlineStatus::Rejected,
+                                ErrorCode::PairingFenced,
+                                "pairing invitation already claimed",
+                            ),
+                            Err(_) => self.reply(
+                                &request,
+                                OnlineStatus::Rejected,
+                                ErrorCode::Internal,
+                                "pairing unavailable",
+                            ),
+                        };
+                    }
+                    // An embedded relay without an owner UI keeps the manual
+                    // owner-decision API: stage the claim for `decide_pairing`.
                     return match store.stage_standalone_claim(binding.authority.as_str(), &intent) {
                         Ok(true) => {
                             self.standalone_pairing_response(&request, &intent, intent.status)

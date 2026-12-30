@@ -10,6 +10,18 @@ import WhaleReinMobile
 @MainActor
 final class SystemLifecycleCoordinator {
     unowned let runtime: AppRuntime
+    /// Short-trip grace before the background transport is closed. Injectable
+    /// so tests can observe the window boundary without waiting 15 seconds.
+    var backgroundDisconnectGrace: Duration = .seconds(15)
+    /// Sleep handle for the active grace window. Cancelling only this handle
+    /// wakes `backgroundDisconnectTask` to tear down immediately while keeping
+    /// the UIKit background assertion alive until `stopHostMonitorAndWait`
+    /// settles.
+    private var backgroundGraceSleepTask: Task<Void, Never>?
+    /// Set when iOS fires the expiration handler before the grace task starts
+    /// sleeping, so the task skips straight to `stopHostMonitorAndWait` without
+    /// releasing the assertion prematurely.
+    private var backgroundAssertionExpired = false
 
     init(runtime: AppRuntime) {
         self.runtime = runtime
@@ -48,11 +60,24 @@ final class SystemLifecycleCoordinator {
         } else {
             assertion = nil
         }
+        // Re-entering the foreground cancels the pending teardown synchronously,
+        // before the ordered resume is even queued, so a short trip back never
+        // destroys the live WebSocket.
+        if transition.phase != .background {
+            backgroundAssertionExpired = false
+            backgroundGraceSleepTask?.cancel()
+            backgroundGraceSleepTask = nil
+            runtime.backgroundDisconnectTask?.cancel()
+            runtime.backgroundDisconnectTask = nil
+        }
         let previous = runtime.sceneTransitionTask
         let task = Task { [weak self, weak runtime] in
             defer {
-                if let assertion {
-                    backgroundExecution.endBackgroundAssertion(assertion)
+                // A runtime replacement fences the ordered transition; the
+                // independent grace window must not keep an assertion (or a
+                // teardown) alive against the replacement.
+                if let runtime, runtime.activationGeneration != activation {
+                    runtime.backgroundDisconnectTask?.cancel()
                 }
             }
             await previous?.value
@@ -60,7 +85,76 @@ final class SystemLifecycleCoordinator {
             await self.performSceneTransition(transition)
         }
         runtime.sceneTransitionTask = task
+        if transition.phase == .background {
+            scheduleBackgroundDisconnect(
+                assertion: assertion,
+                activation: activation,
+                generation: transition.generation,
+                transitionTask: task,
+                backgroundExecution: backgroundExecution
+            )
+        }
         return task
+    }
+
+    /// Keep the transport alive for a short background trip.
+    ///
+    /// This task is deliberately independent of `sceneTransitionTask`: the
+    /// ordered transition must finish in milliseconds, while this one may sleep
+    /// for the whole grace window. It owns the UIKit assertion that keeps the
+    /// process runnable long enough to close the socket cleanly when the window
+    /// expires.
+    private func scheduleBackgroundDisconnect(
+        assertion: BackgroundExecutionAssertion?,
+        activation: UInt64,
+        generation: UInt64,
+        transitionTask: Task<Void, Never>,
+        backgroundExecution: any BackgroundExecutionProviding
+    ) {
+        backgroundAssertionExpired = false
+        backgroundGraceSleepTask?.cancel()
+        backgroundGraceSleepTask = nil
+        runtime.backgroundDisconnectTask?.cancel()
+        let delay = assertion == nil ? Duration.zero : backgroundDisconnectGrace
+        let task = Task { [weak self, weak runtime] in
+            defer {
+                if let assertion {
+                    backgroundExecution.endBackgroundAssertion(assertion)
+                }
+            }
+            if delay > .zero, self?.backgroundAssertionExpired != true {
+                let sleepTask = Task<Void, Never> {
+                    _ = try? await Task.sleep(for: delay)
+                }
+                self?.backgroundGraceSleepTask = sleepTask
+                await withTaskCancellationHandler {
+                    await sleepTask.value
+                } onCancel: {
+                    sleepTask.cancel()
+                }
+                if self?.backgroundGraceSleepTask == sleepTask {
+                    self?.backgroundGraceSleepTask = nil
+                }
+            }
+            guard !Task.isCancelled,
+                  let self,
+                  let runtime,
+                  runtime.activationGeneration == activation,
+                  runtime.scene.generation == generation,
+                  runtime.scene.phase != .active
+            else { return }
+            await transitionTask.value
+            guard !Task.isCancelled,
+                  runtime.activationGeneration == activation,
+                  runtime.scene.generation == generation,
+                  runtime.scene.phase != .active
+            else { return }
+            await runtime.bridge?.stopHostMonitorAndWait()
+            if self.runtime.scene.generation == generation {
+                self.runtime.backgroundDisconnectTask = nil
+            }
+        }
+        runtime.backgroundDisconnectTask = task
     }
 
     private func backgroundAssertionDidExpire() {
@@ -70,6 +164,25 @@ final class SystemLifecycleCoordinator {
             "runtime.scene.background.expired",
             fields: ["stage": "background", "outcome": "assertion_expired"]
         )
+        // The OS is about to suspend the process. Wake the grace sleep without
+        // cancelling `backgroundDisconnectTask` so `stopHostMonitorAndWait`
+        // runs to completion BEFORE the task's `defer` ends the UIKit
+        // background assertion.
+        backgroundAssertionExpired = true
+        if let sleepTask = backgroundGraceSleepTask {
+            backgroundGraceSleepTask = nil
+            sleepTask.cancel()
+        } else if runtime.backgroundDisconnectTask == nil {
+            let activation = runtime.activationGeneration
+            let shouldDisconnect = runtime.scene.phase != .active
+            Task { @MainActor [weak runtime] in
+                guard let runtime,
+                      shouldDisconnect,
+                      runtime.activationGeneration == activation
+                else { return }
+                await runtime.bridge?.stopHostMonitorAndWait()
+            }
+        }
     }
 
     func performSceneTransition(_ transition: AppSceneLifecycle.Transition) async {
@@ -82,7 +195,6 @@ final class SystemLifecycleCoordinator {
             guard runtime.activationGeneration == activation else { return }
             let bridge = self.runtime.bridge
             await bridge?.pauseConversation()
-            await bridge?.stopHostMonitorAndWait()
             await runtime.notificationsSceneDidLeaveForeground()
         case .active:
             if transition.resumesObservation {

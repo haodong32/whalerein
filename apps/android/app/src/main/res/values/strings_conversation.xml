@@ -16,7 +16,7 @@
     <string name="conversation_cancel">Cancel</string>
 
     <string name="conversation_status_loading">Loading…</string>
-    <string name="conversation_status_resyncing">Synchronizing with the Host…</string>
+    <string name="conversation_status_resyncing">Syncing</string>
     <string name="conversation_cached_badge">Showing cached history</string>
     <string name="conversation_history_load_older">Load older messages</string>
     <string name="conversation_history_load_cached">Read cached history</string>

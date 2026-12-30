@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import socket
 import subprocess
 from contextlib import ExitStack, contextmanager
@@ -19,7 +20,38 @@ from native_model import Model
 
 DSH = "/opt/native/node_modules/.bin/dsh"
 BUNDLE = ROOT / "host" / "plugins" / "dsh-app-server"
+KIT = ROOT / "host" / "plugins" / "app-server-kit"
 PROBE = ROOT / "tests" / "integration" / "fixtures" / "dsh_app_server.mjs"
+# The installed package must stay small; the container mounts the repository
+# read-only, so only the shipped plugin files are copied.
+BUNDLE_FILES = ("index.js", "package.json", "cordis.patch.yml", "icon.svg")
+BUNDLE_DIRECTORIES = ("src", "locale")
+
+
+def staged_bundle(destination):
+    """Copy the shipped bundle to a writable directory and link its kit dependency.
+
+    DSH keeps a link to the local package it installs, and the container has no
+    registry, so the plugin's `@whalerein/app-server-kit` dependency must be
+    resolvable from the copied package itself.
+    """
+    destination.mkdir(parents=True, exist_ok=True)
+    if not (destination / "package.json").is_file():
+        # A previous App Server context for the same case directory may already
+        # have staged a copy; DSH may still hold a link to it.
+        for name in BUNDLE_FILES:
+            source = BUNDLE / name
+            if source.is_file():
+                shutil.copy2(source, destination / name)
+        for name in BUNDLE_DIRECTORIES:
+            source = BUNDLE / name
+            if source.is_dir():
+                shutil.copytree(source, destination / name)
+    kit = destination / "node_modules" / "@whalerein" / "app-server-kit"
+    kit.parent.mkdir(parents=True, exist_ok=True)
+    if not kit.is_symlink():
+        kit.symlink_to(KIT, target_is_directory=True)
+    return destination
 
 
 @contextmanager
@@ -138,8 +170,12 @@ def app_server(
             with patch.open("a", encoding="utf-8") as overlay:
                 overlay.write(f"- id: dsh-app-server\n  config: {json.dumps(config)}\n")
         env = {**os.environ, **environment}
+        # DSH keeps a link to the installed package and the container mounts the
+        # repository read-only, so install from a writable copy that carries the
+        # kit dependency as a node_modules symlink.
+        installable = staged_bundle(tmp_path / "bundle")
         installed = subprocess.run(
-            [str(executable), "plugin", "--profile", "web", "add", str(BUNDLE)],
+            [str(executable), "plugin", "--profile", "web", "add", str(installable)],
             cwd=tmp_path,
             env=env,
             capture_output=True,

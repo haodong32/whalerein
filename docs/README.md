@@ -10,10 +10,11 @@
 | StreamMarkdown renderer | [Architecture, arena IR, performance model and extraction guide](stream-markdown.md), [Rust kernel](../crates/stream-markdown-core/README.md), [iOS component](../apps/ios/WhaleRein/StreamMarkdown/README.md), [Android component](../apps/android/stream-markdown-compose/README.md) |
 | Troubleshooting | [Failure diagnosis](troubleshooting.md) |
 | Security | [Trust, credentials, revocation](security.md) |
-| Protocol | [Binding layout](../proto/README.md), [wire contract](../proto/v1/WIRE.md), [protocol integration cases](../tests/integration/README.md#protocol) |
+| Protocol | [App Server Protocol v1](specs/app-server-protocol-v1.md), [binding layout](../proto/README.md), [wire contract](../proto/v1/WIRE.md), [protocol integration cases](../tests/integration/README.md#protocol) |
 | Deployment | [Server](../deploy/README.md), [Host](../host/README.md), [operations runbook](operations/access-runbook.md), [attachment objects](operations/attachments.md), [attachment drills](operations/attachment-drills.md) |
 | Brand assets | [Logo, icons, and geometry spec](../assets/brand/README.md) |
 
+- [WhaleRein App Server Protocol v1](specs/app-server-protocol-v1.md): the public, agent-agnostic contract for a local App Server plugin (discovery, transport, normalized conversation, watches and approvals).
 - [Codex App Server adapter](codex-app-server.md): verified protocol surface, lazy stdio lifecycle, item and error mapping.
 - [Live conversation streaming](streaming.md): preview ownership, history budgets and recovery.
 - [Access deployment and identity redesign](architecture/access-evolution.md): proposed self-hosting, managed identity, regional roles and implementation gates.

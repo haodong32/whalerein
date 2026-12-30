@@ -125,6 +125,16 @@ pub enum DiagnosticKind {
     },
     #[serde(rename = "secure_channel_established")]
     SecureChannelEstablished,
+    /// Redacted resume stage timing. `outcome` carries a fixed vocabulary
+    /// (`cached`, `renewed`, `v4`, `v6`, ...), never user content.
+    #[serde(rename = "resume_stage")]
+    StageTiming {
+        stage: &'static str,
+        elapsed_ms: u64,
+        outcome: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reused: Option<bool>,
+    },
     #[serde(rename = "capability_missing")]
     CapabilityMissing { capability: &'static str },
     #[serde(rename = "diagnostic_save_failed")]
@@ -170,7 +180,8 @@ impl DiagnosticKind {
             | Self::AccessRequestPollRecovered { .. }
             | Self::AccessRequestObserved { .. }
             | Self::WsSubscribed
-            | Self::SecureChannelEstablished => DiagnosticLevel::Info,
+            | Self::SecureChannelEstablished
+            | Self::StageTiming { .. } => DiagnosticLevel::Info,
         }
     }
 }
@@ -266,6 +277,13 @@ pub(crate) struct Diagnostics {
     events: Mutex<VecDeque<HistoryEvent>>,
     sink: Option<Arc<dyn DiagnosticSink>>,
     bench: Arc<crate::observation::bench::BenchContext>,
+    /// Monotonic start of the current foreground resume trace. Stage timing is
+    /// emitted only while this is set; a trace older than the bound is ignored
+    /// so a stale observation cannot report against a later resume.
+    resume_started: Mutex<Option<std::time::Instant>>,
+    /// Address family of the most recent WebSocket dial, so `ws_connected_ms`
+    /// can name `v4`/`v6` without exposing the address.
+    ws_family: std::sync::atomic::AtomicU8,
 }
 
 impl Default for Diagnostics {
@@ -283,6 +301,60 @@ impl Diagnostics {
             bench: crate::observation::bench::BenchContext::disabled(
                 crate::observation::bench::Producer::Core,
             ),
+            resume_started: Mutex::new(None),
+            ws_family: std::sync::atomic::AtomicU8::new(0),
+        }
+    }
+
+    /// Start timing one foreground resume. Later stages measure from here.
+    pub fn begin_resume_trace(&self) {
+        *self.resume_started.lock().expect("resume trace") = Some(std::time::Instant::now());
+        self.record_resume_timing("resume_started", "started", None);
+    }
+
+    /// Record one desensitized resume stage relative to the trace start.
+    pub fn record_resume_timing(
+        &self,
+        stage: &'static str,
+        outcome: &'static str,
+        reused: Option<bool>,
+    ) {
+        let elapsed_ms = {
+            let started = self.resume_started.lock().expect("resume trace");
+            let Some(started) = started.as_ref() else {
+                return;
+            };
+            let elapsed = started.elapsed();
+            if elapsed > std::time::Duration::from_secs(120) {
+                return;
+            }
+            elapsed.as_millis() as u64
+        };
+        self.record(DiagnosticKind::StageTiming {
+            stage,
+            elapsed_ms,
+            outcome,
+            reused,
+        });
+    }
+
+    /// Record the address family of the latest WebSocket dial without storing
+    /// the address itself.
+    pub fn record_ws_family(&self, family: &'static str) {
+        let value = match family {
+            "v4" => 1,
+            "v6" => 2,
+            _ => 0,
+        };
+        self.ws_family
+            .store(value, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn ws_family(&self) -> &'static str {
+        match self.ws_family.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => "v4",
+            2 => "v6",
+            _ => "unknown",
         }
     }
 
@@ -303,6 +375,8 @@ impl Diagnostics {
             ),
             sink: self.sink.clone(),
             bench,
+            resume_started: Mutex::new(None),
+            ws_family: std::sync::atomic::AtomicU8::new(0),
         }
     }
 
@@ -589,5 +663,72 @@ mod query_label_tests {
         }
         let live = sink.0.lock().unwrap();
         assert_eq!(live[0]["payload"], "check_versions");
+    }
+}
+
+#[cfg(test)]
+mod resume_timing_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Capture(Mutex<Vec<DiagnosticEvent>>);
+
+    impl DiagnosticSink for Capture {
+        fn on_event(&self, event: &DiagnosticEvent) {
+            self.0.lock().expect("capture").push(event.clone());
+        }
+    }
+
+    #[test]
+    fn resume_stages_carry_timing_and_bounded_labels_only() {
+        let sink = Arc::new(Capture::default());
+        let diagnostics = Diagnostics::new(Some(sink.clone()));
+        diagnostics.record_resume_timing("permit_ready", "cached", None);
+        assert!(
+            sink.0.lock().expect("capture").is_empty(),
+            "timing outside a resume trace must not invent a stage"
+        );
+
+        diagnostics.begin_resume_trace();
+        diagnostics.record_resume_timing("permit_ready", "cached", Some(false));
+        diagnostics.record_ws_family("v6");
+        diagnostics.record_resume_timing("ws_connected", diagnostics.ws_family(), Some(true));
+
+        let events = sink.0.lock().expect("capture");
+        let timings: Vec<(String, String, String, Option<bool>)> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                DiagnosticKind::StageTiming {
+                    stage,
+                    elapsed_ms: _,
+                    outcome,
+                    reused,
+                } => Some((
+                    (*stage).to_owned(),
+                    (*outcome).to_owned(),
+                    (*stage).to_owned(),
+                    *reused,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            timings
+                .iter()
+                .any(|(stage, _, _, _)| stage == "resume_started"),
+            "the trace must start with resume_started"
+        );
+        assert!(
+            timings
+                .iter()
+                .any(|(stage, outcome, _, reused)| stage == "ws_connected"
+                    && outcome == "v6"
+                    && *reused == Some(true)),
+            "the WebSocket stage must name the winning family and reuse"
+        );
+        let serialized = serde_json::to_string(&*events).expect("serialize");
+        assert!(!serialized.contains("host-1"));
+        assert!(!serialized.contains("https://"));
     }
 }

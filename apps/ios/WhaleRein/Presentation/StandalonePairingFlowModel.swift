@@ -52,11 +52,15 @@ final class StandalonePairingFlowModel {
     private var isAwaitingDecisionResult = false
     /// Confirmed Host reported by the projection. Set once; the runtime tears the
     /// container down.
-    private var completedHostId: String?
+    private(set) var completedHostId: String?
     #if DEBUG
     /// Deterministic preflight seam for previews and golden snapshots; the
     /// production path always asks Core.
     var preflightOverride: ((String) async throws -> InvitationPreflight)?
+    /// Deterministic status seam for previews and golden snapshots; the
+    /// production flags always derive from Core's pairing projection.
+    var busyOverride: Bool?
+    var completedOverride: Bool?
     /// Test seam: the bridge this flow currently drives (it changes after a CA
     /// reload). Production code always uses the private stored bridge.
     var bridgeForTesting: AppStateBridge? { bridge }
@@ -90,11 +94,19 @@ final class StandalonePairingFlowModel {
     }
 
     /// Core confirmed a Host; the runtime is committing the activation.
-    var isCompleted: Bool { completedHostId != nil }
+    var isCompleted: Bool {
+        #if DEBUG
+        if let completedOverride { return completedOverride }
+        #endif
+        return completedHostId != nil
+    }
 
     /// The shell owns one user intent at a time: preflight, submit, or the
     /// post-decision commit window.
     var isBusy: Bool {
+        #if DEBUG
+        if let busyOverride { return busyOverride }
+        #endif
         if isSubmitting || isCAWorking || isAwaitingDecisionResult { return true }
         if attemptStarted, prompt == nil, bridge?.shell?.pairing.outcome == nil {
             return true
@@ -320,10 +332,10 @@ final class StandalonePairingFlowModel {
             failureKey = nil
             return .completed(hostId: hostId)
         }
-        let code = Self.presentationCode(for: outcome)
+        let code = StandalonePairingOutcomeMapping.presentationCode(for: outcome)
         // A reject/cancel this flow initiated is not an error surface.
         guard code != .cancelled else { return nil }
-        if Self.isInvitationValidationFailure(code) {
+        if StandalonePairingOutcomeMapping.isInvitationValidationFailure(code) {
             if let failure = outcome.failure {
                 flowErrorKey = L10nKey.pairingFailureKey(for: failure)
             } else {
@@ -397,7 +409,7 @@ final class StandalonePairingFlowModel {
             self.preflight = preflight
         } catch {
             let code = Self.map(error)
-            guard Self.shouldSubmitDespitePreflightFailure(code) else {
+            guard StandalonePairingOutcomeMapping.shouldSubmitDespitePreflightFailure(code) else {
                 flowErrorKey = L10nKey.errorKey(for: code)
                 return
             }
@@ -450,46 +462,6 @@ final class StandalonePairingFlowModel {
         }
         if code == .serverMismatch, serverMismatchOrigin == nil {
             serverMismatchOrigin = preflight?.accessOrigin
-        }
-    }
-
-    /// Map the projection's typed failure to the presentation error code.
-    ///
-    /// Two actionable codes survive only in the retained legacy `code` because
-    /// the typed enum folds both into `unavailable`: a TLS trust failure (offer
-    /// the CA drawer) and a denied local-network path (offer the LAN hint).
-    static func presentationCode(for outcome: AppPairingOutcome) -> ErrorCode {
-        switch outcome.code {
-        case "tls_untrusted": return .tlsUntrusted
-        case "local_network_denied": return .localNetworkDenied
-        default: break
-        }
-        guard let failure = outcome.failure else { return .internal }
-        return failure.coreCode
-    }
-
-    /// Invitation-grammar failures are inline input feedback, not operational
-    /// attempt failures that keep a retry card on the scanner.
-    private static func isInvitationValidationFailure(_ code: ErrorCode) -> Bool {
-        switch code {
-        case .invalidInput, .invitationInvalid, .invitationExpired, .insecureDowngrade:
-            return true
-        default:
-            return false
-        }
-    }
-
-    /// A preflight failure that Core would report again as the attempt's typed
-    /// outcome must not stop the submission: the grammar belongs to Core, and
-    /// access failures (revoked, incompatible protocol, TLS trust) are only
-    /// observable through the pairing projection the reconciliation translates.
-    private static func shouldSubmitDespitePreflightFailure(_ code: ErrorCode) -> Bool {
-        if isInvitationValidationFailure(code) { return true }
-        switch code {
-        case .revoked, .protocolIncompatible, .tlsUntrusted:
-            return true
-        default:
-            return false
         }
     }
 

@@ -229,6 +229,15 @@ struct StandalonePairingFlowTests {
         await model.confirm()
         publishPairing(bridge, hostId: "studio-mac")
 
+        // The completed flow is held on screen briefly so its "Paired" card is
+        // actually visible before the container is detached and the activation
+        // takes over.
+        #expect(await waitUntil { model.isCompleted })
+        #expect(
+            runtime.standaloneFlowSession != nil,
+            "the paired confirmation must stay presented for its hold"
+        )
+        #expect(runtime.presentation.showsStandalonePairing)
         #expect(
             await waitUntil { runtime.activeInstance?.id == "standalone" },
             "the completed pairing must activate Standalone"

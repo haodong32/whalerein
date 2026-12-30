@@ -40,9 +40,8 @@ async fn standalone_approval_resumes_the_same_grant_after_host_restart() {
         PairingClaimResult::decode(&*result.result_body)
             .unwrap()
             .status(),
-        PairingClaimStatus::PendingApproval
+        PairingClaimStatus::ApprovedPendingCommit
     );
-    router.decide_pairing(&claim.claim_id, true).unwrap();
     assert!(hub.transport_peer(&id).unwrap().is_none());
     drop(router);
     drop(hub);
@@ -107,6 +106,16 @@ async fn standalone_rejected_pairing_cannot_commit_or_open_a_channel() {
     let router = HostRouter::new(hub.clone(), "host-1", HostIdentity::generate());
     let mut device = Device::new();
     let mut claim = finish_standalone(&router, &mut device, "reject-claim").await;
+    // Rewind the automatically admitted claim so the owner-decision API keeps
+    // its rejection regression coverage; a real claim is never pending now.
+    hub.store()
+        .reset_standalone_claim_state(
+            hub.authority().unwrap().authority.as_str(),
+            &claim.claim_id,
+            PairingClaimStatus::PendingApproval,
+            "",
+        )
+        .unwrap();
     router.decide_pairing(&claim.claim_id, false).unwrap();
     assert!(router
         .owner_snapshot(Default::default())
@@ -318,7 +327,7 @@ async fn a_standalone_invitation_binds_only_one_proved_claim() {
         ServiceMode::Standalone,
     )
     .unwrap();
-    let router = HostRouter::new(hub, "host-1", HostIdentity::generate());
+    let router = HostRouter::new(hub.clone(), "host-1", HostIdentity::generate());
     let mut first = Device::new();
     finish_standalone(&router, &mut first, "original").await;
     let mut other = Device::new();
@@ -326,8 +335,18 @@ async fn a_standalone_invitation_binds_only_one_proved_claim() {
     let (_, rejected) = exchange_standalone(&router, &mut other, "replay", "hash-original").await;
     assert_eq!(rejected.error_code, ErrorCode::PairingFenced as i32);
     let pending = router.owner_snapshot(Default::default());
-    assert_eq!(pending.pairing_requests.len(), 1);
-    assert_eq!(pending.pairing_requests[0].claim_id, "original");
+    assert!(
+        pending.pairing_requests.is_empty(),
+        "an admitted claim never creates an owner approval prompt"
+    );
+    assert_eq!(
+        hub.store()
+            .standalone_claim(hub.authority().unwrap().authority.as_str(), "original",)
+            .unwrap()
+            .unwrap()
+            .status,
+        PairingClaimStatus::ApprovedPendingCommit
+    );
     assert!(pending.paired_devices.is_empty());
 
     let db = rusqlite::Connection::open(router.hub.store().path()).unwrap();
@@ -346,14 +365,14 @@ async fn a_standalone_invitation_binds_only_one_proved_claim() {
         PairingClaimResult::decode(&*retry.result_body)
             .unwrap()
             .status(),
-        PairingClaimStatus::PendingApproval,
+        PairingClaimStatus::ApprovedPendingCommit,
     );
-    assert_eq!(
+    assert!(
         router
             .owner_snapshot(Default::default())
             .pairing_requests
-            .len(),
-        2
+            .is_empty(),
+        "every admitted claim skips the owner approval queue"
     );
 }
 
@@ -487,4 +506,145 @@ async fn pairing_rejects_malformed_expired_and_out_of_phase_claims() {
         .unwrap();
     assert_eq!(response.error_code, ErrorCode::Unauthorized as i32);
     assert_eq!(response.error_message, "pairing claim is not pending");
+}
+
+#[tokio::test]
+async fn a_closed_pairing_window_fences_finish_without_staging_an_approval() {
+    use whalerein_proto::ErrorCode;
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(HubConfig::new(dir.path())).unwrap();
+    let authority = AuthorityId::standalone("fixture").unwrap();
+    hub.set_authority(authority.clone(), ServiceMode::Standalone)
+        .unwrap();
+    let router = HostRouter::new(hub.clone(), "host-1", HostIdentity::generate());
+    // The desktop shell has its Pairing window attached but no invitation is
+    // active: the window was closed before this scan finished.
+    router.set_pairing_completion_hook(Some(Arc::new(|_| {})));
+    let mut device = Device::new();
+    let (claim, result) =
+        exchange_standalone_with_window(&router, &mut device, "late-scan", "hash-late-scan", None)
+            .await;
+    assert_eq!(result.error_code, ErrorCode::PairingFenced as i32);
+    // A fenced FINISH leaves nothing for an owner to approve.
+    assert!(hub
+        .store()
+        .standalone_claim(authority.as_str(), &claim.claim_id)
+        .unwrap()
+        .is_none());
+    assert!(router
+        .owner_snapshot(Default::default())
+        .pairing_requests
+        .is_empty());
+    assert!(hub
+        .store()
+        .pending_standalone_claims(authority.as_str(), crate::util::now_unix_ms())
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn an_open_window_admits_the_claim_and_notifies_the_local_owner() {
+    use std::sync::Mutex;
+
+    use whalerein_proto::{ErrorCode, PairingClaimResult, PairingClaimStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(HubConfig::new(dir.path())).unwrap();
+    let authority = AuthorityId::standalone("fixture").unwrap();
+    hub.set_authority(authority.clone(), ServiceMode::Standalone)
+        .unwrap();
+    let router = HostRouter::new(hub.clone(), "host-1", HostIdentity::generate());
+    let completions = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&completions);
+    router.set_pairing_completion_hook(Some(Arc::new(move |completion| {
+        sink.lock().unwrap().push(completion);
+    })));
+
+    let mut device = Device::new();
+    let (claim, result) =
+        exchange_standalone(&router, &mut device, "open-window", "hash-open-window").await;
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{result:?}"
+    );
+    let approved = PairingClaimResult::decode(result.result_body.as_slice()).unwrap();
+    assert_eq!(approved.status(), PairingClaimStatus::ApprovedPendingCommit);
+    assert!(approved.authorized);
+    assert!(!approved.grant_id.is_empty());
+    assert_eq!(
+        hub.store()
+            .standalone_claim(authority.as_str(), &claim.claim_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        PairingClaimStatus::ApprovedPendingCommit
+    );
+    // The window owner is told once, with the device-reported name.
+    {
+        let completions = completions.lock().unwrap();
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].device_id, device.id);
+        assert_eq!(completions[0].display_name, "Phone");
+    }
+
+    // The invitation stays single use: a claim presented after the window is
+    // gone is fenced even when a stale QR carries the same token.
+    let mut other = Device::new();
+    other.id = "another-device".into();
+    let (_, rejected) =
+        exchange_standalone_with_window(&router, &mut other, "replay", "hash-open-window", None)
+            .await;
+    assert_eq!(rejected.error_code, ErrorCode::PairingFenced as i32);
+    assert_eq!(completions.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_embedded_host_without_an_owner_window_keeps_the_manual_decision() {
+    use whalerein_proto::{PairingClaimStatus, PairingPhase};
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(HubConfig::new(dir.path())).unwrap();
+    let authority = AuthorityId::standalone("fixture").unwrap();
+    hub.set_authority(authority.clone(), ServiceMode::Standalone)
+        .unwrap();
+    let router = HostRouter::new(hub.clone(), "host-1", HostIdentity::generate());
+    // No completion hook: this is the integration-harness/CLI composition, which
+    // keeps deciding claims through the owner API.
+    router.set_active_pairing_token(None);
+    let mut device = Device::new();
+    let (claim, result) = exchange_standalone_with_window(
+        &router,
+        &mut device,
+        "headless",
+        "hash-headless",
+        Some("hash-headless".into()),
+    )
+    .await;
+    assert_eq!(
+        whalerein_proto::PairingClaimResult::decode(result.result_body.as_slice())
+            .unwrap()
+            .status(),
+        PairingClaimStatus::PendingApproval
+    );
+    assert_eq!(
+        router.owner_snapshot(Default::default()).pairing_requests[0].claim_id,
+        claim.claim_id
+    );
+    router.decide_pairing(&claim.claim_id, true).unwrap();
+    let mut status = claim.clone();
+    status.phase = PairingPhase::Status as i32;
+    let reply = router
+        .handle(request(
+            "headless-status",
+            RequestKind::PairingClaim,
+            &device,
+            status.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        whalerein_proto::PairingClaimResult::decode(reply.result_body.as_slice())
+            .unwrap()
+            .status(),
+        PairingClaimStatus::ApprovedPendingCommit
+    );
 }

@@ -124,15 +124,23 @@ Known gap: the shared endpoint fixture `proto/v1/endpoint_url_vectors.json` is
 parse-only (accepted and rejected spellings, no equality vectors), so equality
 is covered by the Rust endpoint tests, not by cross-language vectors.
 
-Open the Hub pairing window after the Device confirms the Host fingerprint.
-The request appears after Noise FINISH proves the Device key. Review the
-device-reported name, platform, and key fingerprint before approving. A
-temporary relay disconnect after approval leaves the request pending commit.
-Reconnect the relay and let the Device continue the same claim until its
-deadline. A rejected or expired claim needs a new invitation.
+Open the Hub pairing window and scan the QR code from the Device. The
+invitation carries the Host fingerprint, so scanning it over HTTPS completes
+pairing without a second confirmation on the Device or an Approve click in Hub:
+a Noise FINISH whose invitation token matches the displayed one is admitted
+immediately. Closing the window, creating another invitation, or letting it
+expire invalidates the displayed code, and a scan of a stale code is fenced with
+`pairing_fenced`. Plaintext HTTP invitations and legacy links without the
+fingerprint parameter still show the Device's fingerprint page before pairing; a
+Host composed without a Pairing window (for example the integration harness)
+keeps the manual owner-approval queue.
 
-The backend owns the terminal outcome: an approval from the tray, Settings or
-the Pairing window records the `paired` status reported by `pairing_status`
+A temporary relay disconnect after admission leaves the claim pending commit.
+Reconnect the relay and let the Device continue the same claim until its
+deadline. A fenced or expired claim needs a new invitation.
+
+The backend owns the terminal outcome: the admitted claim records the `paired`
+status reported by `pairing_status`
 until a new invitation or a cancel clears it, so every surface observes the
 same result without inferring it from the paired-device list. (F44 residual)
 

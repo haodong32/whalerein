@@ -283,9 +283,9 @@ impl AccountClient {
     }
 
     pub(crate) async fn revalidate(&self, account: &mut Account) -> Result<(), Error> {
-        if account.expired() {
-            return Err(Error::Expired);
-        }
+        // Always confirm against `/me` even when the locally cached
+        // `expires_at` has passed: Cloud may have extended the session via
+        // sliding renewal while this client was offline or asleep.
         let session: Session = decode(
             self.http()?
                 .get(self.endpoint("me"))
@@ -643,6 +643,42 @@ mod tests {
             digest(grant["codeVerifier"].as_str().unwrap())
         );
         assert!(profile.contains(&format!("authorization: Bearer {}\r\n", account.bearer())));
+    }
+
+    #[tokio::test]
+    async fn revalidate_recovers_locally_expired_account_when_server_extends_session() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = AccountClient::new(CloudEnvironment::Production, "host-test");
+        client.api_origin = format!("http://{}", server.local_addr().unwrap()).into();
+        let extended_expiry = now() + 3600;
+        let server = tokio::spawn(async move {
+            let extended = json!({
+                "sessionId": "session-test",
+                "expiresAt": extended_expiry,
+                "account": {
+                    "email": "owner@example.test",
+                    "subject": "subject-test",
+                    "issuer": "https://login.whalerein.com/oidc"
+                },
+                "workspace": {"id": "workspace-test"},
+            });
+            let (req1, _) = answer(&server, "200 OK", extended).await;
+            assert!(req1.starts_with("GET /api/v1/client/me "));
+            let (req2, _) = answer(&server, "401 Unauthorized", json!({})).await;
+            assert!(req2.starts_with("GET /api/v1/client/me "));
+        });
+
+        let mut account = expired_test_account("owner@example.test");
+        assert!(account.expired());
+        client.revalidate(&mut account).await.unwrap();
+        assert!(!account.expired());
+        assert_eq!(account.session.expires_at, extended_expiry);
+
+        // Make it locally expired again and verify 401 still reports Expired.
+        account.session.expires_at = 1;
+        assert_eq!(client.revalidate(&mut account).await, Err(Error::Expired));
+        server.await.unwrap();
     }
 
     #[tokio::test]

@@ -217,6 +217,51 @@ impl Store {
         ).optional()?)
     }
 
+    /// Stage one claim the Host already approved because its invitation is still
+    /// displayed in the owner's Pairing window.
+    ///
+    /// The insert applies the same admission rules as
+    /// [`Self::decide_standalone_claim`]: an active grant for the device or a
+    /// competing pending claim fences it. A fenced insert writes nothing, so a
+    /// FINISH this Host cannot admit never leaves an orphaned pending-approval
+    /// row behind for the owner to approve.
+    pub(crate) fn stage_auto_approved_standalone_claim(
+        &self,
+        authority: &str,
+        claim: &StandaloneClaim,
+        now: i64,
+    ) -> StoreResult<bool> {
+        let changed = self.lock().execute(
+            "INSERT OR IGNORE INTO standalone_claims_pq
+                (authority, claim_id, device_id, public_key, auth_hash, finish_hash, token_hash,
+                 display_name, platform, expires_at, state, grant_id)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
+             WHERE NOT EXISTS (SELECT 1 FROM grants existing
+                 WHERE existing.authority = ?1 AND existing.device_id = ?3
+                   AND existing.revoked_at IS NULL)
+               AND NOT EXISTS (SELECT 1 FROM standalone_claims_pq other
+                 WHERE other.authority = ?1 AND other.device_id = ?3
+                   AND other.state = ?13 AND other.expires_at > ?14)",
+            params![
+                authority,
+                claim.claim_id,
+                claim.device_id,
+                claim.public_key,
+                claim.auth_hash,
+                claim.finish_hash,
+                claim.token_hash,
+                claim.display_name,
+                claim.platform,
+                claim.expires_at,
+                claim.status as i32,
+                claim.grant_id,
+                PairingClaimStatus::PendingApproval as i32,
+                now,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub(crate) fn pending_standalone_claims(
         &self,
         authority: &str,
@@ -230,6 +275,27 @@ impl Store {
             read_claim,
         )?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Test support: rewrite one staged claim's decision state.
+    ///
+    /// A real device reaches `PendingApproval` only through the retired manual
+    /// approval queue, so an owner-decision regression test has to rewind the
+    /// automatically admitted claim it started from.
+    #[cfg(test)]
+    pub(crate) fn reset_standalone_claim_state(
+        &self,
+        authority: &str,
+        claim_id: &str,
+        state: PairingClaimStatus,
+        grant_id: &str,
+    ) -> StoreResult<()> {
+        self.lock().execute(
+            "UPDATE standalone_claims_pq SET state = ?3, grant_id = ?4
+             WHERE authority = ?1 AND claim_id = ?2",
+            params![authority, claim_id, state as i32, grant_id],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn prune_standalone_claims(&self, authority: &str, now: i64) -> StoreResult<()> {

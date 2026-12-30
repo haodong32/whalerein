@@ -71,6 +71,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case conversationConnectionOffline = "conversation.connection.offline"
     case conversationConnectionConnecting = "conversation.connection.connecting"
     case conversationConnectionReconnecting = "conversation.connection.reconnecting"
+    case conversationConnectionSyncing = "conversation.connection.syncing"
     case conversationConnectionDegraded = "conversation.connection.degraded"
     case conversationPreview = "conversation.preview"
     case conversationStop = "conversation.stop"
@@ -110,6 +111,20 @@ enum L10nKey: String, CaseIterable, Sendable {
     case conversationAlertWarning = "conversation.alertWarning"
     case conversationAlertCaution = "conversation.alertCaution"
     case conversationMessageCount = "conversation.messageCount"
+    case conversationNoticeRetryScheduled = "conversation.notice.retryScheduled"
+    case conversationNoticeRetryScheduledCount = "conversation.notice.retryScheduledCount"
+    case conversationNoticeRetryStarted = "conversation.notice.retryStarted"
+    case conversationNoticeRetryStartedCount = "conversation.notice.retryStartedCount"
+    case conversationNoticeRetryCancelled = "conversation.notice.retryCancelled"
+    case conversationNoticeRetryCancelledCount = "conversation.notice.retryCancelledCount"
+    case conversationNoticeTurnFailed = "conversation.notice.turnFailed"
+    case conversationNoticeTurnBlocked = "conversation.notice.turnBlocked"
+    case conversationNoticeTurnInterrupted = "conversation.notice.turnInterrupted"
+    case conversationNoticeTurnCancelled = "conversation.notice.turnCancelled"
+    case conversationNoticeMaxOutputReached = "conversation.notice.maxOutputReached"
+    case conversationNoticeCompactionStarted = "conversation.notice.compactionStarted"
+    case conversationNoticeCompactionCompleted = "conversation.notice.compactionCompleted"
+    case conversationNoticeCompactionFailed = "conversation.notice.compactionFailed"
     case approvalTitle = "approval.title"
     case approvalVersion = "approval.version"
     case approvalAllowOnce = "approval.allowOnce"
@@ -534,6 +549,8 @@ enum L10nKey: String, CaseIterable, Sendable {
     case standalonePairingTitle = "standalone.pairing.title"
     case standalonePairingScanTitle = "standalone.pairing.scanTitle"
     case standalonePairingScanHint = "standalone.pairing.scanHint"
+    case standalonePairingConnecting = "standalone.pairing.connecting"
+    case standalonePairingPaired = "standalone.pairing.paired"
     case standalonePairingCameraDeniedTitle = "standalone.pairing.cameraDeniedTitle"
     case standalonePairingCameraDeniedBody = "standalone.pairing.cameraDeniedBody"
     case standalonePairingCameraUnavailable = "standalone.pairing.cameraUnavailable"
@@ -639,6 +656,8 @@ extension L10n {
     static let standalonePairingUseCloud = L10nKey.standalonePairingUseCloud
     static let standalonePairingScanTitle = L10nKey.standalonePairingScanTitle
     static let standalonePairingScanHint = L10nKey.standalonePairingScanHint
+    static let standalonePairingConnecting = L10nKey.standalonePairingConnecting
+    static let standalonePairingPaired = L10nKey.standalonePairingPaired
     static let standalonePairingCameraDeniedTitle = L10nKey.standalonePairingCameraDeniedTitle
     static let standalonePairingCameraDeniedBody = L10nKey.standalonePairingCameraDeniedBody
     static let standalonePairingCameraUnavailable = L10nKey.standalonePairingCameraUnavailable
@@ -761,6 +780,7 @@ enum L10n {
     static let conversationConnectionOffline = L10nKey.conversationConnectionOffline
     static let conversationConnectionConnecting = L10nKey.conversationConnectionConnecting
     static let conversationConnectionReconnecting = L10nKey.conversationConnectionReconnecting
+    static let conversationConnectionSyncing = L10nKey.conversationConnectionSyncing
     static let conversationConnectionDegraded = L10nKey.conversationConnectionDegraded
     static let conversationPreview = L10nKey.conversationPreview
     static let conversationStop = L10nKey.conversationStop
@@ -1139,6 +1159,20 @@ extension L10n {
     static let conversationQuestionCancelled = L10nKey.conversationQuestionCancelled
     static let conversationQuestionNotSelected = L10nKey.conversationQuestionNotSelected
     static let conversationToolFallback = L10nKey.conversationToolFallback
+    static let conversationNoticeRetryScheduled = L10nKey.conversationNoticeRetryScheduled
+    static let conversationNoticeRetryScheduledCount = L10nKey.conversationNoticeRetryScheduledCount
+    static let conversationNoticeRetryStarted = L10nKey.conversationNoticeRetryStarted
+    static let conversationNoticeRetryStartedCount = L10nKey.conversationNoticeRetryStartedCount
+    static let conversationNoticeRetryCancelled = L10nKey.conversationNoticeRetryCancelled
+    static let conversationNoticeRetryCancelledCount = L10nKey.conversationNoticeRetryCancelledCount
+    static let conversationNoticeTurnFailed = L10nKey.conversationNoticeTurnFailed
+    static let conversationNoticeTurnBlocked = L10nKey.conversationNoticeTurnBlocked
+    static let conversationNoticeTurnInterrupted = L10nKey.conversationNoticeTurnInterrupted
+    static let conversationNoticeTurnCancelled = L10nKey.conversationNoticeTurnCancelled
+    static let conversationNoticeMaxOutputReached = L10nKey.conversationNoticeMaxOutputReached
+    static let conversationNoticeCompactionStarted = L10nKey.conversationNoticeCompactionStarted
+    static let conversationNoticeCompactionCompleted = L10nKey.conversationNoticeCompactionCompleted
+    static let conversationNoticeCompactionFailed = L10nKey.conversationNoticeCompactionFailed
 }
 
 // Local notifications and Live Activity settings copy.

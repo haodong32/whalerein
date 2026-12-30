@@ -150,9 +150,10 @@ def test_pair(rust_scenario):
     assert re.fullmatch(r"[0-9a-f]{32}", host_grant)
 
 
-def is_native_user_input(event):
-    # DSH also records runtime, skill and time context as user/message events.
-    return event["type"] == "user/message" and event["data"].get("source", {}).get("kind") == "user"
+def is_native_user_input(message):
+    # The RFC v1 projection keeps runtime/skill/time context out of the user
+    # lane, so every committed user message is a submitted prompt.
+    return message["role"] == "user"
 
 
 def test_send(rust_scenario, rust_paired_device, rust_session_id):
@@ -164,8 +165,8 @@ def test_send(rust_scenario, rust_paired_device, rust_session_id):
     device.confirm_detached_delivery(submission, session, "synthetic detached fixture", None)
     scenario.wait_for_assistant(native)
     scenario.wait_for_idle(native)
-    events = scenario.request("session.history", session_id=native)["events"]
-    assert sum(map(is_native_user_input, events)) == 1
+    messages = scenario.request("session.history", session_id=native)["messages"]
+    assert sum(map(is_native_user_input, messages)) == 1
 
 
 def test_revoke(rust_scenario, rust_paired_device):
@@ -180,4 +181,3 @@ def test_revoke(rust_scenario, rust_paired_device):
 # Attachment fixture helpers. The authority and this module share one
 # deterministic byte rule; the expected file is rebuilt locally rather than
 # trusting the relay's digest alone.
-

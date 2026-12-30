@@ -240,6 +240,10 @@ final class AppRuntime {
     var activationGeneration: UInt64 = 0
     var scene = AppSceneLifecycle()
     @ObservationIgnored var sceneTransitionTask: Task<Void, Never>?
+    /// Independent grace window that keeps a short background trip connected.
+    /// It owns the UIKit background assertion and never blocks the ordered
+    /// scene transition task.
+    @ObservationIgnored var backgroundDisconnectTask: Task<Void, Never>?
     var bootstrapError: BootstrapError?
     var isSwitchingInstance = false
     var launchInterval: OSSignpostIntervalState?

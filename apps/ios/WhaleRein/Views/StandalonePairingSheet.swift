@@ -33,6 +33,7 @@ struct StandalonePairingSheetModifier: ViewModifier {
                     StandalonePairingFlowView(model: session.model) {
                         Task { await runtime.cancelStandalonePairingFlow() }
                     }
+                    .interactiveDismissDisabled(session.model.isCompleted)
                     .modifier(RuntimeContextMarker(
                         environment: runtime.activeInstance?.environment,
                         isFixture: runtime.environment.usesFixtures

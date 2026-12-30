@@ -186,6 +186,17 @@ invitation, arming the prompt supervisor or spawning the backend attempt, so a
 Cloud shell never observes a pairing transition. Core's pairing facade keeps
 the same guard as the second line of defense.
 
+`pairing::parse_pairing_uri` accepts an optional `fp` parameter: the Hub's
+hybrid fingerprint delivered out-of-band by the QR code. Over HTTPS (and a
+`wss`/derived WebSocket) Core confirms the Noise responder directly from that
+value, which is the same comparison the shell's confirmation page would make,
+so no `PairingPrompt` is emitted and the shell sees only the terminal outcome.
+A plaintext `http`/`ws` invitation ignores `fp` and keeps the manual page, and
+a malformed or duplicated `fp` fails closed as `invalid_uri` instead of
+silently degrading to a prompt. `PairingDecision::expect` still re-checks the
+pin inside the initiator, so a mismatched responder fails with
+`FingerprintMismatch` before message 3.
+
 Cloud pairing records a recoverable operation per Host before requesting a
 signed authorization. The Noise peer must match the authorized Host key, and
 Core saves the pinned Host only after Access confirms activation. Sensitive
@@ -549,7 +560,7 @@ polling while returning only proof-backed state: `Committed` with a canonical
 `MessageReference`, `InputRequired` with evidenced `InputKind` values, or
 `Uncertain`; the public `Pending` variant is currently never returned because a
 wire pending state is polled until the next reply or the caller's deadline.
-Message bodies remain in history. The DSH adapter proves that a settled reply
+Message bodies remain in history. The DSH connector proves that a settled reply
 belongs to the original submission and derives the reference from the same
 committed projection used for live and paged history; ambiguous, missing or late
 unrelated evidence stays pending or uncertain. Pending input is reported only

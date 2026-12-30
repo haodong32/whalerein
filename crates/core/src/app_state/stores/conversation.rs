@@ -259,6 +259,14 @@ pub(crate) struct ConversationStore {
     /// an explicit cached-history reload may clear the failure and make the
     /// conversation ready.
     history_availability: HistoryAvailability,
+    /// The first authoritative online history baseline installed for this
+    /// open/reconnect lifecycle. `Live` with this false is `Syncing`: the link
+    /// is healthy and the page is still aligning content.
+    history_aligned: bool,
+    /// True while a foreground resume reattaches an open conversation over an
+    /// already-connected Host transport (short background trip). Projects
+    /// `Syncing` instead of `Reconnecting` while `WatchReady` is in flight.
+    reconnecting_with_live_transport: bool,
     watch: WatchView,
     wait: WaitView,
     /// The shell suspended live observation (app backgrounded). A foreground
@@ -310,6 +318,8 @@ impl Default for ConversationStore {
             history_continuation: None,
             history_projection: None,
             history_availability: HistoryAvailability::Available,
+            history_aligned: false,
+            reconnecting_with_live_transport: false,
             watch: WatchView::default(),
             wait: WaitView::default(),
             paused: false,
@@ -565,6 +575,45 @@ impl ConversationStore {
         }
     }
 
+    /// Unified connection presentation for the open conversation.
+    ///
+    /// The transport layer is shared app-wide; only the content-alignment
+    /// layer (`Syncing`) is specific to this page. A cached history window is
+    /// not alignment: `complete` is false only until the first authoritative
+    /// history baseline installs.
+    fn connection_presentation(&self) -> crate::app_state::snapshot::SessionConnectionPresentation {
+        use crate::app_state::snapshot::SessionConnectionPresentation as Presentation;
+        match self.availability {
+            ConversationAvailability::Live
+                if !self.history_aligned
+                    && self.history_availability != HistoryAvailability::Unavailable =>
+            {
+                Presentation::Syncing
+            }
+            ConversationAvailability::Live => Presentation::Healthy { agent_count: None },
+            ConversationAvailability::Reconnecting if self.reconnecting_with_live_transport => {
+                Presentation::Syncing
+            }
+            ConversationAvailability::Reconnecting => Presentation::Reconnecting,
+            ConversationAvailability::HostOffline => Presentation::HostOffline {
+                cached: self.history.cached,
+            },
+            ConversationAvailability::AgentOffline => Presentation::AgentOffline {
+                name: self.agent_name.clone(),
+            },
+            ConversationAvailability::SessionDeleted => Presentation::Terminal {
+                code: "session_deleted".into(),
+            },
+            ConversationAvailability::Unavailable => Presentation::Terminal {
+                code: self
+                    .error
+                    .as_ref()
+                    .map_or("unavailable", |error| error.code.as_str())
+                    .to_owned(),
+            },
+        }
+    }
+
     pub(crate) fn snapshot(&self) -> ConversationSnapshot {
         let projection = CapabilityProjection::from_session(self.capabilities.as_ref());
         let is_live = self.availability == ConversationAvailability::Live;
@@ -597,6 +646,7 @@ impl ConversationStore {
             status: self.status,
             error: self.error.clone(),
             availability: self.availability,
+            connection_presentation: self.connection_presentation(),
             agent_name: self.agent_name.clone(),
             agent_origin: self.agent_origin.clone(),
             title: self.display.title.clone(),
@@ -873,6 +923,8 @@ impl ConversationStore {
         self.history_continuation = None;
         self.history_projection = None;
         self.history_availability = HistoryAvailability::Available;
+        self.history_aligned = false;
+        self.reconnecting_with_live_transport = false;
         self.watch = WatchView {
             live: true,
             ended: false,
@@ -1007,6 +1059,8 @@ impl ConversationStore {
         }
         self.open_generation = self.open_generation.wrapping_add(1);
         self.approvals_loaded = false;
+        self.history_aligned = false;
+        self.reconnecting_with_live_transport = false;
         self.availability = ConversationAvailability::Reconnecting;
         self.watch = WatchView {
             live: false,
@@ -1022,9 +1076,20 @@ impl ConversationStore {
 
     /// Begin reconnecting the currently open session without clearing timeline or draft.
     pub(crate) fn begin_reconnect(&mut self) -> Option<(SessionRef, u64)> {
+        self.begin_reconnect_with_transport(false)
+    }
+
+    /// Begin reconnecting the currently open session, optionally skipping the
+    /// transport `Reconnecting` badge when the Host link is already connected.
+    pub(crate) fn begin_reconnect_with_transport(
+        &mut self,
+        transport_connected: bool,
+    ) -> Option<(SessionRef, u64)> {
         let session = self.session.clone()?;
         self.open_generation = self.open_generation.wrapping_add(1);
         self.approvals_loaded = false;
+        self.history_aligned = false;
+        self.reconnecting_with_live_transport = transport_connected;
         self.paused = false;
         self.availability = ConversationAvailability::Reconnecting;
         self.error = None;
@@ -1231,6 +1296,7 @@ impl ConversationStore {
                     self.history.error = Some(error.clone());
                 }
                 self.availability = availability;
+                self.history_aligned = true;
                 self.error = Some(error);
                 if retained_history_failure {
                     self.history_availability = HistoryAvailability::Unavailable;
@@ -1645,6 +1711,9 @@ impl ConversationStore {
         self.history.loading = false;
         self.history.error = None;
         self.history_availability = HistoryAvailability::Available;
+        if snapshot.page.source == HistorySource::Online {
+            self.history_aligned = true;
+        }
         match snapshot.page.source {
             HistorySource::Online => {
                 self.restore_live_on_event();
@@ -3197,6 +3266,52 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["work-1", "answer-1", "local-1"],
             "the snapshot timeline keeps the raw unfolded order"
+        );
+    }
+
+    #[test]
+    fn connection_presentation_separates_sync_from_transport() {
+        use crate::app_state::snapshot::SessionConnectionPresentation as Presentation;
+
+        let mut store = opened();
+        assert_eq!(
+            store.snapshot().connection_presentation,
+            Presentation::Syncing,
+            "a live watch with no history baseline is still aligning"
+        );
+        store.apply_event(&conversation(ViewUpdate::State(state(false, Vec::new()))));
+        assert_eq!(
+            store.snapshot().connection_presentation,
+            Presentation::Syncing,
+            "the watch baseline alone does not finish history alignment"
+        );
+
+        let mut page = history_page(vec![message("m1", "hi", MessageRole::Assistant, 1)], None);
+        page.complete = true;
+        store.apply_event(&event(SessionEventPayload::HistorySnapshot(
+            crate::api::HistorySnapshot {
+                page,
+                continuity: crate::api::HistoryContinuity::Replacement,
+            },
+        )));
+        assert_eq!(
+            store.snapshot().connection_presentation,
+            Presentation::Healthy { agent_count: None },
+            "installing the authoritative history baseline finishes the sync"
+        );
+
+        store.pause();
+        assert_eq!(
+            store.snapshot().connection_presentation,
+            Presentation::Reconnecting,
+            "a paused page reports the transport layer, not syncing"
+        );
+
+        assert!(store.begin_reconnect_with_transport(true).is_some());
+        assert_eq!(
+            store.snapshot().connection_presentation,
+            Presentation::Syncing,
+            "resuming over an already-connected transport skips Reconnecting and enters Syncing directly"
         );
     }
 

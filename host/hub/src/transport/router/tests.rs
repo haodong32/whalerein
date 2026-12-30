@@ -1021,6 +1021,27 @@ async fn exchange_standalone(
     claim_id: &str,
     token_hash: &str,
 ) -> (whalerein_proto::PairingClaim, HostResult) {
+    exchange_standalone_with_window(
+        router,
+        device,
+        claim_id,
+        token_hash,
+        Some(token_hash.to_string()),
+    )
+    .await
+}
+
+/// Drive HELLO and FINISH while the local Pairing window holds `window_token`.
+///
+/// `None` models a closed window: the Host must fence the FINISH instead of
+/// staging an approval nobody is looking at.
+async fn exchange_standalone_with_window(
+    router: &HostRouter,
+    device: &mut Device,
+    claim_id: &str,
+    token_hash: &str,
+    window_token: Option<String>,
+) -> (whalerein_proto::PairingClaim, HostResult) {
     use whalerein_proto::{
         PairingClaim, PairingClaimResult, PairingFinish, PairingHello, PairingHelloReply,
         PairingPhase,
@@ -1104,6 +1125,7 @@ async fn exchange_standalone(
     claim.phase = PairingPhase::Finish as i32;
     claim.handshake_message = message[..len].to_vec();
     claim.device_auth_hash = auth_hash.clone();
+    router.set_active_pairing_token(window_token);
     let result = router
         .handle(request(
             &format!("{claim_id}-finish"),
@@ -1122,19 +1144,27 @@ async fn finish_standalone(
     claim_id: &str,
 ) -> whalerein_proto::PairingClaim {
     use whalerein_proto::{PairingClaimResult, PairingClaimStatus};
+    // The desktop shell attaches its Pairing-window completion hook, which is
+    // what makes the displayed invitation the admission proof.
+    router.set_pairing_completion_hook(Some(Arc::new(|_| {})));
     let (claim, result) =
         exchange_standalone(router, device, claim_id, &format!("hash-{claim_id}")).await;
     assert_eq!(
         result.status,
         whalerein_proto::OnlineStatus::Succeeded as i32
     );
-    let pending = PairingClaimResult::decode(result.result_body.as_slice()).unwrap();
-    assert_eq!(pending.status(), PairingClaimStatus::PendingApproval);
-    assert!(!pending.authorized);
-    assert!(pending.grant_id.is_empty());
-    assert_eq!(
-        router.owner_snapshot(Default::default()).pairing_requests[0].display_name,
-        "Phone"
+    let approved = PairingClaimResult::decode(result.result_body.as_slice()).unwrap();
+    // The open Pairing window is the owner's consent: FINISH admits the claim
+    // directly so Access can authorize and commit in the same round trip.
+    assert_eq!(approved.status(), PairingClaimStatus::ApprovedPendingCommit);
+    assert!(approved.authorized);
+    assert!(!approved.grant_id.is_empty());
+    assert!(
+        router
+            .owner_snapshot(Default::default())
+            .pairing_requests
+            .is_empty(),
+        "an automatically admitted claim never enters an owner approval queue"
     );
     claim
 }
@@ -1148,7 +1178,6 @@ async fn pair_standalone(
 ) -> String {
     use whalerein_proto::{PairingClaim, PairingClaimResult, PairingPhase};
     let finish = finish_standalone(router, device, claim_id).await;
-    router.decide_pairing(claim_id, true).unwrap();
     let authorize = PairingClaim {
         phase: PairingPhase::Authorize as i32,
         handshake_message: Vec::new(),

@@ -14,14 +14,15 @@ flowchart LR
     Access --> DB[(Node-local SQLite)]
     Access <-->|WebSocket channels| Hub["Hub Host (host/hub)"]
     Access <-->|WebSocket queries, replies, control and device live| Core
-    Hub -->|0600 UDS / Pipe JSON-RPC| DSH["DSH + @whalerein/dsh-app-server"]
+    Hub -->|0600 UDS / Pipe, App Server Protocol v1| DSH["DSH + @whalerein/dsh-app-server"]
     Hub -->|owned stdio JSON-RPC / CODEX_HOME| Codex["Codex App Server"]
 ```
 
 | Component | Code | Architecture |
 |---|---|---|
 | Hub | `host/desktop/`, `host/hub/`, `host/adapters/` | [Tray, Host, adapters](architecture/hub.md) |
-| DSH App Server | `host/plugins/dsh-app-server/` | [Local Cordis protocol](architecture/dsh-plugin.md#dsh-app-server) |
+| DSH App Server | `host/plugins/dsh-app-server/` | [Cordis plugin and App Server Protocol v1 normalization](architecture/dsh-plugin.md#dsh-app-server) |
+| App Server protocol | `host/plugins/app-server-kit/`, `host/adapters/app-server/` | [App Server Protocol v1](specs/app-server-protocol-v1.md), kit and generic Rust adapter |
 | Shared UI | `ui/` | [Soft Glass Svelte 5 package](../ui/README.md) |
 | Core | `crates/core/` | [Client protocol, cache, synchronization](architecture/core.md) |
 | App state | `crates/core/src/app_state/` | [Cross-platform state machine and policy](architecture/app-state.md) |
@@ -187,8 +188,11 @@ Core and Hub share `crates/crypto` for hybrid identities,
 SIGMA-I, records, replay windows and attachment STREAM framing. Protocol v1
 uses ephemeral X25519 and ML-KEM-768, with Ed25519 and ML-DSA-65
 authentication. Pairing confirms the fingerprint of the authenticated hybrid
-Host identity. Access observes routing metadata only; E2EE payloads stay
-opaque. Public HTTPS and WebSocket negotiate TLS 1.3 with `X25519MLKEM768`.
+Host identity: an HTTPS invitation carries that fingerprint as an out-of-band
+`fp` parameter, so Core verifies the Noise responder against the QR code without
+a manual comparison, while plaintext invitations (whose QR could not protect the
+value) keep the manual confirmation page. Access observes routing metadata only;
+E2EE payloads stay opaque. Public HTTPS and WebSocket negotiate TLS 1.3 with `X25519MLKEM768`.
 
 Access commits revocation before disconnecting the device and notifying hosts.
 A reconnecting host waits for revocation replay before accepting new channels.

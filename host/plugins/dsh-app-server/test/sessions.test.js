@@ -14,6 +14,36 @@ function event(seq, type = 'user/message', data = {}) {
   return { type: 'event', event: { type, seq, data } }
 }
 
+function native(seq, type, data) {
+  return { type: 'event', event: { type, seq, time: 1_000 + seq, data } }
+}
+
+const historyEvent = (seq, id, text) => native(seq, 'user/message', {
+  id,
+  source: { kind: 'user', rpcId: id },
+  content: [{ type: 'text', text }],
+})
+
+function historyRecords() {
+  return [
+    historyEvent(1, 'rpc-1', 'hello'),
+    native(2, 'turn/start', { turn: 1 }),
+    native(3, 'assistant/message', { message: { id: 'a1', content: [{ type: 'text', text: 'hi' }] } }),
+    native(4, 'turn/end', { turn: 1, reason: { kind: 'completed' } }),
+  ]
+}
+
+/** Native reverse paging: `beforeSeq` is exclusive, `throughSeq` pins the cut. */
+function pageReader(records, head = records.at(-1)?.event.seq ?? 0) {
+  return async ({ throughSeq, beforeSeq, maxMessages }) => {
+    const upper = throughSeq ?? head
+    const filtered = records.filter(record =>
+      record.event.seq <= upper && (beforeSeq === undefined || record.event.seq < beforeSeq))
+    const slice = filtered.slice(-maxMessages)
+    return { cursor: upper, records: slice, hasMore: slice.length < filtered.length }
+  }
+}
+
 function makeFixture(options, services = {}) {
   const trace = []
   const sessionId = 'session-test'
@@ -94,21 +124,29 @@ test('advertises capabilities from callable native services', async () => {
 test('inventories sessions with a change-checked cursor and a bounded page', async () => {
   const { call, rows } = makeFixture()
   const first = await call('session.list', { limit: 1 })
-  assert.deepEqual(first.items, rows.slice(0, 1).map(row => ({ ...row, archived: false, needs_confirmation: false })))
+  assert.deepEqual(first.items, rows.slice(0, 1).map(row => ({
+    session_id: row.sessionId,
+    title: '',
+    updated_at_unix_ms: 0,
+    running: true,
+    queued_prompts: 1,
+    archived: false,
+    needs_confirmation: false,
+  })))
   assert.equal(first.complete, true)
   const second = await call('session.list', { limit: 1, cursor: first.next_cursor })
-  assert.deepEqual(second.items, rows.slice(1).map(row => ({ ...row, archived: false, needs_confirmation: false })))
+  assert.deepEqual(second.items.map(item => item.session_id), ['session-other'])
   assert.equal(second.next_cursor, undefined)
   await assert.rejects(call('session.list', { limit: 0 }), { code: ERROR.INVALID_PARAMS })
   await assert.rejects(call('session.list', { cursor: 'invalid' }), { code: ERROR.INVALID_PARAMS })
   rows.reverse()
   await assert.rejects(call('session.list', { cursor: first.next_cursor }), { code: ERROR.GUARD_MISMATCH })
-  rows[0].title = 'a'.repeat(8 * 1024 * 1024)
+  rows[0].projections = { values: { title: 'a'.repeat(8 * 1024 * 1024) } }
   await assert.rejects(call('session.list', { limit: 1 }), { code: ERROR.LIMIT_EXCEEDED })
   rows[0].projections = { values: { title: 'fixture title', userQuestions: rows[0].title } }
   const summary = await call('session.list', { limit: 1, summary_only: true })
-  assert.deepEqual(summary.items[0].projections.values, { title: 'fixture title' })
-  assert.equal(summary.items[0].sessionId, rows[0].sessionId)
+  assert.equal(summary.items[0].title, 'fixture title')
+  assert.equal(summary.items[0].session_id, rows[0].sessionId)
   assert.equal(summary.items[0].running, true)
   assert.equal(summary.items[0].queued_prompts, 1)
   assert.equal(summary.items[0].needs_confirmation, false)
@@ -164,17 +202,17 @@ test('rejects malformed canonical list cursors as invalid params', async () => {
   })
   // A well-formed cursor for the current inventory still paginates.
   const page = await call('session.list', { limit: 1, cursor: cursorFor(['list', inventory, 0]) })
-  assert.deepEqual(page.items.map(row => row.sessionId), ['session-test'])
+  assert.deepEqual(page.items.map(row => row.session_id), ['session-test'])
 })
 
 test('marks sessions archived by the workspace registry in summaries and full listings', async () => {
   const { call } = makeFixture({}, { workspaceRegistry: { archivedSessionIds: ['session-other'] } })
   const first = await call('session.list', { limit: 1, summary_only: true })
-  assert.deepEqual(first.items.map(item => [item.sessionId, item.archived]), [['session-test', false]])
+  assert.deepEqual(first.items.map(item => [item.session_id, item.archived]), [['session-test', false]])
   const second = await call('session.list', { limit: 1, summary_only: true, cursor: first.next_cursor })
-  assert.deepEqual(second.items.map(item => [item.sessionId, item.archived]), [['session-other', true]])
+  assert.deepEqual(second.items.map(item => [item.session_id, item.archived]), [['session-other', true]])
   const full = await call('session.list', {})
-  assert.deepEqual(full.items.map(item => [item.sessionId, item.archived]), [
+  assert.deepEqual(full.items.map(item => [item.session_id, item.archived]), [
     ['session-test', false], ['session-other', true],
   ])
 })
@@ -200,17 +238,17 @@ test('lists ordinary and rewind sessions while hiding subagent and side children
       { sessionId: 'aside', origin: 'side', parentSessionId: 'main', updatedAt: 2 },
     ],
   })
-  assert.deepEqual((await call('session.list', {})).items.map(row => row.sessionId), ['main', 'rewind'])
+  assert.deepEqual((await call('session.list', {})).items.map(row => row.session_id), ['main', 'rewind'])
   const first = await call('session.list', { limit: 1 })
-  assert.deepEqual(first.items.map(row => row.sessionId), ['main'])
+  assert.deepEqual(first.items.map(row => row.session_id), ['main'])
   assert.ok(first.next_cursor)
-  assert.deepEqual((await call('session.list', { limit: 1, cursor: first.next_cursor })).items.map(row => row.sessionId), ['rewind'])
+  assert.deepEqual((await call('session.list', { limit: 1, cursor: first.next_cursor })).items.map(row => row.session_id), ['rewind'])
   const reads = []
   controller.state = async ({ sessionId }) => {
     reads.push(sessionId)
     return { running: sessionId === 'main', queue: [] }
   }
-  assert.deepEqual((await call('session.list', { summary_only: true })).items.map(row => [row.sessionId, row.running]), [
+  assert.deepEqual((await call('session.list', { summary_only: true })).items.map(row => [row.session_id, row.running]), [
     ['main', true], ['rewind', false],
   ])
   assert.deepEqual(reads, ['main', 'rewind'])
@@ -229,7 +267,7 @@ test('summary listings fall back to the native running flag when state is unavai
     return { running: true, queue: [{ id: 'queued' }] }
   }
   assert.deepEqual((await call('session.list', { summary_only: true })).items.map(item => [
-    item.sessionId, item.running, item.queued_prompts,
+    item.session_id, item.running, item.queued_prompts,
   ]), [
     ['busy', true, 0],
     ['queued', true, 1],
@@ -252,7 +290,7 @@ test('session summaries report native pending input as needing confirmation', as
     state.pendingInput = pendingInput
     const page = await call('session.list', { summary_only: true })
     assert.deepEqual(
-      page.items.map(item => [item.sessionId, item.needs_confirmation]),
+      page.items.map(item => [item.session_id, item.needs_confirmation]),
       [['session-test', expected], ['session-other', expected]],
       `pendingInput ${JSON.stringify(pendingInput)}`,
     )
@@ -271,7 +309,7 @@ test('full and summary listings agree on native pending input', async () => {
     for (const params of [{ summary_only: true }, {}]) {
       const page = await call('session.list', params)
       assert.deepEqual(
-        page.items.map(item => [item.sessionId, item.needs_confirmation]),
+        page.items.map(item => [item.session_id, item.needs_confirmation]),
         [['session-test', expected], ['session-other', expected]],
         `pendingInput ${JSON.stringify(pendingInput)} for ${JSON.stringify(params)}`,
       )
@@ -303,7 +341,7 @@ test('summary listings skip controller.state for cold sessions without an in-mem
   const page = await call('session.list', { summary_only: true })
   assert.deepEqual(stateCalls, ['live-session', 'row-running'])
   assert.deepEqual(
-    page.items.map(item => [item.sessionId, item.running, item.queued_prompts]),
+    page.items.map(item => [item.session_id, item.running, item.queued_prompts]),
     [
       ['live-session', false, 1],
       ['row-running', true, 0],
@@ -424,22 +462,42 @@ test('session fork tolerates an absent or unreadable workspace registry', async 
   }
 })
 
-test('resumes a reverse projection at an exclusive position without moving its cut', async () => {
-  const { call, session, trace, capabilities } = makeFixture()
+test('returns normalized turn history with projected cursors and a pinned cut', async () => {
+  const { call, controller, session, capabilities } = makeFixture()
   assert.ok(capabilities.includes('session.history_before_seq'))
-  const params = { ...session, through_seq: 9, before_seq: 8, limit: 1 }
-  const page = await call('session.history', params)
-  assert.equal(page.head_seq, 9)
-  assert.deepEqual(page.events.map(event => event.seq), [7])
-  assert.equal(trace.at(-1)[1].beforeSeq, 8)
-  assert.equal(trace.at(-1)[1].throughSeq, 9)
-  await assert.rejects(call('session.history', { ...session, before_seq: 8 }), { code: ERROR.INVALID_PARAMS })
-  await assert.rejects(call('session.history', { ...params, before_seq: 11 }), { code: ERROR.INVALID_PARAMS })
-  await assert.rejects(call('session.history', { ...params, after_seq: 4 }), { code: ERROR.INVALID_PARAMS })
+  controller.events = pageReader(historyRecords())
+  const page = await call('session.history', session)
+  assert.equal(page.projection_id, 'whalerein/app-server/v1')
+  assert.equal(page.head_seq, 4)
+  assert.equal(page.has_more, false)
+  assert.deepEqual(page.messages.map(message => [message.message_id, message.role]), [
+    ['rpc-1', 'user'], ['a1', 'assistant'],
+  ])
+  // One message per page: the oldest end is retained and the continuation is a
+  // projected cursor that resumes at the retained boundary.
+  const newest = await call('session.history', { ...session, limit: 1 })
+  assert.equal(newest.messages.at(-1).message_id, 'a1')
+  assert.equal(newest.has_more, true)
+  assert.match(newest.next_cursor, /^dsh-projected:4:/)
+  const older = await call('session.history', { ...session, limit: 1, cursor: newest.next_cursor })
+  assert.deepEqual(older.messages.map(message => message.message_id), ['rpc-1'])
+  assert.equal(older.has_more, false)
+  // A provided cut must agree with the projected head.
+  assert.equal((await call('session.history', { ...session, through_seq: 4 })).head_seq, 4)
+  await assert.rejects(call('session.history', { ...session, through_seq: 5, cursor: newest.next_cursor }), {
+    code: ERROR.GUARD_MISMATCH,
+  })
+  await assert.rejects(call('session.history', { ...session, before_seq: 3 }), { code: ERROR.INVALID_PARAMS })
+  await assert.rejects(call('session.history', { ...session, through_seq: 4, before_seq: 9 }), {
+    code: ERROR.INVALID_PARAMS,
+  })
+  await assert.rejects(call('session.history', { ...session, before_seq: 3, after_seq: 1 }), {
+    code: ERROR.INVALID_PARAMS,
+  })
 })
 
-test('binds native create, fork, state, and fixed-cut chronological history', async () => {
-  const { call, session, state, trace } = makeFixture()
+test('binds native create, fork, normalized state, and fixed-cut history', async () => {
+  const { call, controller, session, trace } = makeFixture()
   assert.deepEqual(await call('session.create', { cwd: '/fixture', preset: 'preset' }), {
     session_id: 'new-session', disposition: 'created',
   })
@@ -450,41 +508,43 @@ test('binds native create, fork, state, and fixed-cut chronological history', as
   assert.deepEqual(await call('session.fork', { ...session, at_seq: 9 }), {
     session_id: 'forked-session', parent_session_id: session.session_id,
   })
-  assert.deepEqual(await call('session.state', session), { state })
+  assert.deepEqual(await call('session.state', session), {
+    state: { running: true, active: true, phase: 'running' },
+  })
+  controller.state = async () => ({ running: false, active: true, turnId: 'turn-7', queue: [], pendingInput: ['message', 'question'] })
+  assert.deepEqual(await call('session.state', session), {
+    state: { running: false, active: true, turn_id: 'turn-7', phase: 'idle' },
+  })
+  controller.state = async () => ({ running: false, active: false })
+  assert.deepEqual(await call('session.state', session), {
+    state: { running: false, active: false, phase: 'inactive' },
+  })
+  controller.events = pageReader(historyRecords())
   const first = await call('session.history', session)
-  assert.deepEqual(first.events.map(event => event.seq), [8, 9])
-  assert.equal(first.has_more, true)
-  assert.equal(first.head_seq, 9)
-  const pinned = await call('session.history', { ...session, through_seq: 9 })
-  assert.equal(pinned.head_seq, 9)
-  assert.equal(trace.at(-1)[1].throughSeq, 9)
-  await assert.rejects(call('session.history', { ...session, through_seq: 10, cursor: first.next_cursor }), {
-    code: ERROR.INVALID_PARAMS,
-  })
-
-  assert.deepEqual(await call('session.history', { ...session, cursor: first.next_cursor }), {
-    events: [event(7).event], head_seq: 9, has_more: false,
-  })
-  assert.equal(trace.at(-1)[1].throughSeq, 9)
-  assert.equal(trace.at(-1)[1].beforeSeq, 8)
-  await assert.rejects(call('session.history', { session_id: 'other', cursor: first.next_cursor }), {
-    code: ERROR.INVALID_PARAMS,
-  })
+  assert.deepEqual(first.messages.map(message => message.message_id), ['rpc-1', 'a1'])
+  assert.equal(first.head_seq, 4)
+  assert.equal(first.has_more, false)
+  assert.equal(first.projection_id, 'whalerein/app-server/v1')
+  const pinned = await call('session.history', { ...session, through_seq: 3 })
+  assert.equal(pinned.head_seq, 3)
+  assert.deepEqual(pinned.messages.map(message => message.message_id), ['rpc-1', 'a1'])
+  assert.equal(pinned.has_more, false)
 })
 
-test('rejects canonical history cursors with a malformed shape', async () => {
-  const { call, session } = makeFixture()
+test('rejects malformed or foreign history cursors', async () => {
+  const { call, controller, session } = makeFixture()
+  controller.events = pageReader(historyRecords())
   const { cursorFor } = await import('../src/session-values.js')
-  const cursor = ['history', session.session_id, 9, 9]
-  assert.deepEqual(await call('session.history', { ...session, cursor: cursorFor(cursor) }), {
-    events: [event(7).event], head_seq: 9, has_more: false,
-  })
+  const legacy = cursorFor(['history', session.session_id, 4, 3])
+  const page = await call('session.history', { ...session, cursor: legacy })
+  assert.deepEqual(page.messages.map(message => message.message_id), ['rpc-1'])
+  assert.equal(page.has_more, false)
   for (const malformed of [
-    [...cursor, 'extra'],
-    cursor.slice(0, 3),
-    ['history', 123, 9, 9],
-    ['history', session.session_id, '9', 9],
-    ['history', session.session_id, 9.5, 9],
+    ['history', session.session_id, 4, 3, 'extra'],
+    ['history', 123, 4, 3],
+    ['history', session.session_id, '4', 3],
+    ['history', session.session_id, 4.5, 3],
+    ['history', session.session_id, 2, 4],
   ]) {
     await assert.rejects(
       call('session.history', { ...session, cursor: cursorFor(malformed) }),
@@ -492,6 +552,12 @@ test('rejects canonical history cursors with a malformed shape', async () => {
       JSON.stringify(malformed),
     )
   }
+  for (const cursor of ['dsh-projected:bad', cursorFor(['list', 'x', 0])]) {
+    await assert.rejects(call('session.history', { ...session, cursor }), { code: ERROR.INVALID_PARAMS })
+  }
+  await assert.rejects(call('session.history', { session_id: 'other', cursor: legacy }), {
+    code: ERROR.INVALID_PARAMS,
+  })
 })
 
 test('an oversized history item is reported as a response size failure', async () => {
@@ -499,11 +565,12 @@ test('an oversized history item is reported as a response size failure', async (
   // The Host turns RESPONSE_TOO_LARGE into payload_too_large so a client knows
   // the message cannot be delivered in a page rather than treating the read as
   // an uncertain, retryable source failure. Inventory keeps LIMIT_EXCEEDED.
-  controller.events = async () => ({
-    cursor: 9,
-    records: [event(9, 'user/message', { content: [{ type: 'text', text: 'a'.repeat(8 * 1024 * 1024) }] })],
-    hasMore: false,
+  const huge = native(9, 'user/message', {
+    id: 'huge',
+    source: { kind: 'user', rpcId: 'huge' },
+    content: [{ type: 'text', text: 'a'.repeat(8 * 1024 * 1024) }],
   })
+  controller.events = async () => ({ cursor: 9, records: [huge], hasMore: false })
   await assert.rejects(call('session.history', session), { code: ERROR.RESPONSE_TOO_LARGE })
   await assert.rejects(call('session.history', { ...session, after_seq: 8 }), { code: ERROR.RESPONSE_TOO_LARGE })
 })
@@ -523,9 +590,11 @@ test('binds prompt admission, target turn checks, interrupt, and independent wai
   await assert.rejects(call('session.cancel', { ...session, expected_turn: 2 }), { code: ERROR.GUARD_MISMATCH })
   assert.deepEqual(await call('session.cancel', { ...session, expected_turn: 3 }), { outcome: 'accepted' })
   const stopped = await call('session.wait', { ...session, timeout_ms: 5, after_seq: 9, limit: 1 })
-  assert.deepEqual(stopped.state, state)
+  assert.deepEqual(stopped.state, { active: true, running: true, queue_available: true, pending_input: [] })
   assert.deepEqual(trace.at(-1)[1], { sessionId: session.session_id, timeoutMs: 5, afterSeq: 9, maxMessages: 1 })
-  assert.deepEqual(await call('session.wait_state', session), { state })
+  assert.deepEqual(await call('session.wait_state', session), {
+    state: { active: true, running: true, queue_available: true, pending_input: [] },
+  })
   const peer = client()
   const waiting = call('session.wait', session, peer)
   const rejected = assert.rejects(waiting, { code: ERROR.UNAVAILABLE })
@@ -577,16 +646,23 @@ test('watches provide baselines and isolates resume gaps and disposal to the own
   const watchA = await call('session.watch', { ...session, from_seq: 0 }, peerA)
   const watchB = await call('session.watch', { ...session, from_seq: 9 }, peerB)
   assert.equal(watchA.baseline_seq, 9)
+  assert.equal(typeof watchA.live_epoch, 'string')
   assert.notEqual(watchA.watch_id, watchB.watch_id)
   assert.deepEqual(first, [])
   await setImmediate()
   assert.equal(first[0][0], 'session.gap')
   assert.equal(first[0][1].reason, 'resume_unavailable')
-  assert.deepEqual(second.map(([method]) => method), ['session.event', 'session.event'])
-  assert.equal(second[1][1].seq, 10)
-  assert.equal(first[1][1].watch_id, watchA.watch_id)
+  assert.deepEqual(second.map(([method]) => method), ['history.batch', 'history.batch'])
+  assert.equal(first.at(-1)[1].watch_id, watchA.watch_id)
+  // The opening snapshot is metadata only: history always comes from the
+  // byte-bounded history page path.
+  assert.deepEqual(second[0][1].messages, [])
+  assert.equal(second[0][1].cursor, 'seq:9')
   assert.deepEqual(await call('session.unwatch', watchB, peerA), { ok: true })
   assert.equal(peerB.cleanups.size, 1)
+  assert.deepEqual(await call('session.unwatch', watchB, peerB), { ok: true })
+  assert.equal(peerB.cleanups.size, 0)
+  assert.equal(peerA.cleanups.size, 1)
   assert.deepEqual(await call('session.unwatch', watchA, peerA), { ok: true })
   assert.equal(peerA.cleanups.size, 0)
   peerB.close.abort()
@@ -612,30 +688,43 @@ test('watch resume below the delivered cursor signals a gap instead of dropping 
 })
 
 test('Watch links committed content only to the matching native attempt and sequence', async () => {
-  for (const [settledSequence, attempt] of [[1, 'attempt'], [2, undefined]]) {
+  for (const [settledSequence, attempt] of [[2, 'attempt'], [3, undefined]]) {
     const frames = []
     const done = Promise.withResolvers()
     const controller = {
       async *follow() {
         yield { type: 'snapshot', cursor: 0, records: [] }
-        yield { type: 'assistant-stream', frame: { type: 'chunk', attemptId: 'attempt' } }
-        yield event(1, 'assistant/message')
         yield { type: 'assistant-stream', frame: {
-          type: 'end', attemptId: 'attempt',
+          type: 'chunk', attemptId: 'attempt', revision: 1, index: 0,
+          chunk: { type: 'text-delta', index: 0, text: 'hi' },
+        } }
+        yield native(1, 'turn/start', { turn: 1 })
+        yield native(2, 'assistant/message', { message: { id: 'a1', content: [{ type: 'text', text: 'hi' }] } })
+        yield { type: 'assistant-stream', frame: {
+          type: 'end', attemptId: 'attempt', revision: 2,
           outcome: { kind: 'committed', eventType: 'assistant/message', seq: settledSequence },
         } }
       },
     }
     const app = createSessions({ sessionController: controller })
+    const notices = []
     await app.methods['session.watch']({ session_id: 'watched' }, client((method, params) => {
-      if (method === 'session.event') frames.push(params.event)
+      notices.push([method, params])
       if (method === 'session.gap') done.resolve()
     }))
     await done.promise
-    assert.equal(frames.length, 4)
-    assert.equal(frames[2].event.type, 'assistant/message')
-    assert.equal(frames[2].attempt_id, attempt)
-    assert.equal(frames[3].frame.type, 'end')
+    const methods = notices.map(([method]) => method)
+    assert.deepEqual(methods, ['history.batch', 'live.delta', 'run_phase', 'history.batch', 'live.ended', 'session.gap'])
+    assert.equal(notices[1][1].attempt, 'attempt')
+    assert.equal(notices[1][1].kind, 'text')
+    assert.equal(notices[1][1].text, 'hi')
+    assert.equal(notices[2][1].running, true)
+    const committed = notices[3][1]
+    assert.equal(committed.messages.length, 1)
+    assert.equal(committed.messages[0].message_id, 'a1')
+    assert.equal(committed.messages[0].origin_attempt, attempt)
+    assert.equal(notices[4][1].committed, true)
+    assert.equal(notices[4][1].committed_seq, settledSequence)
     app.close()
   }
 })
@@ -650,7 +739,9 @@ test('watch failures create an isolated gap and release their iterator', async (
   }
   await call('session.watch', session, peer)
   await setImmediate()
-  assert.equal(frames[1][1].reason, 'native_watch_unavailable')
+  const gaps = frames.filter(([method]) => method === 'session.gap')
+  assert.equal(gaps.length, 1)
+  assert.equal(gaps[0][1].reason, 'native_watch_unavailable')
   assert.equal(peer.cleanups.size, 0)
   controller.follow = async function* () {}
   await assert.rejects(call('session.watch', session, peer), { code: ERROR.UNAVAILABLE })
@@ -839,21 +930,23 @@ test('omits queue RPCs when the profile opts out', () => {
 test('history repairs advance from an exclusive sequence to the same fixed head', async () => {
   const { call, controller, session, capabilities } = makeFixture()
   assert.ok(capabilities.includes('session.history_forward'))
+  const records = Array.from({ length: 9 }, (_, index) => historyEvent(index + 1, `rpc-${index + 1}`, `m${index + 1}`))
   let head = 9
-  controller.events = async ({ throughSeq, maxMessages }) => {
-    const cursor = throughSeq ?? head
-    const start = Math.max(0, cursor - maxMessages + 1)
-    const records = Array.from({ length: cursor - start + 1 }, (_, index) => event(start + index))
-    return { cursor, records, hasMore: start > 0 }
+  controller.events = async ({ throughSeq, beforeSeq, maxMessages }) => {
+    const upper = throughSeq ?? head
+    const filtered = records.filter(record =>
+      record.event.seq <= upper && (beforeSeq === undefined || record.event.seq < beforeSeq))
+    const slice = filtered.slice(-maxMessages)
+    return { cursor: upper, records: slice, hasMore: slice.length < filtered.length }
   }
   const first = await call('session.history', { ...session, after_seq: 5, limit: 2 })
-  assert.deepEqual(first.events.map(item => item.seq), [6, 7])
+  assert.deepEqual(first.messages.map(message => message.message_id), ['rpc-6', 'rpc-7'])
   assert.equal(first.next_cursor, 'seq:7')
   assert.equal(first.head_seq, 9)
   assert.equal(first.has_more, true)
   head = 13
   const last = await call('session.history', { ...session, after_seq: 7, through_seq: first.head_seq, limit: 2 })
-  assert.deepEqual(last.events.map(item => item.seq), [8, 9])
+  assert.deepEqual(last.messages.map(message => message.message_id), ['rpc-8', 'rpc-9'])
   assert.equal(last.head_seq, 9)
   assert.equal(last.has_more, false)
   assert.equal(last.next_cursor, undefined)
@@ -942,6 +1035,116 @@ test('maps definite DSH 0.3 native rejections to protocol codes', async () => {
   await assert.rejects(call('session.send', { ...session, content: 'fixture' }), { code: ERROR.UNAVAILABLE })
   controller.fork = failure('session/workspace-attach-failed')
   await assert.rejects(call('session.fork', session), { code: ERROR.UNAVAILABLE })
+})
+
+test('session.message_reply correlates a submission with its terminal turn and broker input', async () => {
+  const { call, controller, session } = makeFixture()
+  const events = [
+    native(1, 'user/message', {
+      id: 'u1', source: { kind: 'user', rpcId: 'cmd-1' }, content: [{ type: 'text', text: 'hi' }],
+    }),
+    native(2, 'turn/start', { turn: 1 }),
+    native(3, 'assistant/message', { message: { id: 'a1', content: [{ type: 'text', text: 'answer' }] } }),
+  ]
+  let state = { running: true, active: true, queue: [], pendingInput: [] }
+  controller.state = async () => state
+  controller.events = async ({ throughSeq, beforeSeq, maxMessages }) => {
+    const upper = throughSeq ?? events.at(-1)?.event.seq ?? 0
+    const filtered = events.filter(record =>
+      record.event.seq <= upper && (beforeSeq === undefined || record.event.seq < beforeSeq))
+    const slice = filtered.slice(-maxMessages)
+    return { cursor: upper, records: slice, hasMore: slice.length < filtered.length }
+  }
+  const reply = submitted => call('session.message_reply', {
+    session_id: session.session_id, submitted_message_id: submitted,
+  })
+  assert.deepEqual(await reply('cmd-1'), { state: 'pending' })
+  state = { ...state, pendingInput: ['approval', 'question'] }
+  assert.deepEqual(await reply('cmd-1'), { state: 'input_required', kinds: ['approval', 'question'] })
+  events.push(native(4, 'turn/end', { turn: 1, reason: { kind: 'completed' } }))
+  assert.deepEqual(await reply('cmd-1'), {
+    state: 'committed',
+    message_id: 'a1',
+    source_locator: 'dsh:seq:3',
+    projection_id: 'whalerein/dsh/v1',
+  })
+  assert.deepEqual(await reply('not-submitted'), { state: 'pending' })
+  state = { running: false, active: false }
+  assert.deepEqual(await reply('not-submitted'), { state: 'uncertain' })
+  await assert.rejects(call('session.message_reply', { session_id: session.session_id }), {
+    code: ERROR.INVALID_PARAMS,
+  })
+})
+
+test('session.send accepts a bounded client_request_id without forwarding it', async () => {
+  const { call, session, trace } = makeFixture()
+  const accepted = await call('session.send', { ...session, content: 'fixture', client_request_id: 'cid-1' })
+  assert.equal(accepted.outcome, 'accepted')
+  assert.equal('client_request_id' in trace.at(-1)[1], false)
+  await assert.rejects(
+    call('session.send', { ...session, content: 'fixture', client_request_id: 'x'.repeat(129) }),
+    { code: ERROR.INVALID_PARAMS },
+  )
+  await assert.rejects(
+    call('session.send', { ...session, content: 'fixture', client_request_id: 5 }),
+    { code: ERROR.INVALID_PARAMS },
+  )
+})
+
+test('session.wait_state reports broker-owned approval and question input', async () => {
+  const controller = {
+    state: async () => ({ running: true, active: true, queue: [], pendingInput: ['message'] }),
+  }
+  const api = createSessions({ get: key => key === 'sessionController' ? controller : undefined }, {
+    hasPendingApproval: sessionId => sessionId === 'sess',
+  })
+  assert.deepEqual(await api.methods['session.wait_state']({ session_id: 'sess' }, client()), {
+    state: {
+      active: true, running: true, queue_available: true, pending_input: ['other', 'approval'],
+    },
+  })
+  api.close()
+})
+
+test('reverse history trims to max_bytes and resumes at the retained boundary', async () => {
+  const { call, controller, session } = makeFixture()
+  controller.events = pageReader([
+    historyEvent(1, 'old', 'a'.repeat(3_500)),
+    historyEvent(2, 'new', 'b'.repeat(3_500)),
+  ])
+  const first = await call('session.history', { ...session, limit: 10, max_bytes: 5 * 1024 })
+  assert.deepEqual(first.messages.map(message => message.message_id), ['new'])
+  assert.equal(first.has_more, true)
+  assert.match(first.next_cursor, /^dsh-projected:2:/)
+  const older = await call('session.history', {
+    ...session, limit: 10, max_bytes: 5 * 1024, cursor: first.next_cursor,
+  })
+  assert.deepEqual(older.messages.map(message => message.message_id), ['old'])
+  assert.equal(older.has_more, false)
+})
+
+test('paged history seeds retry state from older native pages', async () => {
+  const { call, controller, session } = makeFixture()
+  // The visible page starts after turn/start, but the retry it cancels lives on
+  // an older page: a paged read must replay that retry lifecycle state so the
+  // cancellation notice matches what a live watcher observed.
+  const records = [
+    native(1, 'turn/start', { turn: 1 }),
+    native(2, 'llm/retry', { retryId: 'retry-1', turn: 1, step: 1 }),
+    historyEvent(3, 'rpc-3', 'user question'),
+    native(4, 'assistant/message', { message: { id: 'a4', content: [{ type: 'text', text: 'answer' }] } }),
+    native(5, 'step/end', { turn: 1, step: 1 }),
+    native(6, 'turn/end', { turn: 1, reason: { kind: 'completed' } }),
+  ]
+  controller.events = pageReader(records)
+  const page = await call('session.history', { ...session, limit: 1 })
+  assert.equal(page.has_more, true)
+  assert.equal(page.messages.length, 1)
+  const notice = page.messages[0]
+  assert.equal(notice.role, 'notice')
+  assert.equal(notice.blocks[0].type, 'notice')
+  assert.equal(notice.blocks[0].category, 'retry')
+  assert.equal(notice.blocks[0].state, 'cancelled')
 })
 
 function normalizedSelection(selection) {

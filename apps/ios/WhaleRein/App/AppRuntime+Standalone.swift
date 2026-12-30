@@ -1,70 +1,15 @@
-// Temporary Standalone pairing session owned by the runtime.
+// Temporary Standalone pairing flow over the runtime's bridge lifecycle.
 //
 // Entering the pairing flow from the Cloud welcome page must not switch the
 // persisted active instance: the shell materializes the Standalone instance
 // config without selecting it, opens an in-memory bridge and destroys it again
 // on back/cancel. Only a completed Core pairing persists `activate("standalone")`
 // and replaces the runtime activation.
+//
+// The session value itself lives in `StandalonePairingSession.swift`.
 
 import Foundation
 import WhaleReinMobile
-
-/// One open pairing container. `isTemporary` is true when the app is on Cloud and
-/// the bridge exists only for this flow; it is false when the active instance is
-/// already Standalone and the flow reuses the active bridge.
-@MainActor
-final class StandalonePairingFlowSession {
-    let instanceId: String
-    let isTemporary: Bool
-    /// Where the container is mounted; kept here so an activation replacement
-    /// (CA reload) can restore the same root/sheet mode.
-    var mode: StandalonePairingPresentation
-    /// Lifecycle fence captured when the session opened. A CA-triggered activation
-    /// reload bumps the runtime fence, so the reload refreshes this value.
-    var epoch: UInt64
-    let model: StandalonePairingFlowModel
-    private(set) var bridge: AppStateBridge?
-
-    init(
-        instanceId: String,
-        isTemporary: Bool,
-        mode: StandalonePairingPresentation,
-        epoch: UInt64,
-        bridge: AppStateBridge,
-        model: StandalonePairingFlowModel
-    ) {
-        self.instanceId = instanceId
-        self.isTemporary = isTemporary
-        self.mode = mode
-        self.epoch = epoch
-        self.bridge = bridge
-        self.model = model
-    }
-
-    func replaceBridge(_ bridge: AppStateBridge, hasCA: Bool) {
-        self.bridge = bridge
-        model.replaceBridge(bridge, hasCA: hasCA)
-    }
-
-    /// Cancel a pairing attempt that is still waiting on the owner, then release
-    /// the temporary controller. Dropping the reference releases Core's handle.
-    func teardown() async {
-        await model.cancelConfirmation()
-        guard isTemporary, let bridge else { return }
-        self.bridge = nil
-        model.releaseBridge()
-        bridge.closeConversation()
-        await bridge.stopHostMonitorAndWait()
-    }
-}
-
-/// Where the pairing container is mounted. The unpaired Standalone root renders
-/// it inline; the Cloud welcome, a paired Standalone and Cloud deep links present
-/// it as a sheet. The two modes are mutually exclusive.
-enum StandalonePairingPresentation: Equatable, Sendable {
-    case root
-    case sheet
-}
 
 extension AppRuntime {
     var isStandalonePairingFlowOpen: Bool { standaloneFlowSession != nil }
@@ -170,9 +115,21 @@ extension AppRuntime {
 
     /// Back / cancel / identity loss: cancel any in-flight attempt and destroy the
     /// temporary bridge. The persisted active instance is never changed.
+    ///
+    /// If Core already committed a pairing and the flow is only holding on the
+    /// brief "Paired" confirmation, flushing completion instead of tearing down
+    /// guarantees an early dismissal never abandons activation.
     func cancelStandalonePairingFlow() async {
         guard let session = standaloneFlowSession else {
             presentation.dismissStandalonePairing()
+            return
+        }
+        if let hostId = session.model.completedHostId {
+            detachCompletedStandalonePairing(
+                session: session,
+                hostId: hostId,
+                discardedQueuedLink: session.model.hasQueuedLink
+            )
             return
         }
         standaloneFlowSession = nil
@@ -295,15 +252,44 @@ extension AppRuntime {
     /// Called from the projection reconciliation once Core reports a completed
     /// pairing.
     ///
-    /// The container is detached before any async commit work starts so one
-    /// retained projection cannot begin a second activation switch.
+    /// The completed flow stays on screen for a short hold so its "Paired"
+    /// confirmation is actually visible; the container is then detached before
+    /// any async commit work starts, so one retained projection cannot begin a
+    /// second activation switch. The hold is safe because the flow consumes its
+    /// pairing projection exactly once (`attemptStarted`), so this completion
+    /// cannot be delivered twice.
     func completedStandalonePairing(hostId: String) {
         guard let session = standaloneFlowSession else { return }
         // The flow keeps a link that arrived behind the fingerprint prompt
-        // queued; a completed pairing cannot use it, so report it instead of
-        // dropping it silently (the pairing model's queued-link notice used to
-        // cover this before the #179 container replaced the invitation surface).
+        // queued; a completed pairing cannot use it. Capture that at the moment
+        // of completion, before the confirmation hold below lets anything else
+        // touch the flow state.
         let discardedQueuedLink = session.model.hasQueuedLink
+        Task { @MainActor in
+            try? await Task.sleep(for: Self.pairedConfirmationHold)
+            // A cancel, lifecycle reset or newer flow replaced this session
+            // while the confirmation was on screen; it owns the teardown now.
+            guard standaloneFlowSession === session else { return }
+            detachCompletedStandalonePairing(
+                session: session,
+                hostId: hostId,
+                discardedQueuedLink: discardedQueuedLink
+            )
+        }
+    }
+
+    /// How long the completed pairing stays presented so the flow can show the
+    /// "Paired" checkmark before the paired workspace takes over.
+    private static let pairedConfirmationHold = Duration.milliseconds(900)
+
+    private func detachCompletedStandalonePairing(
+        session: StandalonePairingFlowSession,
+        hostId: String,
+        discardedQueuedLink: Bool
+    ) {
+        // A queued link the completed pairing cannot use is reported instead of
+        // dropped silently (the pairing model's queued-link notice used to cover
+        // this before the #179 container replaced the invitation surface).
         standaloneFlowSession = nil
         presentation.dismissStandalonePairing()
         guard session.isTemporary else {

@@ -350,8 +350,15 @@ impl CoreBackend for LiveCoreBackend {
             if let Some(task) = monitor.lock().expect("host monitor").take() {
                 task.abort();
             }
-            for host_id in std::mem::take(&mut *monitored.lock().expect("monitored hosts")) {
-                core.disconnect_host(&host_id);
+            let previous = std::mem::take(&mut *monitored.lock().expect("monitored hosts"));
+            for host_id in previous {
+                // Only teardown Hosts that left the new scope. A foreground
+                // resume re-enters the monitor with the same Host, and that
+                // must keep its healthy WebSocket and Noise channel instead of
+                // reconnecting from scratch; `reset_reconnect` probes it.
+                if !hosts.contains(&host_id) {
+                    core.disconnect_host(&host_id);
+                }
             }
             let (sender, changes) = mpsc::channel(64);
             let (catalog_sender, catalog_changes) = mpsc::channel(64);
@@ -2162,6 +2169,39 @@ mod tests {
         let rendered = format!("{account:?} {session:?} {host:?} {attempt:?} {connected:?}");
         assert!(!rendered.contains("secret"));
         assert!(!rendered.contains("access_url"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reentering_the_same_host_keeps_its_healthy_connection() {
+        let (_dir, backend, _key, _access) = paired_backend().await;
+        let _first = backend
+            .start_host_monitor(vec!["host-1".into()])
+            .await
+            .expect("start monitor");
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(connection) = backend.core().running_connection_for_test("host-1") {
+                    break connection;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the monitor must open the Host connection");
+
+        let _second = backend
+            .start_host_monitor(vec!["host-1".into()])
+            .await
+            .expect("re-enter monitor");
+        let second = backend
+            .core()
+            .running_connection_for_test("host-1")
+            .expect("re-entering the same scope must keep the connection");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "a same-Host monitor re-entry must not tear down the healthy WebSocket"
+        );
+        backend.stop_host_monitor().await.expect("stop monitor");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

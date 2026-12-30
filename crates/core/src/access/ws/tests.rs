@@ -2373,3 +2373,60 @@ async fn a_deliver_frame_with_a_quota_reason_dispatches_the_hint() {
     }
     server.abort();
 }
+
+#[test]
+fn happy_eyeballs_interleaves_families_preferring_the_resolver_order() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    let v6_a = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443);
+    let v6_b = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 443);
+    let v4_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+    let v4_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 443);
+
+    assert_eq!(
+        happy_eyeballs_addresses(vec![v6_a, v6_b, v4_a, v4_b]),
+        vec![v6_a, v4_a, v6_b, v4_b],
+        "an IPv6-first resolver answer must alternate IPv6 and IPv4"
+    );
+    assert_eq!(
+        happy_eyeballs_addresses(vec![v4_a, v4_b, v6_a, v6_b]),
+        vec![v4_a, v6_a, v4_b, v6_b],
+        "an IPv4-first resolver answer must stay IPv4-first"
+    );
+}
+
+#[tokio::test]
+async fn happy_eyeballs_staggers_past_a_black_holed_first_address() {
+    use std::net::SocketAddr;
+
+    let black_hole: SocketAddr = "203.0.113.7:9".parse().unwrap();
+    let healthy: SocketAddr = "198.51.100.7:9".parse().unwrap();
+    let started = tokio::time::Instant::now();
+    let picked = race_connects(
+        vec![black_hole, healthy],
+        Duration::from_millis(250),
+        move |address| async move {
+            if address == black_hole {
+                std::future::pending::<std::io::Result<SocketAddr>>().await
+            } else {
+                Ok(address)
+            }
+        },
+    )
+    .await
+    .expect("the second address must win when the first never answers");
+    assert_eq!(picked, healthy);
+    assert!(
+        started.elapsed() >= Duration::from_millis(200),
+        "the second attempt must be staggered, not started in the same tick"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "a black-holed family must not delay the healthy family beyond the stagger"
+    );
+}
+
+#[test]
+fn connectivity_probe_uses_a_tight_1500ms_budget() {
+    assert_eq!(CONNECTIVITY_PROBE_TIMEOUT, Duration::from_millis(1_500));
+}

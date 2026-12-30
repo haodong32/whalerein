@@ -7330,6 +7330,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "whalerein-hub-app-server"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "dsh-app-server-pipe",
+ "dunce",
+ "futures-util",
+ "hex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "whalerein-adapter-jsonrpc",
+ "whalerein-hub",
+ "whalerein-hub-codex",
+]
+
+[[package]]
 name = "whalerein-hub-codex"
 version = "0.1.0"
 dependencies = [
@@ -7356,19 +7378,13 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
- "dsh-app-server-pipe",
- "dunce",
- "futures-util",
  "hex",
- "rustix",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
- "whalerein-adapter-jsonrpc",
  "whalerein-hub",
+ "whalerein-hub-app-server",
  "whalerein-hub-codex",
 ]
 

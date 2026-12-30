@@ -240,7 +240,13 @@ importers:
         specifier: ^8.3.8
         version: 8.4.0(@types/node@26.6.6)(jiti@2.7.0)
 
-  host/plugins/dsh-app-server: {}
+  host/plugins/app-server-kit: {}
+
+  host/plugins/dsh-app-server:
+    dependencies:
+      '@whalerein/app-server-kit':
+        specifier: 0.1.0
+        version: link:../app-server-kit
 
   ui:
     dependencies:

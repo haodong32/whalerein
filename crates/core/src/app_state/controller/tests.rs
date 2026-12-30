@@ -15355,6 +15355,65 @@ async fn resume_reattaches_the_paused_open_conversation() {
 }
 
 #[tokio::test]
+async fn resume_reconnects_the_open_conversation_before_the_session_list_finishes() {
+    let mut backend = BarrierBackend::new();
+    backend.sessions = Some(cached_page("session-1", "/work"));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    backend.sessions_entered = Some(Arc::clone(&entered));
+    backend.sessions_release = Some(Arc::clone(&release));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone() as Arc<dyn CoreBackend>);
+    let session = SessionRef::new("host-local", "session-1");
+    controller.update_state(|state| {
+        state.shell.apply(paired_host_shell("host-local"));
+        let token = state.session_list.begin_load("host-local");
+        state.session_list.apply_page(
+            token,
+            "host-local",
+            &cached_page("session-1", "/work"),
+            &std::collections::HashMap::new(),
+            &[],
+            false,
+        );
+        state.conversation.open(&session);
+        state.conversation.pause();
+    });
+
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("resume");
+
+    // The session list is now blocked inside its first page read. The open
+    // conversation must already have been handed to the backend instead of
+    // waiting for that read.
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("the resume must still start the session list");
+    let reattached = tokio::time::timeout(Duration::from_secs(2), async {
+        while backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(
+        reattached.is_ok(),
+        "WatchSession must start while ListSessions is still in flight"
+    );
+
+    release.notify_waiters();
+    wait_until(&controller, |controller| {
+        !all(controller).session_list.rows.is_empty()
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn resume_without_a_paused_conversation_opens_nothing() {
     let backend = Arc::new(BarrierBackend::new());
     let controller = AppController::new(backend.clone());

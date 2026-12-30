@@ -1,7 +1,6 @@
 <script lang="ts">
   import { Button, Notice } from '@whalerein/ui';
   import type { OwnerSnapshot, ServiceSettings } from '../lib/bridge.types';
-  import { formatFingerprint } from '../lib/format';
   import {
     LEGACY_RELAY_HINT,
     serverConfigured,
@@ -9,7 +8,6 @@
     serverOrigin
   } from '../lib/standalone';
   import OwnerConnections from './OwnerConnections.svelte';
-  import PairingRequests from './PairingRequests.svelte';
 
   /**
    * Standalone server status, local display name, pairing entry and the devices
@@ -75,14 +73,9 @@
         <div class="row-copy">
           <strong>
             <span class="status-dot" data-ready={configured}></span>
-            Self-hosted server
+            {displayName}
           </strong>
-          <small>{displayName} · {origin}</small>
-          {#if settings.fingerprint}
-            <small class="server-fingerprint">
-              Fingerprint {formatFingerprint(settings.fingerprint)}
-            </small>
-          {/if}
+          <small>{origin}</small>
         </div>
         <div class="row-actions">
           <Button size="sm" disabled={busy || !configured} onclick={onPair}>Pair new device</Button>
@@ -94,10 +87,5 @@
 </section>
 
 {#if owner && settings.standalone && !legacy}
-  <PairingRequests requests={owner.pairingRequests} onDecision={() => onOwnerChange()} />
   <OwnerConnections {owner} allowRevoke onChange={onOwnerChange} />
-  <p class="group-detail">
-    Lost a computer or away from it? Run whalerein-access hosts list / revoke or devices list /
-    revoke on the server.
-  </p>
 {/if}

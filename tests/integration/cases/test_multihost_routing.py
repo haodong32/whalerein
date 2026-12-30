@@ -45,7 +45,7 @@ def test_two_native_hosts_colliding_session_ids_require_explicit_routing(rust_sc
             watch = device.start_watch("session", "watch", shared, *scope, "--once", "--timeout", "20")
             try:
                 watch.wait_for_baseline(shared, host=target.host)
-                wait_for_cached_window(device, target.host, shared, (sent["delivery_id"], assistant["data"]["message"]["id"]))
+                wait_for_cached_window(device, target.host, shared, (sent["delivery_id"], assistant["message_id"]))
                 assert target.request("session.send", session_id=native, request_id="routing-watch-turn",
                                       content="synthetic scoped watch")["outcome"] == "accepted"
                 assert watch.wait_exit(timeout=20) == 0

@@ -17,13 +17,26 @@ def guarded_answer_args(session, batch, answer):
 
 def question_tool_result(scenario, native, *, expected_count=1):
     def results():
-        history = scenario.request("session.history", session_id=native)["events"]
-        return [event["data"]["message"] for event in history if event["type"] == "tool/result"]
+        committed = []
+        for message in scenario.request("session.history", session_id=native)["messages"]:
+            for block in message.get("blocks", ()):
+                if block.get("type") != "tool_activity":
+                    continue
+                for part in block.get("result", ()):
+                    if part.get("type") != "text":
+                        continue
+                    try:
+                        value = json.loads(part["text"])
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(value, dict) and "answers" in value:
+                        committed.append(value)
+        return committed
 
     wait(lambda: len(results()) >= expected_count, timeout=5)
     committed = results()
     assert len(committed) == expected_count
-    return json.loads(committed[-1]["content"][0]["text"])
+    return committed[-1]
 
 
 def native_root_facts(scenario, native):

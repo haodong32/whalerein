@@ -96,6 +96,8 @@ pub struct ScenarioBehavior {
     pub run_after_send: bool,
     /// Serve the scenario transcript from the local cache read.
     pub cached_history: bool,
+    /// Leave the online history read pending forever.
+    pub history_pending: bool,
     /// Fail the first recovered reply-content read, then succeed.
     pub recover_read_fails_once: bool,
     /// Initial composer draft for the scenario's active session.
@@ -1948,7 +1950,22 @@ impl CoreBackend for ScenarioBackend {
             .find(|session| session.session_id == session_id)
             .is_some_and(|session| session.running);
         if interests.conversation {
-            let page = if self.behavior.paged_history {
+            let page = if self.behavior.history_pending {
+                // A cached window is visible while the authoritative online
+                // baseline never lands: the page is live but still `Syncing`.
+                HistoryPage {
+                    source: HistorySource::Cache,
+                    projection: "projection".to_owned(),
+                    complete: false,
+                    messages: scenario.history.clone(),
+                    activities: Vec::new(),
+                    continuation: Some(
+                        "pending-online"
+                            .parse()
+                            .expect("pending history continuation"),
+                    ),
+                }
+            } else if self.behavior.paged_history {
                 paged_page(&scenario.history, scenario.history.len().saturating_sub(50))
             } else if self.behavior.short_history {
                 HistoryPage {

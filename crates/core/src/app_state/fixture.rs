@@ -210,6 +210,10 @@ pub struct FixtureSpec {
     pub run_after_send: bool,
     #[serde(default)]
     pub cached_history: bool,
+    /// Leave the online history read pending so a fixture can render the
+    /// cached transcript while the page is still aligning (`Syncing`).
+    #[serde(default)]
+    pub history_pending: bool,
     #[serde(default)]
     pub recover_read_fails_once: bool,
     #[serde(default)]
@@ -577,6 +581,7 @@ impl AppController {
             watch_ended_on_open: spec.watch_ended_on_open,
             run_after_send: spec.run_after_send,
             cached_history: spec.cached_history,
+            history_pending: spec.history_pending,
             recover_read_fails_once: spec.recover_read_fails_once,
             draft_text: spec.draft_text.clone(),
             host_connection_state: spec.host_connection_state.clone(),

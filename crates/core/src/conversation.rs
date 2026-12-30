@@ -216,6 +216,8 @@ core_enum!(
         Command = 4 => "COMMAND",
         Context = 5 => "CONTEXT",
         Omission = 6 => "OMISSION",
+        UnsupportedContent = 7 => "UNSUPPORTED_CONTENT",
+        Turn = 8 => "TURN",
     },
     Err
 );

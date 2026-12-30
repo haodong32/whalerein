@@ -48,6 +48,8 @@ enum ConversationFixtures {
         running: Bool = false,
         pagedHistory: Bool = false,
         shortHistory: Bool = false,
+        cachedHistory: Bool = false,
+        historyPending: Bool = false,
         historyRevoked: Bool = false,
         emptyConversation: Bool = false,
         nextAttentionTitle: String? = nil
@@ -61,6 +63,8 @@ enum ConversationFixtures {
             "running": running,
             "paged_history": pagedHistory,
             "short_history": shortHistory,
+            "cached_history": cachedHistory,
+            "history_pending": historyPending,
             "session_history_revoked": historyRevoked,
         ]
         if let nextAttentionTitle {
@@ -282,12 +286,50 @@ enum ConversationFixtures {
                     .notice(
                         category: "turn",
                         state: "resumed",
-                        summary: "Connection restored; the interrupted turn resumed from its last committed step."
+                        summary: "Connection restored; the interrupted turn resumed from its last committed step.",
+                        count: nil
                     )
                 ),
             ],
             offsetMs: 2_000
         )
+    }
+
+    static func retryAndTurnFailedItems() -> [TimelineItem] {
+        [
+            item(
+                id: "item-retry-collapsed",
+                role: .notice,
+                blocks: [
+                    block(
+                        "item-retry-collapsed:notice",
+                        .notice(
+                            category: "RETRY",
+                            state: "STARTED",
+                            summary: "Model request retry started (5)",
+                            count: 5
+                        )
+                    ),
+                ],
+                offsetMs: 2_000
+            ),
+            item(
+                id: "item-turn-failed",
+                role: .notice,
+                blocks: [
+                    block(
+                        "item-turn-failed:notice",
+                        .notice(
+                            category: "TURN",
+                            state: "FAILED",
+                            summary: "Turn failed",
+                            count: nil
+                        )
+                    ),
+                ],
+                offsetMs: 2_500
+            ),
+        ]
     }
 
     static let reasoningSample = """

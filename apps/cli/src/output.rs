@@ -98,6 +98,8 @@ fn notice_category_label(category: NoticeCategory) -> &'static str {
         NoticeCategory::Command => "command",
         NoticeCategory::Context => "context",
         NoticeCategory::Omission => "omission",
+        NoticeCategory::UnsupportedContent => "unsupported-content",
+        NoticeCategory::Turn => "turn",
     }
 }
 

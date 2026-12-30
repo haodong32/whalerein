@@ -367,14 +367,18 @@ impl Core {
                         .as_deref()
                         .ok_or(CoreError::NotPaired)?,
                 );
-                let decision = decide(&PairingPrompt {
-                    host_id: parsed.host_id.clone(),
-                    access_url: parsed.access_url.to_string(),
-                    fingerprint: fingerprint.clone(),
-                    fingerprint_display: crate::util::format_fingerprint(&fingerprint),
-                    display_name: directory.display_name.clone(),
-                    os_family: directory.os_family.clone(),
-                });
+                let decision = crate::pairing::resolve_pairing_decision(
+                    &parsed,
+                    &PairingPrompt {
+                        host_id: parsed.host_id.clone(),
+                        access_url: parsed.access_url.to_string(),
+                        fingerprint: fingerprint.clone(),
+                        fingerprint_display: crate::util::format_fingerprint(&fingerprint),
+                        display_name: directory.display_name.clone(),
+                        os_family: directory.os_family.clone(),
+                    },
+                    decide,
+                );
                 if !decision.approve {
                     return Err(CoreError::PairingCancelled);
                 }
@@ -444,7 +448,7 @@ impl Core {
             display_name: directory.display_name,
             os_family: directory.os_family,
         };
-        let decision = decide(&prompt);
+        let decision = crate::pairing::resolve_pairing_decision(&parsed, &prompt, decide);
         if !decision.approve {
             session.cancel();
             return Err(CoreError::PairingCancelled);
@@ -961,6 +965,12 @@ impl Core {
                         + Sync,
                 >
         });
+        let hub_lost = {
+            let core = self.clone();
+            let host = host_id.to_owned();
+            Some(Arc::new(move || core.clear_authority_for_host(&host))
+                as Arc<dyn Fn() + Send + Sync>)
+        };
         Ok(crate::connection::ConnectionInput {
             host_id: host_id.to_owned(),
             device_id: config.device_id.clone(),
@@ -969,6 +979,7 @@ impl Core {
             permit_refresh,
             permit_expires_at,
             route_refresh,
+            hub_lost,
             cloud_session: regional.map(|mut session| std::mem::take(&mut session.id)),
             runtime: self.runtime.clone(),
             diagnostics: self.diagnostics.clone(),
@@ -979,6 +990,16 @@ impl Core {
     /// Close the Host connection. Sessions attached to it are interrupted.
     pub fn disconnect_host(&self, host_id: &str) {
         self.connections.disconnect(host_id);
+    }
+
+    /// The live connection handle for one Host. Test-only: production consumers
+    /// observe snapshots, not the owner.
+    #[cfg(test)]
+    pub(crate) fn running_connection_for_test(
+        &self,
+        host_id: &str,
+    ) -> Option<Arc<crate::connection::HostConnection>> {
+        self.connections.running(host_id)
     }
 
     /// App-wide stream of connection transitions, independent of any session.
@@ -994,6 +1015,11 @@ impl Core {
     /// tight loop.
     pub(crate) fn reset_reconnect(&self, host_id: &str) {
         self.runtime.reset_reconnect(host_id);
+        self.diagnostics.begin_resume_trace();
+        // A foreground resume or a restored network path invalidates every
+        // idle HTTP socket iOS may have frozen half-open. The shared TLS
+        // session cache is deliberately preserved.
+        self.invalidate_http_pool();
     }
 
     /// App-wide stream of Host-authored catalog invalidation hints `(host_id, version)`.

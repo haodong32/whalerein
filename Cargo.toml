@@ -12,6 +12,7 @@ members = [
   "host/hub",
   "host/adapters/jsonrpc",
   "host/adapters/codex",
+  "host/adapters/app-server",
   "host/adapters/dsh",
   "host/plugins/dsh-app-server/native",
   "host/desktop",
