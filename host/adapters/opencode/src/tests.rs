@@ -85,9 +85,15 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        #[cfg(unix)]
         let temp = tempfile::Builder::new()
             .prefix("wr-opencode-")
             .tempdir_in("/tmp")
+            .unwrap();
+        #[cfg(not(unix))]
+        let temp = tempfile::Builder::new()
+            .prefix("wr-opencode-")
+            .tempdir()
             .unwrap();
         let base = temp.path().canonicalize().unwrap();
         let home = base.join("config").join("opencode");
@@ -307,6 +313,7 @@ fn config_helper_binds_the_opencode_spec() {
     assert_eq!(config.product_bin, "opencode");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn setup_row_install_and_health_matrix_for_a_present_binary() {
     let fixture = Fixture::new();
@@ -448,6 +455,7 @@ async fn setup_row_install_and_health_matrix_for_a_present_binary() {
     ));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn missing_binary_reports_unsupported_setup_row() {
     let fixture = Fixture::new();
@@ -490,6 +498,7 @@ async fn missing_binary_reports_unsupported_setup_row() {
     assert_eq!(rows[0].install, InstallState::NotInstalled);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn candidate_outside_the_adapter_home_is_rejected() {
     let fixture = Fixture::new();

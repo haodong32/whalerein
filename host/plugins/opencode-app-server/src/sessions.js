@@ -236,7 +236,7 @@ export function createSessions({ client, directory, live, approvals, models } = 
       book.cursor = cursor
       frames.push({
         method: 'history.batch',
-        params: { ...(from === undefined ? {} : { from }), cursor, messages: [message] },
+        params: { session_id: sessionId, ...(from === undefined ? {} : { from }), cursor, messages: [message] },
       })
     }
     if (frames.length > 0) broadcast(sessionId, frames)
@@ -506,9 +506,37 @@ export function createSessions({ client, directory, live, approvals, models } = 
 
   // -- Native event pump ----------------------------------------------------
 
-  async function handleEvent({ event } = {}) {
+  const sessionQueues = new Map()
+
+  function eventSessionId(type, properties) {
+    if (type === 'session.deleted' || type === 'session.status' || type === 'session.idle'
+        || type === 'message.part.delta' || type === 'permission.asked' || type === 'permission.replied') {
+      return stringOf(properties.sessionID) ?? stringOf(properties.info?.id)
+    }
+    if (type === 'message.updated') {
+      return stringOf(properties.sessionID) ?? stringOf(properties.info?.sessionID)
+    }
+    if (type === 'message.part.updated') {
+      return stringOf(properties.part?.sessionID) ?? stringOf(properties.sessionID)
+    }
+    return undefined
+  }
+
+  function handleEvent({ event } = {}) {
     const type = event?.type
     const properties = event?.properties ?? {}
+    const sessionId = eventSessionId(type, properties)
+    if (!sessionId) return dispatchEvent(type, properties)
+    const previous = sessionQueues.get(sessionId) ?? Promise.resolve()
+    const next = previous.catch(() => {}).then(() => dispatchEvent(type, properties))
+    sessionQueues.set(sessionId, next)
+    void next.finally(() => {
+      if (sessionQueues.get(sessionId) === next) sessionQueues.delete(sessionId)
+    })
+    return next
+  }
+
+  async function dispatchEvent(type, properties) {
     switch (type) {
       case 'session.created':
       case 'session.updated': {

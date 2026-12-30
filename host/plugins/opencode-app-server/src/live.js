@@ -22,7 +22,10 @@ function frame(method, params) {
 }
 
 function kindOfPart(part) {
-  if (part?.type === 'text') return TEXT
+  if (part?.type === 'text') {
+    if (part.synthetic === true || part.ignored === true) return null
+    return TEXT
+  }
   if (part?.type === 'reasoning') return REASONING
   return null
 }
@@ -127,9 +130,12 @@ export function createLive() {
     const currentKind = value.partKinds.get(partValue.id)
     if (currentKind === undefined || currentKind !== kind) value.partKinds.set(partValue.id, kind)
     if (!value.running) return { frames: [], started: false }
+    if (typeof partValue.messageID !== 'string' || partValue.messageID.length === 0) {
+      return { frames: [], started: false }
+    }
+    if (typeof partValue.id !== 'string' || partValue.id.length === 0) return { frames: [], started: false }
     const frames = []
     const attempt = attemptFor(value, partValue.messageID)
-    if (typeof partValue.id !== 'string' || partValue.id.length === 0) return { frames, started: false }
     if (!attempt.started) {
       attempt.started = true
       frames.push(startedFrame(sessionId, value))

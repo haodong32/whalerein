@@ -155,11 +155,12 @@ fn opencode_bundle_version() -> &'static str {
 }
 
 /// OpenCode's global config directory (`$XDG_CONFIG_HOME/opencode`, else
-/// `$HOME/.config/opencode`).
+/// `$HOME/.config/opencode`, else `%USERPROFILE%\.config\opencode`).
 fn opencode_config_dir() -> Option<PathBuf> {
     env_path("XDG_CONFIG_HOME")
         .map(|base| base.join("opencode"))
         .or_else(|| env_path("HOME").map(|home| home.join(".config").join("opencode")))
+        .or_else(|| env_path("USERPROFILE").map(|home| home.join(".config").join("opencode")))
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {

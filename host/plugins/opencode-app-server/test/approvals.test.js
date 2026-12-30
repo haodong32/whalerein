@@ -101,6 +101,7 @@ test('a remote approve decision wins before the native reply is posted', async (
   assert.deepEqual(fake.state.replyCalls, [{
     path: { id: 'ses_1', permissionID: 'per_1' },
     body: { response: 'once' },
+    query: { directory: '/tmp/oc' },
   }])
   assert.equal(approvals.hasPending('ses_1'), false)
   approvals.close()

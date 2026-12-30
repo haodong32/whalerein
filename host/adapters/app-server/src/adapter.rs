@@ -790,22 +790,14 @@ fn marked_for_restart(marker: Option<&Path>, incarnation: &str) -> bool {
 
 /// Whether a live single-file plugin matches the bundled version.
 ///
-/// The plugin reports its package version as `product_version`; a handshake
-/// without it is treated as current because the engine cannot prove staleness
-/// and the process would only be restarted for a version it may already run.
+/// The plugin reports its own package version as `server_version` (whereas
+/// `product_version` carries the host product release, e.g. OpenCode 1.19.6).
 fn live_current(instance: &Instance, bundled: &str) -> bool {
-    match instance.hello.product_version.as_deref() {
-        Some(version) => version == bundled,
-        None => true,
-    }
+    instance.hello.server_version == bundled
 }
 
 fn running_version(instance: &Instance) -> Option<String> {
-    instance
-        .hello
-        .product_version
-        .clone()
-        .or_else(|| Some(instance.hello.server_version.clone()))
+    Some(instance.hello.server_version.clone())
 }
 
 fn update_detail(display_name: &str, bundled: &str) -> Option<String> {

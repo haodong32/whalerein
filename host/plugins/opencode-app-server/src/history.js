@@ -121,9 +121,13 @@ export function buildHistoryPage({ messages, params = {} }) {
       base = afterSeq === -1 ? 0 : afterSeq
     }
     if (base > head) throw rpcError(ERROR.INVALID_PARAMS, 'invalid after_seq')
-    const end = Math.min(head, base + limit)
-    const page = messages.slice(base, end)
-    if (pageBytes(page) > PAGE_BUDGET) throw responseTooLarge()
+    let end = Math.min(head, base + limit)
+    let page = messages.slice(base, end)
+    while (page.length > 0 && pageBytes(page) > PAGE_BUDGET) {
+      if (page.length === 1) throw responseTooLarge()
+      page = page.slice(0, -1)
+      end -= 1
+    }
     const hasMore = end < head
     return {
       messages: page,

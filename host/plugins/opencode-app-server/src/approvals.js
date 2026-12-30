@@ -50,7 +50,7 @@ export function createApprovals({ client, arbiter, now = Date.now } = {}) {
   function settle(nativeId, outcome) {
     const entry = held.get(nativeId)
     held.delete(nativeId)
-    if (!entry || entry.locallyAnswered === true) return
+    if (!entry || (entry.locallyAnswered === true && entry.remoteWon !== true)) return
     if (outcome === 'allowed-once' || outcome === 'allowed-always') reply(nativeId, entry.sessionId, 'once')
     else if (outcome === 'rejected') reply(nativeId, entry.sessionId, 'reject')
     // `cancelled`/`unavailable` are local/expiry terminations with no native post.
@@ -65,7 +65,7 @@ export function createApprovals({ client, arbiter, now = Date.now } = {}) {
     const approval = approvalFromPermission(payload, { now })
     if (!approval) return null
     if (held.has(approval.approval_id)) return null
-    const entry = { sessionId: approval.session_id, locallyAnswered: false, resolveLocal: undefined }
+    const entry = { sessionId: approval.session_id, locallyAnswered: false, remoteWon: false, resolveLocal: undefined }
     const localAnswer = new Promise(resolve => { entry.resolveLocal = resolve })
     held.set(approval.approval_id, entry)
     let pending
@@ -73,6 +73,13 @@ export function createApprovals({ client, arbiter, now = Date.now } = {}) {
       pending = arbiter.hold({ approval, next: () => localAnswer })
     } catch {
       held.delete(approval.approval_id)
+      return null
+    }
+    const registered = arbiter.methods['approval.list']({ session_id: approval.session_id })
+      .items.some(item => item.approval_id === approval.approval_id)
+    if (!registered) {
+      held.delete(approval.approval_id)
+      entry.resolveLocal?.('cancelled')
       return null
     }
     void pending.then(outcome => settle(approval.approval_id, outcome)).catch(() => {
@@ -89,7 +96,7 @@ export function createApprovals({ client, arbiter, now = Date.now } = {}) {
   function replied(payload) {
     const nativeId = typeof payload?.requestID === 'string' ? payload.requestID : ''
     const entry = held.get(nativeId)
-    if (!entry || entry.locallyAnswered === true) return false
+    if (!entry || entry.locallyAnswered === true || entry.remoteWon === true) return false
     const outcome = REPLIES[payload.reply] ?? 'rejected'
     entry.locallyAnswered = true
     entry.resolveLocal?.(outcome)
@@ -104,7 +111,7 @@ export function createApprovals({ client, arbiter, now = Date.now } = {}) {
   function closeSession(sessionId) {
     let closed = false
     for (const entry of held.values()) {
-      if (entry.sessionId !== sessionId || entry.locallyAnswered === true) continue
+      if (entry.sessionId !== sessionId || entry.locallyAnswered === true || entry.remoteWon === true) continue
       entry.locallyAnswered = true
       entry.resolveLocal?.('cancelled')
       closed = true
@@ -123,7 +130,17 @@ export function createApprovals({ client, arbiter, now = Date.now } = {}) {
   }
 
   function decide(params) {
-    return arbiter.methods['approval.decide'](params)
+    const result = arbiter.methods['approval.decide'](params)
+    if (result?.outcome === 'confirmed') {
+      const entry = held.get(params?.approval_id)
+      if (entry) entry.remoteWon = true
+    }
+    return result
+  }
+
+  const methods = {
+    ...arbiter.methods,
+    'approval.decide': decide,
   }
 
   return {
@@ -133,7 +150,7 @@ export function createApprovals({ client, arbiter, now = Date.now } = {}) {
     hasPending,
     decide,
     close,
-    methods: arbiter.methods,
+    methods,
   }
 }
 

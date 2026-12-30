@@ -132,7 +132,7 @@ export function createClient(raw, directory) {
     replyPermission: (sessionId, permissionId, response) => call(() => requireMethod(
       raw.postSessionIdPermissionsPermissionId,
       'permission reply',
-    ).call(raw, { path: { id: sessionId, permissionID: permissionId }, body: { response } })),
+    ).call(raw, { path: { id: sessionId, permissionID: permissionId }, body: { response }, ...scope })),
     providers: () => call(() => requireMethod(raw.config?.providers, 'config.providers').call(raw.config, { ...scope })),
     configGet: () => call(() => requireMethod(raw.config?.get, 'config.get').call(raw.config, { ...scope })),
     agents: () => call(() => requireMethod(raw.app?.agents, 'app.agents').call(raw.app, { ...scope })),

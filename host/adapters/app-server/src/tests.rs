@@ -3238,9 +3238,15 @@ struct FileHome {
 
 impl FileHome {
     fn new() -> Self {
+        #[cfg(unix)]
         let temp = tempfile::Builder::new()
             .prefix("wr-filecopy-")
             .tempdir_in("/tmp")
+            .unwrap();
+        #[cfg(not(unix))]
+        let temp = tempfile::Builder::new()
+            .prefix("wr-filecopy-")
+            .tempdir()
             .unwrap();
         let base = crate::paths::canonical_profile_path(temp.path()).unwrap();
         let run = base.join("run");
@@ -3661,12 +3667,12 @@ fn file_hello(
     home: &Path,
     profile_dir: &Path,
     incarnation: &str,
-    product_version: &str,
+    server_version: &str,
     capabilities: &[&str],
 ) -> Value {
     json!({
         "protocol_version": 1,
-        "server_version": "1.0.0",
+        "server_version": server_version,
         "product": file_spec().product,
         "display_name": file_spec().display_name,
         "projection": file_spec().projection,
@@ -3675,7 +3681,7 @@ fn file_hello(
         "profile_dir": profile_dir,
         "home_dir": home,
         "incarnation_id": incarnation,
-        "product_version": product_version,
+        "product_version": "1.19.6",
         "capabilities": capabilities,
         "features": {
             "live_text": true, "live_reasoning": true, "tool_activity": true,

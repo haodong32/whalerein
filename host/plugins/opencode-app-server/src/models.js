@@ -117,7 +117,7 @@ export function createModels({ client } = {}) {
     const rows = await client.sessionMessages(sessionId)
     const lastUsed = assistantModel(rows)
     const next = overrides.get(sessionId) ?? null
-    const pending = next !== null && lastUsed !== null && !sameSelection(next, lastUsed) ? next : null
+    const pending = next !== null && !sameSelection(next, lastUsed) ? next : null
     return {
       pending,
       last_used: lastUsed,

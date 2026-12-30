@@ -57,7 +57,7 @@ export async function createAppServer({ input, options = {} } = {}) {
   const live = createLive()
   const models = createModels({ client })
   const approvals = createApprovals({ client, arbiter })
-  const sessions = createSessions({ client, directory, live, approvals, models })
+  const sessions = createSessions({ client, directory: identity.profile_dir, live, approvals, models })
   const methods = { ...sessions.methods, ...models.methods, ...approvals.methods }
   // Only a definite admission is replayable; an uncertain native outcome must
   // be retried rather than reported as the original request's result.
