@@ -8,6 +8,7 @@ struct SessionCreateDirectorySectionView: View {
     let workspaces: [WorkspaceSummaryView]
     let directory: SessionCreateDirectoryChoice
     let bridge: AppStateBridge?
+    let hostId: String
     let hostName: String
     /// A remote Host browser needs a live Host; otherwise the row keeps the
     /// plain custom-path sheet fallback.
@@ -50,6 +51,8 @@ struct SessionCreateDirectorySectionView: View {
             NavigationLink {
                 SessionCreateRemoteBrowserView(
                     bridge: bridge,
+                    hostId: hostId,
+                    initialPath: initialBrowserPath,
                     onApply: onApplyRemoteDirectory
                 )
             } label: {
@@ -96,6 +99,16 @@ struct SessionCreateDirectorySectionView: View {
 
     private var browseTitle: String {
         String(format: L10nKey.sessionsCreateBrowseFolders.string, hostName)
+    }
+
+    private var initialBrowserPath: String? {
+        switch directory {
+        case let .custom(path), let .recent(path):
+            let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        case .agentDefault:
+            return nil
+        }
     }
 
     private func directoryRow(

@@ -119,6 +119,7 @@ struct SessionCreateView: View {
                     workspaces: recentWorkspaces,
                     directory: directory,
                     bridge: bridge,
+                    hostId: hostId,
                     hostName: bridge?.host(hostId)?.displayName ?? hostId,
                     isHostOnline: bridge?.host(hostId)?.online == true,
                     onSelectRecent: { directory = .recent($0) },

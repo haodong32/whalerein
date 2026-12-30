@@ -12,18 +12,18 @@ struct RemoteFileBrowserView: View {
     /// presented exactly as the Host canonicalized them.
     let breadcrumbs: [RemoteBrowserBreadcrumb]
     let selectedAnchor: RemoteBrowserAnchor
-    let loadState: RemoteBrowserLoadState
+    var loadState: RemoteBrowserLoadState = .loaded()
     let entries: [RemoteBrowserEntry]
-    let hasMore: Bool
-    let isLoadingMore: Bool
+    var hasMore: Bool = false
+    var isLoadingMore: Bool = false
     @Binding var searchText: String
     @Binding var filter: RemoteBrowserFilter
     @Binding var selectedPaths: Set<String>
     let onSelectAnchor: (RemoteBrowserAnchor) -> Void
     let onNavigatePath: (String) -> Void
     let onCreateFolder: ((String) -> Void)?
-    let onRefresh: (() async -> Void)?
-    let onLoadMore: (() -> Void)?
+    var onRefresh: (() async -> Void)? = nil
+    var onLoadMore: (() -> Void)? = nil
     let onConfirm: () -> Void
     let onCancel: (() -> Void)?
 
@@ -31,46 +31,6 @@ struct RemoteFileBrowserView: View {
     @State private var manualPathDraft = ""
     @State private var showsNewFolder = false
     @State private var newFolderDraft = ""
-
-    init(
-        hostName: String,
-        mode: RemoteBrowserMode,
-        breadcrumbs: [RemoteBrowserBreadcrumb],
-        selectedAnchor: RemoteBrowserAnchor,
-        loadState: RemoteBrowserLoadState = .loaded(),
-        entries: [RemoteBrowserEntry],
-        hasMore: Bool = false,
-        isLoadingMore: Bool = false,
-        searchText: Binding<String>,
-        filter: Binding<RemoteBrowserFilter>,
-        selectedPaths: Binding<Set<String>>,
-        onSelectAnchor: @escaping (RemoteBrowserAnchor) -> Void,
-        onNavigatePath: @escaping (String) -> Void,
-        onCreateFolder: ((String) -> Void)?,
-        onRefresh: (() async -> Void)? = nil,
-        onLoadMore: (() -> Void)? = nil,
-        onConfirm: @escaping () -> Void,
-        onCancel: (() -> Void)?
-    ) {
-        self.hostName = hostName
-        self.mode = mode
-        self.breadcrumbs = breadcrumbs
-        self.selectedAnchor = selectedAnchor
-        self.loadState = loadState
-        self.entries = entries
-        self.hasMore = hasMore
-        self.isLoadingMore = isLoadingMore
-        self._searchText = searchText
-        self._filter = filter
-        self._selectedPaths = selectedPaths
-        self.onSelectAnchor = onSelectAnchor
-        self.onNavigatePath = onNavigatePath
-        self.onCreateFolder = onCreateFolder
-        self.onRefresh = onRefresh
-        self.onLoadMore = onLoadMore
-        self.onConfirm = onConfirm
-        self.onCancel = onCancel
-    }
 
     private var currentLeafName: String {
         breadcrumbs.last?.name ?? "/"
@@ -153,43 +113,18 @@ struct RemoteFileBrowserView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
         case let .offline(message):
-            ContentUnavailableView {
-                Label(
-                    String(format: L10nKey.remoteBrowserOfflineTitle.string, hostName),
-                    systemImage: "wifi.slash"
-                )
-            } description: {
-                Text(verbatim: message)
-            } actions: {
-                Button(L10nKey.remoteBrowserOfflineEnterPath.key) {
-                    manualPathDraft = breadcrumbs.last?.fullPath ?? "/"
-                    withAnimation(.snappy(duration: 0.2)) {
-                        showsManualPath = true
-                    }
-                }
-                .glassButtonStyle(prominent: false, controlSize: .regular)
-            }
+            unavailableState(
+                title: String(format: L10nKey.remoteBrowserOfflineTitle.string, hostName),
+                systemImage: "wifi.slash",
+                message: message
+            )
 
         case let .failed(message):
-            ContentUnavailableView {
-                Label(
-                    String(
-                        format: L10nKey.remoteBrowserUnavailableTitle.string,
-                        hostName
-                    ),
-                    systemImage: "exclamationmark.triangle"
-                )
-            } description: {
-                Text(verbatim: message)
-            } actions: {
-                Button(L10nKey.remoteBrowserOfflineEnterPath.key) {
-                    manualPathDraft = breadcrumbs.last?.fullPath ?? "/"
-                    withAnimation(.snappy(duration: 0.2)) {
-                        showsManualPath = true
-                    }
-                }
-                .glassButtonStyle(prominent: false, controlSize: .regular)
-            }
+            unavailableState(
+                title: String(format: L10nKey.remoteBrowserUnavailableTitle.string, hostName),
+                systemImage: "exclamationmark.triangle",
+                message: message
+            )
 
         case let .permissionDenied(message):
             ContentUnavailableView {
@@ -213,16 +148,64 @@ struct RemoteFileBrowserView: View {
         }
     }
 
+    private func unavailableState(
+        title: String,
+        systemImage: String,
+        message: String
+    ) -> some View {
+        ContentUnavailableView {
+            Label(title, systemImage: systemImage)
+        } description: {
+            Text(verbatim: message)
+        } actions: {
+            if let onRefresh {
+                Button(L10n.commonRetry.key) {
+                    Task { await onRefresh() }
+                }
+                .glassButtonStyle(prominent: true, controlSize: .regular)
+                .accessibilityIdentifier("remoteBrowser.retry")
+            }
+            Button(L10nKey.remoteBrowserOfflineEnterPath.key) {
+                manualPathDraft = breadcrumbs.last?.fullPath ?? "/"
+                withAnimation(.snappy(duration: 0.2)) {
+                    showsManualPath = true
+                }
+            }
+            .glassButtonStyle(prominent: false, controlSize: .regular)
+        }
+    }
+
+    @ViewBuilder
+    private var loadMoreButton: some View {
+        if hasMore, let onLoadMore {
+            Button(action: onLoadMore) {
+                if isLoadingMore {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Text(L10nKey.remoteBrowserLoadMore.key)
+                        .font(.footnote.weight(.medium))
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(isLoadingMore)
+            .accessibilityIdentifier("remoteBrowser.loadMore")
+        }
+    }
+
     private func entryList(truncatedTotal: Int?) -> some View {
         ScrollView {
             if entries.isEmpty {
-                ContentUnavailableView(
-                    L10nKey.remoteBrowserEmptyTitle.string,
-                    systemImage: "folder",
-                    description: Text(mode == .singleDirectory
-                        ? L10nKey.remoteBrowserEmptySingle.string
-                        : L10nKey.remoteBrowserEmptyMulti.string)
-                )
+                VStack(spacing: 12) {
+                    ContentUnavailableView(
+                        L10nKey.remoteBrowserEmptyTitle.string,
+                        systemImage: "folder",
+                        description: Text(mode == .singleDirectory
+                            ? L10nKey.remoteBrowserEmptySingle.string
+                            : L10nKey.remoteBrowserEmptyMulti.string)
+                    )
+                    loadMoreButton
+                }
                 .padding(.top, 40)
             } else {
                 VStack(spacing: 10) {
@@ -237,20 +220,7 @@ struct RemoteFileBrowserView: View {
                     }
                     .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
-                    if hasMore, let onLoadMore {
-                        Button(action: onLoadMore) {
-                            if isLoadingMore {
-                                ProgressView().controlSize(.small)
-                            } else {
-                                Text(L10nKey.remoteBrowserLoadMore.key)
-                                    .font(.footnote.weight(.medium))
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(isLoadingMore)
-                        .accessibilityIdentifier("remoteBrowser.loadMore")
-                    }
+                    loadMoreButton
 
                     if let truncatedTotal {
                         HStack(spacing: 6) {

@@ -74,12 +74,17 @@ struct RemoteBrowserSheetView: View {
                 }
             )
         }
+        .onDisappear {
+            bridge.closeRemoteBrowser()
+        }
     }
 }
 
 /// New Session → Browse Host Folders push: single-directory picking.
 struct SessionCreateRemoteBrowserView: View {
     let bridge: AppStateBridge
+    let hostId: String
+    let initialPath: String?
     let onApply: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -103,7 +108,14 @@ struct SessionCreateRemoteBrowserView: View {
         .onAppear {
             guard !didOpen else { return }
             didOpen = true
-            bridge.openRemoteBrowserForSession(mode: .singleDirectory)
+            bridge.openRemoteBrowser(
+                hostId: hostId,
+                mode: .singleDirectory,
+                initialPath: initialPath
+            )
+        }
+        .onDisappear {
+            bridge.closeRemoteBrowser()
         }
     }
 }

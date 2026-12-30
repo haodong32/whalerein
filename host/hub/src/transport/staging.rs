@@ -155,7 +155,7 @@ pub fn sanitize_name(name: &str) -> String {
             cleaned.push(character);
         }
     }
-    let trimmed = cleaned.trim_matches(|character| character == '.' || character == ' ');
+    let trimmed = cleaned.trim_matches(['.', ' ']);
     if trimmed.is_empty() {
         return "file".into();
     }
@@ -164,9 +164,7 @@ pub fn sanitize_name(name: &str) -> String {
     }
     let (stem, ext) = match trimmed.rsplit_once('.') {
         Some((stem, ext))
-            if !stem.is_empty()
-                && !ext.is_empty()
-                && ext.len() <= MAX_PRESERVED_EXT_BYTES =>
+            if !stem.is_empty() && !ext.is_empty() && ext.len() <= MAX_PRESERVED_EXT_BYTES =>
         {
             (stem, Some(ext))
         }
@@ -174,8 +172,7 @@ pub fn sanitize_name(name: &str) -> String {
     };
     let reserved = ext.map_or(0, |ext| ext.len() + 1);
     let stem_budget = MAX_STAGED_NAME_BYTES.saturating_sub(reserved);
-    let clipped_stem = truncate_utf8_bytes(stem, stem_budget)
-        .trim_end_matches(|character| character == '.' || character == ' ');
+    let clipped_stem = truncate_utf8_bytes(stem, stem_budget).trim_end_matches(['.', ' ']);
     let final_name = match (clipped_stem.is_empty(), ext) {
         (true, Some(ext)) => format!("file.{ext}"),
         (true, None) => "file".into(),

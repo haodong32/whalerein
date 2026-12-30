@@ -1076,16 +1076,28 @@ impl CoreBackend for ScenarioBackend {
         }
         let offset = match cursor.map(str::trim).filter(|raw| !raw.is_empty()) {
             None => 0usize,
-            Some(raw) => match raw.strip_prefix("offset:").and_then(|n| n.parse::<usize>().ok()) {
+            Some(raw) => match raw
+                .strip_prefix("offset:")
+                .and_then(|n| n.parse::<usize>().ok())
+            {
                 Some(n) => n,
-                None => return Box::pin(async { Err(CoreError::InvalidInput("invalid cursor".into())) }),
+                None => {
+                    return Box::pin(async {
+                        Err(CoreError::InvalidInput("invalid cursor".into()))
+                    })
+                }
             },
         };
         let page = remote.directories.get(path).cloned().map(|mut page| {
             if offset > 0 || (limit > 0 && page.entries.len() > limit as usize) {
                 let total = page.entries.len();
                 let limit_usize = limit as usize;
-                let slice: Vec<_> = page.entries.into_iter().skip(offset).take(limit_usize).collect();
+                let slice: Vec<_> = page
+                    .entries
+                    .into_iter()
+                    .skip(offset)
+                    .take(limit_usize)
+                    .collect();
                 let next_offset = offset.saturating_add(slice.len());
                 page.entries = slice;
                 page.next_cursor = (next_offset < total).then(|| format!("offset:{next_offset}"));
