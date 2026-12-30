@@ -1,6 +1,8 @@
 // Regression tests for conversation-scoped in-flight state, Core-owned resend
 // forwarding, capped history headers, and Host-scoped Agent names.
 
+import SwiftUI
+import UIKit
 import XCTest
 @testable import WhaleRein
 import WhaleReinMobile
@@ -210,6 +212,121 @@ final class ConversationScopedStateTests: XCTestCase {
         )
         XCTAssertFalse(
             TranscriptHistoryHeaderVisibility.shows(history: normal, timelineIsEmpty: false)
+        )
+    }
+
+    func testSyncingSubtitleGraceDefersOnlyFromHealthy() {
+        XCTAssertTrue(
+            ConversationView.shouldDeferSyncingSubtitle(
+                from: .healthy(agentCount: nil),
+                to: .syncing
+            )
+        )
+        XCTAssertTrue(
+            ConversationView.shouldDeferSyncingSubtitle(
+                from: .degraded(agentCount: nil),
+                to: .syncing
+            )
+        )
+        XCTAssertFalse(
+            ConversationView.shouldDeferSyncingSubtitle(
+                from: nil,
+                to: .syncing
+            ),
+            "initial opening in Syncing must surface immediately"
+        )
+        XCTAssertFalse(
+            ConversationView.shouldDeferSyncingSubtitle(
+                from: .reconnecting,
+                to: .syncing
+            ),
+            "progressing from Reconnecting into Syncing must surface immediately"
+        )
+        XCTAssertFalse(
+            ConversationView.shouldDeferSyncingSubtitle(
+                from: .connecting,
+                to: .syncing
+            )
+        )
+        XCTAssertFalse(
+            ConversationView.shouldDeferSyncingSubtitle(
+                from: .syncing,
+                to: .healthy(agentCount: nil)
+            )
+        )
+    }
+
+    func testSteadySubtitlePrefersAgentNameAndFallsBackToHostName() {
+        XCTAssertEqual(
+            ConversationView.resolvedSteadySubtitle(
+                agentName: "  Claude Code ",
+                hostDisplayName: "Mac Studio"
+            ),
+            "Claude Code"
+        )
+        XCTAssertEqual(
+            ConversationView.resolvedSteadySubtitle(
+                agentName: "   ",
+                hostDisplayName: "Mac Studio"
+            ),
+            "Mac Studio"
+        )
+        XCTAssertEqual(
+            ConversationView.resolvedSteadySubtitle(
+                agentName: nil,
+                hostDisplayName: "Mac Studio"
+            ),
+            "Mac Studio"
+        )
+        XCTAssertNil(
+            ConversationView.resolvedSteadySubtitle(agentName: nil, hostDisplayName: "  ")
+        )
+    }
+
+    func testNavigationSubtitleTogglePreservesWrappedViewIdentity() {
+        final class Counter {
+            var makes = 0
+        }
+        struct IdentityProbe: UIViewRepresentable {
+            let counter: Counter
+            func makeUIView(context: Context) -> UIView {
+                counter.makes += 1
+                return UIView()
+            }
+            func updateUIView(_ uiView: UIView, context: Context) {}
+        }
+        struct Host: View {
+            let subtitle: String?
+            let counter: Counter
+            var body: some View {
+                NavigationStack {
+                    IdentityProbe(counter: counter)
+                        .navigationTitle("Session")
+                        .inlineNavigationTitle()
+                        .navigationSubtitleIfPresent(subtitle)
+                }
+            }
+        }
+
+        let counter = Counter()
+        let controller = UIHostingController(rootView: Host(subtitle: "Syncing", counter: counter))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        controller.view.layoutIfNeeded()
+        XCTAssertEqual(counter.makes, 1)
+
+        controller.rootView = Host(subtitle: nil, counter: counter)
+        controller.view.layoutIfNeeded()
+        controller.rootView = Host(subtitle: "Syncing", counter: counter)
+        controller.view.layoutIfNeeded()
+        controller.rootView = Host(subtitle: "Claude Code", counter: counter)
+        controller.view.layoutIfNeeded()
+
+        XCTAssertEqual(
+            counter.makes,
+            1,
+            "toggling navigationSubtitleIfPresent between non-nil and nil must never recreate the wrapped view"
         )
     }
 }

@@ -24,6 +24,13 @@ struct ConversationView: View {
     @State private var transcriptReady = false
     @State private var jumpNonce = 0
     @State private var composerHeight: CGFloat = 0
+    @State private var visiblePresentation: SessionConnectionPresentation?
+    @State private var syncingGracePending = false
+
+    /// Brief grace before surfacing "Syncing" when dropping straight from a
+    /// healthy state (e.g. short background return over a retained WebSocket),
+    /// so sub-400ms syncs do not flash the subtitle.
+    static let syncingSubtitleGrace: Duration = .milliseconds(400)
 
     private var conversation: ConversationSnapshot? {
         guard let current = bridge.conversation,
@@ -73,6 +80,24 @@ struct ConversationView: View {
                 }
             }
             .task { StreamMarkdownEngine.warmUp() }
+            .task(id: conversation?.connectionPresentation) {
+                let incoming = conversation?.connectionPresentation
+                guard let incoming else {
+                    syncingGracePending = false
+                    visiblePresentation = nil
+                    return
+                }
+                if Self.shouldDeferSyncingSubtitle(from: visiblePresentation, to: incoming) {
+                    syncingGracePending = true
+                    _ = try? await Task.sleep(for: Self.syncingSubtitleGrace)
+                    guard !Task.isCancelled else { return }
+                    syncingGracePending = false
+                    visiblePresentation = incoming
+                } else {
+                    syncingGracePending = false
+                    visiblePresentation = incoming
+                }
+            }
             .navigationTitle(resolvedTitle)
             .inlineNavigationTitle()
             .navigationSubtitleIfPresent(subtitle)
@@ -95,21 +120,54 @@ struct ConversationView: View {
 
     // MARK: - Passive connection readout
 
+    static func shouldDeferSyncingSubtitle(
+        from current: SessionConnectionPresentation?,
+        to next: SessionConnectionPresentation
+    ) -> Bool {
+        guard case .syncing = next else { return false }
+        switch current {
+        case .healthy, .degraded:
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func resolvedSteadySubtitle(agentName: String?, hostDisplayName: String?) -> String? {
+        if let name = agentName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return name
+        }
+        if let host = hostDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty {
+            return host
+        }
+        return nil
+    }
+
     private var subtitle: String? {
         guard let conversation else {
             // Before the page's own snapshot exists there is no conversation
             // business state to project, so the transport readout comes from the
             // typed Host connection in the shell projection. This is presentation
             // for a page that is still opening, not a re-derived decision.
-            let connection = bridge.shell?.hosts.first(where: { $0.hostId == hostId })?.connection
-            return connection == .connected ? nil : L10nKey.conversationConnecting.string
+            let host = bridge.shell?.hosts.first(where: { $0.hostId == hostId })
+            if host?.connection == .connected {
+                return Self.resolvedSteadySubtitle(agentName: nil, hostDisplayName: host?.displayName)
+            }
+            return L10nKey.conversationConnecting.string
         }
-        switch conversation.connectionPresentation {
+        let displayed = syncingGracePending
+            ? (visiblePresentation ?? conversation.connectionPresentation)
+            : conversation.connectionPresentation
+        let hostDisplayName = bridge.shell?.hosts.first(where: { $0.hostId == hostId })?.displayName
+        switch displayed {
         case .healthy, .degraded:
-            // A single-Agent Host keeps one quiet title line; a multi-Agent Host
-            // names the Agent that owns this conversation.
-            guard conversation.isMultiAgent else { return nil }
-            return resolvedAgentName(conversation)
+            // Keep a steady two-line header on both single-Agent and multi-Agent
+            // Hosts so transient Syncing/Reconnecting states swap subtitle text
+            // in place without vertically shifting the navigation title.
+            return Self.resolvedSteadySubtitle(
+                agentName: conversation.agentName,
+                hostDisplayName: hostDisplayName
+            )
         case .syncing:
             return L10n.conversationConnectionSyncing.string
         case .connecting:
@@ -131,12 +189,6 @@ struct ConversationView: View {
         }
     }
 
-    private func resolvedAgentName(_ conversation: ConversationSnapshot) -> String? {
-        guard let name = conversation.agentName,
-              !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else { return nil }
-        return name
-    }
 
     // MARK: - Canvas
 
