@@ -258,6 +258,49 @@ final class OnboardingStandalonePairingSnapshots: XCTestCase {
         )
     }
 
+    /// The zero-confirmation path: Core verifies the QR fingerprint for an HTTPS
+    /// invitation, so the flow never shows the fingerprint page. The viewfinder
+    /// stays visible under the frosted "Connecting…" card while the shell waits
+    /// for the terminal pairing result.
+    func test_scannerConnecting() throws {
+        let model = try OnboardingBucketFixtures.standalonePairingModel()
+        OnboardingBucketFixtures.setPairingStatus(model, busy: true, completed: false)
+        assertSnapshotSheet(
+            background: welcomeBackground(),
+            sheet: OnboardingBucketFixtures.standalonePairingFlowView(
+                model,
+                capture: OnboardingAuthorizedQRCodeScanner()
+            ),
+            detent: .large,
+            showGrabber: false,
+            bucket: .onboarding,
+            kind: .screen,
+            component: "standalone-pairing",
+            state: "scanner-connecting"
+        )
+    }
+
+    /// Core confirmed the Host: the same glass card flips to the "Paired"
+    /// checkmark for the brief confirmation before the shell dismisses into the
+    /// app, instead of flashing a bare spinner.
+    func test_scannerPaired() throws {
+        let model = try OnboardingBucketFixtures.standalonePairingModel()
+        OnboardingBucketFixtures.setPairingStatus(model, busy: false, completed: true)
+        assertSnapshotSheet(
+            background: welcomeBackground(),
+            sheet: OnboardingBucketFixtures.standalonePairingFlowView(
+                model,
+                capture: OnboardingAuthorizedQRCodeScanner()
+            ),
+            detent: .large,
+            showGrabber: false,
+            bucket: .onboarding,
+            kind: .screen,
+            component: "standalone-pairing",
+            state: "scanner-paired"
+        )
+    }
+
     /// The authorized scanner with a pairing link on the pasteboard: the
     /// clipboard quick-use pill floats under the viewfinder.
     func test_scannerAuthorizedClipboard() throws {

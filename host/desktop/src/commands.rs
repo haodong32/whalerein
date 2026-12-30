@@ -725,7 +725,13 @@ mod command_tests {
         )
         .await
         .expect("access invitation");
-        assert_eq!(view.invitation, pairing_uri);
+        assert_eq!(
+            view.invitation,
+            format!(
+                "{pairing_uri}&fp={}",
+                state.identity().expect("identity").fingerprint()
+            )
+        );
         assert_eq!(view.expires_at_unix_ms, Some(9999999999999));
         assert_eq!(
             Some(view.fingerprint),
@@ -733,7 +739,7 @@ mod command_tests {
         );
         assert_eq!(super::pairing_status(state.clone()).state, "waiting");
         server.await.unwrap();
-        super::cancel_standalone_pairing(app.handle(), state.clone()).unwrap();
+        super::cancel_standalone_pairing(app.handle()).unwrap();
         assert_eq!(super::pairing_status(state).state, "idle");
     }
 
@@ -875,7 +881,7 @@ mod command_tests {
             .fingerprint
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit()));
-        super::cancel_standalone_pairing(app.handle(), state).unwrap();
+        super::cancel_standalone_pairing(app.handle()).unwrap();
     }
 
     #[tokio::test]
@@ -915,7 +921,7 @@ mod command_tests {
         assert!(view.expires_at_unix_ms.unwrap() > whalerein_hub::util::now_unix_ms());
         assert_eq!(super::pairing_status(state.clone()).state, "waiting");
 
-        super::cancel_standalone_pairing(app.handle(), state.clone()).unwrap();
+        super::cancel_standalone_pairing(app.handle()).unwrap();
         assert_eq!(super::pairing_status(state.clone()).state, "idle");
 
         *state
@@ -925,7 +931,6 @@ mod command_tests {
             Some(crate::state::PendingPairing {
                 expires_at_unix_ms: 1,
                 paired: None,
-                pre_mint_claim_ids: Default::default(),
             });
         let expired = super::pairing_status(state.clone());
         assert_eq!(expired.state, "expired");
@@ -1336,7 +1341,7 @@ mod command_tests {
         });
         request_seen.await.expect("Access request started");
         // Cancel while the Access response is still in flight.
-        super::cancel_standalone_pairing(app.handle(), state.clone()).unwrap();
+        super::cancel_standalone_pairing(app.handle()).unwrap();
         release.notify_one();
         let invitation = begin.await.expect("pairing task");
         server.await.unwrap();
@@ -1457,10 +1462,8 @@ mod command_tests {
             Some(crate::state::PendingPairing {
                 expires_at_unix_ms: whalerein_hub::util::now_unix_ms() + 60_000,
                 paired: Some(crate::state::PairedOutcome {
-                    device_id: Some("new-phone".to_string()),
-                    display_name: Some("New phone".to_string()),
+                    display_name: "New phone".to_string(),
                 }),
-                pre_mint_claim_ids: Default::default(),
             });
         assert_eq!(super::pairing_status(state.clone()).state, "paired");
         super::sign_out_cloud(app.handle(), state.clone())
@@ -1470,10 +1473,19 @@ mod command_tests {
     }
 
     #[test]
-    fn terminal_paired_outcome_is_backend_owned_and_cleared_explicitly() {
+    fn paired_outcome_is_epoch_guarded_and_reports_the_device_name() {
         let app = MockApp::new();
         let state = app.state();
         let now = whalerein_hub::util::now_unix_ms();
+        // A completion with no current invitation has nothing to annotate.
+        let epoch = state.clear_pending_pairing();
+        assert!(!state.record_paired_outcome_for_epoch(
+            epoch,
+            crate::state::PairedOutcome {
+                display_name: "New phone".to_string(),
+            },
+        ));
+
         *state
             .pending_pairing
             .lock()
@@ -1481,24 +1493,21 @@ mod command_tests {
             Some(crate::state::PendingPairing {
                 expires_at_unix_ms: now + 60_000,
                 paired: None,
-                pre_mint_claim_ids: Default::default(),
             });
         assert_eq!(super::pairing_status(state.clone()).state, "waiting");
-
-        state.record_paired_outcome(crate::state::PairedOutcome {
-            device_id: Some("new-phone".to_string()),
-            display_name: Some("New phone".to_string()),
-        });
+        assert!(state.record_paired_outcome_for_epoch(
+            epoch,
+            crate::state::PairedOutcome {
+                display_name: "New phone".to_string(),
+            },
+        ));
         let paired = super::pairing_status(state.clone());
         assert_eq!(paired.state, "paired");
-        assert_eq!(
-            paired.detail.as_deref(),
-            Some("The Host activated access for New phone.")
-        );
+        assert_eq!(paired.detail.as_deref(), Some("Paired with New phone."));
         // Reading the status does not consume the terminal outcome.
         assert_eq!(super::pairing_status(state.clone()).state, "paired");
 
-        // A committed approval outlives the invitation deadline.
+        // A committed pairing outlives the invitation deadline.
         state
             .pending_pairing
             .lock()
@@ -1508,7 +1517,8 @@ mod command_tests {
             .expires_at_unix_ms = 1;
         assert_eq!(super::pairing_status(state.clone()).state, "paired");
 
-        // Without a captured device identity the detail stays user-safe.
+        // A completion for an invitation that a close has already invalidated
+        // is inert: it must not annotate the next attempt either.
         state.clear_pending_pairing();
         *state
             .pending_pairing
@@ -1517,59 +1527,62 @@ mod command_tests {
             Some(crate::state::PendingPairing {
                 expires_at_unix_ms: now + 60_000,
                 paired: None,
-                pre_mint_claim_ids: Default::default(),
             });
-        state.record_paired_outcome(crate::state::PairedOutcome {
-            device_id: None,
-            display_name: None,
-        });
+        assert!(!state.record_paired_outcome_for_epoch(
+            epoch,
+            crate::state::PairedOutcome {
+                display_name: "Stale phone".to_string(),
+            },
+        ));
+        assert_eq!(super::pairing_status(state.clone()).state, "waiting");
+
+        // An empty device-reported name keeps the detail user-safe.
+        let current = state.pairing_epoch();
+        assert!(state.record_paired_outcome_for_epoch(
+            current,
+            crate::state::PairedOutcome {
+                display_name: "  ".to_string(),
+            },
+        ));
         assert_eq!(
             super::pairing_status(state.clone()).detail.as_deref(),
-            Some("The Host activated access for the device.")
+            Some("Paired with this device.")
         );
 
-        // The mint-time claim snapshot gates which approval can terminate the
-        // attempt: a claim that predates the invitation is rejected.
+        // Clear is the explicit acknowledgement that ends the attempt.
         state.clear_pending_pairing();
-        *state
-            .pending_pairing
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            Some(crate::state::PendingPairing {
-                expires_at_unix_ms: now + 60_000,
-                paired: None,
-                pre_mint_claim_ids: ["old-claim".to_string()].into(),
-            });
-        assert!(!state.pending_invitation_accepts_claim("old-claim"));
-        assert!(state.pending_invitation_accepts_claim("post-mint-claim"));
-
-        // Cancel is the explicit acknowledgement that ends the attempt.
-        state.clear_pending_pairing();
-        assert!(!state.pending_invitation_accepts_claim("post-mint-claim"));
         assert_eq!(super::pairing_status(state).state, "idle");
     }
 
     async fn pending_access_invitation(
         app: &MockApp,
         state: &tauri::State<'_, AppState>,
-    ) -> tokio::task::JoinHandle<()> {
+    ) -> (super::PairingView, tokio::task::JoinHandle<()>) {
         let (origin, server) = access_server(
             "200 OK",
             r#"{"token":"t","hostId":"access-host","pairingUri":"whalerein://pair?v=1&access=http%3A%2F%2F127.0.0.1%3A18080&host=access-host&token=fixture-token","expiresAtUnixMs":4102444800000}"#,
         )
         .await;
-        super::begin_pairing(
+        let view = super::begin_pairing(
             app.handle(),
             state.clone(),
             Some((origin, Some("access-host".into()))),
         )
         .await
         .expect("access invitation");
-        server
+        (view, server)
+    }
+
+    fn registered_token(state: &tauri::State<'_, AppState>) -> Option<String> {
+        state
+            .registered_pairing_token
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     #[tokio::test]
-    async fn owner_approval_from_another_surface_records_the_terminal_paired_status() {
+    async fn a_completion_only_records_the_paired_status_for_its_own_invitation() {
         let (app, _runtime) = crate::test_support::standalone_app().await;
         let state = app.state();
         state
@@ -1582,43 +1595,49 @@ mod command_tests {
             )
             .await
             .unwrap();
-        let server = pending_access_invitation(&app, &state).await;
+        let (_view, server) = pending_access_invitation(&app, &state).await;
         server.await.unwrap();
+        let first_epoch = state.pairing_epoch();
         assert_eq!(super::pairing_status(state.clone()).state, "waiting");
 
-        // A verified device FINISH after the mint creates the pending claim;
-        // the tray or Settings then approves it via decide_owner_pairing. A
-        // claim created after the mint is the only kind that can redeem this
-        // invitation, so the approval is terminal.
-        let hub = state.hub().expect("hub");
-        let device = whalerein_hub::DeviceId::parse("new-phone").expect("device");
-        hub.stage_test_pairing_claim(
-            "claim-elsewhere",
-            &device,
-            "New phone",
-            "iOS",
-            whalerein_hub::util::now_unix_ms() + 60_000,
-        )
-        .expect("claim");
-        state
-            .decide_owner_pairing("claim-elsewhere", true)
-            .expect("owner approval");
-
+        // The Host calls the completion hook with the epoch captured at mint
+        // time; that is the only completion that may terminate this attempt.
+        assert!(state.record_paired_outcome_for_epoch(
+            first_epoch,
+            crate::state::PairedOutcome {
+                display_name: "New phone".to_string(),
+            },
+        ));
         let paired = super::pairing_status(state.clone());
         assert_eq!(paired.state, "paired");
+        assert_eq!(paired.detail.as_deref(), Some("Paired with New phone."));
+
+        // A new invitation starts a fresh attempt without the old outcome, and
+        // the previous invitation's completion can no longer annotate it.
+        let (_view, server) = pending_access_invitation(&app, &state).await;
+        server.await.unwrap();
+        assert_eq!(super::pairing_status(state.clone()).state, "waiting");
+        assert!(!state.record_paired_outcome_for_epoch(
+            first_epoch,
+            crate::state::PairedOutcome {
+                display_name: "Old phone".to_string(),
+            },
+        ));
+        assert_eq!(super::pairing_status(state.clone()).state, "waiting");
+        assert!(state.record_paired_outcome_for_epoch(
+            state.pairing_epoch(),
+            crate::state::PairedOutcome {
+                display_name: "Other phone".to_string(),
+            },
+        ));
         assert_eq!(
-            paired.detail.as_deref(),
-            Some("The Host activated access for New phone.")
+            super::pairing_status(state).detail.as_deref(),
+            Some("Paired with Other phone.")
         );
-
-        // A new invitation starts a fresh attempt without the old outcome.
-        let server = pending_access_invitation(&app, &state).await;
-        server.await.unwrap();
-        assert_eq!(super::pairing_status(state).state, "waiting");
     }
 
     #[tokio::test]
-    async fn owner_approval_of_a_claim_that_predates_the_invitation_keeps_waiting() {
+    async fn begin_pairing_returns_an_fp_signed_uri_and_binds_the_claim_token() {
         let (app, _runtime) = crate::test_support::standalone_app().await;
         let state = app.state();
         state
@@ -1631,41 +1650,37 @@ mod command_tests {
             )
             .await
             .unwrap();
-
-        // A claim from an earlier invitation is already pending before this
-        // window mints its own invitation. The mint snapshot must remember it.
-        let hub = state.hub().expect("hub");
-        let stale = whalerein_hub::DeviceId::parse("old-phone").expect("device");
-        hub.stage_test_pairing_claim(
-            "claim-before-mint",
-            &stale,
-            "Old phone",
-            "iOS",
-            whalerein_hub::util::now_unix_ms() + 60_000,
-        )
-        .expect("stale claim");
-        let server = pending_access_invitation(&app, &state).await;
+        let fingerprint = state.identity().expect("identity").fingerprint();
+        let (view, server) = pending_access_invitation(&app, &state).await;
         server.await.unwrap();
+
+        // The URI handed to the Pairing window carries the Host fingerprint so
+        // Core can verify the Noise responder against the out-of-band QR.
+        assert_eq!(view.fingerprint, fingerprint);
+        assert_eq!(
+            view.invitation,
+            format!(
+                "whalerein://pair?v=1&access=http%3A%2F%2F127.0.0.1%3A18080&host=access-host&token=fixture-token&fp={fingerprint}"
+            )
+        );
+        // The router is bound to the lowercase hex SHA-256 of the Access
+        // invitation token, which is exactly the claim's `token_hash`.
+        assert_eq!(
+            registered_token(&state).as_deref(),
+            Some("e3b98a4da31a127d4bde6e43033f66ba274cab0eb7eb1c70ec41402bf6273dd8")
+        );
         assert_eq!(super::pairing_status(state.clone()).state, "waiting");
 
-        // The owner approves the stale claim from the tray or Settings.
-        state
-            .decide_owner_pairing("claim-before-mint", true)
-            .expect("owner approval");
-
-        // The decision committed (the request is gone) but it belongs to the
-        // previous invitation: the new window must keep waiting instead of
-        // reporting a device that can only redeem the old code.
-        assert!(state
-            .owner_view()
-            .expect("owner view")
-            .pairing_requests
-            .is_empty());
-        assert_eq!(super::pairing_status(state).state, "waiting");
+        // Cancelling is an explicit close path: it drops the pending invitation
+        // and invalidates the token so no late scan can be auto-approved.
+        super::cancel_standalone_pairing(app.handle()).unwrap();
+        assert!(pending_pairing_expiry(state.inner()).is_none());
+        assert!(registered_token(&state).is_none());
+        assert_eq!(super::pairing_status(state).state, "idle");
     }
 
     #[tokio::test]
-    async fn owner_rejection_and_failed_approval_keep_the_invitation_waiting() {
+    async fn closing_the_pairing_window_invalidates_the_displayed_invitation() {
         let (app, _runtime) = crate::test_support::standalone_app().await;
         let state = app.state();
         state
@@ -1678,29 +1693,33 @@ mod command_tests {
             )
             .await
             .unwrap();
-        let server = pending_access_invitation(&app, &state).await;
+        let (_view, server) = pending_access_invitation(&app, &state).await;
         server.await.unwrap();
-
-        let hub = state.hub().expect("hub");
-        let device = whalerein_hub::DeviceId::parse("rejected-phone").expect("device");
-        hub.stage_test_pairing_claim(
-            "claim-rejected",
-            &device,
-            "Rejected phone",
-            "Android",
-            whalerein_hub::util::now_unix_ms() + 60_000,
-        )
-        .expect("claim");
-        state
-            .decide_owner_pairing("claim-rejected", false)
-            .expect("owner rejection");
         assert_eq!(super::pairing_status(state.clone()).state, "waiting");
+        assert!(registered_token(&state).is_some());
 
-        // A failed approval never invents a terminal paired outcome.
-        let error = state
-            .decide_owner_pairing("missing-claim", true)
-            .expect_err("unknown claim");
-        assert_eq!(error.code, "pairing_required");
+        // Closing another window must not touch the displayed invitation.
+        super::close_window(app.handle(), "missing".to_string()).unwrap();
+        assert_eq!(super::pairing_status(state.clone()).state, "waiting");
+        assert!(registered_token(&state).is_some());
+
+        // Closing the Pairing window invalidates it before the WebView is gone.
+        super::close_window(app.handle(), "pairing".to_string()).unwrap();
+        assert_eq!(super::pairing_status(state.clone()).state, "idle");
+        assert!(pending_pairing_expiry(state.inner()).is_none());
+        assert!(registered_token(&state).is_none());
+
+        // A completion for the closed invitation can no longer annotate the
+        // next attempt even if the Host had already admitted it.
+        let stale_epoch = state.pairing_epoch();
+        let (_view, server) = pending_access_invitation(&app, &state).await;
+        server.await.unwrap();
+        assert!(!state.record_paired_outcome_for_epoch(
+            stale_epoch,
+            crate::state::PairedOutcome {
+                display_name: "Late phone".to_string(),
+            },
+        ));
         assert_eq!(super::pairing_status(state).state, "waiting");
     }
 
@@ -1753,9 +1772,6 @@ mod command_tests {
             super::revoke_device(app.handle(), state.clone(), "device".to_string())
                 .unwrap_err()
                 .message,
-            super::decide_pairing(app.handle(), state.clone(), "claim".to_string(), true)
-                .unwrap_err()
-                .message,
         ] {
             assert_eq!(error, "The Host relay is unavailable.");
         }
@@ -1774,8 +1790,6 @@ mod command_tests {
             .expect("disconnect unknown device");
         super::revoke_device(app.handle(), state.clone(), "device".to_string())
             .expect("revoking an unknown device is idempotent");
-        let decided = super::decide_pairing(app.handle(), state.clone(), "claim".to_string(), true);
-        assert!(decided.is_err());
         let owner = super::owner_snapshot(state.clone()).unwrap();
         assert!(owner.clients.is_empty());
     }

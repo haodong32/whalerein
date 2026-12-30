@@ -471,9 +471,9 @@ describe('hub-02-pairing', () => {
   test('pairing/loading', async (t) => {
     await withWindow(
       t,
-      { route: '/pairing', width: 460, height: 560, scenario: 'loading' },
+      { route: '/pairing', width: 420, height: 480, scenario: 'loading' },
       async (page) => {
-        await expect(page.getByText('Preparing a Standalone invitation')).toBeVisible();
+        await expect(page.getByText('Preparing pairing code…')).toBeVisible();
         await harness.assertSnapshot({
           page,
           bucket: 'hub-02-pairing',
@@ -490,7 +490,7 @@ describe('hub-02-pairing', () => {
   test('pairing/waiting', async (t) => {
     await withWindow(
       t,
-      { route: '/pairing', width: 460, height: 560, scenario: 'standalone' },
+      { route: '/pairing', width: 420, height: 480, scenario: 'standalone' },
       async (page) => {
         await expect(page.locator('main[data-phase="waiting"]')).toBeVisible();
         await harness.assertSnapshot({
@@ -509,7 +509,7 @@ describe('hub-02-pairing', () => {
   test('pairing/waiting__desktop_dark', async (t) => {
     await withWindow(
       t,
-      { route: '/pairing', width: 460, height: 560, colorScheme: 'dark', scenario: 'standalone' },
+      { route: '/pairing', width: 420, height: 480, colorScheme: 'dark', scenario: 'standalone' },
       async (page) => {
         await expect(page.locator('main[data-phase="waiting"]')).toBeVisible();
         await harness.assertSnapshot({
@@ -525,12 +525,15 @@ describe('hub-02-pairing', () => {
     );
   });
 
+  // Orthogonal narrow variant: the native window is user-resizable down to the
+  // shared 360px minimum width, so the compact card must also fit at 360x480.
   test('pairing/waiting__narrow_light', async (t) => {
     await withWindow(
       t,
-      { route: '/pairing', width: 360, height: 560, scenario: 'standalone' },
+      { route: '/pairing', width: 360, height: 480, scenario: 'standalone' },
       async (page) => {
         await expect(page.locator('main[data-phase="waiting"]')).toBeVisible();
+        await expect(page.getByRole('img', { name: 'Pairing QR code' })).toBeVisible();
         await harness.assertSnapshot({
           page,
           bucket: 'hub-02-pairing',
@@ -544,42 +547,18 @@ describe('hub-02-pairing', () => {
     );
   });
 
-  test('pairing/waiting-with-requests', async (t) => {
-    await withWindow(
-      t,
-      { route: '/pairing', width: 460, height: 560, scenario: 'standalone' },
-      async (page) => {
-        await expect(page.locator('main[data-phase="waiting"]')).toBeVisible();
-        await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
-        await expect(page.getByText('Pairing requests')).toBeVisible();
-        await harness.assertSnapshot({
-          page,
-          bucket: 'hub-02-pairing',
-          kind: 'screen',
-          component: 'pairing',
-          state: 'waiting-with-requests',
-          variant: 'desktop_light',
-          testName: 'hub-02-pairing/pairing/waiting-with-requests'
-        });
-      }
-    );
-  });
-
-  const pairingStates = [
-    { state: 'paired', pairing: 'paired', phase: 'paired' },
+  for (const spec of [
     { state: 'expired', pairing: 'expired', phase: 'expired' },
     { state: 'error', pairing: 'error', phase: 'error' },
     { state: 'idle', pairing: 'idle', phase: 'idle' }
-  ];
-
-  for (const spec of pairingStates) {
+  ]) {
     test(`pairing/${spec.state}`, async (t) => {
       await withWindow(
         t,
         {
           route: '/pairing',
-          width: 460,
-          height: 560,
+          width: 420,
+          height: 480,
           scenario: 'standalone',
           pairing: spec.pairing
         },
@@ -599,10 +578,54 @@ describe('hub-02-pairing', () => {
     });
   }
 
+  // The success state asserts the new device-name copy and the only control it
+  // offers before the window auto-closes itself 1.2s later.
+  test('pairing/paired', async (t) => {
+    await withWindow(
+      t,
+      { route: '/pairing', width: 420, height: 480, scenario: 'standalone', pairing: 'paired' },
+      async (page) => {
+        await expect(page.locator('main[data-phase="paired"]')).toBeVisible();
+        await expect(page.getByRole('heading', { name: 'Paired with New phone' })).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Pair another', exact: true })).toBeVisible();
+        await harness.assertSnapshot({
+          page,
+          bucket: 'hub-02-pairing',
+          kind: 'screen',
+          component: 'pairing',
+          state: 'paired',
+          variant: 'desktop_light',
+          testName: 'hub-02-pairing/pairing/paired'
+        });
+      }
+    );
+  });
+
+  test('pairing/paired__narrow_light', async (t) => {
+    await withWindow(
+      t,
+      { route: '/pairing', width: 360, height: 480, scenario: 'standalone', pairing: 'paired' },
+      async (page) => {
+        await expect(page.locator('main[data-phase="paired"]')).toBeVisible();
+        await expect(page.getByRole('heading', { name: 'Paired with New phone' })).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Pair another', exact: true })).toBeVisible();
+        await harness.assertSnapshot({
+          page,
+          bucket: 'hub-02-pairing',
+          kind: 'screen',
+          component: 'pairing',
+          state: 'paired',
+          variant: 'narrow_light',
+          testName: 'hub-02-pairing/pairing/paired__narrow_light'
+        });
+      }
+    );
+  });
+
   test('pairing/error-before-start', async (t) => {
     await withWindow(
       t,
-      { route: '/pairing', width: 460, height: 560, scenario: 'standalone-unset' },
+      { route: '/pairing', width: 420, height: 480, scenario: 'standalone-unset' },
       async (page) => {
         await expect(page.getByText("Standalone pairing couldn't start")).toBeVisible();
         await harness.assertSnapshot({
@@ -621,7 +644,7 @@ describe('hub-02-pairing', () => {
   test('pairing/legacy-relay', async (t) => {
     await withWindow(
       t,
-      { route: '/pairing', width: 460, height: 560, scenario: 'standalone-legacy' },
+      { route: '/pairing', width: 420, height: 480, scenario: 'standalone-legacy' },
       async (page) => {
         await expect(page.getByText('Older relay configuration')).toBeVisible();
         await harness.assertSnapshot({

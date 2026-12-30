@@ -344,6 +344,21 @@ struct PairingPending {
     expires_at_unix_ms: i64,
 }
 
+/// Local owner notice for a pairing claim this Host admitted because the
+/// matching invitation was still displayed in the Pairing window.
+///
+/// The desktop shell installs [`PairingCompletionHook`] so its window can show
+/// the paired device without polling the owner snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StandalonePairingCompletion {
+    pub device_id: String,
+    pub display_name: String,
+}
+
+/// Callback installed by the desktop shell. It runs on the relay task that
+/// served FINISH, so it must stay cheap and must never block.
+pub type PairingCompletionHook = Arc<dyn Fn(StandalonePairingCompletion) + Send + Sync>;
+
 struct CompletedPairing {
     device: String,
     device_public_key: Vec<u8>,
@@ -1098,6 +1113,16 @@ pub struct HostRouter {
     pending: Mutex<HashMap<String, Pending>>,
     pairing_pending: Mutex<HashMap<String, PairingPending>>,
     completed_pairings: Mutex<HashMap<String, CompletedPairing>>,
+    /// The single-use invitation the local owner is currently displaying in the
+    /// Pairing window (lowercase hex SHA-256 of the invitation token).
+    ///
+    /// A FINISH is only admitted while this value matches its claim, which makes
+    /// the open window the proof of consent: closing the window or minting a new
+    /// invitation replaces the value, so a stale QR can no longer be redeemed.
+    active_pairing_token: Mutex<Option<String>>,
+    /// Owner notification for a claim admitted by the open window. Unset in
+    /// embedded relays that have no owner UI.
+    pairing_completion: Mutex<Option<PairingCompletionHook>>,
     channel_registry: Arc<ChannelRegistry>,
     waits: wait::ScopedWaits,
     #[cfg(feature = "test-support")]

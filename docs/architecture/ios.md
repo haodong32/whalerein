@@ -213,8 +213,11 @@ On Cloud it prepares the Standalone instance config and opens a temporary bridge
 without persisting `active_instance`; on Standalone it reuses the active bridge.
 Only a confirmed Core pairing reaches `switchInstance`, which materializes
 before opening the bridge and persists the selection only after a usable bridge
-exists. Pairing is projection-driven: the runtime reconciles
-`ShellSnapshot.pairing.outcome` (including the temporary bridge's own
+exists. The completed flow is held on screen for a brief confirmation before the
+container is detached, so the scan ends on the "Paired" card rather than a bare
+spinner; the hold precedes teardown and activation, and Core's pairing projection
+is consumed exactly once so it cannot begin a second activation switch. Pairing
+is projection-driven: the runtime reconciles `ShellSnapshot.pairing.outcome` (including the temporary bridge's own
 projection) and only a confirmed `host_id` reaches that path.
 `Presentation/StandalonePairingFlowModel.swift` owns the shell-only duties
 (temporary bridge handoff, CA drawer, scanner session, local link queue) and

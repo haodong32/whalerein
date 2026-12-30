@@ -362,23 +362,23 @@ test('AC-15 Standalone device revocation requires a native confirmation', async 
   await expect(page.getByText('iOS · Revoked')).toBeVisible();
 });
 
-test('Standalone Settings shows the enrolled server, devices and pending approvals', async (t) => {
+test('Standalone Settings shows the enrolled server name, origin and devices', async (t) => {
   const configured = await windowTest(t, { scenario: 'standalone', owner: 'devices' });
   await expect(configured.getByRole('heading', { name: 'Self-hosted server' })).toBeVisible();
-  await expect(configured.getByText('Studio Mac · https://access.example.test')).toBeVisible();
-  await expect(configured.getByText(/Fingerprint/)).toBeVisible();
+  // The enrolled server is the card's primary label and its origin the subtitle:
+  // the generic "Self-hosted server" label and the fingerprint line are gone.
+  await expect(configured.getByText('Studio Mac', { exact: true })).toBeVisible();
+  await expect(configured.getByText('https://access.example.test', { exact: true })).toBeVisible();
+  await expect(configured.getByText(/Fingerprint/)).toHaveCount(0);
   const pair = button(configured, 'Pair new device');
   await expect(pair).toBeEnabled();
   await expect(
     configured.getByRole('region', { name: 'Devices' }).getByText('Work phone')
   ).toBeVisible();
-  // Pending device approvals reuse the pairing request cards.
+  // Zero-confirmation pairing never queues an owner-side approval card.
   await configured.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
-  const request = configured.getByRole('region', { name: 'Pairing request from New phone' });
-  await expect(request).toBeVisible();
-  await request.getByRole('button', { name: 'Approve', exact: true }).click();
-  await waitForCall(configured, 'decide_pairing', { claimId: 'claim-1', approve: true });
-  await expect(request).toHaveCount(0);
+  await expect(configured.getByText('Pairing requests', { exact: true })).toHaveCount(0);
+  await expect(configured.getByRole('button', { name: 'Approve', exact: true })).toHaveCount(0);
   // Pairing opens the dedicated window last: the route changes away from Settings.
   await pair.click();
   await waitForCall(configured, 'open_pairing_window', null);
@@ -390,7 +390,7 @@ test('Standalone Settings shows the enrolled server, devices and pending approva
   await expect(unset.getByRole('dialog')).toBeVisible();
 
   const failed = await windowTest(t, { scenario: 'standalone-error' });
-  await expect(failed.getByText('Studio Mac · https://access.example.test')).toBeVisible();
+  await expect(failed.getByText('Studio Mac', { exact: true })).toBeVisible();
   await expect(
     failed.getByText('The self-hosted server configuration could not be read.')
   ).toBeVisible();
@@ -481,18 +481,16 @@ test('AC-16 Hub source contains no WebView alert dialog or custom appearance con
   }
 });
 
-test('AC-19 Pairing uses a native confirmation and retains the invitation if cancelled', async (t) => {
-  const page = await windowTest(t, { route: '/pairing', scenario: 'standalone', pairing: 'link' });
+test('AC-19 Closing the pairing window cancels the invitation without a confirmation', async (t) => {
+  const page = await windowTest(t, { route: '/pairing', scenario: 'standalone' });
   await expect(page.getByRole('img', { name: 'Pairing QR code' })).toBeVisible();
-  await page.evaluate(() => window.__whaleReinHubMock.setNativeConfirmation(false));
-  await button(page, 'Cancel pairing').click();
-  await expect.poll(async () => (await calls(page, 'confirm_native')).length).toEqual(1);
-  await expect(page.getByRole('img', { name: 'Pairing QR code' })).toBeVisible();
-  assert.equal((await calls(page, 'cancel_standalone_pairing')).length, 0);
-  await page.evaluate(() => window.__whaleReinHubMock.setNativeConfirmation(true));
-  await button(page, 'Cancel pairing').click();
+  // Escape is a direct close: no "Cancel pairing?" native confirmation, and the
+  // open window's invitation is invalidated before the window goes away.
+  await page.keyboard.press('Escape');
+  await expect.poll(async () => (await calls(page, 'cancel_standalone_pairing')).length).toBe(1);
+  await waitForCall(page, 'close_window', { label: 'pairing' });
+  assert.equal((await calls(page, 'confirm_native')).length, 0);
   await expect(page.getByText('This window is closed')).toBeVisible();
-  assert.equal((await calls(page, 'cancel_standalone_pairing')).length, 1);
 });
 
 test('Pairing window asks for a self-hosted server before minting an invitation', async (t) => {
@@ -752,48 +750,49 @@ test('Disconnect closes the live connection and keeps the device paired', async 
   await expect(button(page, 'Disconnect Studio tablet')).toBeVisible();
 });
 
-test('Pairing exposes verified FINISH for local owner approval', async (t) => {
+test('Pairing auto-approves the device that finishes the active invitation', async (t) => {
   const page = await windowTest(t, { route: '/pairing', scenario: 'standalone' });
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
+  // Zero-confirmation pairing never asks the Hub owner to approve a device.
   await expect(button(page, 'Approve')).toHaveCount(0);
+  await expect(page.getByText('Pairing requests', { exact: true })).toHaveCount(0);
   await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
-  const request = page.getByRole('region', { name: 'Pairing request from New phone' });
-  await expect(request).toContainText('Device-reported name');
-  await expect(request).toContainText('AABBCCDDEEFF0011');
-  await expect(request).toBeInViewport();
-  await request.getByRole('button', { name: 'Approve', exact: true }).click();
-  await waitForCall(page, 'decide_pairing', { claimId: 'claim-1', approve: true });
-  await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired');
-});
-
-test('Pairing window observes approval and commit from the tray or Settings', async (t) => {
-  const page = await windowTest(t, { route: '/pairing', scenario: 'standalone' });
-  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
-  await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
-  await expect(page.getByRole('region', { name: 'Pairing request from New phone' })).toBeVisible();
-  // Tray "Pair <name> > Approve…" or Settings approve; the backend records the
-  // terminal paired outcome and the window reads it from pairing_status.
-  await page.evaluate(() => window.__whaleReinHubMock.decidePairingElsewhere(true));
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired', { timeout: 4000 });
-  // The detail comes from the backend status projection, not from diffing the
-  // owner snapshot's paired-device list.
-  await expect(page.getByText('The Host activated access for New phone.')).toBeVisible();
-  await expect(page.getByText('Device approved', { exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Paired with New phone' })).toBeVisible();
+  assert.equal((await calls(page, 'confirm_native')).length, 0);
+  // The success view closes the window by itself: the owner never dismisses it.
+  await expect(page.getByText('This window is closed')).toBeVisible({ timeout: 4000 });
 });
 
-test('Pairing window stays waiting when another surface rejects the claim', async (t) => {
+test('Pairing window keeps a single focus and no legacy approval surfaces', async (t) => {
   const page = await windowTest(t, { route: '/pairing', scenario: 'standalone' });
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
-  await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
-  await expect(page.getByRole('region', { name: 'Pairing request from New phone' })).toBeVisible();
-  await page.evaluate(() => window.__whaleReinHubMock.decidePairingElsewhere(false));
-  await expect(page.getByRole('region', { name: 'Pairing request from New phone' })).toHaveCount(0);
-  await page.waitForTimeout(1400);
-  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
-  await expect(page.getByText('Device approved', { exact: true })).toHaveCount(0);
+  // The compact window is designed for a fixed 420x480 frame.
+  await page.setViewportSize({ width: 420, height: 480 });
+  await expect(page.getByText('Scan with WhaleRein', { exact: true })).toBeVisible();
+  await expect(page.getByRole('img', { name: 'Pairing QR code' })).toBeVisible();
+  await expect(page.getByText(/^Expires in \d+:\d{2}$/)).toBeVisible();
+  await expect(button(page, 'Copy link')).toBeVisible();
+  await expect(page.getByText('https://access.example.test', { exact: true })).toBeVisible();
+  // Removed surfaces: Hub identity fingerprint, the raw invitation URL box,
+  // request cards, the pending badge and the hint paragraphs.
+  await expect(page.getByText('Hub identity', { exact: true })).toHaveCount(0);
+  await expect(page.getByText(/Fingerprint/)).toHaveCount(0);
+  await expect(page.locator('code.invitation')).toHaveCount(0);
+  await expect(page.getByText('Pairing requests', { exact: true })).toHaveCount(0);
+  await expect(page.getByText('Pending', { exact: true })).toHaveCount(0);
+  await expect(page.getByText(/Keep this window open/)).toHaveCount(0);
+  assert.equal(
+    await page.evaluate(() => {
+      const main = document.querySelector('main');
+      return main !== null && main.scrollHeight <= main.clientHeight + 1;
+    }),
+    true,
+    'the compact pairing window must not scroll'
+  );
 });
 
-test('Pairing window reports a terminal approval the backend records after expiry', async (t) => {
+test('Pairing window reports a terminal paired outcome the backend records after expiry', async (t) => {
   const page = await windowTest(t, { route: '/pairing', scenario: 'standalone' });
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
   await page.evaluate(() =>
@@ -803,13 +802,13 @@ test('Pairing window reports a terminal approval the backend records after expir
     )
   );
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'expired', { timeout: 4000 });
-  // A committed approval is terminal and outlives the invitation deadline, so
+  // A committed pairing is terminal and outlives the invitation deadline, so
   // the backend can report paired after the window has already shown expired.
   await page.evaluate(() =>
-    window.__whaleReinHubMock.setPairingState('paired', 'The Host activated access for New phone.')
+    window.__whaleReinHubMock.setPairingState('paired', 'Paired with New phone.')
   );
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired', { timeout: 2000 });
-  await expect(page.getByText('The Host activated access for New phone.')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Paired with New phone' })).toBeVisible();
 });
 
 test('Pairing window applies a terminal event that arrives during an in-flight status read', async (t) => {
@@ -822,31 +821,43 @@ test('Pairing window applies a terminal event that arrives during an in-flight s
     )
   );
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'expired', { timeout: 4000 });
-  // A non-terminal owner event starts a slow pairing_status read.
+  // A non-terminal state event on the expired invitation starts a slow read.
   await page.evaluate(() => window.__whaleReinHubMock.holdNextPairingStatus());
   const before = (await calls(page, 'pairing_status')).length;
-  await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
+  await page.evaluate(() =>
+    window.__whaleReinHubMock.setPairingState(
+      'expired',
+      'The invitation expired; create a new one.'
+    )
+  );
   await expect.poll(async () => (await calls(page, 'pairing_status')).length).toBe(before + 1);
-  // The approval commits while that read still carries the stale expired state.
-  await page.evaluate(() => window.__whaleReinHubMock.decidePairingElsewhere(true));
+  // The paired outcome commits while that read still carries the stale expired state.
+  await page.evaluate(() =>
+    window.__whaleReinHubMock.setPairingState('paired', 'Paired with New phone.')
+  );
   await page.evaluate(() => window.__whaleReinHubMock.releasePairingStatus());
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired', { timeout: 1500 });
-  await expect(page.getByText('The Host activated access for New phone.')).toBeVisible();
-  // The stale in-flight read carried `expired`; observing `paired` required the
-  // queued re-read.
+  await expect(page.getByRole('heading', { name: 'Paired with New phone' })).toBeVisible();
+  // The queued re-read is the read that observed the terminal outcome; the
+  // stale in-flight response alone carried `expired`.
   assert.ok((await calls(page, 'pairing_status')).length > before + 1);
 });
 
 test('Pairing window keeps a new invitation when a stale status read reports expired', async (t) => {
   const page = await windowTest(t, { route: '/pairing', pairing: 'expired' });
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'expired');
-  // An owner event on the expired invitation starts a status read carrying the
-  // old expired state. Hold it open while the user replaces the invitation.
+  // A state event on the expired invitation starts a status read carrying the
+  // old expired state. Hold it open while the owner replaces the invitation.
   await page.evaluate(() => window.__whaleReinHubMock.holdNextPairingStatus());
   const before = (await calls(page, 'pairing_status')).length;
-  await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
+  await page.evaluate(() =>
+    window.__whaleReinHubMock.setPairingState(
+      'expired',
+      'The invitation expired; create a new one.'
+    )
+  );
   await expect.poll(async () => (await calls(page, 'pairing_status')).length).toBe(before + 1);
-  await button(page, 'Create a new invitation').click();
+  await button(page, 'Try again').click();
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
   await expect(page.getByRole('img', { name: 'Pairing QR code' })).toBeVisible();
   // The replaced invitation's response must not hide the new invitation.
@@ -857,25 +868,22 @@ test('Pairing window keeps a new invitation when a stale status read reports exp
   await expect(page.getByText('Invitation expired', { exact: true })).toHaveCount(0);
 });
 
-test('Pairing window ignores a replaced status read instead of refreshing owner requests', async (t) => {
+test('Pairing window ignores a replaced status read instead of applying it', async (t) => {
   const page = await windowTest(t, { route: '/pairing', scenario: 'loading', pairing: 'expired' });
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'expired');
-  assert.equal((await calls(page, 'owner_snapshot')).length, 0);
   // Hold a status read while the backend already reports waiting; the window
-  // still shows the expired invitation that the user is about to replace.
+  // still shows the expired invitation that the owner is about to replace.
   await page.evaluate(() => window.__whaleReinHubMock.holdNextPairingStatus());
   const statusBefore = (await calls(page, 'pairing_status')).length;
   await page.evaluate(() => window.__whaleReinHubMock.setPairingState('waiting'));
   await expect
     .poll(async () => (await calls(page, 'pairing_status')).length)
     .toBe(statusBefore + 1);
-  await button(page, 'Create a new invitation').click();
-  const refreshed = (await calls(page, 'owner_snapshot')).length;
+  await button(page, 'Try again').click();
   // Release the replaced invitation's waiting response while the new
-  // invitation is still being minted; it must not refresh the request list.
+  // invitation is still being minted; it must not apply anywhere.
   await page.evaluate(() => window.__whaleReinHubMock.releasePairingStatus());
   await page.waitForTimeout(150);
-  assert.equal((await calls(page, 'owner_snapshot')).length, refreshed);
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting', { timeout: 4000 });
   await expect(page.getByRole('img', { name: 'Pairing QR code' })).toBeVisible();
 });
@@ -889,9 +897,6 @@ test('Pairing window clears a local invitation when the Hub reports it idle', as
   await page.evaluate(() => window.__whaleReinHubMock.setPairingState('idle'));
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'idle', { timeout: 4000 });
   await expect(page.getByRole('img', { name: 'Pairing QR code' })).toHaveCount(0);
-  await expect(
-    page.getByText('Waiting for a device to approve this invitation. Keep this window open.')
-  ).toHaveCount(0);
   await expect(page.getByText('No active invitation', { exact: true })).toBeVisible();
   await expect(page.getByText(/This invitation was cleared after the Hub account/)).toBeVisible();
   // Polling stops once the invitation is invalidated.
@@ -915,156 +920,19 @@ test('Pairing window resumes polling when an expired invitation becomes waiting'
     .toBeGreaterThan(before);
 });
 
-test('Pairing window does not restart polling when a terminal event ends begin() during the request refresh', async (t) => {
-  const page = await windowTest(t, { route: '/pairing', pairing: 'expired' });
-  await expect(page.locator('main')).toHaveAttribute('data-phase', 'expired');
-  assert.equal((await calls(page, 'owner_snapshot')).length, 0);
-  await page.evaluate(() => window.__whaleReinHubMock.holdNextOwnerSnapshot());
-  await button(page, 'Create a new invitation').click();
-  await expect.poll(async () => (await calls(page, 'owner_snapshot')).length).toBe(1);
-  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
-  // The approval commits while begin() is still awaiting its request refresh.
-  await page.evaluate(() =>
-    window.__whaleReinHubMock.setPairingState('paired', 'The Host activated access for New phone.')
-  );
-  await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired', { timeout: 4000 });
-  await page.waitForTimeout(200);
-  const statusAtPaired = (await calls(page, 'pairing_status')).length;
-  await page.evaluate(() => window.__whaleReinHubMock.releaseOwnerSnapshot());
-  await page.waitForTimeout(1400);
-  // Starting the timer after the refresh would keep polling a terminal window.
-  assert.equal((await calls(page, 'pairing_status')).length, statusAtPaired);
-  await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired');
-});
-
-test('Pairing window keeps a terminal paired result when the request refresh fails', async (t) => {
-  const page = await windowTest(t, { route: '/pairing', pairing: 'expired' });
-  await expect(page.locator('main')).toHaveAttribute('data-phase', 'expired');
-  assert.equal((await calls(page, 'owner_snapshot')).length, 0);
-  await page.evaluate(() => window.__whaleReinHubMock.holdNextOwnerSnapshot());
-  await button(page, 'Create a new invitation').click();
-  await expect.poll(async () => (await calls(page, 'owner_snapshot')).length).toBe(1);
-  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
-  // The approval commits while begin() is still awaiting the request refresh.
-  await page.evaluate(() =>
-    window.__whaleReinHubMock.setPairingState('paired', 'The Host activated access for New phone.')
-  );
-  await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired', { timeout: 4000 });
-  await expect(page.getByText('The Host activated access for New phone.')).toBeVisible();
-  // The request-list refresh now fails after the terminal outcome is visible.
-  await page.evaluate(() => window.__whaleReinHubMock.setNetwork('error'));
-  await page.evaluate(() => window.__whaleReinHubMock.releaseOwnerSnapshot());
-  await page.waitForTimeout(300);
-  await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired');
-  await expect(page.getByText('Device approved', { exact: true })).toBeVisible();
-  await expect(page.getByText('Pairing stopped', { exact: true })).toHaveCount(0);
-});
-
-test('Pairing window keeps the newest owner requests when a begin() refresh finishes after a poll', async (t) => {
-  const page = await windowTest(t, { route: '/pairing', pairing: 'expired' });
-  await expect(page.locator('main')).toHaveAttribute('data-phase', 'expired');
-  assert.equal((await calls(page, 'owner_snapshot')).length, 0);
-  // The new invitation's begin() request-list read is slow and captured before
-  // the device confirmed FINISH.
-  await page.evaluate(() => window.__whaleReinHubMock.holdNextOwnerSnapshot());
-  await button(page, 'Create a new invitation').click();
-  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
-  await expect.poll(async () => (await calls(page, 'owner_snapshot')).length).toBe(1);
-  // The state event starts a poll whose newer snapshot contains the claim.
-  await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
-  const request = page.getByRole('region', { name: 'Pairing request from New phone' });
-  await expect(request).toBeVisible();
-  // The older begin() snapshot now returns with its empty request list; it must
-  // not replace the newer snapshot and hide the request even briefly before the
-  // next poll restores it.
-  const removed = await page.evaluate(async () => {
-    const target = document.querySelector('section[aria-label="Pairing request from New phone"]');
-    let removed = false;
-    const observer = new MutationObserver(() => {
-      if (!target?.isConnected) removed = true;
-    });
-    observer.observe(document.querySelector('main'), { childList: true, subtree: true });
-    window.__whaleReinHubMock.releaseOwnerSnapshot();
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    observer.disconnect();
-    return removed;
-  });
-  assert.equal(removed, false, 'an older snapshot must not hide the newer request list');
-  await expect(request).toBeVisible();
-  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
-});
-
-test('Pairing window keeps the newer owner requests when an older begin() refresh fails', async (t) => {
-  const page = await windowTest(t, { route: '/pairing', pairing: 'expired' });
-  await expect(page.locator('main')).toHaveAttribute('data-phase', 'expired');
-  assert.equal((await calls(page, 'owner_snapshot')).length, 0);
-  // The new invitation's begin() request-list read is slow, captured the empty
-  // owner view, and will fail after the poll below has already read the claim.
-  await page.evaluate(() => window.__whaleReinHubMock.holdNextOwnerSnapshot(true));
-  await button(page, 'Create a new invitation').click();
-  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
-  await expect.poll(async () => (await calls(page, 'owner_snapshot')).length).toBe(1);
-  await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
-  const request = page.getByRole('region', { name: 'Pairing request from New phone' });
-  await expect(request).toBeVisible();
-  // The older begin() refresh now rejects; the newer poll result must stand and
-  // the window must not turn into an error.
-  await page.evaluate(() => window.__whaleReinHubMock.releaseOwnerSnapshot());
-  await page.waitForTimeout(200);
-  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
-  await expect(request).toBeVisible();
-  await expect(page.getByText('Pairing stopped', { exact: true })).toHaveCount(0);
-});
-
-test('Pairing window honors a queued re-read when the request refresh fails', async (t) => {
-  const page = await windowTest(t, { route: '/pairing', scenario: 'standalone' });
-  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
-  await expect.poll(async () => (await calls(page, 'owner_snapshot')).length).toBe(1);
-  // A claim event starts a poll whose request refresh is held open.
-  await page.evaluate(() => window.__whaleReinHubMock.holdNextOwnerSnapshot(true));
-  await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
-  await expect.poll(async () => (await calls(page, 'owner_snapshot')).length).toBe(2);
-  const statusBefore = (await calls(page, 'pairing_status')).length;
-  // Approval commits from another surface while that refresh is still open,
-  // queuing a re-read. The open refresh then fails; the queued re-read must
-  // still observe the terminal outcome instead of the window reporting an error.
-  await page.evaluate(() => window.__whaleReinHubMock.decidePairingElsewhere(true));
-  await page.evaluate(() => window.__whaleReinHubMock.releaseOwnerSnapshot());
-  await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired', { timeout: 2000 });
-  await expect(page.getByText('The Host activated access for New phone.')).toBeVisible();
-  await expect(page.getByText('Pairing stopped', { exact: true })).toHaveCount(0);
-  assert.ok((await calls(page, 'pairing_status')).length > statusBefore);
-});
-
-test('Pairing window keeps a terminal paired outcome when a queued status re-read fails', async (t) => {
-  const page = await windowTest(t, { route: '/pairing', scenario: 'standalone' });
-  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
-  // The next status read starts and captures the committed paired outcome, then
-  // hangs while the state event below queues a re-read.
+test('Pairing window queues a re-read when a paired outcome lands during the first status read', async (t) => {
+  const page = await windowTest(t, { route: '/pairing', scenario: 'loading' });
+  await expect(page.getByText('Preparing pairing code…')).toBeVisible();
   await page.evaluate(() => window.__whaleReinHubMock.holdNextPairingStatus());
-  const statusBefore = (await calls(page, 'pairing_status')).length;
+  // begin() mints the invitation before it starts its first status read.
+  await expect.poll(async () => (await calls(page, 'pairing_status')).length).toBe(1);
+  // The paired outcome commits while that first read is still in flight.
   await page.evaluate(() =>
-    window.__whaleReinHubMock.setPairingState('paired', 'The Host activated access for New phone.')
+    window.__whaleReinHubMock.setPairingState('paired', 'Paired with New phone.')
   );
-  await expect
-    .poll(async () => (await calls(page, 'pairing_status')).length)
-    .toBe(statusBefore + 1);
-  // A claim event (as `decide_pairing` emits) queues a re-read while that read
-  // is still open, and the connection fails before the re-read can run.
-  await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
-  await page.evaluate(() => window.__whaleReinHubMock.setNetwork('error'));
   await page.evaluate(() => window.__whaleReinHubMock.releasePairingStatus());
-  // The terminal outcome already observed owns the window; a queued re-read
-  // must not start or replace it with an error.
-  await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired', { timeout: 1500 });
-  await expect(page.getByText('Device approved', { exact: true })).toBeVisible();
-  await expect(page.getByText('Pairing stopped', { exact: true })).toHaveCount(0);
-  await page.waitForTimeout(200);
-  assert.equal(
-    (await calls(page, 'pairing_status')).length,
-    statusBefore + 1,
-    'a terminal paired outcome must not start another status read'
-  );
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired', { timeout: 2000 });
+  await expect(page.getByRole('heading', { name: 'Paired with New phone' })).toBeVisible();
 });
 
 test('Pairing window polls a new invitation while an earlier status read is still pending', async (t) => {
@@ -1072,12 +940,17 @@ test('Pairing window polls a new invitation while an earlier status read is stil
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'expired');
   await page.evaluate(() => window.__whaleReinHubMock.holdNextPairingStatus());
   const statusBefore = (await calls(page, 'pairing_status')).length;
-  await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
+  await page.evaluate(() =>
+    window.__whaleReinHubMock.setPairingState(
+      'expired',
+      'The invitation expired; create a new one.'
+    )
+  );
   await expect
     .poll(async () => (await calls(page, 'pairing_status')).length)
     .toBe(statusBefore + 1);
   // Replace the invitation while the earlier generation's status read hangs.
-  await button(page, 'Create a new invitation').click();
+  await button(page, 'Try again').click();
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting', { timeout: 4000 });
   await expect(page.getByRole('img', { name: 'Pairing QR code' })).toBeVisible();
   const afterBegin = (await calls(page, 'pairing_status')).length;
@@ -1086,7 +959,7 @@ test('Pairing window polls a new invitation while an earlier status read is stil
     .toBeGreaterThan(afterBegin);
   // A later terminal event is still observed while the earlier read hangs.
   await page.evaluate(() =>
-    window.__whaleReinHubMock.setPairingState('paired', 'The Host activated access for New phone.')
+    window.__whaleReinHubMock.setPairingState('paired', 'Paired with New phone.')
   );
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired', { timeout: 4000 });
   // Releasing the earlier generation's stale response must not hide it.
@@ -1095,17 +968,16 @@ test('Pairing window polls a new invitation while an earlier status read is stil
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired');
 });
 
-test('Pairing window skips the owner request read when begin() reports a non-waiting outcome', async (t) => {
-  for (const outcome of ['paired', 'idle', 'error', 'expired']) {
+test('Pairing window stops polling for a terminal outcome', async (t) => {
+  for (const outcome of ['paired', 'idle', 'error']) {
     const page = await windowTest(t, { route: '/pairing', pairing: outcome });
     await expect(page.locator('main')).toHaveAttribute('data-phase', outcome, { timeout: 4000 });
-    // Only `waiting` owns the live owner request list; `paired`, `idle`,
-    // `error` and `expired` must not fetch owner requests from begin().
-    await page.waitForTimeout(300);
+    const before = (await calls(page, 'pairing_status')).length;
+    await page.waitForTimeout(2200);
     assert.equal(
-      (await calls(page, 'owner_snapshot')).length,
-      0,
-      `begin() must not read owner requests for ${outcome}`
+      (await calls(page, 'pairing_status')).length,
+      before,
+      `a ${outcome} outcome must not keep polling`
     );
   }
 });
@@ -1115,7 +987,7 @@ test('Pairing window does not start polling when closing an expired invitation f
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'expired');
   const statusBefore = (await calls(page, 'pairing_status')).length;
   await page.evaluate(() => window.__whaleReinHubMock.holdNextWindowClose(true));
-  await button(page, 'Close window').click();
+  await page.keyboard.press('Escape');
   await waitForCall(page, 'close_window', { label: 'pairing' });
   await page.evaluate(() => window.__whaleReinHubMock.releaseWindowClose());
   await expect(page.getByText('The window could not close', { exact: true })).toBeVisible();
@@ -1126,22 +998,19 @@ test('Pairing window does not start polling when closing an expired invitation f
     'a failed close on an expired invitation must not start the 1s polling timer'
   );
   // A subsequent close attempt still works because closing was reset.
-  await button(page, 'Close window').click();
+  await page.keyboard.press('Escape');
   await expect(page.getByText('This window is closed')).toBeVisible();
 });
 
-test('Pairing window clears the cancelled invitation when confirmCancel() fails to close the window', async (t) => {
+test('Pairing window clears the cancelled invitation when closing fails', async (t) => {
   const page = await windowTest(t, { route: '/pairing', scenario: 'standalone' });
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
-  await page.evaluate(() => {
-    window.__whaleReinHubMock.setNativeConfirmation(true);
-    window.__whaleReinHubMock.holdNextWindowClose(true);
-  });
-  await button(page, 'Cancel pairing').click();
+  await page.evaluate(() => window.__whaleReinHubMock.holdNextWindowClose(true));
+  await page.keyboard.press('Escape');
   await waitForCall(page, 'cancel_standalone_pairing', null);
   await waitForCall(page, 'close_window', { label: 'pairing' });
   await page.evaluate(() => window.__whaleReinHubMock.releaseWindowClose());
-  await expect(page.getByText('The window could not close.')).toBeVisible();
+  await expect(page.getByText('The window could not close', { exact: true })).toBeVisible();
   // The cancel committed on the Hub, so the window must not keep presenting the
   // cancelled invitation (or its QR) as live while the native close failed.
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'idle');
@@ -1149,72 +1018,53 @@ test('Pairing window clears the cancelled invitation when confirmCancel() fails 
   await expect(
     page.getByText('This invitation was cancelled. Create a new one to pair a device.')
   ).toBeVisible();
-  await expect(
-    page.getByText('Waiting for a device to approve this invitation. Keep this window open.')
-  ).toHaveCount(0);
-  await expect(button(page, 'Cancel pairing')).toHaveCount(0);
-  // Because `closing` was reset on failure, closing the window manually still works.
-  await button(page, 'Close window').click();
+  // Because closing was reset on failure, closing the window manually still works.
+  await page.keyboard.press('Escape');
   await expect(page.getByText('This window is closed')).toBeVisible();
 });
 
-test('Pairing window keeps the live invitation polling when cancelling the invitation fails', async (t) => {
+test('A failed invitation cancel does not prevent the window from closing', async (t) => {
   const page = await windowTest(t, { route: '/pairing', scenario: 'standalone' });
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
   await expect(page.getByRole('img', { name: 'Pairing QR code' })).toBeVisible();
-  await page.evaluate(() => {
-    window.__whaleReinHubMock.setNativeConfirmation(true);
-    window.__whaleReinHubMock.failNextPairingCancel();
-  });
-  const statusBefore = (await calls(page, 'pairing_status')).length;
-  const ownerBefore = (await calls(page, 'owner_snapshot')).length;
-  await button(page, 'Cancel pairing').click();
+  await page.evaluate(() => window.__whaleReinHubMock.failNextPairingCancel());
+  await page.keyboard.press('Escape');
   await waitForCall(page, 'cancel_standalone_pairing', null);
-  await expect(page.getByText('The invitation could not be cancelled. Try again.')).toBeVisible();
-  // A failed cancel must not stop polling or discard the still-live invitation.
-  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
-  await expect(page.getByRole('img', { name: 'Pairing QR code' })).toBeVisible();
-  await expect(page.locator('code.invitation')).toHaveText(
-    'whalerein://pair?v=1&access=https%3A%2F%2Faccess.example.test&host=host-test-1&token=0123456789abcdef0123456789abcdef&exp=4102444800'
-  );
-  await expect
-    .poll(async () => (await calls(page, 'pairing_status')).length, { timeout: 3000 })
-    .toBeGreaterThan(statusBefore);
-  await expect
-    .poll(async () => (await calls(page, 'owner_snapshot')).length, { timeout: 3000 })
-    .toBeGreaterThan(ownerBefore);
-  assert.equal((await calls(page, 'close_window')).length, 0);
+  await waitForCall(page, 'close_window', { label: 'pairing' });
+  // The native close invalidates the invitation as well, so a failed cancel
+  // must never strand an open window that still shows a dead QR code.
+  await expect(page.getByText('This window is closed')).toBeVisible();
+  assert.equal((await calls(page, 'confirm_native')).length, 0);
 });
 
 test('Pairing window applies no queued state after close and leaves no polling timer', async (t) => {
   const page = await windowTest(t, { route: '/pairing', scenario: 'standalone' });
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
-  await expect.poll(async () => (await calls(page, 'owner_snapshot')).length).toBe(1);
-  // A claim event starts a status read and keeps it in flight across the close.
+  // A state event starts a status read and keeps it in flight across the close.
   await page.evaluate(() => window.__whaleReinHubMock.holdNextPairingStatus());
   const statusBefore = (await calls(page, 'pairing_status')).length;
-  await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
+  await page.evaluate(() => window.__whaleReinHubMock.setPairingState('waiting'));
   await expect
     .poll(async () => (await calls(page, 'pairing_status')).length)
     .toBe(statusBefore + 1);
   // The native close round trip is slow, so the webview is still mounted when
   // the close is requested.
   await page.evaluate(() => window.__whaleReinHubMock.holdNextWindowClose());
-  await button(page, 'Close window').click();
+  await page.keyboard.press('Escape');
   await waitForCall(page, 'close_window', { label: 'pairing' });
-  // A state event queued after close must start neither a status read nor an
-  // owner refresh, and the cleared timer must not poll either.
-  await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
+  // A state event queued after close must start no read, and the cleared timer
+  // must not poll either. The window keeps its current view while the native
+  // close settles instead of flashing the idle notice before disappearing.
+  await page.evaluate(() =>
+    window.__whaleReinHubMock.setPairingState('paired', 'Paired with New phone.')
+  );
   await page.waitForTimeout(1400);
   assert.equal((await calls(page, 'pairing_status')).length, statusBefore + 1);
-  assert.equal((await calls(page, 'owner_snapshot')).length, 1);
-  await expect(page.getByRole('region', { name: 'Pairing request from New phone' })).toHaveCount(0);
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
   // The read that started before the close settles stale; it applies nothing.
   await page.evaluate(() => window.__whaleReinHubMock.releasePairingStatus());
   await page.waitForTimeout(200);
-  assert.equal((await calls(page, 'owner_snapshot')).length, 1);
-  await expect(page.getByRole('region', { name: 'Pairing request from New phone' })).toHaveCount(0);
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
   await page.evaluate(() => window.__whaleReinHubMock.releaseWindowClose());
   await expect(page.getByText('This window is closed')).toBeVisible();
 });
@@ -1222,7 +1072,7 @@ test('Pairing window applies no queued state after close and leaves no polling t
 test('Pairing window polls correctly after it is closed and reopened', async (t) => {
   const page = await windowTest(t, { route: '/pairing', scenario: 'standalone' });
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
-  await button(page, 'Close window').click();
+  await page.keyboard.press('Escape');
   await expect(page.getByText('This window is closed')).toBeVisible();
   await page.waitForTimeout(200);
   const closed = (await calls(page, 'pairing_status')).length;
@@ -1245,7 +1095,10 @@ test('Pairing window polls correctly after it is closed and reopened', async (t)
 });
 
 test('Pairing window preserves a long valid invitation through bridge projection and QR encoding', async (t) => {
-  const page = await fixturePage(t, { viewport: { width: 520, height: 544 } });
+  const page = await fixturePage(t, {
+    viewport: { width: 420, height: 480 },
+    permissions: ['clipboard-read', 'clipboard-write']
+  });
   // Boot the real app so the invitation crosses the production Tauri bridge
   // projection (`projectPairingInfo`) before PairingWindow renders it.
   await page.addInitScript((invitation) => {
@@ -1266,9 +1119,6 @@ test('Pairing window preserves a long valid invitation through bridge projection
           };
         }
         if (command === 'pairing_status') return { state: 'waiting', detail: null };
-        if (command === 'owner_snapshot') {
-          return { clients: [], paired_devices: [], pairing_requests: [] };
-        }
         return null;
       }
     };
@@ -1276,9 +1126,12 @@ test('Pairing window preserves a long valid invitation through bridge projection
   await page.goto(`${harness.baseURL}/#/pairing`);
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
   assert.ok(LONG_PAIRING_INVITATION.length > 512);
-  await expect(page.locator('code.invitation')).toHaveText(LONG_PAIRING_INVITATION);
-  // The QR must encode the full invitation, not the first 512 characters: the
-  // two payloads produce different module counts.
+  // The copyable link and the QR both carry the full invitation: nothing is
+  // truncated between the bridge projection, the clipboard and the encoder.
+  await button(page, 'Copy link').click();
+  await expect
+    .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+    .toBe(LONG_PAIRING_INVITATION);
   const expected = encodeQr(LONG_PAIRING_INVITATION, { ecc: 'M', border: 2 });
   await expect(page.locator('.qr span.filled')).toHaveCount(
     expected.data.flat().filter(Boolean).length
@@ -1364,7 +1217,6 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
     const pairing = await bridge.pairingStatus();
     await bridge.disconnectDevice('device-1');
     await bridge.revokeDevice('device-1');
-    await bridge.decidePairing('claim-1', true);
     await bridge.switchServiceMode('cloud', 'production');
     await bridge.setStandaloneRelay('wss://relay.example.invalid/v1/ws');
     await bridge.beginCloudSignIn();
@@ -1444,10 +1296,9 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
   assert.equal(result.confirmed, true);
   assert.equal(result.exported, true);
   assert.equal(result.refreshes, 1);
-  assert.deepEqual(result.invocations.slice(-16), [
+  assert.deepEqual(result.invocations.slice(-15), [
     ['disconnect_device', { deviceId: 'device-1' }],
     ['revoke_device', { deviceId: 'device-1' }],
-    ['decide_pairing', { claimId: 'claim-1', approve: true }],
     ['switch_service_mode', { mode: 'cloud', cloudEnvironment: 'production' }],
     ['set_standalone_relay', { address: 'wss://relay.example.invalid/v1/ws' }],
     ['begin_cloud_sign_in', {}],
@@ -2042,13 +1893,14 @@ test('Manual enrollment rejects server URLs with unusable ports', async (t) => {
 test('An expired pairing invitation can be replaced and cancelled with the keyboard', async (t) => {
   const page = await windowTest(t, { route: '/pairing', pairing: 'expired' });
   await expect(page.getByText('Invitation expired', { exact: true })).toBeVisible();
-  await button(page, 'Create a new invitation').click();
-  await expect(button(page, 'Cancel pairing')).toBeVisible();
+  await button(page, 'Try again').click();
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
   assert.equal((await calls(page, 'begin_standalone_pairing')).length, 2);
-  await page.evaluate(() => window.__whaleReinHubMock.setNativeConfirmation(true));
   await page.keyboard.press('Escape');
   await expect.poll(async () => (await calls(page, 'cancel_standalone_pairing')).length).toBe(1);
   await waitForCall(page, 'close_window', { label: 'pairing' });
+  await expect(page.getByText('This window is closed')).toBeVisible();
+  assert.equal((await calls(page, 'confirm_native')).length, 0);
 });
 
 test('Pairing shows a recoverable error when the Host loses connectivity', async (t) => {
@@ -2056,33 +1908,17 @@ test('Pairing shows a recoverable error when the Host loses connectivity', async
   await expect(page.getByText("Standalone pairing couldn't start", { exact: true })).toBeVisible();
   await page.evaluate(() => window.__whaleReinHubMock.setNetwork('ok'));
   await button(page, 'Try again').click();
-  await expect(button(page, 'Cancel pairing')).toBeVisible();
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
   await page.evaluate(() => window.__whaleReinHubMock.setNetwork('error'));
-  await expect(page.getByText('Pairing stopped', { exact: true })).toBeVisible();
-  await page.keyboard.press('Escape');
-  assert.equal((await calls(page, 'cancel_standalone_pairing')).length, 0);
-  await waitForCall(page, 'close_window', { label: 'pairing' });
-});
-
-test('Pairing request errors clear when the request list empties or changes', async (t) => {
-  const page = await windowTest(t, { scenario: 'standalone', owner: 'devices' });
-  await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
-  const request = page.getByRole('region', { name: 'Pairing request from New phone' });
-  await expect(request).toBeVisible();
-  await page.evaluate(() => window.__whaleReinHubMock.setNetwork('error'));
-  await request.getByRole('button', { name: 'Approve', exact: true }).click();
-  await expect(page.getByRole('alert')).toContainText('could not reach its local service');
-  // The request expires or is rejected on another owner surface.
-  await page.evaluate(() => {
-    window.__whaleReinHubMock.setNetwork('ok');
-    window.__whaleReinHubMock.decidePairingElsewhere(false);
+  await expect(page.getByText('Pairing stopped', { exact: true })).toBeVisible({
+    timeout: 4000
   });
-  await expect(page.getByText('Pairing requests', { exact: true })).toHaveCount(0);
-  await expect(page.getByRole('alert')).toHaveCount(0);
-  // A later claim does not resurrect the error from the removed request.
-  await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
-  await expect(page.getByRole('region', { name: 'Pairing request from New phone' })).toBeVisible();
-  await expect(page.getByRole('alert')).toHaveCount(0);
+  // Escape still closes the window when the local service is down; the cancel
+  // is attempted first and the native close invalidates the invitation anyway.
+  await page.keyboard.press('Escape');
+  await waitForCall(page, 'cancel_standalone_pairing', null);
+  await waitForCall(page, 'close_window', { label: 'pairing' });
+  await expect(page.getByText('This window is closed')).toBeVisible();
 });
 
 test('Advanced renames the Hub, keeps the CA state and disconnects the server', async (t) => {
@@ -2202,7 +2038,8 @@ test('A deprecated host:port relay prompts re-enrollment in Settings, Advanced a
 
   const pairing = await windowTest(t, { route: '/pairing', scenario: 'standalone-legacy' });
   await expect(pairing.getByText('Older relay configuration', { exact: true })).toBeVisible();
-  await expect(pairing.getByText(/old relay address/)).toBeVisible();
+  await expect(pairing.getByText(/older relay address/)).toBeVisible();
+  await expect(pairing.getByRole('button', { name: 'Try again' })).toHaveCount(0);
   await button(pairing, 'Open Advanced settings').click();
   await waitForCall(pairing, 'open_advanced_window', null);
 });
@@ -2260,7 +2097,7 @@ test('Cloud account state does not leak into the Standalone Settings view', asyn
   await expect(page.getByText('Work phone')).toHaveCount(0);
 });
 
-test('Self-hosted enrollment runs the three-step diagnostics and pairs the first phone', async (t) => {
+test('Self-hosted enrollment runs the three-step diagnostics and pairs the first device', async (t) => {
   const page = await windowTest(t, { scenario: 'signed-out' });
   await openEnrollDialog(page);
   await expect(page.getByLabel("This computer's display name")).toHaveValue('Studio Mac');
@@ -2271,15 +2108,21 @@ test('Self-hosted enrollment runs the three-step diagnostics and pairs the first
     displayName: 'Studio Mac',
     hasCa: false
   });
+  await expect(page.getByText('Self-hosted server connected', { exact: true })).toBeVisible();
+  // The success summary stays clean: the three diagnostic cards are collapsed
+  // behind the expander instead of being dumped under the summary.
+  const transport = page.locator('[data-step="transport"]');
+  await expect(transport).toBeHidden();
+  await page.getByText('Show diagnostics', { exact: true }).click();
+  await expect(transport).toBeVisible();
   const diagnostics = page.getByRole('region', { name: 'Enrollment diagnostics' });
   for (const id of ['transport', 'token', 'ws']) {
     await expect(diagnostics.locator(`[data-step="${id}"]`)).toHaveAttribute('data-status', 'ok');
   }
-  await expect(page.getByText('Self-hosted server connected', { exact: true })).toBeVisible();
   await expect(
     page.getByText('Reached access.example.test and trusted its certificate.')
   ).toBeVisible();
-  await button(page, 'Pair the first phone').click();
+  await button(page, 'Pair a device').click();
   await waitForCall(page, 'open_pairing_window', null);
   await expect(page).toHaveURL(/#\/pairing$/);
 });
@@ -2453,7 +2296,11 @@ test('An http:// enrollment code warns before connecting and connects after conf
     hasCa: false
   });
   await expect(page.getByText('Self-hosted server connected', { exact: true })).toBeVisible();
-  await expect(page.getByText('http://192.168.1.10:8080', { exact: true })).toBeVisible();
+  await expect(
+    page
+      .getByRole('dialog', { name: 'Connect a self-hosted server' })
+      .getByText('http://192.168.1.10:8080', { exact: true })
+  ).toBeVisible();
 });
 
 test('A failed local enrollment request keeps the form and can be retried', async (t) => {
@@ -2531,19 +2378,21 @@ test('Enrollment cannot be dismissed while the server check is pending', async (
 });
 
 test('Pairing window shows the server origin and copies the invite link', async (t) => {
-  const page = await windowTest(t, { route: '/pairing', scenario: 'standalone', pairing: 'link' });
+  const page = await windowTest(t, { route: '/pairing', scenario: 'standalone' });
   await expect(page.getByRole('img', { name: 'Pairing QR code' })).toBeVisible();
-  await expect(page.getByText('https://access.example.test · no account required')).toBeVisible();
-  await button(page, 'Copy invite link').click();
+  await expect(page.getByText('https://access.example.test', { exact: true })).toBeVisible();
+  await button(page, 'Copy link').click();
   await expect
     .poll(() => page.evaluate(() => navigator.clipboard.readText()))
     .toBe(
-      'whalerein://pair?v=1&access=https%3A%2F%2Faccess.example.test&host=host-test-1&token=0123456789abcdef0123456789abcdef&exp=4102444800'
+      'whalerein://pair?v=1&access=https%3A%2F%2Faccess.example.test&host=host-test-1&token=0123456789abcdef0123456789abcdef&exp=4102444800&fp=4F2A9C1D77B03E58'
     );
+  // Inline feedback replaces the label instead of a toast.
+  await expect(button(page, 'Copied')).toBeVisible();
   await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
-  await expect(page.getByRole('region', { name: 'Pairing request from New phone' })).toBeVisible();
-  await page.getByRole('button', { name: 'Approve', exact: true }).click();
-  await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired');
+  await expect(page.getByRole('heading', { name: 'Paired with New phone' })).toBeVisible({
+    timeout: 4000
+  });
 });
 
 test('Cloud and Standalone journeys stay isolated at the component boundary', async () => {

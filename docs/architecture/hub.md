@@ -241,11 +241,11 @@ or unenrolling, quitting, or dropping the last shared Agent releases the
 assertion. The preference is saved before it is applied; a failed save leaves
 memory and OS state unchanged.
 
-Hub also posts native owner notifications for pairing claims (immediate, once
-per claim, pruned when the claim is no longer waiting) and shared-Agent faults
-(`conflict` or `identityUnstable` after a 2.5 s debounce, once per episode,
-re-armed after recovery or unshare). A reopen while a pairing claim waits routes
-to the Pairing window. Notification permission denial is cached for the run.
+Hub posts native owner notifications for shared-Agent faults (`conflict` or
+`identityUnstable` after a 2.5 s debounce, once per episode, re-armed after
+recovery or unshare). Pairing has no approval queue to notify: the Pairing
+window itself admits the scan while it is displayed. Reopening the app opens
+Settings. Notification permission denial is cached for the run.
 The Agent section of the tray menu always ends with **Refresh agents**, in both
 the inline list (up to four Agents) and the submenu form, so discovery can be
 re-run from the tray regardless of how many Agents are currently known.
@@ -533,15 +533,20 @@ observation clocks.
 Standalone pairing invitations are requested from the Access origin of the
 persisted self-hosted profile with the deployment CA; the Hub refuses to begin
 pairing while no server is bound or its relay is not composed, so it never
-displays a local invitation that current clients cannot redeem. Only a verified Noise `FINISH`
-creates a pending request in `standalone_claims` (storing scoped IDs, public
-key, credential/FINISH/invitation hashes, device name/platform, expiry, state,
-grant ID and generation). The owner reviews device-reported name, OS and key
-fingerprint before approving or rejecting. Approval atomically records
-`approved_pending_commit` with the reserved `grant_id` so the Device can keep
-polling and Access can replay `COMMIT` across a temporary disconnect or Host
-restart; rejection and expiry are terminal. Existing grants retain their
-permissions verbatim through migration.
+displays a local invitation that current clients cannot redeem. While that
+window is open it registers the single-use invitation token hash with the
+router; a verified Noise `FINISH` whose claim matches it is admitted
+immediately as `approved_pending_commit` with the reserved `grant_id` (storing
+scoped IDs, public key, credential/FINISH/invitation hashes, device
+name/platform, expiry, state and generation), and the router tells the window
+which device paired. Closing the window, cancelling or minting a new invitation
+clears the registered hash; a `FINISH` for any other invitation is fenced with
+`pairing_fenced` and creates no claim row, so no approval queue can fill up. A
+Host composed without an owner UI keeps the manual path: `FINISH` stages a
+`pending_approval` claim that the owner API approves or rejects. Admission
+lets Access replay `COMMIT` across a temporary disconnect or Host restart;
+rejection and expiry are terminal. Existing grants retain their permissions
+verbatim through migration.
 
 Privacy invariants: remote snapshots and directory responses carry counts only;
 owner-local client identities and fingerprints never enter diagnostics or remote

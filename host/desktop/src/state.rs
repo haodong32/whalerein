@@ -1,6 +1,5 @@
 //! Process-local Hub state owned by the tray.
 
-use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -9,6 +8,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use whalerein_hub::cloud::{CloudError, EnrollmentRejection};
 use whalerein_hub::runtime::RuntimeSnapshot;
 use whalerein_hub::transport::crypto::HostIdentity;
+use whalerein_hub::transport::router::{HostRouter, PairingCompletionHook};
 use whalerein_hub::{AuthorityId, Hub, HubConfig, ServiceMode};
 
 use crate::auth::{self, Account, AccountClient, SignInState, SignInView};
@@ -23,35 +23,25 @@ pub struct Discovered {
     pub source: whalerein_hub::DiscoveredSource,
 }
 
-/// Terminal outcome of an owner-approved Standalone pairing request.
+/// Terminal outcome of a Standalone pairing this Host admitted because the
+/// matching invitation was still displayed in the Pairing window.
 ///
-/// The Hub's `decide_pairing` only reports success or failure, so the device
-/// identity is captured from the owner snapshot before the decision commits.
+/// The Host router reports it through its completion hook, so the window can
+/// show the paired device without polling the owner snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PairedOutcome {
-    /// Device that was approved, when the owner snapshot still reported it.
-    pub(crate) device_id: Option<String>,
     /// Device-reported display name used for the window detail.
-    pub(crate) display_name: Option<String>,
+    pub(crate) display_name: String,
 }
 
 /// Active Standalone pairing state shown by the tray UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingPairing {
     pub(crate) expires_at_unix_ms: i64,
-    /// Set once an owner approval commits while this invitation is pending.
+    /// Set once the Host auto-approves a claim for this invitation.
     /// `pairing_status` reports it as the terminal `paired` state until a new
-    /// invitation or a cancel clears the attempt.
+    /// invitation or a close clears the attempt.
     pub(crate) paired: Option<PairedOutcome>,
-    /// Hub pairing claims that were already pending when this invitation was
-    /// minted. Such a claim predates the invitation, so approving it must not
-    /// terminate the new window. This is an event-ordering guard, not a
-    /// cryptographic binding: the Host cannot see the Access invitation token
-    /// inside a claim, so a claim that starts after this snapshot is assumed
-    /// (conservatively) to belong to the new invitation. Exposing the Access
-    /// invitation binding to the Host is the precise fix. Claims expire, so the
-    /// set is bounded by the pending-claim count observed at mint time.
-    pub(crate) pre_mint_claim_ids: BTreeSet<String>,
 }
 
 /// The service selection a Standalone pairing invitation is scoped to.
@@ -97,6 +87,12 @@ pub struct AppState {
     pub(crate) discovery: Mutex<Vec<Discovered>>,
     pub(crate) pending_pairing: Mutex<Option<PendingPairing>>,
     pairing_epoch: AtomicU64,
+    /// Test-only observation of the invitation binding handed to the Host
+    /// router. The router owns the real token and hook; this mirror only lets
+    /// unit tests assert which claim `token_hash` a mint registered and that a
+    /// close cleared it.
+    #[cfg(test)]
+    pub(crate) registered_pairing_token: Mutex<Option<String>>,
     service: Mutex<ServiceRuntime>,
     service_ops: tokio::sync::Mutex<()>,
     cloud_wake: tokio::sync::Notify,
@@ -149,6 +145,8 @@ impl AppState {
             discovery: Mutex::new(Vec::new()),
             pending_pairing: Mutex::new(None),
             pairing_epoch: AtomicU64::new(0),
+            #[cfg(test)]
+            registered_pairing_token: Mutex::new(None),
             service: Mutex::new(ServiceRuntime::default()),
             service_ops: tokio::sync::Mutex::new(()),
             cloud_wake: tokio::sync::Notify::new(),
@@ -358,20 +356,51 @@ impl AppState {
     /// epoch. A clear that lost to a newer clear must not discard the invitation
     /// that newer attempt has already installed.
     pub(crate) fn clear_pending_pairing(&self) -> u64 {
+        self.clear_invitation(None)
+    }
+
+    /// Drop the displayed Standalone pairing attempt and, when the Host router
+    /// is attached, the single-use claim token it registered.
+    ///
+    /// The pending entry and the router token are invalidated under the
+    /// pending-pairing lock, so a claim for the dismissed invitation can never
+    /// be auto-approved after the window that displayed it closed. The
+    /// completion hook stays installed (its epoch guard makes stale completions
+    /// inert) so the Host keeps the owner-window admission policy.
+    pub(crate) fn clear_pairing_invitation(&self, router: Option<&HostRouter>) -> u64 {
+        self.clear_invitation(router)
+    }
+
+    fn clear_invitation(&self, router: Option<&HostRouter>) -> u64 {
         let epoch = self.pairing_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         let mut pending = self
             .pending_pairing
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A clear that lost to a newer clear must not discard the invitation
+        // (or token) that newer attempt has already installed.
         if self.pairing_epoch.load(Ordering::Acquire) == epoch {
             *pending = None;
+            if let Some(router) = router {
+                router.set_active_pairing_token(None);
+            }
+            #[cfg(test)]
+            {
+                *self
+                    .registered_pairing_token
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            }
         }
         epoch
     }
 
-    /// The current pairing epoch. Production mints use the epoch returned by
-    /// `clear_pending_pairing`; tests inspect this value to order concurrent
-    /// attempts deterministically.
+    /// The current pairing epoch.
+    ///
+    /// Mints install with the epoch returned by [`Self::clear_pending_pairing`]
+    /// and the completion hook compares against this value, so a completion
+    /// that races a close or a newer invitation is ignored instead of
+    /// annotating the wrong attempt.
     #[cfg(test)]
     pub(crate) fn pairing_epoch(&self) -> u64 {
         self.pairing_epoch.load(Ordering::Acquire)
@@ -428,34 +457,63 @@ impl AppState {
             .then_some(selection)
     }
 
-    /// Whether an owner approval of `claim_id` may terminate the pending
-    /// invitation. False when no invitation is tracked, or when the claim was
-    /// already pending before the invitation was minted (an old claim that
-    /// cannot redeem the current invitation).
-    pub(crate) fn pending_invitation_accepts_claim(&self, claim_id: &str) -> bool {
+    /// Bind the Host's single-use claim token and owner-window completion hook
+    /// to the invitation installed for `epoch`.
+    ///
+    /// The epoch check, the token registration and the hook installation happen
+    /// under the pending-pairing lock, so a cancel or close that advanced the
+    /// epoch can never leave an active token (or a stale completion hook) for an
+    /// invitation the owner already dismissed.
+    pub(crate) fn bind_pairing_invitation(
+        &self,
+        epoch: u64,
+        router: &HostRouter,
+        token_hash: String,
+        hook: PairingCompletionHook,
+    ) -> bool {
         let pending = self
             .pending_pairing
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        pending
-            .as_ref()
-            .is_some_and(|entry| !entry.pre_mint_claim_ids.contains(claim_id))
+        if pending.is_none() || self.pairing_epoch.load(Ordering::Acquire) != epoch {
+            return false;
+        }
+        router.set_active_pairing_token(Some(token_hash.clone()));
+        router.set_pairing_completion_hook(Some(hook));
+        #[cfg(test)]
+        {
+            *self
+                .registered_pairing_token
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(token_hash);
+        }
+        true
     }
 
-    /// Record the terminal paired outcome of the current attempt.
+    /// Record the paired outcome of the invitation minted at `epoch`.
     ///
-    /// Every owner approval surface routes through
-    /// `AppState::decide_owner_pairing`, so the pairing window can read the
-    /// committed result instead of inferring it from the paired-device list.
-    /// Approvals that race a cancel or a mode switch have no pending invitation
-    /// left to annotate and are ignored.
-    pub(crate) fn record_paired_outcome(&self, outcome: PairedOutcome) {
+    /// The Host calls the completion hook on the relay task that served FINISH.
+    /// A completion that races a close, a cancel or a newer invitation no
+    /// longer owns the current epoch and is ignored instead of annotating an
+    /// invitation the owner never saw approved.
+    pub(crate) fn record_paired_outcome_for_epoch(
+        &self,
+        epoch: u64,
+        outcome: PairedOutcome,
+    ) -> bool {
+        if self.pairing_epoch.load(Ordering::Acquire) != epoch {
+            return false;
+        }
         let mut pending = self
             .pending_pairing
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = pending.as_mut() {
-            entry.paired = Some(outcome);
+        match pending.as_mut() {
+            Some(entry) => {
+                entry.paired = Some(outcome);
+                true
+            }
+            None => false,
         }
     }
 
@@ -3083,7 +3141,6 @@ mod harness_tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(PendingPairing {
             expires_at_unix_ms: whalerein_hub::util::now_unix_ms() + 60_000,
             paired: None,
-            pre_mint_claim_ids: Default::default(),
         });
         assert_eq!(
             crate::commands::pairing_status(state.clone()).state,
@@ -3152,7 +3209,6 @@ mod harness_tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(PendingPairing {
             expires_at_unix_ms: whalerein_hub::util::now_unix_ms() + 60_000,
             paired: None,
-            pre_mint_claim_ids: Default::default(),
         });
         let client = AccountClient::new(
             CloudEnvironment::Production,

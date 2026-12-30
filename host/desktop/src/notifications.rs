@@ -15,8 +15,6 @@ use tauri_plugin_notification::{NotificationExt, PermissionState};
 
 /// Title shared by every Hub notification.
 const NOTIFICATION_TITLE: &str = crate::build_info::display_name();
-/// Body used when a waiting device reported no usable display name.
-const PAIRING_FALLBACK: &str = "A device is waiting for pairing approval";
 /// Body used when a shared Agent row has no usable label.
 const FAULT_FALLBACK: &str = "A shared Agent needs attention";
 /// Upper bound for a name interpolated into a notification body.
@@ -162,13 +160,6 @@ impl Clock for SystemClock {
     }
 }
 
-/// One pending standalone pairing claim, as the owner snapshot reports it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PendingClaim {
-    pub claim_id: String,
-    pub display_name: String,
-}
-
 /// One Agent row as the sharing switches report it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AgentHealth {
@@ -182,26 +173,14 @@ pub(crate) struct AgentHealth {
 /// Plain input for one tracker pass.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct NotificationInput {
-    pub claims: Vec<PendingClaim>,
     pub agents: Vec<AgentHealth>,
 }
 
 impl NotificationInput {
-    /// Project the owner snapshot and the Agent control rows onto the plain
-    /// input the tracker consumes. No Tauri types cross this boundary.
-    pub(crate) fn collect(
-        owner: &whalerein_hub::OwnerSnapshot,
-        sources: &[crate::commands::SourceView],
-    ) -> Self {
+    /// Project the Agent control rows onto the plain input the tracker
+    /// consumes. No Tauri types cross this boundary.
+    pub(crate) fn collect(sources: &[crate::commands::SourceView]) -> Self {
         Self {
-            claims: owner
-                .pairing_requests
-                .iter()
-                .map(|request| PendingClaim {
-                    claim_id: request.claim_id.clone(),
-                    display_name: request.display_name.clone(),
-                })
-                .collect(),
             agents: sources
                 .iter()
                 .map(|source| AgentHealth {
@@ -256,10 +235,9 @@ pub(crate) struct Evaluation {
 
 /// Edge-triggered notification rules.
 ///
-/// Pairing claims notify immediately and are deduplicated by `claim_id`; shared
-/// Agent faults must survive a short debounce and then notify once per episode.
+/// Shared Agent faults must survive a short debounce and then notify once per
+/// episode.
 pub(crate) struct NotificationTracker {
-    seen_claim_ids: HashSet<String>,
     faults: HashMap<String, FaultEpisode>,
     debounce: Duration,
 }
@@ -278,7 +256,6 @@ impl NotificationTracker {
 
     fn with_debounce(debounce: Duration) -> Self {
         Self {
-            seen_claim_ids: HashSet::new(),
             faults: HashMap::new(),
             debounce,
         }
@@ -292,27 +269,8 @@ impl NotificationTracker {
         input: NotificationInput,
         sink: &dyn NotificationSink,
     ) -> Evaluation {
-        self.evaluate_pairing(&input, sink);
         let next_check = self.evaluate_faults(clock.now(), &input.agents, sink);
         Evaluation { next_check }
-    }
-
-    fn evaluate_pairing(&mut self, input: &NotificationInput, sink: &dyn NotificationSink) {
-        let active: HashSet<&str> = input
-            .claims
-            .iter()
-            .map(|claim| claim.claim_id.as_str())
-            .collect();
-        // Pruning before emitting lets a device that was removed and then asked
-        // to pair again notify a second time.
-        self.seen_claim_ids
-            .retain(|id| active.contains(id.as_str()));
-        for claim in &input.claims {
-            if !self.seen_claim_ids.insert(claim.claim_id.clone()) {
-                continue;
-            }
-            sink.send(DesktopNotification::new(pairing_body(&claim.display_name)));
-        }
     }
 
     fn evaluate_faults(
@@ -395,13 +353,6 @@ fn sanitize_name(raw: &str) -> Option<String> {
     }
 }
 
-fn pairing_body(display_name: &str) -> String {
-    match sanitize_name(display_name) {
-        Some(name) => format!("{name} is waiting for pairing approval"),
-        None => PAIRING_FALLBACK.to_string(),
-    }
-}
-
 fn fault_body(label: &str) -> String {
     match sanitize_name(label) {
         Some(name) => format!("{name}: sharing needs attention"),
@@ -409,42 +360,10 @@ fn fault_body(label: &str) -> String {
     }
 }
 
-/// Window an application re-open should surface.
-#[cfg(any(target_os = "macos", test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReopenTarget {
-    Pairing,
-    Settings,
-}
-
-#[cfg(any(target_os = "macos", test))]
-impl ReopenTarget {
-    pub(crate) fn window_kind(self) -> crate::windows::WindowKind {
-        match self {
-            Self::Pairing => crate::windows::WindowKind::Pairing,
-            Self::Settings => crate::windows::WindowKind::Settings,
-        }
-    }
-}
-
-/// Pure routing decision: a pending pairing claim owns the pairing window.
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn reopen_target(pending_claims: bool) -> ReopenTarget {
-    if pending_claims {
-        ReopenTarget::Pairing
-    } else {
-        ReopenTarget::Settings
-    }
-}
-
 /// Route an application re-open to the window that needs the owner.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn route_reopen<R: tauri::Runtime>(app: &AppHandle<R>) {
-    let pending = app
-        .try_state::<crate::state::AppState>()
-        .and_then(|state| state.owner_view().ok())
-        .is_some_and(|owner| !owner.pairing_requests.is_empty());
-    let _ = crate::windows::open(app, reopen_target(pending).window_kind());
+    let _ = crate::windows::open(app, crate::windows::WindowKind::Settings);
 }
 
 /// Managed channel carrying snapshots already collected by the tray loop so
@@ -470,7 +389,7 @@ pub(crate) fn publish<R: tauri::Runtime>(app: &AppHandle<R>, input: Notification
 pub(crate) fn install(app: &tauri::AppHandle) {
     let (sender, receiver) = tokio::sync::watch::channel(None);
     app.manage(NotificationChannel { sender });
-    spawn_worker(app.clone(), receiver, production_sink(app));
+    spawn_worker(app.clone(), receiver, production_sink(app), FAULT_DEBOUNCE);
 }
 
 /// One fetch result for [`run_worker_loop`].
@@ -486,13 +405,14 @@ fn spawn_worker<R: tauri::Runtime>(
     app: AppHandle<R>,
     receiver: tokio::sync::watch::Receiver<Option<NotificationInput>>,
     sink: Arc<dyn NotificationSink>,
+    debounce: Duration,
 ) {
     tauri::async_runtime::spawn(async move {
         let clock = SystemClock::new();
         run_worker_loop(
             receiver,
             &clock,
-            FAULT_DEBOUNCE,
+            debounce,
             move || {
                 let app = app.clone();
                 async move {
@@ -580,9 +500,9 @@ fn production_sink<R: tauri::Runtime>(app: &AppHandle<R>) -> Arc<dyn Notificatio
 /// nothing trustworthy to act on, so the pass is skipped instead of notifying
 /// or panicking.
 async fn notification_input(state: &crate::state::AppState) -> Option<NotificationInput> {
-    let owner = state.owner_view().ok()?;
+    state.owner_view().ok()?;
     let sources = crate::commands::source_views(state).await.ok()?;
-    Some(NotificationInput::collect(&owner, &sources))
+    Some(NotificationInput::collect(&sources))
 }
 
 #[cfg(test)]
@@ -633,19 +553,6 @@ mod tests {
         }
     }
 
-    fn input(claims: &[(&str, &str)], agents: Vec<AgentHealth>) -> NotificationInput {
-        NotificationInput {
-            claims: claims
-                .iter()
-                .map(|(claim_id, display_name)| PendingClaim {
-                    claim_id: (*claim_id).to_string(),
-                    display_name: (*display_name).to_string(),
-                })
-                .collect(),
-            agents,
-        }
-    }
-
     fn agent(
         id: &str,
         name: &str,
@@ -671,79 +578,7 @@ mod tests {
     }
 
     fn healthy_input(agents: Vec<AgentHealth>) -> NotificationInput {
-        input(&[], agents)
-    }
-
-    #[test]
-    fn new_pairing_claim_notifies_once_and_dedups_repeated_polls() {
-        let clock = ManualClock::new();
-        let sink = RecordingSink::default();
-        let mut tracker = NotificationTracker::new();
-
-        tracker.evaluate(&clock, input(&[("claim-1", "iPhone")], vec![]), &sink);
-        tracker.evaluate(&clock, input(&[("claim-1", "iPhone")], vec![]), &sink);
-        assert_eq!(
-            sink.notes(),
-            vec![DesktopNotification {
-                title: crate::build_info::display_name().into(),
-                body: "iPhone is waiting for pairing approval".into(),
-            }]
-        );
-
-        // A second waiting device is a new claim and notifies.
-        tracker.evaluate(
-            &clock,
-            input(&[("claim-1", "iPhone"), ("claim-2", "Pixel")], vec![]),
-            &sink,
-        );
-        assert_eq!(sink.notes().len(), 2);
-
-        // Pruning lets a claim that was decided and later re-requested notify.
-        tracker.evaluate(&clock, input(&[], vec![]), &sink);
-        tracker.evaluate(&clock, input(&[("claim-1", "iPhone")], vec![]), &sink);
-        assert_eq!(sink.notes().len(), 3);
-        assert_eq!(
-            sink.notes().last().unwrap().body,
-            "iPhone is waiting for pairing approval"
-        );
-    }
-
-    #[test]
-    fn pairing_claim_sanitizes_control_chars_and_falls_back_on_empty_name() {
-        let clock = ManualClock::new();
-        let sink = RecordingSink::default();
-        let mut tracker = NotificationTracker::new();
-
-        tracker.evaluate(
-            &clock,
-            input(&[("claim-1", "  Alice\u{0}\n\t  iPhone  ")], vec![]),
-            &sink,
-        );
-        assert_eq!(
-            sink.notes().last().unwrap().body,
-            "Alice iPhone is waiting for pairing approval"
-        );
-
-        tracker.evaluate(
-            &clock,
-            input(&[("claim-2", "\u{7}\n\t  "), ("claim-3", "")], vec![]),
-            &sink,
-        );
-        let notes = sink.notes();
-        assert_eq!(notes.len(), 3);
-        assert_eq!(notes[1].body, PAIRING_FALLBACK);
-        assert_eq!(notes[2].body, PAIRING_FALLBACK);
-
-        // Over-long names are capped instead of growing the body without bound.
-        let long = "x".repeat(MAX_NAME_CHARS * 2);
-        tracker.evaluate(&clock, input(&[("claim-4", long.as_str())], vec![]), &sink);
-        assert_eq!(
-            sink.notes().last().unwrap().body,
-            format!(
-                "{} is waiting for pairing approval",
-                "x".repeat(MAX_NAME_CHARS)
-            )
-        );
+        NotificationInput { agents }
     }
 
     #[test]
@@ -854,22 +689,7 @@ mod tests {
     }
 
     #[test]
-    fn reopen_routes_to_pairing_window_when_claims_pending() {
-        assert_eq!(reopen_target(true), ReopenTarget::Pairing);
-        assert!(matches!(
-            reopen_target(true).window_kind(),
-            crate::windows::WindowKind::Pairing
-        ));
-        assert_eq!(reopen_target(false), ReopenTarget::Settings);
-        assert!(matches!(
-            reopen_target(false).window_kind(),
-            crate::windows::WindowKind::Settings
-        ));
-    }
-
-    #[test]
     fn collector_projects_agent_rows_without_tauri_types() {
-        let owner = whalerein_hub::OwnerSnapshot::default();
         let source = crate::commands::SourceView {
             id: "agent-1".into(),
             product: "dsh".into(),
@@ -886,8 +706,7 @@ mod tests {
             app_server: None,
         };
 
-        let projected = NotificationInput::collect(&owner, &[source]);
-        assert!(projected.claims.is_empty());
+        let projected = NotificationInput::collect(&[source]);
         assert_eq!(
             projected.agents,
             vec![AgentHealth {
@@ -1021,7 +840,6 @@ mod tests {
         let input = notification_input(app.state().inner())
             .await
             .expect("running state projects an input");
-        assert!(input.claims.is_empty());
         assert!(input.agents.is_empty());
     }
 
@@ -1039,32 +857,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spawn_worker_handles_published_snapshots_and_missing_runtime() {
+    async fn spawn_worker_delivers_a_published_fault_through_the_tray_channel() {
         let app = crate::test_support::MockApp::new();
         let (sender, receiver) = tokio::sync::watch::channel(None);
         app.handle().manage(NotificationChannel { sender });
         let sink = Arc::new(RecordingSink::default());
-        spawn_worker(app.handle(), receiver, sink.clone());
-
-        publish(
-            &app.handle(),
-            NotificationInput {
-                claims: vec![PendingClaim {
-                    claim_id: "claim-1".to_string(),
-                    display_name: "Phone".to_string(),
-                }],
-                agents: Vec::new(),
-            },
+        // A short debounce keeps the test fast; production installs
+        // `FAULT_DEBOUNCE`.
+        spawn_worker(
+            app.handle(),
+            receiver,
+            sink.clone(),
+            Duration::from_millis(10),
         );
+
+        let fault = || NotificationInput {
+            agents: vec![shared_agent("agent-1", "DSH", true, "ready")],
+        };
+        // The first snapshot starts the debounce window; the second one, after
+        // the window elapsed, fires the notification without a timeout fetch.
+        publish(&app.handle(), fault());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        publish(&app.handle(), fault());
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while sink.notes().is_empty() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(sink.notes().len(), 1);
-        assert_eq!(
-            sink.notes()[0].body,
-            "Phone is waiting for pairing approval"
-        );
+        assert_eq!(sink.notes()[0].body, "DSH: sharing needs attention");
     }
 
     #[test]
@@ -1075,7 +895,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn worker_loop_delivers_pairing_during_debounce_and_preserves_staggered_faults() {
+    async fn worker_loop_preserves_staggered_fault_debounces_across_pushes() {
         /// Clock backed by Tokio's paused virtual time so `tokio::time::advance`
         /// drives both the tracker's debounce math and `sleep_until` deterministically.
         struct TokioClock {
@@ -1135,14 +955,10 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(sink.notes().is_empty(), "agent-a must still be debouncing");
 
-        // t=30ms: a pairing request AND a second staggered fault (agent-b)
-        // arrive via tray push while agent-a is mid-debounce. The pairing
-        // request fires immediately with 0 extra timeout fetches.
+        // t=30ms: a second staggered fault (agent-b) arrives via tray push
+        // while agent-a is mid-debounce. It must not notify early and must not
+        // trigger a timeout fetch.
         let second = NotificationInput {
-            claims: vec![PendingClaim {
-                claim_id: "claim-fast".to_string(),
-                display_name: "Alice's iPhone".to_string(),
-            }],
             agents: vec![
                 shared_agent("agent-a", "DSH", true, "ready"),
                 shared_agent("agent-b", "Codex", true, "ready"),
@@ -1152,10 +968,9 @@ mod tests {
         sender.send(Some(second)).unwrap();
         tokio::task::yield_now().await;
         assert_eq!(timeout_fetches.load(Ordering::SeqCst), 0);
-        let bodies: Vec<String> = sink.notes().into_iter().map(|note| note.body).collect();
-        assert_eq!(
-            bodies,
-            vec!["Alice's iPhone is waiting for pairing approval"]
+        assert!(
+            sink.notes().is_empty(),
+            "both faults are still inside their debounce window"
         );
 
         // t=30ms -> t=90ms: agent-a's 80ms debounce expires; worker performs
@@ -1164,13 +979,7 @@ mod tests {
         tokio::task::yield_now().await;
         assert_eq!(timeout_fetches.load(Ordering::SeqCst), 1);
         let bodies: Vec<String> = sink.notes().into_iter().map(|note| note.body).collect();
-        assert_eq!(
-            bodies,
-            vec![
-                "Alice's iPhone is waiting for pairing approval",
-                "DSH: sharing needs attention",
-            ]
-        );
+        assert_eq!(bodies, vec!["DSH: sharing needs attention"]);
 
         // t=90ms -> t=120ms: agent-b's staggered 80ms debounce (30ms + 80ms = 110ms)
         // fires with no further pushed snapshots.
@@ -1181,7 +990,6 @@ mod tests {
         assert_eq!(
             bodies,
             vec![
-                "Alice's iPhone is waiting for pairing approval",
                 "DSH: sharing needs attention",
                 "Codex: sharing needs attention",
             ]

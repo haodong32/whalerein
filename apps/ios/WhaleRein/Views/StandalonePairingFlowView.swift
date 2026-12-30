@@ -1,7 +1,8 @@
-// Standalone pairing container: camera-first scan, clipboard quick action,
-// manual-link and self-signed-CA drawers, and the preflight-driven fingerprint
-// confirmation. The runtime owns the bridge and activation; this view only
-// renders the flow model and sends intents.
+// Standalone pairing container: camera-first scan with connecting/paired status
+// cards, clipboard quick action, manual-link and self-signed-CA drawers, and the
+// preflight-driven fingerprint confirmation fallback. The runtime owns the
+// bridge and activation; this view only renders the flow model and sends
+// intents.
 
 import SwiftUI
 import UniformTypeIdentifiers
@@ -48,7 +49,10 @@ struct StandalonePairingFlowView: View {
     var body: some View {
         NavigationStack {
             content
-                .navigationTitle(isLiveCamera && model.prompt == nil && !model.isCompleted ? "" : L10n.standalonePairingTitle.string)
+                // The live viewfinder keeps dark chrome through the connecting
+                // and paired overlays; a title bar appearing for the brief paired
+                // confirmation would jump right before dismissal.
+                .navigationTitle(isLiveCamera && model.prompt == nil ? "" : L10n.standalonePairingTitle.string)
                 .inlineNavigationTitle()
                 .toolbar {
                     if model.prompt == nil && !model.isCompleted {
@@ -112,25 +116,58 @@ struct StandalonePairingFlowView: View {
         }
     }
 
+    /// One animated container for the scan surface, the connecting/paired cards
+    /// and the fallback confirmation page. Keeping all three in one `ZStack`
+    /// with explicit transitions lets the fallback swap cross-fade from the dark
+    /// scanner to the light fingerprint page instead of flashing, and lets the
+    /// status cards fade over the still-visible viewfinder.
     @ViewBuilder
     private var content: some View {
-        if model.isCompleted {
-            ProgressView()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .accessibilityIdentifier("standalone.completed")
-        } else if let prompt = model.prompt {
-            PairingConfirmationView(
-                prompt: prompt,
-                preflight: model.preflight,
-                isConfirming: model.isConfirming,
-                errorKey: model.errorKey,
-                queuedLinkKey: model.queuedLinkKey,
-                onConfirm: { Task { await model.confirm() } },
-                onDecline: { Task { await model.decline() } },
-                onCancel: onCancel
-            )
-        } else {
-            scannerFlow
+        ZStack {
+            if let prompt = model.prompt {
+                PairingConfirmationView(
+                    prompt: prompt,
+                    preflight: model.preflight,
+                    isConfirming: model.isConfirming,
+                    errorKey: model.errorKey,
+                    queuedLinkKey: model.queuedLinkKey,
+                    onConfirm: { Task { await model.confirm() } },
+                    onDecline: { Task { await model.decline() } },
+                    onCancel: onCancel
+                )
+                .background(Color(.systemBackground).ignoresSafeArea())
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+            } else {
+                scannerFlow
+                    .overlay { statusOverlay }
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.3), value: model.prompt != nil)
+        .animation(.easeInOut(duration: 0.2), value: model.isBusy)
+        .animation(.easeInOut(duration: 0.2), value: model.isCompleted)
+    }
+
+    /// Scan-time status over the live viewfinder: a soft full-screen dim quiets
+    /// the paused QR preview behind a frameless "Connecting…" indicator, then
+    /// swaps to a green "Paired" checkmark before dismissal.
+    @ViewBuilder
+    private var statusOverlay: some View {
+        if model.isCompleted || model.isBusy {
+            ZStack {
+                Color.black.opacity(0.72)
+                    .ignoresSafeArea()
+                if model.isCompleted {
+                    StandalonePairingPairedOverlay()
+                        .offset(y: -48)
+                        .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                } else {
+                    StandalonePairingConnectingOverlay()
+                        .offset(y: -48)
+                        .transition(.opacity)
+                }
+            }
+            .transition(.opacity)
         }
     }
 
@@ -142,6 +179,7 @@ struct StandalonePairingFlowView: View {
                 QRCodeScannerView(
                     capture: capture,
                     isPaused: model.isBusy || model.prompt != nil || model.isCompleted || model.drawer != nil,
+                    hidesScanHint: model.isBusy || model.isCompleted,
                     onPairingLink: { url in Task { await model.handleOpenURL(url) } },
                     onRequestManualEntry: { model.showDrawer(.link) },
                     onAuthorizationChange: { cameraAuthorization = $0 }
@@ -156,7 +194,9 @@ struct StandalonePairingFlowView: View {
 
             // Over the live camera, show only one compact dark-glass action
             // (clipboard quick-use or Paste link) — never a two-button strip.
-            if isLiveCamera {
+            // The bottom actions step aside while an attempt is in flight so the
+            // status card owns the screen until the flow settles.
+            if isLiveCamera && !model.isBusy && !model.isCompleted {
                 VStack(spacing: 12) {
                     StandalonePairingNoticesView(model: model)
                     if model.isClipboardPillVisible {

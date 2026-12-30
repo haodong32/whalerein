@@ -532,6 +532,8 @@ enum L10nKey: String, CaseIterable, Sendable {
     case standalonePairingTitle = "standalone.pairing.title"
     case standalonePairingScanTitle = "standalone.pairing.scanTitle"
     case standalonePairingScanHint = "standalone.pairing.scanHint"
+    case standalonePairingConnecting = "standalone.pairing.connecting"
+    case standalonePairingPaired = "standalone.pairing.paired"
     case standalonePairingCameraDeniedTitle = "standalone.pairing.cameraDeniedTitle"
     case standalonePairingCameraDeniedBody = "standalone.pairing.cameraDeniedBody"
     case standalonePairingCameraUnavailable = "standalone.pairing.cameraUnavailable"
@@ -637,6 +639,8 @@ extension L10n {
     static let standalonePairingUseCloud = L10nKey.standalonePairingUseCloud
     static let standalonePairingScanTitle = L10nKey.standalonePairingScanTitle
     static let standalonePairingScanHint = L10nKey.standalonePairingScanHint
+    static let standalonePairingConnecting = L10nKey.standalonePairingConnecting
+    static let standalonePairingPaired = L10nKey.standalonePairingPaired
     static let standalonePairingCameraDeniedTitle = L10nKey.standalonePairingCameraDeniedTitle
     static let standalonePairingCameraDeniedBody = L10nKey.standalonePairingCameraDeniedBody
     static let standalonePairingCameraUnavailable = L10nKey.standalonePairingCameraUnavailable

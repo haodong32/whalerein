@@ -4,6 +4,49 @@ use crate::api::test_support::FakeAccess;
 use crate::api::PairingDecision;
 
 #[tokio::test]
+async fn a_pinned_plaintext_invitation_still_prompts_before_msg3() {
+    // A pin is only trusted when the relay transport already authenticates the
+    // invitation; over plaintext HTTP the shell must still show the confirmed
+    // fingerprint. The invitation is otherwise a normal one-shot pairing.
+    let access = FakeAccess::start().await;
+    let pin = access.fingerprint();
+    let uri = format!("{}&fp={pin}", access.pairing_uri());
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    let mut prompted = false;
+    let outcome = core
+        .pair(&uri, |prompt| {
+            prompted = true;
+            assert_eq!(prompt.fingerprint, pin);
+            PairingDecision::approve()
+        })
+        .await
+        .unwrap();
+    assert!(prompted, "a plaintext invitation must keep the prompt");
+    assert_eq!(outcome.host_id, "host-1");
+    assert!(core.is_paired());
+}
+
+#[tokio::test]
+async fn a_plaintext_pin_is_ignored_rather_than_enforced_silently() {
+    // The value could have been rewritten in flight, so it is not a pin: the
+    // shell's manual confirmation remains the authority.
+    let access = FakeAccess::start().await;
+    let uri = format!("{}&fp={}", access.pairing_uri(), "00".repeat(32));
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    let mut prompted = false;
+    core.pair(&uri, |_| {
+        prompted = true;
+        PairingDecision::approve()
+    })
+    .await
+    .unwrap();
+    assert!(prompted);
+    assert!(core.is_paired());
+}
+
+#[tokio::test]
 async fn pair_again_keeps_a_live_grant() {
     let access = FakeAccess::start().await;
     let dir = tempfile::tempdir().unwrap();

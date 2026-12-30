@@ -52,9 +52,8 @@ interface HubMockControl {
   setDisplayNameFailure(enabled: boolean): void;
   setDisconnectFailure(enabled: boolean): void;
   setPairingState(state: PairingState, detail?: string | null): void;
+  /** Model the device completing PairingFinish: the backend auto-approves the active invitation. */
   finishPairingClaim(): void;
-  /** Approve or reject the pending claim from another owner surface (tray/Settings). */
-  decidePairingElsewhere(approve: boolean): void;
   /** Make the next cancel_standalone_pairing call reject without clearing the live invitation. */
   failNextPairingCancel(): void;
   setSignInState(state: SignInView['state'], error?: string | null): void;
@@ -116,7 +115,7 @@ interface BridgeHold {
 
 const MOCK_DIAGNOSTICS_ENDPOINT = '127.0.0.1:39471';
 const MOCK_PAIRING_URI =
-  'whalerein://pair?v=1&access=https%3A%2F%2Faccess.example.test&host=host-test-1&token=0123456789abcdef0123456789abcdef&exp=4102444800';
+  'whalerein://pair?v=1&access=https%3A%2F%2Faccess.example.test&host=host-test-1&token=0123456789abcdef0123456789abcdef&exp=4102444800&fp=4F2A9C1D77B03E58';
 // A 32-byte Base64URL token without padding is exactly 43 characters, and its
 // final character must leave the two trailing bits zero (`URL_SAFE_NO_PAD`
 // rejects a non-canonical last symbol).
@@ -302,7 +301,7 @@ export function createMockBridge(): HubBridge {
             requestedPairing === 'expired'
               ? 'This invitation is no longer valid.'
               : requestedPairing === 'paired'
-                ? 'The Host activated access for the device.'
+                ? 'Paired with New phone.'
                 : requestedPairing === 'error'
                   ? 'Pairing failed while reading /Users/example/.whalerein/hub.sock (token=abc123).'
                   : null
@@ -402,15 +401,10 @@ export function createMockBridge(): HubBridge {
     : [];
   let clients = [...ownerClients];
   const revoked = new Set<string>();
-  const claimFixture = {
-    claim_id: 'claim-1',
-    device_id: 'new-phone',
-    display_name: 'New phone',
-    platform: 'iOS',
-    key_fingerprint: 'AABBCCDDEEFF0011',
-    expires_at: Date.now() + 60_000
-  };
-  let ownerClaims: (typeof claimFixture)[] = [];
+  // A device that finishes pairing while this window owns the invitation is
+  // auto-approved by the backend; the terminal outcome is reported through
+  // `pairing_status`, never as an owner-side approval request.
+  const pairedDeviceName = 'New phone';
 
   function record(command: string, args?: Record<string, unknown>) {
     calls.push({ command, args, at: Date.now() });
@@ -552,7 +546,9 @@ export function createMockBridge(): HubBridge {
             revoked: revoked.has(client.device_id)
           }))
         ],
-        pairing_requests: ownerClaims
+        // The Rust projection keeps the field for downgrade compatibility, but
+        // zero-confirmation pairing never queues an owner-side request.
+        pairing_requests: []
       });
       // Capture the owner view when the read starts; releasing after a network
       // failure rejects the refresh like a real failed snapshot read.
@@ -578,18 +574,6 @@ export function createMockBridge(): HubBridge {
       record('revoke_device', { deviceId });
       revoked.add(deviceId);
       clients = clients.filter((row) => row.device_id !== deviceId);
-    },
-    async decidePairing(claimId, approve) {
-      record('decide_pairing', { claimId, approve });
-      ensureNetwork();
-      ownerClaims = ownerClaims.filter((row) => row.claim_id !== claimId);
-      if (approve) {
-        // The backend owns the terminal outcome: an owner approval commits a
-        // paired status that every window reads through `pairing_status`.
-        activePairing = true;
-        pairingState = 'paired';
-        pairingDetail = `The Host activated access for ${claimFixture.display_name}.`;
-      }
     },
     async diagnosticsEndpoint() {
       record('diagnostics_endpoint');
@@ -978,16 +962,11 @@ export function createMockBridge(): HubBridge {
       disconnectFailure = enabled;
     },
     finishPairingClaim() {
-      ownerClaims = [claimFixture];
-      notify();
-    },
-    decidePairingElsewhere(approve) {
-      ownerClaims = [];
-      if (approve) {
-        activePairing = true;
-        pairingState = 'paired';
-        pairingDetail = `The Host activated access for ${claimFixture.display_name}.`;
-      }
+      // A matching FINISH auto-approves the invitation the open window owns;
+      // `pairing_status` then reports the terminal paired outcome.
+      activePairing = true;
+      pairingState = 'paired';
+      pairingDetail = `Paired with ${pairedDeviceName}.`;
       notify();
     },
     failNextPairingCancel() {

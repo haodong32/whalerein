@@ -45,6 +45,8 @@ impl HostRouter {
             pending: Mutex::new(HashMap::new()),
             pairing_pending: Mutex::new(HashMap::new()),
             completed_pairings: Mutex::new(HashMap::new()),
+            active_pairing_token: Mutex::new(None),
+            pairing_completion: Mutex::new(None),
             channel_registry: Arc::new(ChannelRegistry::new()),
             waits: wait::ScopedWaits::default(),
             #[cfg(feature = "test-support")]

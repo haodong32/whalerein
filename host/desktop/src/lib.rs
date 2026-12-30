@@ -50,7 +50,6 @@ pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             commands::owner_agent_incarnation,
             commands::disconnect_device,
             commands::revoke_device,
-            commands::decide_pairing,
             commands::diagnostics_endpoint,
             commands::export_diagnostics,
             commands::open_logs_folder,

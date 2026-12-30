@@ -27,6 +27,15 @@ pub struct PairingUri {
     pub host_id: String,
     pub token: String,
     pub token_hash_hex: String,
+    /// Optional out-of-band Host fingerprint carried by the invitation (`fp=`)
+    /// and normalized to lowercase hex.
+    ///
+    /// A QR code is an authenticated out-of-band channel, so a pinned value lets
+    /// Core verify the Noise responder without a second manual comparison. It is
+    /// only trusted over a transport that already authenticates the relay: a
+    /// plaintext `http://`/`ws://` invitation can be rewritten in flight, so a
+    /// value delivered that way is ignored and the shell prompts as before.
+    pub expected_fingerprint: Option<String>,
 }
 
 impl std::fmt::Debug for PairingUri {
@@ -35,8 +44,36 @@ impl std::fmt::Debug for PairingUri {
             .field("access_url", &self.access_url.as_str())
             .field("ws_url", &self.ws_url)
             .field("host_id", &self.host_id)
+            .field("expected_fingerprint", &self.expected_fingerprint)
             .field("token", &"<redacted>")
             .finish()
+    }
+}
+
+/// Normalized hybrid fingerprint is the lowercase hex SHA-256 of the peer key.
+const FINGERPRINT_HEX_LEN: usize = 64;
+
+impl PairingUri {
+    /// Whether the invitation names plaintext HTTP or a plaintext WebSocket
+    /// relay. Mirrors [`invitation_preflight`]'s `is_insecure_http` without a
+    /// second parse.
+    pub fn is_insecure_transport(&self) -> bool {
+        self.access_url.scheme() == "http"
+            || self
+                .ws_url
+                .as_deref()
+                .is_some_and(|value| value.to_ascii_lowercase().starts_with("ws://"))
+    }
+
+    /// The out-of-band fingerprint Core may confirm without a shell prompt.
+    ///
+    /// `None` means the shell must ask the user: either the link predates the
+    /// `fp` parameter or it was delivered over a transport that cannot protect
+    /// it. The returned value is already normalized.
+    pub fn auto_confirm_fingerprint(&self) -> Option<&str> {
+        self.expected_fingerprint
+            .as_deref()
+            .filter(|_| !self.is_insecure_transport())
     }
 }
 
@@ -143,6 +180,7 @@ pub fn parse_pairing_uri(value: &str) -> Result<PairingUri, PairingError> {
     let mut host: Option<String> = None;
     let mut token: Option<String> = None;
     let mut ws: Option<String> = None;
+    let mut fp: Option<String> = None;
     for (key, value) in url.query_pairs() {
         let slot = match key.as_ref() {
             "v" => &mut version,
@@ -150,6 +188,7 @@ pub fn parse_pairing_uri(value: &str) -> Result<PairingUri, PairingError> {
             "host" => &mut host,
             "token" => &mut token,
             "ws" => &mut ws,
+            "fp" => &mut fp,
             _ => continue,
         };
         if slot.is_some() {
@@ -167,6 +206,20 @@ pub fn parse_pairing_uri(value: &str) -> Result<PairingUri, PairingError> {
     if !valid_pairing_host_id(&host_id) || !valid_pairing_token(&token) {
         return Err(PairingError::InvalidUri);
     }
+    // An `fp` value is either a complete, well-formed fingerprint pin or a
+    // corrupt link. It is never silently downgraded to "no pin": a QR that lost
+    // characters must fail closed instead of falling back to a manual
+    // comparison the user did not expect.
+    let expected_fingerprint = match fp {
+        Some(value) => {
+            let normalized = normalize_fingerprint(&value);
+            if normalized.len() != FINGERPRINT_HEX_LEN {
+                return Err(PairingError::InvalidUri);
+            }
+            Some(normalized)
+        }
+        None => None,
+    };
 
     let access_url =
         whalerein_endpoint::parse_raw(&access).map_err(|_| PairingError::InvalidUri)?;
@@ -236,6 +289,7 @@ pub fn parse_pairing_uri(value: &str) -> Result<PairingUri, PairingError> {
         host_id,
         token,
         token_hash_hex,
+        expected_fingerprint,
     })
 }
 
@@ -342,6 +396,27 @@ impl PairingDecision {
             approve: true,
             expected_fingerprint: Some(fingerprint.into()),
         }
+    }
+}
+
+/// Resolve the decision for one authenticated HELLO.
+///
+/// An invitation that pins the Host key over an authenticated transport is
+/// confirmed directly from the out-of-band QR value: the pin is exactly the
+/// manual comparison the user would otherwise make, so no shell prompt is
+/// emitted. Every other invitation (no pin, or a plaintext relay that could have
+/// rewritten it) asks the shell exactly as before.
+pub(crate) fn resolve_pairing_decision<F>(
+    uri: &PairingUri,
+    prompt: &crate::api::PairingPrompt,
+    decide: F,
+) -> PairingDecision
+where
+    F: FnOnce(&crate::api::PairingPrompt) -> PairingDecision,
+{
+    match uri.auto_confirm_fingerprint() {
+        Some(expected) => PairingDecision::expect(expected.to_owned()),
+        None => decide(prompt),
     }
 }
 
@@ -987,9 +1062,116 @@ mod tests {
         assert_eq!(parsed.host_id, "host-1");
         assert_eq!(parsed.access_url.as_str(), "https://access.example.test/");
         assert_eq!(parsed.token_hash_hex, sha256_hex(TOKEN.as_bytes()));
+        assert_eq!(parsed.expected_fingerprint, None);
         let debug = format!("{parsed:?}");
         assert!(!debug.contains(TOKEN));
         assert!(debug.contains("<redacted>"));
+    }
+
+    fn with_fp(pin: &str) -> PairingUri {
+        parse_pairing_uri(&format!(
+            "whalerein://pair?v=1&access={}&host=host-1&token={TOKEN}&fp={}",
+            urlencoding(ACCESS),
+            urlencoding(pin)
+        ))
+        .expect("invitation with an out-of-band pin")
+    }
+
+    #[test]
+    fn parses_and_normalizes_an_out_of_band_fingerprint() {
+        let pin = "ab".repeat(32);
+        assert_eq!(
+            with_fp(&pin).expected_fingerprint.as_deref(),
+            Some(pin.as_str())
+        );
+        // A grouped, uppercase display value is the same pin.
+        let grouped = format_fingerprint(&pin.to_ascii_uppercase());
+        assert_eq!(
+            with_fp(&grouped).expected_fingerprint.as_deref(),
+            Some(pin.as_str())
+        );
+        // A complete pin never requires a prompt, and an insecure relay never
+        // lets a pin replace the manual comparison.
+        assert_eq!(with_fp(&pin).auto_confirm_fingerprint(), Some(pin.as_str()));
+        assert!(!with_fp(&pin).is_insecure_transport());
+        let plaintext = parse_pairing_uri(&format!(
+            "whalerein://pair?v=1&access={}&host=host-1&token={TOKEN}&fp={pin}",
+            urlencoding("http://access.example.test")
+        ))
+        .expect("plaintext invitation");
+        assert!(plaintext.is_insecure_transport());
+        assert_eq!(plaintext.auto_confirm_fingerprint(), None);
+    }
+
+    #[test]
+    fn rejects_malformed_or_duplicated_fingerprint_pins() {
+        for pin in [
+            "abc".to_owned(),
+            String::new(),
+            "zz".repeat(32),
+            "ab".repeat(32) + "c",
+            "ab".repeat(31),
+        ] {
+            let uri = format!(
+                "whalerein://pair?v=1&access={}&host=host-1&token={TOKEN}&fp={}",
+                urlencoding(ACCESS),
+                urlencoding(&pin)
+            );
+            assert!(
+                parse_pairing_uri(&uri).is_err(),
+                "a corrupt pin must fail closed instead of prompting: {pin:?}"
+            );
+        }
+        let duplicated = format!(
+            "whalerein://pair?v=1&access={}&host=host-1&token={TOKEN}&fp=a&fp=b",
+            urlencoding(ACCESS)
+        );
+        assert!(parse_pairing_uri(&duplicated).is_err());
+    }
+
+    #[test]
+    fn a_secure_pin_resolves_without_asking_the_shell() {
+        let pin = "cd".repeat(32);
+        let decision = resolve_pairing_decision(&with_fp(&pin), &prompt(), |_| {
+            panic!("a pinned secure invitation must not prompt the shell")
+        });
+        assert!(decision.approve);
+        assert_eq!(decision.expected_fingerprint.as_deref(), Some(pin.as_str()));
+    }
+
+    #[test]
+    fn an_unpinned_or_plaintext_invitation_still_asks_the_shell() {
+        // No pin at all: legacy invitations keep the manual comparison.
+        let decision = resolve_pairing_decision(&uri(), &prompt(), |prompt| {
+            assert_eq!(prompt.fingerprint, "00".repeat(32));
+            PairingDecision::approve()
+        });
+        assert!(decision.approve);
+        assert_eq!(decision.expected_fingerprint, None);
+
+        // A pin delivered over plaintext HTTP could have been rewritten in
+        // flight, so it is ignored and the shell still prompts.
+        let plaintext = parse_pairing_uri(&format!(
+            "whalerein://pair?v=1&access={}&host=host-1&token={TOKEN}&fp={}",
+            urlencoding("http://access.example.test"),
+            "ef".repeat(32)
+        ))
+        .expect("plaintext invitation");
+        let decision =
+            resolve_pairing_decision(&plaintext, &prompt(), |_| PairingDecision::approve());
+        assert!(decision.approve);
+        assert_eq!(decision.expected_fingerprint, None);
+    }
+
+    fn prompt() -> crate::api::PairingPrompt {
+        crate::api::PairingPrompt {
+            host_id: "host-1".into(),
+            access_url: ACCESS.into(),
+            fingerprint: "00".repeat(32),
+            fingerprint_display: format_fingerprint(&"00".repeat(32)),
+            display_name: "Fixture Hub".into(),
+            os_family: "macos".into(),
+        }
     }
 
     #[test]

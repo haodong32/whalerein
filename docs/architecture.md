@@ -188,8 +188,11 @@ Core and Hub share `crates/crypto` for hybrid identities,
 SIGMA-I, records, replay windows and attachment STREAM framing. Protocol v1
 uses ephemeral X25519 and ML-KEM-768, with Ed25519 and ML-DSA-65
 authentication. Pairing confirms the fingerprint of the authenticated hybrid
-Host identity. Access observes routing metadata only; E2EE payloads stay
-opaque. Public HTTPS and WebSocket negotiate TLS 1.3 with `X25519MLKEM768`.
+Host identity: an HTTPS invitation carries that fingerprint as an out-of-band
+`fp` parameter, so Core verifies the Noise responder against the QR code without
+a manual comparison, while plaintext invitations (whose QR could not protect the
+value) keep the manual confirmation page. Access observes routing metadata only;
+E2EE payloads stay opaque. Public HTTPS and WebSocket negotiate TLS 1.3 with `X25519MLKEM768`.
 
 Access commits revocation before disconnecting the device and notifying hosts.
 A reconnecting host waits for revocation replay before accepting new channels.

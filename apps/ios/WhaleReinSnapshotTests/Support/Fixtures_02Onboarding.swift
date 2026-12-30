@@ -406,6 +406,19 @@ enum OnboardingBucketFixtures {
         return model
     }
 
+    /// Pushes the flow's deterministic status seam so the connecting and paired
+    /// cards render without a live Core pairing attempt or wall-clock delay.
+    static func setPairingStatus(
+        _ model: StandalonePairingFlowModel,
+        busy: Bool,
+        completed: Bool
+    ) {
+        #if DEBUG
+        model.busyOverride = busy
+        model.completedOverride = completed
+        #endif
+    }
+
     static func standalonePairingFlowView(
         _ model: StandalonePairingFlowModel,
         capture: (any QRCodeCapturing)? = nil,

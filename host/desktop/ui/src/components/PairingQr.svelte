@@ -1,7 +1,7 @@
 <script lang="ts">
   import { encode } from 'uqr';
 
-  let { value }: { value: string } = $props();
+  let { value, size = 180 }: { value: string; size?: number } = $props();
 
   const qr = $derived.by(() => {
     try {
@@ -17,14 +17,13 @@
   });
 </script>
 
-<div class="qr-frame">
+<div class="qr-frame" style={`--qr-size: ${size}px`}>
   {#if qr}
     <div class="qr" role="img" aria-label="Pairing QR code" style={`--qr-columns: ${qr.columns}`}>
       {#each qr.cells as filled}
         <span class:filled></span>
       {/each}
     </div>
-    <p class="qr-caption">Scan with WhaleRein</p>
   {:else}
     <p class="qr-caption">QR code unavailable</p>
   {/if}

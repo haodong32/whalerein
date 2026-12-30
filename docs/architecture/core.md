@@ -186,6 +186,17 @@ invitation, arming the prompt supervisor or spawning the backend attempt, so a
 Cloud shell never observes a pairing transition. Core's pairing facade keeps
 the same guard as the second line of defense.
 
+`pairing::parse_pairing_uri` accepts an optional `fp` parameter: the Hub's
+hybrid fingerprint delivered out-of-band by the QR code. Over HTTPS (and a
+`wss`/derived WebSocket) Core confirms the Noise responder directly from that
+value, which is the same comparison the shell's confirmation page would make,
+so no `PairingPrompt` is emitted and the shell sees only the terminal outcome.
+A plaintext `http`/`ws` invitation ignores `fp` and keeps the manual page, and
+a malformed or duplicated `fp` fails closed as `invalid_uri` instead of
+silently degrading to a prompt. `PairingDecision::expect` still re-checks the
+pin inside the initiator, so a mismatched responder fails with
+`FingerprintMismatch` before message 3.
+
 Cloud pairing records a recoverable operation per Host before requesting a
 signed authorization. The Noise peer must match the authorized Host key, and
 Core saves the pinned Host only after Access confirms activation. Sensitive

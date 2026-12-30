@@ -270,7 +270,6 @@ export interface HubBridge {
   ownerAgentIncarnation(agentId: string): Promise<AgentIncarnation | null>;
   disconnectDevice(deviceId: string): Promise<void>;
   revokeDevice(deviceId: string): Promise<void>;
-  decidePairing(claimId: string, approve: boolean): Promise<void>;
   diagnosticsEndpoint(): Promise<DiagnosticsEndpoint>;
   serviceSettings(): Promise<ServiceSettings>;
   switchServiceMode(mode: ServiceMode, cloudEnvironment: CloudEnvironment): Promise<void>;
