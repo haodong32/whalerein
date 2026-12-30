@@ -37,11 +37,14 @@ OpenCode-specific code.
 
 - **Entry point**: Default export is the OpenCode v2 plugin definition:
   `{ id: "whalerein-opencode-app-server", async setup(ctx) { ...; return () => server.close() } }`.
-- **Per-workspace isolation**: OpenCode v2 invokes `setup(ctx)` once per opened
-  workspace location (`ctx.location.directory`). The plugin derives a stable
-  `profile_id = sha256("opencode\0" + canonical_directory)` without writing any
-  state files, so reopening the same workspace preserves Agent identity while
-  different workspaces remain independent Agents.
+- **Multi-workspace aggregation**: OpenCode v2 invokes `setup(ctx)` once per
+  opened workspace location (`ctx.location.directory`) inside the same
+  `opencode-cli` process. The plugin shares one in-process App Server singleton
+  (via a `globalThis` symbol slot, `profile: "Local"`,
+  `profile_id = sha256("opencode\0" + canonical_config_dir)`) across all active
+  workspaces, routing RPCs by `session_id` / `cwd` and deduplicating events by
+  `event.id` and `location.directory`. Mobile clients group sessions by each
+  session's `cwd`.
 - **Non-blocking bootstrap**: OpenCode v2 enforces a 5-second plugin boot
   budget. `setup(ctx)` validates `ctx.app.version >= 2.0.0`, cleans dead
   sockets, starts the private `0700` Unix socket under `<runtime-root>/opencode/`,

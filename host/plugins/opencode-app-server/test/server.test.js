@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, realpath, rm } from 'node:fs/promises'
 import { createConnection } from 'node:net'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -51,22 +51,53 @@ function connectRpc(socketPath) {
   })
 }
 
-test('default export matches OpenCode v2 plugin definition and cleans up on dispose', async () => {
+test('default export shares one singleton socket across multiple workspaces and closes on last dispose', async () => {
   assert.equal(plugin.id, PLUGIN_ID)
   assert.equal(typeof plugin.setup, 'function')
   const fixture = await createFixture()
+  const ws2Dir = join(fixture.root, 'project-2')
+  await mkdir(ws2Dir, { recursive: true })
   const runDir = await realpath(await mkdtemp('/tmp/wr-oc-srv-'))
-  const fake = createFakeOpenCode({ directory: fixture.directory, configDir: fixture.configDir })
-  const dispose = await plugin.setup(fake.ctx, {
-    directory: runDir,
-    env: { XDG_CONFIG_HOME: join(fixture.root, 'config') },
-  })
-  assert.equal(typeof dispose, 'function')
-  await dispose()
+  const fake1 = createFakeOpenCode({ directory: fixture.directory, configDir: fixture.configDir })
+  const fake2 = createFakeOpenCode({ directory: ws2Dir, configDir: fixture.configDir })
+  const opts = { directory: runDir, env: { XDG_CONFIG_HOME: join(fixture.root, 'config') } }
+
+  const dispose1 = await plugin.setup(fake1.ctx, opts)
+  const dispose2 = await plugin.setup(fake2.ctx, opts)
+  const socks = (await readdir(runDir)).filter(f => f.endsWith('.sock'))
+  assert.equal(socks.length, 1, 'multiple workspaces share one Unix socket')
+
+  const rpc = await connectRpc(join(runDir, socks[0]))
+  try {
+    const init = await rpc.call('initialize', {
+      protocol_version: 1,
+      client: { name: 'test', version: '0.1.0' },
+    })
+    assert.equal(init.profile, 'Local')
+    const s1 = await rpc.call('session.create', {
+      cwd: fixture.directory,
+      expected_incarnation_id: init.incarnation_id,
+    })
+    const s2 = await rpc.call('session.create', {
+      cwd: ws2Dir,
+      expected_incarnation_id: init.incarnation_id,
+    })
+    const listed = await rpc.call('session.list')
+    assert.equal(listed.items.length, 2)
+    assert.equal(listed.items.find(i => i.session_id === s1.session_id).cwd, fixture.directory)
+    assert.equal(listed.items.find(i => i.session_id === s2.session_id).cwd, ws2Dir)
+  } finally {
+    rpc.close()
+  }
+
+  // Disposing first workspace keeps the server alive for the second.
+  await dispose1()
+  // Disposing last workspace closes the singleton server cleanly.
+  await dispose2()
   await rm(runDir, { recursive: true, force: true })
 })
 
-test('starts transport, pumps ctx.event.subscribe(), and closes cleanly', async () => {
+test('starts transport, pumps and deduplicates ctx.event.subscribe(), and closes cleanly', async () => {
   const fixture = await createFixture()
   const runDir = await realpath(await mkdtemp('/tmp/wr-oc-srv-'))
   const fake = createFakeOpenCode({ directory: fixture.directory, configDir: fixture.configDir })
@@ -85,6 +116,7 @@ test('starts transport, pumps ctx.event.subscribe(), and closes cleanly', async 
       client: { name: 'test', version: '0.1.0' },
     })
     assert.equal(init.product, 'opencode')
+    assert.equal(init.profile, 'Local')
     assert.equal(init.product_version, '2.7.0')
     assert.equal(init.projection, 'whalerein/app-server/v1')
     assert.ok(init.capabilities.includes('session.list'))
@@ -94,17 +126,15 @@ test('starts transport, pumps ctx.event.subscribe(), and closes cleanly', async 
     const watched = await rpc.call('session.watch', { session_id: created.session_id })
     assert.ok(watched.watch_id)
 
-    // Push live events through ctx.event.subscribe() async iterator.
-    fake.pushEvent({ type: 'session.execution.started', data: { sessionID: created.session_id } })
-    fake.pushEvent({
-      type: 'session.text.delta',
-      data: { sessionID: created.session_id, assistantMessageID: 'm_a1', ordinal: 0, delta: 'hello' },
-    })
+    // Duplicate event.id is deduplicated; foreign location events are ignored.
+    fake.pushEvent({ id: 'ev_1', type: 'session.execution.started', data: { sessionID: created.session_id } })
+    fake.pushEvent({ id: 'ev_2', type: 'session.text.delta', data: { sessionID: created.session_id, assistantMessageID: 'm_a1', ordinal: 0, delta: 'hello' } })
+    fake.pushEvent({ id: 'ev_2', type: 'session.text.delta', data: { sessionID: created.session_id, assistantMessageID: 'm_a1', ordinal: 0, delta: 'hello' } })
+    fake.pushEvent({ id: 'ev_3', type: 'session.text.delta', location: { directory: '/other' }, data: { sessionID: created.session_id, assistantMessageID: 'm_a1', ordinal: 0, delta: 'skip' } })
     await new Promise(resolve => setTimeout(resolve, 40))
-    const methods = rpc.notifications.map(n => n.method)
-    assert.ok(methods.includes('run_phase'))
-    assert.ok(methods.includes('live.started'))
-    assert.ok(methods.includes('live.delta'))
+    const deltas = rpc.notifications.filter(n => n.method === 'live.delta')
+    assert.equal(deltas.length, 1)
+    assert.equal(deltas[0].params.text, 'hello')
 
     // Known-but-unimplemented method returns unsupported_capability.
     await assert.rejects(

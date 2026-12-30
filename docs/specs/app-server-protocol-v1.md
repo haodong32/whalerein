@@ -1969,9 +1969,9 @@ projection and the capability vocabulary are unchanged (section 13.2).
 | `projection` | `whalerein/app-server/v1` |
 | `server_version` | plugin package version |
 | `product_version` | OpenCode version from `ctx.app.version` |
-| `profile` | sanitized `basename` of the canonical workspace directory |
-| `profile_id` | `sha256("opencode\0" + canonical workspace directory)`, derived on every start and never persisted |
-| `profile_dir` | the workspace directory the OpenCode location serves |
+| `profile` | `Local` (one installation-wide Agent aggregating all active workspaces) |
+| `profile_id` | `sha256("opencode\0" + canonical config directory)`, derived on every start and never persisted |
+| `profile_dir` | the OpenCode config directory (`$XDG_CONFIG_HOME/opencode` or `~/.config/opencode`) |
 | `home_dir` | the OpenCode config directory (`$XDG_CONFIG_HOME/opencode` or `~/.config/opencode`) |
 | Runtime directory | `<root>/opencode` (generic `WHALEREIN_APP_SERVER_RUN_DIR` override only; no product variable) |
 | Source projection (reply evidence only) | `whalerein/opencode/v1`, locator `oc:msg:<assistant message id>` |

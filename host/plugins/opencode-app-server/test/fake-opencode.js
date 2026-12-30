@@ -142,7 +142,7 @@ export function createFakeOpenCode({
       async create(body = {}) {
         fail('session.create')
         state.createCalls.push(body)
-        const id = `ses_created_${state.createCalls.length}`
+        const id = `ses_${state.directory.replace(/[^a-z0-9]/gi, '_')}_${state.createCalls.length}`
         const session = {
           id,
           projectID: 'proj_fake',

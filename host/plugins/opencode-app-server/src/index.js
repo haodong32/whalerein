@@ -2,17 +2,16 @@
  * OpenCode v2 plugin entry point.
  *
  * OpenCode v2 requires a default export definition object with `id` and
- * `setup(ctx)`. Returning a cleanup function ensures the Unix socket and event
- * pump shut down cleanly on location dispose or plugin reload.
+ * `setup(ctx)`. `attachWorkspace` shares one in-process App Server (`Local`)
+ * across all opened workspace locations and cleans up cleanly on dispose.
  */
 
 import { PLUGIN_ID } from './constants.js'
-import { createAppServer } from './server.js'
+import { attachWorkspace } from './server.js'
 
 export default {
   id: PLUGIN_ID,
   async setup(ctx, options) {
-    const server = await createAppServer({ ctx, options: options ?? {} })
-    return () => server.close()
+    return attachWorkspace({ ctx, options: options ?? {} })
   },
 }

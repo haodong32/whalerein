@@ -388,21 +388,31 @@ export function createSessions({ client, directory, live, approvals, models } = 
     const cwd = params.cwd
     const workspaceId = params.workspace_id
     if (cwd !== undefined && workspaceId !== undefined) throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
-    if (cwd !== undefined && cwd !== directory) throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
-    if (workspaceId !== undefined && workspaceId !== directory) throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
+    const targetDir = cwd ?? workspaceId
+    if (targetDir !== undefined) {
+      if (typeof targetDir !== 'string' || targetDir.length === 0) {
+        throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
+      }
+      if (typeof client.hasDirectory === 'function' ? !client.hasDirectory(targetDir) : targetDir !== directory) {
+        throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
+      }
+    }
     let agentId
     if (params.preset !== undefined) {
       if (typeof params.preset !== 'string' || params.preset.length === 0) {
         throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
       }
-      const agents = await client.agentList().catch(() => null)
+      const listAgents = typeof client.agentListFor === 'function'
+        ? () => client.agentListFor(targetDir)
+        : () => client.agentList()
+      const agents = await listAgents().catch(() => null)
       const match = Array.isArray(agents)
         ? agents.find(candidate => candidate?.id === params.preset || candidate?.name === params.preset)
         : undefined
       if (!match) throw rpcError(ERROR.CREATE_PRESET_NOT_FOUND, 'create_preset_not_found')
       agentId = stringOf(match.id) ?? params.preset
     }
-    const created = await client.sessionCreate({})
+    const created = await client.sessionCreate({}, targetDir === undefined ? undefined : { cwd: targetDir })
     const sessionId = stringOf(created?.id)
     if (!sessionId) throw rpcError(ERROR.UNAVAILABLE, 'unavailable')
     updateSessionInfo(created)

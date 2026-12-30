@@ -1,15 +1,13 @@
 /**
  * Identity for the OpenCode v2 app server.
  *
- * OpenCode has no durable profile store: the workspace directory the location
- * serves is the profile dimension. The kit derives the profile ID from
- * `profileId.derive`, canonical paths and the incarnation; this module owns the
- * OpenCode parts: config-directory resolution, profile-name sanitizing, and the
- * minimum-version gate against `ctx.app.version`.
+ * OpenCode v2 runs a single background server process across all opened
+ * workspaces. The plugin exposes one installation-wide Agent (`profile: "Local"`)
+ * keyed by the canonical OpenCode config directory, matching `Codex · Local`
+ * and letting mobile clients group sessions by each session's `cwd`.
  */
 
-import { basename } from 'node:path'
-import { realpath } from 'node:fs/promises'
+import { mkdir, realpath } from 'node:fs/promises'
 
 import { assertMinimumVersion, createIdentity as createKitIdentity } from '@whalerein/app-server-kit'
 
@@ -18,18 +16,8 @@ import { deriveProfileId, OPENCODE_PRODUCT } from './product.js'
 
 export { deriveProfileId }
 
-const PROFILE_SEGMENT = /[^A-Za-z0-9._-]/g
-const MAX_PROFILE_LENGTH = 64
+export const DEFAULT_PROFILE = 'Local'
 const MINIMUM_VERSION_MESSAGE = `OpenCode app server requires OpenCode ${MIN_OPENCODE_VERSION} or later`
-
-/**
- * Sanitize a workspace directory name into the display-only `profile` value:
- * `[A-Za-z0-9._-]`, at most 64 characters, empty becomes `root`.
- */
-export function sanitizeProfile(name) {
-  const value = typeof name === 'string' ? name.replace(PROFILE_SEGMENT, '-').slice(0, MAX_PROFILE_LENGTH) : ''
-  return value.length > 0 ? value : 'root'
-}
 
 /** Resolve the OpenCode config directory from the same inputs OpenCode uses. */
 export function configDirectory({ env = process.env, home } = {}) {
@@ -43,30 +31,24 @@ export function configDirectory({ env = process.env, home } = {}) {
   return `${userHome.replace(/\/+$/, '')}/.config/opencode`
 }
 
+async function canonicalizeConfig(path) {
+  await mkdir(path, { recursive: true })
+  return realpath(path)
+}
+
 /**
- * Build the RFC v1 handshake identity for one OpenCode v2 location instance.
- *
- * `version` comes from `ctx.app.version` (or may be overridden by tests) and is
- * gated against `MIN_OPENCODE_VERSION`.
+ * Build the RFC v1 handshake identity for the OpenCode v2 installation.
  */
-export async function createIdentity({ directory, version, configDir, env, home } = {}) {
-  if (typeof directory !== 'string' || directory.length === 0) {
-    throw new Error('OpenCode app server requires the served directory')
-  }
-  let canonicalDirectory
-  try {
-    canonicalDirectory = await realpath(directory)
-  } catch {
-    throw new Error('OpenCode app server requires the served directory to exist')
-  }
+export async function createIdentity({ version, configDir, env, home, profile = DEFAULT_PROFILE } = {}) {
   assertMinimumVersion(version, MIN_OPENCODE_VERSION, MINIMUM_VERSION_MESSAGE)
-  const canonicalConfig = typeof configDir === 'string' && configDir.length > 0 ? configDir : configDirectory({ env, home })
+  const rawConfig = typeof configDir === 'string' && configDir.length > 0 ? configDir : configDirectory({ env, home })
+  const canonicalConfig = await canonicalizeConfig(rawConfig)
   return createKitIdentity({
     product: OPENCODE_PRODUCT,
     profileContext: {
-      dir: canonicalDirectory,
+      dir: canonicalConfig,
       home: canonicalConfig,
-      name: sanitizeProfile(basename(canonicalDirectory)),
+      name: profile,
     },
     describeVersion: () => version,
   })

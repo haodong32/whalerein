@@ -46,7 +46,7 @@ test('wraps the OpenCode v2 plugin context and paginates session.list', async ()
   assert.deepEqual(await client.agentList(), fake.state.agents)
 
   const created = await client.sessionCreate({})
-  assert.equal(created.id, 'ses_created_1')
+  assert.match(created.id, /^ses_/)
   assert.equal((await client.sessionGet(created.id)).id, created.id)
   assert.deepEqual(await client.sessionContext(created.id), [])
   await client.sessionPrompt(created.id, { text: 'hi' })
