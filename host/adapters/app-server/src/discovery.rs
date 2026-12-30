@@ -1,9 +1,7 @@
 //! Probe per-incarnation endpoints inside the owner-only runtime directory.
 
 use std::io;
-use std::path::Path;
-#[cfg(unix)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures_util::{stream, StreamExt};
@@ -89,6 +87,26 @@ fn private_path(
 }
 
 #[cfg(unix)]
+pub(crate) async fn connect_any(
+    spec: &ProductSpec,
+    runtimes: &[PathBuf],
+    endpoint: &str,
+) -> Result<Instance, AdapterError> {
+    let display = spec.display_name;
+    let path = endpoint.strip_prefix("unix://").map(Path::new);
+    if let Some(runtime) = path.and_then(|path| {
+        runtimes
+            .iter()
+            .find(|runtime| path.parent() == Some(runtime.as_path()))
+    }) {
+        return connect(spec, runtime, endpoint).await;
+    }
+    Err(AdapterError::AttachmentRejected(format!(
+        "invalid {display} App Server endpoint"
+    )))
+}
+
+#[cfg(unix)]
 pub(crate) async fn connect(
     spec: &ProductSpec,
     runtime: &Path,
@@ -170,6 +188,31 @@ fn unsafe_windows_runtime(display_name: &str) -> AdapterError {
 }
 
 #[cfg(windows)]
+pub(crate) async fn connect_any(
+    spec: &ProductSpec,
+    runtimes: &[PathBuf],
+    endpoint: &str,
+) -> Result<Instance, AdapterError> {
+    use dsh_app_server_pipe::valid_endpoint_id;
+    let display = spec.display_name;
+    let id = endpoint
+        .strip_prefix("pipe://")
+        .filter(|id| valid_endpoint_id(id))
+        .ok_or_else(|| {
+            AdapterError::AttachmentRejected(format!("invalid {display} App Server pipe endpoint"))
+        })?;
+    let pointer_name = format!("{id}.pipe");
+    if let Some(runtime) = runtimes
+        .iter()
+        .find(|runtime| runtime.join(&pointer_name).exists())
+    {
+        return connect(spec, runtime, endpoint).await;
+    }
+    let primary = runtimes.first().ok_or(AdapterError::Unsupported)?;
+    connect(spec, primary, endpoint).await
+}
+
+#[cfg(windows)]
 pub(crate) async fn connect(
     spec: &ProductSpec,
     runtime: &Path,
@@ -230,9 +273,9 @@ async fn initialize(
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) async fn connect(
+pub(crate) async fn connect_any(
     _spec: &ProductSpec,
-    _runtime: &Path,
+    _runtimes: &[PathBuf],
     _endpoint: &str,
 ) -> Result<Instance, AdapterError> {
     Err(AdapterError::Unsupported)
@@ -313,10 +356,11 @@ mod windows_pipe_tests {
             assert_eq!(request["method"], "initialize");
             let response = json!({
                 "jsonrpc": "2.0", "id": request["id"], "result": {
-                    "protocol_version": 1, "server_version": "1.0.0", "profile": "test",
+                    "protocol_version": 1, "server_version": "1.0.0",
+                    "product": spec.product, "display_name": spec.display_name,
+                    "projection": spec.projection, "profile": "test",
                     "profile_id": "12345678901234567890123456789012", "profile_dir": profile,
-                    // Wire compatibility member (see `protocol::Initialize`).
-                    "dsh_home": canonical_home, "incarnation_id": "0123abcd123456789012345678901234",
+                    "home_dir": canonical_home, "incarnation_id": "0123abcd123456789012345678901234",
                     "capabilities": ["session.list"],
                     "features": {"live_text": false, "live_reasoning": false, "tool_activity": false,
                       "conversation_notices": false, "attachments": false},

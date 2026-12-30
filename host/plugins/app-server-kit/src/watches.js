@@ -145,7 +145,7 @@ export function createWatchBook({ maxPerClient = DEFAULT_MAX_WATCHES, pageBudget
         event,
       }), onWrite)
     }
-    entry.questionChanged = (method = 'question.changed') => {
+    entry.questionChanged = (method = 'questions.changed') => {
       if (entry.closed || entry.signal.aborted) return
       if (!entry.ready) {
         // The client does not know this watch ID yet; order the change after
@@ -155,7 +155,7 @@ export function createWatchBook({ maxPerClient = DEFAULT_MAX_WATCHES, pageBudget
       }
       entry.client.notify(method, { watch_id: entry.id, session_id: entry.session_id })
     }
-    entry.flushQuestionChange = (method = 'question.changed') => {
+    entry.flushQuestionChange = (method = 'questions.changed') => {
       if (!entry.pendingQuestionChange || entry.closed || entry.signal.aborted) return
       entry.pendingQuestionChange = false
       entry.client.notify(method, { watch_id: entry.id, session_id: entry.session_id })
@@ -196,7 +196,7 @@ export function createWatchBook({ maxPerClient = DEFAULT_MAX_WATCHES, pageBudget
     return [...(bySession.get(sessionId) ?? [])]
   }
 
-  function questionChanged(sessionId, method = 'question.changed') {
+  function questionChanged(sessionId, method = 'questions.changed') {
     for (const entry of forSession(sessionId)) entry.questionChanged(method)
   }
 

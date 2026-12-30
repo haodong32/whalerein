@@ -351,12 +351,12 @@ function serve(socket, context) {
     })
   }
 
-  function collapseWatch(channel, channelKey, session, latestSeq) {
+  function collapseWatch(channel, channelKey, session, latestSeq, reason = 'overflow') {
     const gapLine = notificationFrame(channel.gapMethod, channel.gapParams({
       channel: channelKey,
       session,
       latestSeq,
-      reason: 'overflow',
+      reason,
     }))
     const existing = gaps.get(channelKey)
     if (existing) {
@@ -419,7 +419,8 @@ function serve(socket, context) {
     if (gaps.has(channelKey) || (watchCounts.get(channelKey) ?? 0) >= watchLimit
         || line.length > MAX_FRAME_BYTES + 1
         || queuedBytes + line.length > limits.maxPendingBytes || queue.length >= limits.maxQueuedFrames) {
-      collapseWatch(channel, channelKey, session, seq)
+      const reason = line.length > MAX_FRAME_BYTES + 1 ? 'event_too_large' : 'overflow'
+      collapseWatch(channel, channelKey, session, seq, reason)
       if (queuedBytes > limits.maxPendingBytes || queue.length > limits.maxQueuedFrames) {
         // Keep the connection alive by collapsing other watches to gaps.
         evictWatches(0)

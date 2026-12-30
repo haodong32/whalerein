@@ -13,7 +13,7 @@ use whalerein_hub::{
 };
 
 use crate::connection::AppServerConnection;
-use crate::discovery::{connect, instances, Instance};
+use crate::discovery::{connect_any, instances, Instance};
 use crate::installer::{
     installed_app_server, previous_plugin_installed, InstallOutcome, PluginInstaller, ProcessRunner,
 };
@@ -109,6 +109,19 @@ impl AppServerAdapter {
 
     pub fn spec(&self) -> &'static ProductSpec {
         self.config.spec
+    }
+
+    fn runtime_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if let Some(runtime) = &self.runtime {
+            dirs.push(runtime.clone());
+        }
+        for legacy in legacy_runtime_dirs(self.config.spec) {
+            if !dirs.contains(&legacy) {
+                dirs.push(legacy);
+            }
+        }
+        dirs
     }
 
     async fn active(&self) -> Result<Vec<Instance>, AdapterError> {
@@ -489,8 +502,11 @@ impl AgentAdapter for AppServerAdapter {
 
     async fn attach(&self, candidate: &AgentCandidate) -> Result<AttachedInstance, AdapterError> {
         let spec = self.config.spec;
-        let runtime = self.runtime.as_ref().ok_or(AdapterError::Unsupported)?;
-        let instance = connect(spec, runtime, &candidate.endpoint.descriptor).await?;
+        if self.runtime.is_none() {
+            return Err(AdapterError::Unsupported);
+        }
+        let runtimes = self.runtime_dirs();
+        let instance = connect_any(spec, &runtimes, &candidate.endpoint.descriptor).await?;
         if self.config.product_home.is_some()
             && canonical_profile_path(&instance.hello.home_dir)
                 .ok()

@@ -272,10 +272,18 @@ test('watch notifications are RFC v1 and never carry native events', POSIX, asyn
 })
 
 test('startup removes dead sockets and tokens left by a crashed predecessor', POSIX, async t => {
+  const { execFile } = await import('node:child_process')
+  const { promisify } = await import('node:util')
+  const { chmod } = await import('node:fs/promises')
   const app = await cordisFixture(t)
   await mkdir(app.runtime, { recursive: true, mode: 0o700 })
   const dead = join(app.runtime, 'deadbeef-00000000.sock')
-  await writeFile(dead, '', { mode: 0o600 })
+  await promisify(execFile)(process.execPath, [
+    '-e',
+    "import('node:net').then(({ createServer }) => createServer().listen(process.argv[1], () => process.exit(0)))",
+    dead,
+  ])
+  await chmod(dead, 0o600)
   await writeFile(join(app.runtime, 'deadbeef-00000000.token'), 'stale\n', { mode: 0o600 })
   await app.start()
   const entries = await readdir(app.runtime)

@@ -97,6 +97,22 @@ test('rejects linked, foreign-owned and overly permissive runtime directories', 
   assert.equal(await isPrivateFile(join(real, 'token')), false)
 })
 
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+
+const execFileAsync = promisify(execFile)
+
+async function createDeadSocket(path) {
+  // Spawn a child that binds a Unix domain socket and exits abruptly without
+  // closing the server, leaving a real dead socket inode on disk.
+  await execFileAsync(process.execPath, [
+    '-e',
+    "import('node:net').then(({ createServer }) => createServer().listen(process.argv[1], () => process.exit(0)))",
+    path,
+  ])
+  await chmod(path, 0o600)
+}
+
 async function runtimeFixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'app-server-kit-cleanup-'))
   t.after(() => rm(root, { recursive: true, force: true }))
@@ -109,7 +125,7 @@ test('removes dead same-user sockets together with their token', POSIX, async t 
   const { directory } = await runtimeFixture(t)
   const socket = join(directory, 'aaaa-bbbb.sock')
   const token = join(directory, 'aaaa-bbbb.token')
-  await writeFile(socket, '', { mode: 0o600 })
+  await createDeadSocket(socket)
   await writeFile(token, 'secret\n', { mode: 0o600 })
   const result = await cleanupDeadEndpoints({ directory, connectTimeoutMs: 50 })
   assert.deepEqual(result.removed.sort(), [socket, token].sort())
@@ -122,7 +138,7 @@ test('keeps live endpoints and their token while removing unrelated stale files'
   const liveToken = join(directory, 'live-0001.token')
   const dead = join(directory, 'dead-0002.sock')
   await writeFile(liveToken, 'secret\n', { mode: 0o600 })
-  await writeFile(dead, '', { mode: 0o600 })
+  await createDeadSocket(dead)
   const server = createServer()
   t.after(() => server.close())
   await new Promise(resolveListen => server.listen(live, resolveListen))
@@ -130,21 +146,29 @@ test('keeps live endpoints and their token while removing unrelated stale files'
   const result = await cleanupDeadEndpoints({ directory, connectTimeoutMs: 50 })
   assert.deepEqual(result.removed, [dead])
   assert.deepEqual(result.kept.sort(), [live, liveToken].sort())
-  assert.equal((await lstat(live)).isSocket() || (await lstat(live)).isFile(), true)
+  assert.equal((await lstat(live)).isSocket(), true)
 })
 
-test('never follows symlinks or removes entries with wrong ownership/mode', POSIX, async t => {
+test('never follows symlinks or removes regular files or entries with wrong ownership/mode', POSIX, async t => {
   const { root, directory } = await runtimeFixture(t)
   const target = join(root, 'target.sock')
   await writeFile(target, '', { mode: 0o600 })
   await symlink(target, join(directory, 'link-0003.sock'))
   await writeFile(join(directory, 'wide-0004.sock'), '', { mode: 0o600 })
   await chmod(join(directory, 'wide-0004.sock'), 0o644)
+  await writeFile(join(directory, 'regular-0006.sock'), '', { mode: 0o600 })
   const result = await cleanupDeadEndpoints({ directory, connectTimeoutMs: 50 })
   assert.deepEqual(result.removed, [])
   assert.equal((await lstat(target)).size, 0)
   assert.equal((await lstat(join(directory, 'link-0003.sock'))).isSymbolicLink(), true)
-  assert.deepEqual(result.kept.sort(), [join(directory, 'link-0003.sock'), join(directory, 'wide-0004.sock')].sort())
+  assert.deepEqual(
+    result.kept.sort(),
+    [
+      join(directory, 'link-0003.sock'),
+      join(directory, 'regular-0006.sock'),
+      join(directory, 'wide-0004.sock'),
+    ].sort(),
+  )
 })
 
 test('reports unsafe directories and missing directories without throwing', POSIX, async t => {
@@ -165,7 +189,7 @@ test('reports unsafe directories and missing directories without throwing', POSI
 test('removes an orphaned paired token only when the socket was proven dead', POSIX, async t => {
   const { directory } = await runtimeFixture(t)
   const orphanSocket = join(directory, 'pair-0005.sock')
-  await writeFile(orphanSocket, '', { mode: 0o600 })
+  await createDeadSocket(orphanSocket)
   const orphanToken = join(directory, 'pair-0005.token')
   await writeFile(orphanToken, 'secret\n', { mode: 0o600 })
   const result = await cleanupDeadEndpoints({ directory, connectTimeoutMs: 50 })

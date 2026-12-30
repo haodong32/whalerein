@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { ERROR, rpcError } from './constants.js'
 import { createActivityWatches } from './activity-watches.js'
 import {
-  HistoryTooLargeError, aggregateTurns, buildHistoryPage, byteBudgetFor, encodeProjectedCursor,
+  HistoryCursorError, HistoryTooLargeError, aggregateTurns, buildHistoryPage, byteBudgetFor, encodeProjectedCursor,
   estimatedMessageBytes, parseProjectedCursor, startsOnTurnBoundary, unresolvedRetryTurns,
 } from './history.js'
 import { observeLifecycle } from './lifecycle.js'
@@ -620,6 +620,9 @@ export function createSessions(ctx, {
       // knows the read cannot progress instead of retrying an uncertain page.
       if (error instanceof HistoryTooLargeError) {
         throw rpcError(ERROR.RESPONSE_TOO_LARGE, 'response_too_large')
+      }
+      if (error instanceof HistoryCursorError) {
+        throw rpcError(ERROR.GUARD_MISMATCH, 'guard_mismatch')
       }
       throw error
     }

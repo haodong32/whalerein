@@ -127,11 +127,11 @@ export async function ensurePrivateDirectory(directory, uid = currentUid()) {
  * True when `path` is a non-symlink regular file or socket with exactly `mode`
  * permissions and (on POSIX) the expected owner.
  */
-export async function isPrivateFile(path, { uid = currentUid(), mode = 0o600 } = {}) {
+export async function isPrivateFile(path, { uid = currentUid(), mode = 0o600, socketOnly = false } = {}) {
   try {
     const info = await lstat(path)
     if (info.isSymbolicLink()) return false
-    if (!info.isFile() && !info.isSocket()) return false
+    if (socketOnly ? !info.isSocket() : (!info.isFile() && !info.isSocket())) return false
     if ((info.mode & 0o7777) !== mode) return false
     if (uid !== undefined && info.uid !== uid) return false
     return true
@@ -150,10 +150,14 @@ function probeEndpoint(path, timeoutMs) {
       socket.destroy()
       resolveProbe(alive)
     }
-    // A timeout cannot prove the endpoint dead, so it is treated as live.
+    // A timeout or transient OS error (EMFILE/ENFILE/ENOBUFS/EACCES) cannot
+    // prove the endpoint dead, so only ECONNREFUSED/ENOENT confirms death.
     socket.setTimeout(timeoutMs, () => finish(true))
     socket.once('connect', () => finish(true))
-    socket.once('error', () => finish(false))
+    socket.once('error', error => {
+      const dead = error?.code === 'ECONNREFUSED' || error?.code === 'ENOENT'
+      finish(!dead)
+    })
   })
 }
 
@@ -190,13 +194,15 @@ export async function cleanupDeadEndpoints({
       return { removed, kept, unsafe: 'runtime directory is not a private user-owned directory' }
     }
     const entries = await readdir(directory, { withFileTypes: true })
-    const suffix = `.${kinds[0]}`
+    const suffixes = kinds.map(kind => `.${kind}`)
     for (const entry of entries) {
-      if (!entry.name.endsWith(suffix)) continue
+      const suffix = suffixes.find(candidate => entry.name.endsWith(candidate))
+      if (!suffix) continue
       const base = entry.name.slice(0, -suffix.length)
       const socketPath = join(directory, entry.name)
       const tokenPath = join(directory, `${base}.token`)
-      if (!await isPrivateFile(socketPath, { uid })) {
+      const socketOnly = suffix === '.sock'
+      if (!await isPrivateFile(socketPath, { uid, socketOnly })) {
         kept.push(socketPath)
         continue
       }
@@ -235,7 +241,8 @@ export async function cleanupDeadEndpoints({
     return { removed, kept }
   } catch (error) {
     if (error?.code === 'ENOENT') return { removed, kept }
-    log?.(`app-server endpoint cleanup failed: ${error?.message ?? error}`)
-    return { removed, kept, unsafe: String(error?.message ?? error) }
+    const code = typeof error?.code === 'string' && error.code ? error.code : 'error'
+    log?.(`app-server endpoint cleanup failed (${code})`)
+    return { removed, kept, unsafe: code }
   }
 }

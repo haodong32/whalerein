@@ -1147,6 +1147,9 @@ impl AgentConnection for AppServerConnection {
                 input,
             } => {
                 let mut params = json!({"session_id": session.0, "request_id": request_id});
+                if !request_id.is_empty() && request_id.len() <= 128 {
+                    params["client_request_id"] = json!(request_id);
+                }
                 let (text, images) = match input {
                     TurnInput::Text(text) => (text, Vec::new()),
                     TurnInput::Steer { turn, text } => {
@@ -1720,7 +1723,13 @@ impl Watch {
                 }],
                 Err(_) => vec![self.gap("invalid-run-phase")],
             },
-            "session.upserted" if conversation => {
+            "session.upserted"
+                if conversation
+                    || (self.interests.conversation
+                        && params.get("watch_id").is_none()
+                        && params["session"]["session_id"].as_str()
+                            == Some(self.session.0.as_str())) =>
+            {
                 match serde_json::from_value::<WireSessionUpserted>(params) {
                     Ok(upserted) => vec![SourceEvent::SessionUpserted(session_summary(
                         upserted.session,
@@ -1730,7 +1739,12 @@ impl Watch {
                     Err(_) => vec![self.gap("invalid-session-event")],
                 }
             }
-            "session.withdrawn" if conversation => {
+            "session.withdrawn"
+                if conversation
+                    || (self.interests.conversation
+                        && params.get("watch_id").is_none()
+                        && params["session_id"].as_str() == Some(self.session.0.as_str())) =>
+            {
                 match params["session_id"].as_str().filter(|id| !id.is_empty()) {
                     Some(session_id) => vec![SourceEvent::SessionWithdrawn {
                         native_id: NativeSessionId(session_id.to_owned()),
@@ -1738,7 +1752,12 @@ impl Watch {
                     None => vec![self.gap("invalid-session-event")],
                 }
             }
-            "queue.changed" if conversation => {
+            "queue.changed"
+                if conversation
+                    || (self.interests.conversation
+                        && params.get("watch_id").is_none()
+                        && params["session_id"].as_str() == Some(self.session.0.as_str())) =>
+            {
                 match serde_json::from_value::<WireQueueChanged>(params) {
                     Ok(changed) => vec![SourceEvent::QueueChanged {
                         session: self.session.clone(),

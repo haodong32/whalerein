@@ -88,7 +88,7 @@ test('publishes opening snapshots with resume gaps, trimming and page budgets', 
     event: { cursor: 2, records: [], hasMore: true },
   })
   // The deferred question change is flushed after the opening snapshot.
-  assert.equal(resuming.notices[2].method, 'question.changed')
+  assert.equal(resuming.notices[2].method, 'questions.changed')
   assert.deepEqual(resuming.notices[2].params, { watch_id: entry.id, session_id: 's1' })
 
   // A trimmed snapshot that still exceeds the page budget only signals a gap.
@@ -149,12 +149,12 @@ test('watch books without a channel still own lifecycle but refuse to publish', 
   assert.equal(entry.pendingQuestionChange, true)
   entry.flushQuestionChange()
   assert.equal(entry.pendingQuestionChange, false)
-  assert.equal(owner.notices[0].method, 'question.changed')
+  assert.equal(owner.notices[0].method, 'questions.changed')
   // Not ready yet, so the fan-out is buffered until the opening snapshot.
   book.questionChanged('s1')
   assert.equal(entry.pendingQuestionChange, true)
   entry.flushQuestionChange()
-  assert.equal(owner.notices.filter(notice => notice.method === 'question.changed').length, 2)
+  assert.equal(owner.notices.filter(notice => notice.method === 'questions.changed').length, 2)
   book.closeAll()
   assert.equal(book.channel, null)
 })

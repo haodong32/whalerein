@@ -833,7 +833,7 @@ export function liveFromNativeFrame(frame) {
     const text = asString(get(chunk, 'text'))
     if (text === undefined) return null
     const kind = chunkType === 'text-delta' ? 'text' : 'reasoning'
-    return { attempt, update: { kind: 'delta', block_id: `${kind}-${index}`, kind, text } }
+    return { attempt, update: { block_id: `${kind}-${index}`, kind, text } }
   }
   if (chunkType !== 'block-end') return null
   const block = get(chunk, 'block')
@@ -888,7 +888,7 @@ export function liveFromNativeBaseline(baseline) {
       for (const text of texts) {
         if (nextIndex !== undefined && replayed >= nextIndex) break
         if (typeof text === 'string') {
-          updates.push({ kind: 'delta', block_id: blockId, kind, text })
+          updates.push({ block_id: blockId, kind, text })
         }
         replayed += 1
       }
@@ -1252,6 +1252,8 @@ export function projectWatchSnapshot(state, snapshot, context) {
     if (replay !== null) {
       // Insert before emitting so overlapping frames are dropped.
       state.liveRevisions.set(replay.attempt, replay.revision)
+      if (state.attempts.size >= MAX_HOISTED_ATTEMPTS) state.attempts.clear()
+      state.attempts.add(replay.attempt)
       turnNoteAttempt(state.turn, replay.attempt)
       for (const update of replay.updates) {
         out.push(liveNotification(resolved, replay.attempt, update))

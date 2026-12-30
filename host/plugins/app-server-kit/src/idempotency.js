@@ -42,7 +42,11 @@ export function createRequestDedupe({
   }
 
   function prune() {
-    while (entries.size > maxEntries) entries.delete(entries.keys().next().value)
+    if (entries.size <= maxEntries) return
+    for (const [key, entry] of entries) {
+      if (entries.size <= maxEntries) break
+      if (entry.state === 'done') entries.delete(key)
+    }
   }
 
   function settle(key, entry, result) {
