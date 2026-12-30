@@ -8,7 +8,8 @@
  * deduplicating cross-workspace events by `event.id`.
  */
 
-import { realpath } from 'node:fs/promises'
+import { realpath, stat } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
 
 import {
   cleanupDeadEndpoints, createApprovalArbiter, createRequestDedupe, runtimeDirectory, startTransport,
@@ -198,37 +199,55 @@ const SINGLETON_KEY = Symbol.for('whalerein.opencode.appServerHost')
 
 function singletonSlot() {
   if (!globalThis[SINGLETON_KEY]) {
-    globalThis[SINGLETON_KEY] = { host: null, pending: null }
+    globalThis[SINGLETON_KEY] = { host: null, pending: null, generation: null }
   }
   return globalThis[SINGLETON_KEY]
 }
 
+async function moduleGeneration() {
+  try {
+    const info = await stat(fileURLToPath(import.meta.url))
+    return `${Math.trunc(info.mtimeMs)}:${info.size}`
+  } catch {
+    return OPENCODE_PRODUCT.serverVersion
+  }
+}
+
 /**
  * Attach one OpenCode v2 workspace context to the process-wide singleton App
- * Server. Uses a `globalThis` symbol slot so cache-busted ESM imports per
- * workspace location still share one Unix socket.
+ * Server. Uses a `globalThis` symbol slot keyed by the plugin file's
+ * `(mtime, size)` generation so cache-busted ESM imports for multiple
+ * workspaces share one Unix socket, while a hot-reloaded updated plugin file
+ * cleanly replaces the previous server.
  */
 export async function attachWorkspace({ ctx, options = {} } = {}) {
   const slot = singletonSlot()
+  const generation = await moduleGeneration()
+  if (slot.pending) await slot.pending
+  if (slot.host && slot.generation !== generation) {
+    const stale = slot.host
+    slot.host = null
+    slot.generation = null
+    await stale.close().catch(() => {})
+  }
   if (!slot.host) {
-    if (!slot.pending) {
-      slot.pending = createAppServer({ ctx, options }).then(server => {
-        slot.host = server
-        return server
-      }).finally(() => {
-        slot.pending = null
-      })
-      const server = await slot.pending
-      const dir = await canonicalDirectory(ctx.location?.directory)
-      return async () => {
-        server.router.unregister(dir)
-        if (server.router.size() === 0 && slot.host === server) {
-          slot.host = null
-          await server.close()
-        }
+    slot.pending = createAppServer({ ctx, options }).then(server => {
+      slot.host = server
+      slot.generation = generation
+      return server
+    }).finally(() => {
+      slot.pending = null
+    })
+    const server = await slot.pending
+    const dir = await canonicalDirectory(ctx.location?.directory)
+    return async () => {
+      server.router.unregister(dir)
+      if (server.router.size() === 0 && slot.host === server) {
+        slot.host = null
+        slot.generation = null
+        await server.close()
       }
     }
-    await slot.pending
   }
   const server = slot.host
   const detach = await server.addWorkspace(ctx)
@@ -236,6 +255,7 @@ export async function attachWorkspace({ ctx, options = {} } = {}) {
     detach()
     if (server.router.size() === 0 && slot.host === server) {
       slot.host = null
+      slot.generation = null
       await server.close()
     }
   }

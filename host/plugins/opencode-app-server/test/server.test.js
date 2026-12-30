@@ -151,3 +151,32 @@ test('starts transport, pumps and deduplicates ctx.event.subscribe(), and closes
 test('rejects missing ctx', async () => {
   await assert.rejects(createAppServer({}), /OpenCode v2 plugin context/)
 })
+
+test('replaces stale singleton host when plugin module generation changes on hot-reload', async () => {
+  const fixture = await createFixture()
+  const runDir = await realpath(await mkdtemp('/tmp/wr-oc-reload-'))
+  const fake = createFakeOpenCode({ directory: fixture.directory, configDir: fixture.configDir })
+  const slotKey = Symbol.for('whalerein.opencode.appServerHost')
+  let staleClosed = false
+  globalThis[slotKey] = {
+    host: {
+      async close() { staleClosed = true },
+    },
+    pending: null,
+    generation: 'stale-generation',
+  }
+
+  const dispose = await plugin.setup(fake.ctx, {
+    directory: runDir,
+    env: { XDG_CONFIG_HOME: join(fixture.root, 'config') },
+  })
+  try {
+    assert.equal(staleClosed, true, 'stale singleton host is closed on generation mismatch')
+    assert.notEqual(globalThis[slotKey].generation, 'stale-generation')
+    const socks = (await readdir(runDir)).filter(f => f.endsWith('.sock'))
+    assert.equal(socks.length, 1)
+  } finally {
+    await dispose()
+    await rm(runDir, { recursive: true, force: true })
+  }
+})
