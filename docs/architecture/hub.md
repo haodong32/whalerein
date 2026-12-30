@@ -16,9 +16,11 @@ Build and debug commands live in the
 | `host/desktop` | Native tray, on-demand Hub, Advanced and Pairing windows, Cloud sign-in, relay reconfiguration, local owner view, and product UI extensions (`src/products.rs`). |
 | `host/hub` | Authority-scoped checked set, instance registry, opaque session and approval identities, inventory reconciliation, durable command journal, per-instance isolation and dispatch. |
 | `host/adapters/codex` | Codex App Server transport, thread/turn/item mapping, approvals and questions. |
-| `host/adapters/dsh` | DSH App Server discovery, protocol client, Host operation mapping, and per-profile installation. |
-| `host/adapters/jsonrpc` | Shared bounded line framing and request correlation for the two local adapter protocols. |
-| `host/plugins/dsh-app-server` | Cordis bindings and the local DSH App Server protocol. |
+| `host/adapters/app-server` | Product-agnostic [App Server Protocol v1](../specs/app-server-protocol-v1.md) client: discovery, handshake, fencing, normalized record mapping, health and installation, parameterized by a `ProductSpec`. |
+| `host/adapters/dsh` | Thin `whalerein-hub-dsh` wrapper: the DSH `ProductSpec`, Cordis plugin install/layout and compatibility re-exports. |
+| `host/adapters/jsonrpc` | Shared bounded line framing and request correlation for the local adapter protocols. |
+| `host/plugins/dsh-app-server` | Cordis bindings, DSH normalization (App Server Protocol v1 history/live records) and the local DSH App Server endpoint. |
+| `host/plugins/app-server-kit` | Zero-dependency Node/Bun library shared by every App Server plugin: transport, runtime directory, fencing, idempotency, watches and approval arbitration. |
 | `host/hub/src/adapter.rs` | The only contract between the Host and a product. |
 
 The Host never dispatches on a product key. Adapters receive one exact native
@@ -55,17 +57,22 @@ aborts startup. The transaction leaves the prior schema intact if any
 migration step fails.
 
 The DSH App Server supplies a profile-shared `profile_id` as `agent_key` and a
-per-process `incarnation_id`. The adapter discovers sockets (or Windows named
-pipe pointers) in the user's DSH App Server runtime directory, identifies the
-profile and `DSH_HOME` from `initialize`, and multiplexes RPCs, watches,
-approvals and attachments on one connection; closing the connection or failing
-heartbeat takes the incarnation offline as a unit. Hub can install or repair
-`@whalerein/dsh-app-server` via the DSH plugin manager, accepts independent
-protocol-v1 installations, and withholds sharing if a legacy approval plugin
-conflicts with it. Switching from the legacy plugin creates a new durable
-`profile_id` (and therefore a new logical Agent). Codex derives `agent_key`
-from its durable profile root. Unverified profiles report `identity_unstable`
-locally and cannot be shared. See [DSH App Server](dsh-plugin.md#dsh-app-server).
+per-process `incarnation_id`. The generic [App Server
+adapter](../specs/app-server-protocol-v1.md) discovers endpoints (Unix sockets or
+Windows named-pipe pointers) in the product's runtime directory, identifies the
+product, profile and home from `initialize` (which also pins the expected
+`projection`), and multiplexes RPCs, watches, approvals and attachments on one
+connection; closing the connection or failing heartbeat takes the incarnation
+offline as a unit. The DSH plugin normalizes native events into App Server
+Protocol v1 records before they reach this connection, so the adapter relays
+normalized conversation, live and turn-outcome frames rather than interpreting
+native DSH payloads. Hub can install or repair `@whalerein/dsh-app-server` via
+the DSH plugin manager, accepts independent protocol-v1 installations, and
+withholds sharing if a legacy approval plugin conflicts with it. Switching from
+the legacy plugin creates a new durable `profile_id` (and therefore a new logical
+Agent). Codex derives `agent_key` from its durable profile root. Unverified
+profiles report `identity_unstable` locally and cannot be shared. See
+[DSH App Server](dsh-plugin.md#dsh-app-server).
 
 Agent names are `DSH · <profile>` or `Codex · <display label>`. The Host
 removes control characters, collapses whitespace, limits each display segment
@@ -111,12 +118,14 @@ the session: a checked but different Agent is a scope denial, while an unknown
 or unchecked Agent is unavailable. A matching or absent selector keeps the
 session-target behavior.
 
-DSH committed events use the Source cut from the opening snapshot and the
-previous delivered batch as their cursor boundaries. The watch publishes
-its opening cut in `WatchReady`. A reverse history read at that cut echoes
-the same position and returns a separate token for the next older page. Hub asks
-Core for a fresh snapshot when a forward range cannot be established, so
-recovery does not try to interpret a live cursor as an older-page token.
+DSH committed events use the Source cut produced by the DSH plugin (App Server
+Protocol v1 `history.batch` cursors) as their cursor boundaries. The plugin
+publishes its opening cut as `session.watch.baseline_seq` and sends
+`history.batch` frames that advance from the previous cursor. A reverse history
+read at that cut echoes the same position and returns a separate token for the
+next older page. Hub asks Core for a fresh snapshot when a forward range cannot
+be established, so recovery does not try to interpret a live cursor as an
+older-page token.
 
 ## Admission order
 
@@ -366,11 +375,12 @@ after a failed inventory read, because approvals and questions can expire by
 TTL without a native event. A failed read is unknown, not zero, so it never
 fabricates a withdrawal; the next tick retries it. Phase derivation follows the
 client Core order: actionable approvals, then answerable questions, then a
-running turn, then the last terminal outcome. The Codex and DSH adapters emit
-one turn-level `Ended` (committed or not) immediately before
-`RunPhaseChanged(false)`; `completed`/`failed` is derived from that last `Ended`
-(a run phase that ends without any `Ended` is treated as `completed`), and
-per-attempt settlements are not turn outcomes. See [DSH adapter turn
+running turn, then the last terminal outcome. The Codex adapter and the DSH
+plugin emit one turn-level `live.ended` (committed or not) immediately before
+`run_phase { running: false }`; the generic adapter relays those frames, and
+`completed`/`failed` is derived from that last `live.ended` (a run phase that
+ends without any `live.ended` is treated as `completed`). Per-attempt
+settlements are not turn outcomes. See [DSH turn
 outcomes](dsh-plugin.md#turn-outcomes) and [Codex App
 Server](../codex-app-server.md).
 
@@ -578,7 +588,7 @@ the private Host state directory.
   treats as invalid for an available descriptor. `Hub::questions` and
   `Hub::question` expose only unexpired, unanswered, unresolved aliases, so a
   natively resolved or Hub-answered alias no longer reads back as open and
-  answerable. Current Codex and DSH adapters use the native batch path; a
+  answerable. The current Codex adapter and DSH plugin use the native batch path; a
   monotonic legacy revision needs a durable or reservation counter.
 - Approval aliases follow the same pending-view and admission rule:
   `Hub::approvals` skips an alias with a recorded `outcome` (including a native

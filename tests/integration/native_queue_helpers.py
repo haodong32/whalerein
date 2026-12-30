@@ -4,19 +4,24 @@ import sqlite3
 from contextlib import closing, contextmanager
 
 
+def delivery_id(message):
+    """The request identity a committed user message was submitted with."""
+    return message.get("delivery_id") or message["message_id"]
+
+
 def native_user_messages(scenario, native):
-    """DSH also records runtime context as user messages. Only read submitted prompts."""
-    history = scenario.request("session.history", session_id=native)["events"]
-    return [
-        event["data"] for event in history
-        if event["type"] == "user/message" and event["data"].get("source", {}).get("kind") == "user"
-    ]
+    """Committed submitted prompts; internal context never reaches the user lane."""
+    messages = scenario.request("session.history", session_id=native)["messages"]
+    return [message for message in messages if message["role"] == "user"]
 
 
 def retained_native_queue(scenario, native):
-    queue = scenario.request("session.state", session_id=native)["state"]["queue"]
-    assert queue is not None
-    return {item["id"] for item in queue}, {message["id"] for message in native_user_messages(scenario, native)}
+    queue = scenario.request("queue.read", session_id=native)
+    assert isinstance(queue["items"], list)
+    return (
+        {item["id"] for item in queue["items"]},
+        {message["message_id"] for message in native_user_messages(scenario, native)},
+    )
 
 
 @contextmanager
@@ -51,4 +56,3 @@ def arm_queue_fault(scenario, kind):
     marker = scenario.directory / "source" / "source-counters.queue-fault"
     with marker.open("x", encoding="utf-8") as fault:
         fault.write(kind)
-

@@ -1,18 +1,21 @@
 # Conversation streaming and history
 
 [Contract](architecture/harness-contract.md) · [Core](architecture/core.md) ·
-[DSH adapter](architecture/dsh-plugin.md) · [Wire](../proto/v1/WIRE.md)
+[DSH plugin](architecture/dsh-plugin.md) · [Wire](../proto/v1/WIRE.md)
 
 Application protocol remains v1. The current implementation forwards typed
 conversation state, not raw native event JSON. DSH and Codex are the current
 connectors; other Harness implementations use the SourceAdapter seam in the
-shared Host.
+shared Host. The local contract between a product plugin and the Host adapter is
+the [WhaleRein App Server Protocol v1](specs/app-server-protocol-v1.md).
 
 ## Ownership
 
-The DSH adapter interprets native committed events and assistant-stream frames.
-It emits stable Messages, opaque history positions and normalized live Attempt
-updates. Native sequence arithmetic, payload shapes and error text stay there.
+The DSH plugin interprets native committed events and assistant-stream frames
+(`src/projector.js`, `src/history.js`). It emits stable Messages, opaque history
+positions and normalized live Attempt updates; native sequence arithmetic,
+payload shapes and error text stay inside the plugin. The product-neutral App
+Server adapter relays those normalized records into the Host adapter contract.
 The Host owns watches, recipient selection, batching, bounded publication and
 cryptography. Access relays opaque envelopes. Rust Core sync owns committed cache
 writes, while its conversation reducer owns provisional state and final precedence.
@@ -90,10 +93,11 @@ cannot, and a marker-only deadline reports timeout.
 ## History and recovery
 
 A SessionKey contains Host and session identity. Source cursors are opaque and
-bound to the session/view/projection. HistoryBatch starts at the applied cursor
-and advances it atomically with committed changes, even across filtered native
-records. Duplicate batch identities are idempotent; conflicting canonical content
-fails integrity validation. Receipt fingerprints are encrypted at rest and bounded.
+bound to the session/view/projection. The product plugin produces
+`history.batch` frames (App Server Protocol v1) whose cursor advances atomically
+with committed changes, even across filtered native records. Duplicate batch
+identities are idempotent; conflicting canonical content fails integrity
+validation. Receipt fingerprints are encrypted at rest and bounded.
 
 HistoryRead opens/paginates a fixed cut. Every page and batch carries the active
 content projection; a page from another projection or cut cannot continue the
@@ -110,7 +114,7 @@ and continuations; cached rows stay until an atomic replacement commits.
 Replacement and eviction advance the cache generation so stale continuations
 fail explicitly. Branch/regression invalidates old positions and provisional
 state; it never revokes pairing. Buffered live commits are reconciled once
-against the installed cut. Current DSH native reads may still materialize a
+against the installed cut. Current DSH plugin reads may still materialize a
 source snapshot. Page budgets do not claim to eliminate that native allocation;
 incomplete source ranges fail explicitly.
 

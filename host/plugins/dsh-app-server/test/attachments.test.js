@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createAttachments, normalizeMediaType } from '../src/attachments.js'
-import { createArbiter } from '../src/arbiter.js'
+import { createApprovalArbiter } from '@whalerein/app-server-kit'
 import { ERROR } from '../src/constants.js'
 
 const MB = 1024 * 1024
@@ -34,7 +34,7 @@ test('normalizes media types with strict ASCII grammar', () => {
 test('pulls 10 MiB with exact offsets, checksums and interleaved approvals', async () => {
   const methods = createAttachments(service)
   const client = consumer()
-  const arbiter = createArbiter()
+  const arbiter = createApprovalArbiter()
   const notices = []
   client.notify = (method, params) => notices.push([method, params])
   arbiter.methods['approval.subscribe']({}, client)

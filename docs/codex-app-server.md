@@ -137,7 +137,7 @@ also ignored rather than failing the connection.
 emits a committed `Ended`, and any other status emits a non-committed `Ended`,
 immediately before `RunPhaseChanged(false)`. Per-item `item/completed` events
 describe content and tool outcomes, not the turn outcome. See
-[DSH adapter turn outcomes](architecture/dsh-plugin.md#turn-outcomes) for the
+[DSH turn outcomes](architecture/dsh-plugin.md#turn-outcomes) for the
 parallel DSH mapping.
 
 ## Item mapping

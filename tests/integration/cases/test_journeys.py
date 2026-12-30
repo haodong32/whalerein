@@ -13,7 +13,7 @@ import pytest
 
 from environment import wait
 from native_question_helpers import guarded_answer_args, native_answer_count, question_tool_result, start_tool_question
-from native_queue_helpers import native_user_messages
+from native_queue_helpers import delivery_id, native_user_messages
 
 from journey_helpers import (
     invoke_approval,
@@ -65,16 +65,16 @@ def test_journey_network_path_change_rebuilds_the_channel(rust_scenario, rust_pa
 
         assert scenario.request("session.send", session_id=native, request_id="source-after-path-change",
                                 content="native fixture output")["outcome"] == "accepted"
-        first = scenario.wait_for_assistant(native, count=2)[1]["data"]["message"]["id"]
+        first = scenario.wait_for_assistant(native, count=2)[1]["message_id"]
         watch.wait(lambda value: _event(value).get("message_id") == first, timeout=25)
         scenario.wait_for_idle(native)
         sent = device.send_confirmed(session, "after path change", delivery="start-if-idle")
-        second = scenario.wait_for_assistant(native, count=3)[2]["data"]["message"]["id"]
+        second = scenario.wait_for_assistant(native, count=3)[2]["message_id"]
         watch.wait(lambda value: _event(value).get("message_id") == second, timeout=25)
         assert any(_event(value).get("message_id") == sent["delivery_id"] for value in watch.values)
         received = [_event(value).get("message_id") for value in watch.values if _event(value).get("role") == "ASSISTANT"]
         assert received.count(first) == received.count(second) == 1
-        assert original["data"]["message"]["id"] not in received
+        assert original["message_id"] not in received
     finally:
         watch.close()
 
@@ -143,7 +143,7 @@ def test_journey_overnight_disconnect_and_both_restarts(rust_scenario, rust_pair
     scenario.wait_for_idle(native)
     committed = native_user_messages(scenario, native)
     assert committed[:-1] == before
-    identities = [row["source"]["rpcId"] for row in committed]
+    identities = [delivery_id(message) for message in committed]
     assert identities.count(first["delivery_id"]) == identities.count(last["delivery_id"]) == 1
 
 
