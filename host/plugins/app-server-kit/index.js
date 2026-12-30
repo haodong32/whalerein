@@ -60,6 +60,8 @@ export { combineAndRestore } from './src/combined-signal.js'
 
 export {
   PAGE_BUDGET,
+  HISTORY_START_CURSOR,
+  HISTORY_END_CURSOR,
   addressOf,
   fingerprint,
   isFingerprint,
@@ -68,6 +70,8 @@ export {
   sessionIdOf,
   cursorFor,
   readCursor,
+  seqCursor,
+  parseSeqCursor,
   callSignal,
   boundedItems,
   asRpcError,

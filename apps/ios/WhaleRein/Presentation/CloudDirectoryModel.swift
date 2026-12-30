@@ -222,13 +222,18 @@ final class CloudDirectoryModel {
             try await owner.bridge.connectCloud(hostId: host.hostId)
             guard owner.stillCurrent() else { return }
             if owner.reconcileAccountReset() { return }
-            // Core refreshed the directory after the confirmed grant; opening
-            // is the same landing rule over the new projection.
-            guard autoRouteFence == epoch,
-                  case .openAuthorized(let hostId) = owner.projection.landing,
-                  hostId == host.hostId
-            else { return }
-            open(hostId: hostId)
+            // Core refreshed the directory after the confirmed grant; open this
+            // computer whenever Core reports it authorized (even when other
+            // computers are online so `landing` remains `.showPicker`). If
+            // Central's directory has not converged yet, surface an actionable
+            // error rather than silently bouncing back to the picker.
+            guard autoRouteFence == epoch else { return }
+            if owner.projection.directoryFresh,
+               case .authorized = Self.access(of: host.hostId, in: owner.projection.directory) {
+                open(hostId: host.hostId)
+            } else {
+                owner.errorCode = .unavailable
+            }
         } catch {
             guard owner.stillCurrent() else { return }
             if owner.reconcileAccountReset() { return }

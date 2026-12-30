@@ -6,9 +6,9 @@
 
 Status: **stable, version 1**. This document is the normative contract between a
 WhaleRein Hub (the local Host) and a product-specific App Server plugin. It is
-100% product-agnostic: DSH is the first implementation, but nothing in the wire
-format depends on DSH, its native event names, its Cordis services or its
-session storage.
+100% product-agnostic: DSH is the first implementation and OpenCode is the
+second, but nothing in the wire format depends on either product's native event
+names, services or session storage.
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are to be interpreted
 as described in [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119).
@@ -24,6 +24,10 @@ Reference implementations:
 - [`@whalerein/dsh-app-server`](../../host/plugins/dsh-app-server/README.md) —
   the DSH product implementation ("DSH" `ProductSpec` plus normalization in
   `src/projector.js`).
+- [`@whalerein/opencode-app-server`](../../host/plugins/opencode-app-server/README.md) —
+  the OpenCode product implementation: a native OpenCode plugin that normalizes
+  OpenCode messages, parts and permission events into this protocol and ships
+  as one self-contained plugin file (Appendix C.1).
 
 ## 1. Goals and principles
 
@@ -1906,6 +1910,13 @@ A conforming **client** (Hub):
   bundle must contain the kit under its own `node_modules` (the Hub installer
   stages it; the DSH plugin manager and Tauri bundle layout are unchanged
   otherwise).
+- [`@whalerein/opencode-app-server`](../../host/plugins/opencode-app-server/README.md) —
+  the OpenCode `ProductSpec` and the normalization that produces the section 8
+  records from OpenCode messages, transient `Part` values and the
+  `permission.asked`/`permission.replied` event pair. It is built as one
+  self-contained `.mjs` file with the kit bundled into it, so the Hub installs
+  it as a file instead of staging `node_modules`. See Appendix C.1 for its
+  product values.
 
 ## Appendix B. Example flow
 
@@ -1936,4 +1947,102 @@ client                                      plugin (product dsh, profile web)
   |     settled_at_unix_ms:...} --------------------------------|
   |-- session.unwatch {watch_id:"w1"} ------------------------->|
   |<-- {ok:true} ----------------------------------------------|
+  ```
+
+## Appendix C. Product implementation notes
+
+This appendix is informative. The normative rules remain in the body; each
+product section below records only the values a shipped implementation
+registers for fields the body leaves product-owned.
+
+### C.1 OpenCode
+
+`@whalerein/opencode-app-server` is a native OpenCode v2 plugin (OpenCode 2.0.0
+minimum, verified on 2.7.0) that serves one workspace directory location. It is
+a product implementation of this RFC, not a new protocol version: the wire, the
+projection and the capability vocabulary are unchanged (section 13.2).
+
+| Field | OpenCode value |
+| --- | --- |
+| `product` | `opencode` |
+| `display_name` | `OpenCode` |
+| `projection` | `whalerein/app-server/v1` |
+| `server_version` | plugin package version |
+| `product_version` | OpenCode version from `ctx.app.version` |
+| `profile` | `Local` (one installation-wide Agent aggregating all active workspaces) |
+| `profile_id` | `sha256("opencode\0" + canonical config directory)`, derived on every start and never persisted |
+| `profile_dir` | the OpenCode config directory (`$XDG_CONFIG_HOME/opencode` or `~/.config/opencode`) |
+| `home_dir` | the OpenCode config directory (`$XDG_CONFIG_HOME/opencode` or `~/.config/opencode`) |
+| Runtime directory | `<root>/opencode` (generic `WHALEREIN_APP_SERVER_RUN_DIR` override only; no product variable) |
+| Source projection (reply evidence only) | `whalerein/opencode/v1`, locator `oc:msg:<assistant message id>` |
+
+This is the terminal-harness profile derivation recommended by section 2.3: the
+workspace is the profile, and the product-scoped hash of its canonical path is
+the durable `profile_id`. No identity file is written, so two OpenCode windows
+in one workspace deliberately share an Agent and windows in different
+workspaces are independent Agents.
+
+The advertised capability list (the required core group plus the optional
+methods this product serves) is:
+
+```text
+session.list, session.create, session.history, session.state,
+session.watch, session.unwatch,
+session.watch_activity, session.unwatch_activity,
+session.wait_state, session.message_reply,
+session.send, session.cancel,
+model.list, model.read, model.select,
+approval.list, approval.subscribe, approval.unsubscribe, approval.decide,
+rpc.bulk
 ```
+
+`session.fork`, `queue.*`, `question.*`, `attachment.*`, `session.wait` and
+`session.cancel_wait` are omitted because the OpenCode v2 plugin context exposes
+no fork, queue, attachment-pull or blocking-wait surface. `features` reports
+`live_text`, `live_reasoning`, `tool_activity` and `conversation_notices` as
+`true` and `attachments` as `false`; `questions.changed` is emitted when
+approval state changes.
+
+Product behavior the body reserves:
+
+- **Capability negotiation.** The product advertises only callable method
+  names; clients that do not know a token or `features` key ignore it
+  (sections 5.5 and 13.4).
+- **Approvals.** Pending permissions are observed on the `ctx.event.subscribe()`
+  stream (`permission.asked` / `permission.replied`) and hydrated on demand via
+  `ctx.permission.list({ sessionID })`. A turn end or abort resolves any
+  still-pending item as a local, terminal `cancelled`. Arbitration is the
+  section 11 contract: one winner among the local OpenCode UI and any
+  subscribed client, claimed before `ctx.permission.reply` is posted.
+- **Source facts.** Reply evidence uses the product-owned source projection
+  `whalerein/opencode/v1` and an `oc:msg:<assistant message id>` locator. The
+  handshake `projection` and every `session.history` page are
+  `whalerein/app-server/v1`, as version 1 requires. Clients must not parse
+  either id or the locator.
+- **Synthesized positions.** OpenCode has no native sequence or cursor, so
+  `head_seq`, cursors and `latest_seq` are plugin-owned and opaque. A plugin
+  restart keeps the profile identity; clients resynchronize after a gap or
+  reset as section 10.4 requires.
+- **Agent presets.** `session.create.preset` maps to an OpenCode v2 agent ID or
+  name validated against `ctx.agent.list()` and applied via
+  `ctx.session.switchAgent`.
+- **Version pin.** The plugin targets OpenCode v2 (`>= 2.0.0`, default export
+  `{ id, setup(ctx) }` returning a dispose callback), ignores unknown events
+  and message types, and does not support OpenCode v1.
+- **Platform.** macOS and Linux are supported (on macOS, Hub detects both
+  `opencode` on `PATH` and `OpenCode.app/Contents/Resources/opencode-cli`).
+  Windows is unsupported in this release (the product reports `Unsupported`;
+  the kit's Windows transport needs a product-neutral native pipe helper), so a
+  Hub on Windows never offers the OpenCode product as installable.
+
+### C.2 DSH
+
+The DSH implementation registers `product:"dsh"`, `display_name:"DSH"`, the
+protocol projection `whalerein/app-server/v1` and the source projection
+`whalerein/dsh/v1` with `dsh:seq:<n>` locators. Its profile is the DSH profile
+name with a durable write-once `profile-id` file, its runtime directory is
+`<root>/dsh` (with the compatibility `DSH_APP_SERVER_RUN_DIR` override), and
+its optional `product_version` is the DSH runtime version. See
+[DSH plugin](../architecture/dsh-plugin.md) and the
+[package README](../../host/plugins/dsh-app-server/README.md) for the native
+service bindings, capability detection and Windows packaging.

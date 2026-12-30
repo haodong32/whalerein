@@ -1,0 +1,725 @@
+/**
+ * RPC handlers and the OpenCode v2 event pump for one location instance.
+ *
+ * This module owns the native session lifecycle: inventory and state, history
+ * paging, watches and activity watches, create/send/cancel/message_reply, and
+ * the mapping from OpenCode v2 events (`session.execution.*`, `session.text.*`,
+ * `session.reasoning.*`, `session.step.*`, `permission.*`, `model.updated`) to
+ * RFC v1 notifications.
+ */
+
+import { randomUUID } from 'node:crypto'
+
+import {
+  createActivityBook, createWatchBook, fingerprint, rpcError, ERROR, requiredString, seqCursor, sessionIdOf,
+} from '@whalerein/app-server-kit'
+
+import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT, SOURCE_PROJECTION } from './constants.js'
+import { buildHistoryPage } from './history.js'
+import { isSessionRunning, normalizeMessage, normalizeSessionSummary } from './normalize.js'
+
+const MAX_WATCHES = 64
+const MAX_REQUEST_ID_BYTES = 128
+const MAX_SAFE = Number.MAX_SAFE_INTEGER
+const LIST_CURSOR = /^oclist:([0-9a-f]{64}):(\d{1,9})$/
+const OPENCODE_MESSAGE_ID = /^msg_[A-Za-z0-9_-]+$/
+
+function stringOf(value) {
+  return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+function optionalInteger(params, name, { min, max }) {
+  const value = params?.[name]
+  if (value === undefined || value === null) return undefined
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw rpcError(ERROR.INVALID_PARAMS, `invalid ${name}`)
+  }
+  return value
+}
+
+function settledAssistant(message) {
+  return Number.isFinite(message?.time?.completed) || typeof message?.finish === 'string'
+}
+
+function requestIdOf(value) {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'string' || value.length === 0 || Buffer.byteLength(value) > MAX_REQUEST_ID_BYTES) {
+    throw rpcError(ERROR.INVALID_PARAMS, 'invalid request_id')
+  }
+  return value
+}
+
+function promptText(params) {
+  if (params.attachments !== undefined) {
+    if (!Array.isArray(params.attachments)) throw rpcError(ERROR.INVALID_PARAMS, 'invalid message content')
+    if (params.attachments.length > 0) throw rpcError(ERROR.INVALID_PARAMS, 'unsupported content part')
+  }
+  const content = params.content
+  if (typeof content === 'string') {
+    if (content.trim().length === 0) throw rpcError(ERROR.INVALID_PARAMS, 'empty message content')
+    return content
+  }
+  if (!Array.isArray(content) || content.length === 0) throw rpcError(ERROR.INVALID_PARAMS, 'invalid message content')
+  const texts = []
+  let hasText = false
+  for (const item of content) {
+    if (!item || item.type !== 'text' || typeof item.text !== 'string') {
+      throw rpcError(ERROR.INVALID_PARAMS, 'unsupported content part')
+    }
+    texts.push(item.text)
+    if (item.text.trim().length > 0) hasText = true
+  }
+  if (!hasText) throw rpcError(ERROR.INVALID_PARAMS, 'empty message content')
+  return texts.join('\n')
+}
+
+function decodeListCursor(value) {
+  if (typeof value !== 'string') throw rpcError(ERROR.INVALID_PARAMS, 'invalid cursor')
+  const match = LIST_CURSOR.exec(value)
+  if (!match) throw rpcError(ERROR.INVALID_PARAMS, 'invalid cursor')
+  return { inventory: match[1], offset: Number(match[2]) }
+}
+
+function blockIdOf(prefix, ordinal) {
+  const index = Number.isSafeInteger(ordinal) && ordinal >= 0 ? ordinal : 0
+  return `${prefix}:${index}`
+}
+
+/**
+ * Create the session layer for one OpenCode v2 location instance.
+ *
+ * @param {object} options
+ * @param {object} options.client wrapped OpenCode v2 client
+ * @param {string} options.directory canonical served directory
+ * @param {object} options.live live tracker
+ * @param {object} options.approvals approval bridge
+ * @param {object} options.models model bridge
+ */
+export function createSessions({ client, directory, live, approvals, models, questions } = {}) {
+  const books = new Map()
+  const bySession = new Map()
+  const watches = createWatchBook({ maxPerClient: MAX_WATCHES })
+  const activity = createActivityBook({
+    method: 'session.activity',
+    params: ({ watch_id, payload }) => ({ watch_id, ...payload }),
+  })
+  const watchEpoch = randomUUID()
+
+  function bookOf(sessionId) {
+    let book = books.get(sessionId)
+    if (!book) {
+      book = {
+        head: null,
+        ids: new Map(),
+        nativeToClient: new Map(),
+        clientToNative: new Map(),
+        cursor: undefined,
+        emitted: new Set(),
+        baseline: false,
+        lastAssistantId: null,
+        lastOutcome: null,
+        title: '',
+      }
+      books.set(sessionId, book)
+    }
+    return book
+  }
+
+  function updateSessionInfo(value) {
+    if (!value || typeof value !== 'object') return undefined
+    const id = stringOf(value.id) ?? stringOf(value.sessionID)
+    if (!id) return undefined
+    const book = bookOf(id)
+    if (typeof value.title === 'string') book.title = value.title
+    return book
+  }
+
+  async function syncMessages(sessionId) {
+    const raw = await client.sessionContext(sessionId)
+    const rows = Array.isArray(raw) ? raw : []
+    const normalized = []
+    const book = bookOf(sessionId)
+    book.ids = new Map()
+    for (const row of rows) {
+      const msg = normalizeMessage(row)
+      if (!msg) continue
+      if (msg.role === 'user') {
+        const deliveryId = book.nativeToClient.get(msg.message_id)
+        if (deliveryId) msg.delivery_id = deliveryId
+      }
+      normalized.push({ raw: row, message: msg })
+      book.ids.set(msg.message_id, normalized.length)
+    }
+    book.head = normalized.length
+    return normalized
+  }
+
+  async function currentTurnId(sessionId) {
+    const attempt = live.attemptOf(sessionId)
+    if (attempt) return attempt
+    let entries
+    try {
+      entries = await syncMessages(sessionId)
+    } catch {
+      return undefined
+    }
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+      const raw = entries[index].raw
+      if (raw?.type === 'assistant' && !settledAssistant(raw)) return stringOf(raw.id)
+    }
+    return bookOf(sessionId).lastAssistantId ?? undefined
+  }
+
+  function addWatch(sessionId, entry) {
+    let entries = bySession.get(sessionId)
+    if (!entries) bySession.set(sessionId, entries = new Set())
+    entries.add(entry)
+  }
+
+  function removeWatch(sessionId, entry) {
+    const entries = bySession.get(sessionId)
+    if (!entries) return
+    entries.delete(entry)
+    if (entries.size === 0) bySession.delete(sessionId)
+  }
+
+  function broadcast(sessionId, frames) {
+    const entries = bySession.get(sessionId)
+    if (!entries || entries.size === 0) return
+    for (const frame of frames) {
+      for (const entry of entries) {
+        if (entry.closed) continue
+        entry.client.notify(frame.method, { watch_id: entry.id, ...frame.params })
+      }
+    }
+  }
+
+  function notifyQuestionsChanged(sessionId) {
+    if (!sessionId) return
+    broadcast(sessionId, [{ method: 'questions.changed', params: { session_id: sessionId } }])
+    broadcastActivity({ session_id: sessionId, kind: 'questions_changed' })
+  }
+
+  function broadcastActivity(payload) {
+    activity.broadcast(payload)
+  }
+
+  function deliverSettled(sessionId, entries, triggerId) {
+    const book = bookOf(sessionId)
+    const baseline = book.baseline !== true
+    book.baseline = true
+    const frames = []
+    for (const { raw, message } of entries) {
+      const id = message.message_id
+      if (!id || book.emitted.has(id)) continue
+      const settled = raw.type !== 'assistant' || settledAssistant(raw)
+      if (!settled) continue
+      if (baseline && id !== triggerId) {
+        book.emitted.add(id)
+        continue
+      }
+      book.emitted.add(id)
+      const seq = book.ids.get(id) ?? book.head
+      const cursor = seqCursor(seq)
+      const from = book.cursor
+      book.cursor = cursor
+      frames.push({
+        method: 'history.batch',
+        params: { session_id: sessionId, ...(from === undefined ? {} : { from }), cursor, messages: [message] },
+      })
+    }
+    if (frames.length > 0) broadcast(sessionId, frames)
+  }
+
+  async function flushSettled(sessionId, triggerId) {
+    let entries
+    try {
+      entries = await syncMessages(sessionId)
+    } catch {
+      return
+    }
+    deliverSettled(sessionId, entries, triggerId)
+  }
+
+  async function finishTurn(sessionId, outcome) {
+    if (!live.isRunning(sessionId)) return
+    const book = bookOf(sessionId)
+    let lastRaw
+    try {
+      const entries = await syncMessages(sessionId)
+      for (let index = entries.length - 1; index >= 0; index -= 1) {
+        if (entries[index].raw?.type === 'assistant') {
+          lastRaw = entries[index].raw
+          break
+        }
+      }
+      deliverSettled(sessionId, entries, stringOf(lastRaw?.id) ?? book.lastAssistantId ?? undefined)
+    } catch {
+      // A failed re-read still ends the turn so the client is not stuck.
+    }
+    const effectiveOutcome = outcome ?? book.lastOutcome
+    const committed = effectiveOutcome !== 'failed'
+      && effectiveOutcome !== 'interrupted'
+      && Boolean(lastRaw && settledAssistant(lastRaw) && !lastRaw.error)
+    const lastId = stringOf(lastRaw?.id) ?? book.lastAssistantId ?? undefined
+    const committedSeq = committed && lastId ? book.ids.get(lastId) : undefined
+    const attempt = live.attemptOf(sessionId) ?? lastId
+    const result = live.end(sessionId, { attempt, committed, committedSeq })
+    if (!result.ended) return
+    broadcast(sessionId, result.frames)
+    approvals.closeSession(sessionId)
+    book.lastAssistantId = null
+    book.lastOutcome = null
+    broadcastActivity({ session_id: sessionId, kind: 'turn_ended', committed })
+  }
+
+  // -- RPC handlers ---------------------------------------------------------
+
+  async function list(params = {}) {
+    const limit = optionalInteger(params, 'limit', { min: 1, max: MAX_HISTORY_LIMIT }) ?? DEFAULT_HISTORY_LIMIT
+    const sessions = await client.sessionList()
+    const items = []
+    for (const session of Array.isArray(sessions) ? sessions : []) {
+      if (!session || typeof session.id !== 'string' || session.id.length === 0) continue
+      updateSessionInfo(session)
+      items.push(normalizeSessionSummary(session, {
+        directory,
+        running: live.isRunning(session.id) || isSessionRunning(session),
+        needsConfirmation: approvals.hasPending(session.id) || (questions?.hasOpen(session.id) ?? false),
+      }))
+    }
+    items.sort((left, right) => (
+      right.updated_at_unix_ms - left.updated_at_unix_ms || left.session_id.localeCompare(right.session_id)
+    ))
+    const inventory = fingerprint(items.map(item => [item.session_id, item.updated_at_unix_ms]))
+    let offset = 0
+    if (params.cursor !== undefined && params.cursor !== null) {
+      const cursor = decodeListCursor(params.cursor)
+      if (cursor.inventory !== inventory || cursor.offset > items.length) {
+        throw rpcError(ERROR.GUARD_MISMATCH, 'guard_mismatch')
+      }
+      offset = cursor.offset
+    }
+    const page = items.slice(offset, offset + limit)
+    const nextOffset = offset + limit
+    return {
+      items: page,
+      ...(nextOffset < items.length ? { next_cursor: `oclist:${inventory}:${nextOffset}` } : {}),
+      complete: true,
+    }
+  }
+
+  async function state(params = {}) {
+    const sessionId = sessionIdOf(params)
+    const session = await client.sessionGet(sessionId)
+    const running = live.isRunning(sessionId) || isSessionRunning(session)
+    if (running) {
+      const turnId = await currentTurnId(sessionId)
+      return { state: { running: true, active: true, phase: 'running', ...(turnId ? { turn_id: turnId } : {}) } }
+    }
+    return { state: { running: false, active: true, phase: 'idle' } }
+  }
+
+  async function waitState(params = {}) {
+    const sessionId = sessionIdOf(params)
+    const [session] = await Promise.all([
+      client.sessionGet(sessionId),
+      approvals.hydrate(sessionId),
+      questions?.hydrate(sessionId),
+    ])
+    const running = live.isRunning(sessionId) || isSessionRunning(session)
+    const pendingInput = []
+    if (approvals.hasPending(sessionId)) pendingInput.push('approval')
+    if (questions?.hasOpen(sessionId)) pendingInput.push('question')
+    return {
+      state: {
+        active: true,
+        running,
+        queue_available: false,
+        pending_input: pendingInput,
+      },
+    }
+  }
+
+  async function history(params = {}) {
+    const sessionId = sessionIdOf(params)
+    const entries = await syncMessages(sessionId)
+    const messages = entries.map(entry => entry.message)
+    return buildHistoryPage({ messages, params })
+  }
+
+  async function watch(params = {}, transportClient) {
+    const sessionId = sessionIdOf(params)
+    const fromSeq = optionalInteger(params, 'from_seq', { min: 0, max: MAX_SAFE })
+    const [entries] = await Promise.all([
+      syncMessages(sessionId),
+      approvals.hydrate(sessionId),
+      questions?.hydrate(sessionId),
+    ])
+    const baseline = entries.length
+    const entry = watches.open(transportClient, {
+      session_id: sessionId,
+      from_seq: fromSeq,
+      onClose: () => removeWatch(sessionId, entry),
+    })
+    addWatch(sessionId, entry)
+    const openingCursor = seqCursor(baseline)
+    setImmediate(() => {
+      if (entry.closed) return
+      transportClient.notify('history.batch', {
+        watch_id: entry.id,
+        session_id: sessionId,
+        cursor: openingCursor,
+        messages: [],
+      })
+      if (fromSeq !== undefined && fromSeq !== baseline) {
+        transportClient.notify('session.gap', {
+          watch_id: entry.id,
+          session_id: sessionId,
+          reason: 'resume_unavailable',
+          latest_seq: baseline,
+        })
+      }
+      for (const frame of live.replay(sessionId)) {
+        transportClient.notify(frame.method, { watch_id: entry.id, ...frame.params })
+      }
+    })
+    return { watch_id: entry.id, baseline_seq: baseline, live_epoch: watchEpoch }
+  }
+
+  function unwatch(params = {}, transportClient) {
+    watches.unwatch(transportClient, requiredString(params.watch_id, 'watch_id'))
+    return { ok: true }
+  }
+
+  function watchActivity(_params = {}, transportClient) {
+    const subscription = activity.subscribe(transportClient)
+    return { watch_id: subscription.watch_id }
+  }
+
+  function unwatchActivity(params = {}, transportClient) {
+    activity.unsubscribe(transportClient, requiredString(params.watch_id, 'watch_id'))
+    return { ok: true }
+  }
+
+  async function create(params = {}) {
+    const cwd = params.cwd
+    const workspaceId = params.workspace_id
+    if (cwd !== undefined && workspaceId !== undefined) throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
+    const targetDir = cwd ?? workspaceId
+    if (targetDir !== undefined) {
+      if (typeof targetDir !== 'string' || targetDir.length === 0) {
+        throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
+      }
+      if (typeof client.hasDirectory === 'function' ? !client.hasDirectory(targetDir) : targetDir !== directory) {
+        throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
+      }
+    }
+    let agentId
+    if (params.preset !== undefined) {
+      if (typeof params.preset !== 'string' || params.preset.length === 0) {
+        throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
+      }
+      const listAgents = typeof client.agentListFor === 'function'
+        ? () => client.agentListFor(targetDir)
+        : () => client.agentList()
+      const agents = await listAgents().catch(() => null)
+      const match = Array.isArray(agents)
+        ? agents.find(candidate => candidate?.id === params.preset || candidate?.name === params.preset)
+        : undefined
+      if (!match) throw rpcError(ERROR.CREATE_PRESET_NOT_FOUND, 'create_preset_not_found')
+      agentId = stringOf(match.id) ?? params.preset
+    }
+    const created = await client.sessionCreate({}, targetDir === undefined ? undefined : { cwd: targetDir })
+    const sessionId = stringOf(created?.id)
+    if (!sessionId) throw rpcError(ERROR.UNAVAILABLE, 'unavailable')
+    updateSessionInfo(created)
+    if (agentId) await client.sessionSwitchAgent(sessionId, agentId)
+    return { session_id: sessionId, disposition: 'created' }
+  }
+
+  async function send(params = {}) {
+    const sessionId = sessionIdOf(params)
+    const text = promptText(params)
+    const mode = params.mode ?? 'queue'
+    if (mode !== 'queue' && mode !== 'steer') throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
+    const requestedId = requestIdOf(params.client_request_id) ?? requestIdOf(params.request_id)
+    if (params.expected_turn !== undefined) {
+      if (typeof params.expected_turn !== 'string' || params.expected_turn.length === 0) {
+        throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
+      }
+      const session = await client.sessionGet(sessionId)
+      const running = live.isRunning(sessionId) || isSessionRunning(session)
+      const current = running ? await currentTurnId(sessionId) : undefined
+      if (!running || current !== params.expected_turn) throw rpcError(ERROR.GUARD_MISMATCH, 'guard_mismatch')
+    }
+    const body = { text, ...(mode === 'steer' ? { delivery: 'steer' } : {}) }
+    if (requestedId && OPENCODE_MESSAGE_ID.test(requestedId)) body.id = requestedId
+    const res = await client.sessionPrompt(sessionId, body)
+    const nativeId = stringOf(res?.id)
+    if (nativeId && requestedId) {
+      const book = bookOf(sessionId)
+      book.nativeToClient.set(nativeId, requestedId)
+      book.clientToNative.set(requestedId, nativeId)
+    }
+    const messageId = nativeId ?? requestedId ?? `msg_${randomUUID().replace(/-/g, '')}`
+    return { outcome: 'accepted', message_id: messageId }
+  }
+
+  async function cancel(params = {}) {
+    const sessionId = sessionIdOf(params)
+    await client.sessionInterrupt(sessionId)
+    return { outcome: 'accepted' }
+  }
+
+  async function messageReply(params = {}) {
+    const sessionId = sessionIdOf(params)
+    const submitted = requiredString(params.submitted_message_id, 'submitted_message_id')
+    const [rawMessages, session] = await Promise.all([
+      client.sessionContext(sessionId),
+      client.sessionGet(sessionId),
+      approvals.hydrate(sessionId),
+      questions?.hydrate(sessionId),
+    ])
+    const rows = Array.isArray(rawMessages) ? rawMessages : []
+    const nativeSubmitted = bookOf(sessionId).clientToNative.get(submitted) ?? submitted
+    const userIndex = rows.findIndex(row => row?.type === 'user' && row.id === nativeSubmitted)
+    let match
+    if (userIndex >= 0) {
+      for (let index = userIndex + 1; index < rows.length; index += 1) {
+        const row = rows[index]
+        if (row?.type === 'user') break
+        if (row?.type === 'assistant') match = row
+      }
+    }
+    if (match && settledAssistant(match)) {
+      const messageId = String(match.id)
+      return {
+        state: 'committed',
+        message_id: messageId,
+        source_locator: `oc:msg:${messageId}`,
+        projection_id: SOURCE_PROJECTION,
+      }
+    }
+    const pendingKinds = []
+    if (approvals.hasPending(sessionId)) pendingKinds.push('approval')
+    if (questions?.hasOpen(sessionId)) pendingKinds.push('question')
+    if (pendingKinds.length > 0) return { state: 'input_required', kinds: pendingKinds }
+    if (live.isRunning(sessionId) || isSessionRunning(session)) return { state: 'pending' }
+    return { state: 'uncertain' }
+  }
+
+  // -- Native OpenCode v2 event pump ----------------------------------------
+
+  const sessionQueues = new Map()
+
+  function eventSessionId(data) {
+    return stringOf(data?.sessionID) ?? stringOf(data?.id)
+  }
+
+  function handleEvent(event = {}) {
+    const type = event?.type
+    const data = event?.data ?? {}
+    const sessionId = type && (type.startsWith('session.') || type.startsWith('permission.'))
+      ? eventSessionId(data)
+      : undefined
+    if (!sessionId) return dispatchEvent(type, data)
+    const previous = sessionQueues.get(sessionId) ?? Promise.resolve()
+    const next = previous.catch(() => {}).then(() => dispatchEvent(type, data))
+    sessionQueues.set(sessionId, next)
+    void next.finally(() => {
+      if (sessionQueues.get(sessionId) === next) sessionQueues.delete(sessionId)
+    })
+    return next
+  }
+
+  async function dispatchEvent(type, data) {
+    switch (type) {
+      case 'session.created':
+      case 'session.renamed': {
+        updateSessionInfo(data)
+        return
+      }
+      case 'session.deleted': {
+        const sessionId = stringOf(data.sessionID)
+        if (sessionId) forget(sessionId)
+        return
+      }
+      case 'session.execution.started': {
+        const sessionId = stringOf(data.sessionID)
+        if (!sessionId) return
+        const change = live.start(sessionId)
+        if (change.started) broadcastActivity({ session_id: sessionId, kind: 'turn_started' })
+        if (change.frames.length > 0) broadcast(sessionId, change.frames)
+        return
+      }
+      case 'session.step.started': {
+        const sessionId = stringOf(data.sessionID)
+        const assistantId = stringOf(data.assistantMessageID)
+        if (sessionId && assistantId) bookOf(sessionId).lastAssistantId = assistantId
+        return
+      }
+      case 'session.text.delta': {
+        const sessionId = stringOf(data.sessionID)
+        if (!sessionId) return
+        const change = live.delta(sessionId, {
+          messageID: stringOf(data.assistantMessageID),
+          blockID: blockIdOf('text', data.ordinal),
+          kind: 'text',
+          text: data.delta,
+        })
+        if (change.started) broadcastActivity({ session_id: sessionId, kind: 'turn_started' })
+        if (change.frames.length > 0) broadcast(sessionId, change.frames)
+        return
+      }
+      case 'session.text.ended': {
+        const sessionId = stringOf(data.sessionID)
+        if (!sessionId) return
+        const change = live.reconcile(sessionId, {
+          messageID: stringOf(data.assistantMessageID),
+          blockID: blockIdOf('text', data.ordinal),
+          kind: 'text',
+          text: data.text,
+        })
+        if (change.frames.length > 0) broadcast(sessionId, change.frames)
+        return
+      }
+      case 'session.reasoning.delta': {
+        const sessionId = stringOf(data.sessionID)
+        if (!sessionId) return
+        const change = live.delta(sessionId, {
+          messageID: stringOf(data.assistantMessageID),
+          blockID: blockIdOf('reasoning', data.ordinal),
+          kind: 'reasoning',
+          text: data.delta,
+        })
+        if (change.started) broadcastActivity({ session_id: sessionId, kind: 'turn_started' })
+        if (change.frames.length > 0) broadcast(sessionId, change.frames)
+        return
+      }
+      case 'session.reasoning.ended': {
+        const sessionId = stringOf(data.sessionID)
+        if (!sessionId) return
+        const change = live.reconcile(sessionId, {
+          messageID: stringOf(data.assistantMessageID),
+          blockID: blockIdOf('reasoning', data.ordinal),
+          kind: 'reasoning',
+          text: data.text,
+        })
+        if (change.frames.length > 0) broadcast(sessionId, change.frames)
+        return
+      }
+      case 'session.inbox.delivered': {
+        const sessionId = stringOf(data.sessionID)
+        if (sessionId) await flushSettled(sessionId, stringOf(data.inboxID))
+        return
+      }
+      case 'session.step.ended':
+      case 'session.step.failed': {
+        const sessionId = stringOf(data.sessionID)
+        const assistantId = stringOf(data.assistantMessageID)
+        if (sessionId && assistantId) {
+          bookOf(sessionId).lastAssistantId = assistantId
+          await flushSettled(sessionId, assistantId)
+        }
+        return
+      }
+      case 'session.execution.succeeded': {
+        const sessionId = stringOf(data.sessionID)
+        if (sessionId) {
+          bookOf(sessionId).lastOutcome = 'succeeded'
+          await finishTurn(sessionId, 'succeeded')
+        }
+        return
+      }
+      case 'session.execution.failed': {
+        const sessionId = stringOf(data.sessionID)
+        if (sessionId) {
+          bookOf(sessionId).lastOutcome = 'failed'
+          await finishTurn(sessionId, 'failed')
+        }
+        return
+      }
+      case 'session.execution.interrupted': {
+        const sessionId = stringOf(data.sessionID)
+        if (sessionId) {
+          bookOf(sessionId).lastOutcome = 'interrupted'
+          await finishTurn(sessionId, 'interrupted')
+        }
+        return
+      }
+      case 'session.idle': {
+        const sessionId = stringOf(data.sessionID)
+        if (sessionId) await finishTurn(sessionId)
+        return
+      }
+      case 'permission.asked': {
+        const approval = approvals.asked(data)
+        if (approval) broadcastActivity({ session_id: approval.session_id, kind: 'questions_changed' })
+        return
+      }
+      case 'permission.replied': {
+        const sessionId = stringOf(data.sessionID)
+        if (approvals.replied(data) && sessionId) {
+          broadcastActivity({ session_id: sessionId, kind: 'questions_changed' })
+        }
+        return
+      }
+      case 'form.created': {
+        questions?.created(data)
+        return
+      }
+      case 'form.replied': {
+        questions?.replied(data)
+        return
+      }
+      case 'form.cancelled': {
+        questions?.cancelled(data)
+        return
+      }
+      case 'model.updated':
+      case 'provider.updated': {
+        models.invalidateCatalog()
+        return
+      }
+      default:
+        return
+    }
+  }
+
+  function forget(sessionId) {
+    const entries = bySession.get(sessionId)
+    if (entries) {
+      for (const entry of [...entries]) entry.close()
+      bySession.delete(sessionId)
+    }
+    books.delete(sessionId)
+    live.forget(sessionId)
+    approvals.closeSession(sessionId)
+    questions?.closeSession?.(sessionId)
+  }
+
+  function close() {
+    watches.closeAll()
+    activity.close()
+    bySession.clear()
+    books.clear()
+  }
+
+  const methods = {
+    'session.list': list,
+    'session.state': state,
+    'session.wait_state': waitState,
+    'session.history': history,
+    'session.watch': watch,
+    'session.unwatch': unwatch,
+    'session.watch_activity': watchActivity,
+    'session.unwatch_activity': unwatchActivity,
+    'session.create': create,
+    'session.send': send,
+    'session.cancel': cancel,
+    'session.message_reply': messageReply,
+  }
+
+  return { methods, handleEvent, broadcastActivity, notifyQuestionsChanged, close, forget }
+}

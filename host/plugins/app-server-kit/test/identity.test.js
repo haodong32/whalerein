@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -109,6 +109,65 @@ test('supports a product-specific profile ID file and validator', async t => {
   assert.equal(await loadDurableProfileId(directory, {
     file: 'state/id', validate: value => `id-${value}`,
   }), 'id-UPPER')
+})
+
+test('derives a stable workspace profile ID without creating a durable file', async t => {
+  const { root, directory } = await profile(t)
+  const seen = []
+  const derived = defineProduct({
+    product: 'opencode',
+    displayName: 'OpenCode',
+    projection: 'whalerein/app-server/v1',
+    serverVersion: '0.1.0',
+    profileId: {
+      derive: async canonicalDir => {
+        seen.push(canonicalDir)
+        return '0123456789abcdef'.repeat(2)
+      },
+    },
+  })
+  const identities = await Promise.all(Array.from({ length: 4 }, () =>
+    createIdentity({ product: derived, profileContext: { name: 'workspace', dir: directory, home: root } })))
+  const canonical = await realpath(directory)
+  assert.equal(identities.every(value => value.profile_id === '0123456789abcdef'.repeat(2)), true)
+  assert.equal(seen.length, 4)
+  assert.equal(seen.every(dir => dir === canonical), true)
+  assert.equal(identities[0].profile, 'workspace')
+  assert.equal(identities[0].profile_dir, canonical)
+  assert.equal(new Set(identities.map(value => value.incarnation_id)).size, identities.length)
+  // Derived mode never reads or writes the durable ID file.
+  assert.deepEqual(await readdir(directory), [])
+})
+
+test('rejects invalid or failing derived profile IDs', async t => {
+  const { root, directory } = await profile(t)
+  const context = { name: 'workspace', dir: directory, home: root }
+  const withDerive = derive => defineProduct({
+    product: 'opencode',
+    displayName: 'OpenCode',
+    projection: 'whalerein/app-server/v1',
+    serverVersion: '0.1.0',
+    profileId: { derive },
+  })
+  for (const derive of [
+    () => 'UPPER',
+    () => 'short',
+    () => undefined,
+    () => 42,
+  ]) {
+    await assert.rejects(createIdentity({ product: withDerive(derive), profileContext: context }), /Invalid app-server profile ID/)
+  }
+  await assert.rejects(createIdentity({
+    product: withDerive(() => { throw new Error('derive exploded') }),
+    profileContext: context,
+  }), /derive exploded/)
+  // A padded but valid derived ID is trimmed like the durable file value.
+  const identity = await createIdentity({
+    product: withDerive(() => `  ${'f'.repeat(32)}\n`),
+    profileContext: context,
+  })
+  assert.equal(identity.profile_id, 'f'.repeat(32))
+  assert.deepEqual(await readdir(directory), [])
 })
 
 test('semver parsing, comparison and minimum gates do not hardcode a product version', () => {

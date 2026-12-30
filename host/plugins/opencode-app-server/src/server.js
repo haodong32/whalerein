@@ -1,0 +1,272 @@
+/**
+ * Composition root and in-process singleton host for OpenCode v2.
+ *
+ * OpenCode Desktop's background service invokes `setup(ctx)` once per opened
+ * workspace directory in the same process. `attachWorkspace` shares one
+ * App Server instance (one Unix socket, `profile: "Local"`) across all active
+ * workspaces in the process, routing RPC calls via `createWorkspaceRouter` and
+ * deduplicating cross-workspace events by `event.id`.
+ */
+
+import { realpath, stat } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
+
+import {
+  cleanupDeadEndpoints, createApprovalArbiter, createRequestDedupe, runtimeDirectory, startTransport,
+} from '@whalerein/app-server-kit'
+
+import { createApprovals } from './approvals.js'
+import { FEATURES, IMPLEMENTED_METHODS } from './constants.js'
+import { createIdentity } from './identity.js'
+import { createLive } from './live.js'
+import { createModels } from './models.js'
+import { OPENCODE_PRODUCT } from './product.js'
+import { createQuestions } from './questions.js'
+import { createWorkspaceRouter } from './router.js'
+import { createSessions } from './sessions.js'
+
+const WINDOWS_MESSAGE = 'The OpenCode app server does not support Windows'
+const MAX_SEEN_EVENTS = 1024
+
+async function canonicalDirectory(raw) {
+  const dir = typeof raw === 'string' && raw.length > 0 ? raw : process.cwd()
+  try {
+    return await realpath(dir)
+  } catch {
+    return dir
+  }
+}
+
+/**
+ * Build one isolated app server instance (used directly by tests and by the
+ * in-process singleton host).
+ */
+export async function createAppServer({ ctx, options = {} } = {}) {
+  if (process.platform === 'win32') throw new Error(WINDOWS_MESSAGE)
+  if (!ctx || typeof ctx !== 'object') throw new TypeError('OpenCode app server requires the OpenCode v2 plugin context')
+  const version = options.productVersion ?? ctx.app?.version
+  const identity = await createIdentity({
+    version,
+    configDir: options.configDir,
+    env: options.env,
+    home: options.home,
+  })
+  const router = createWorkspaceRouter()
+  const arbiter = createApprovalArbiter({ ttlMs: options.approvalTtlMs })
+  const live = createLive()
+  const models = createModels({ client: router.client })
+  const approvals = createApprovals({ client: router.client, arbiter })
+  let sessions
+  const questions = createQuestions({
+    client: router.client,
+    onChanged: sessionId => sessions?.notifyQuestionsChanged(sessionId),
+  })
+  sessions = createSessions({
+    client: router.client,
+    directory: identity.profile_dir,
+    live,
+    approvals,
+    models,
+    questions,
+  })
+  const methods = { ...sessions.methods, ...models.methods, ...approvals.methods, ...questions.methods }
+  const dedupe = createRequestDedupe({
+    ttlMs: options.dedupeTtlMs,
+    maxEntries: options.dedupeMaxEntries,
+    cacheable: result => result?.outcome === 'accepted',
+  })
+
+  let transport
+  let closed = false
+  let closing
+  const workspacePumps = new Map()
+  const seenEvents = new Set()
+
+  function rememberEventId(id) {
+    if (typeof id !== 'string' || id.length === 0) return true
+    if (seenEvents.has(id)) return false
+    seenEvents.add(id)
+    if (seenEvents.size > MAX_SEEN_EVENTS) {
+      seenEvents.delete(seenEvents.values().next().value)
+    }
+    return true
+  }
+
+  async function handleEvent(nativeEvent, workspaceDir) {
+    if (closed) return
+    const eventDir = nativeEvent?.location?.directory
+    if (workspaceDir && typeof eventDir === 'string' && eventDir.length > 0 && eventDir !== workspaceDir) {
+      return
+    }
+    if (!rememberEventId(nativeEvent?.id)) return
+    const sid = nativeEvent?.data?.sessionID ?? nativeEvent?.data?.id
+    if (workspaceDir && typeof sid === 'string' && sid.length > 0 && nativeEvent?.type?.startsWith('session.')) {
+      router.rememberSession(sid, workspaceDir)
+    }
+    try {
+      await sessions.handleEvent(nativeEvent)
+    } catch {
+      // Event projections must never crash the host process.
+    }
+  }
+
+  function startPumpFor(workspaceDir, workspaceCtx) {
+    if (options.subscribeEvents === false || typeof workspaceCtx.event?.subscribe !== 'function') {
+      return () => {}
+    }
+    let stopped = false
+    let iterator = null
+    void (async () => {
+      try {
+        const stream = await workspaceCtx.event.subscribe()
+        if (stopped || closed || !stream || typeof stream[Symbol.asyncIterator] !== 'function') return
+        iterator = stream[Symbol.asyncIterator]()
+        while (!stopped && !closed) {
+          const step = await iterator.next()
+          if (step.done || stopped || closed) break
+          await handleEvent(step.value, workspaceDir)
+        }
+      } catch {
+        // Stream shutdown during workspace teardown is expected.
+      }
+    })()
+    return () => {
+      stopped = true
+      const current = iterator
+      iterator = null
+      if (current && typeof current.return === 'function') {
+        void Promise.resolve().then(() => current.return()).catch(() => {})
+      }
+    }
+  }
+
+  async function addWorkspace(workspaceCtx) {
+    const dir = await canonicalDirectory(workspaceCtx.location?.directory)
+    const previousStop = workspacePumps.get(dir)
+    if (previousStop) previousStop()
+    const unregister = router.register(dir, workspaceCtx)
+    const stopPump = startPumpFor(dir, workspaceCtx)
+    workspacePumps.set(dir, stopPump)
+    return () => {
+      if (workspacePumps.get(dir) === stopPump) workspacePumps.delete(dir)
+      stopPump()
+      unregister()
+    }
+  }
+
+  const runDirectory = options.directory ?? runtimeDirectory({ product: OPENCODE_PRODUCT })
+  if (options.transport !== false) {
+    await cleanupDeadEndpoints({ directory: runDirectory })
+    transport = await startTransport({
+      product: OPENCODE_PRODUCT,
+      identity,
+      methods,
+      capabilities: [...IMPLEMENTED_METHODS],
+      features: FEATURES,
+      directory: runDirectory,
+      dedupe,
+      limits: options.limits,
+      listen: options.listen,
+    })
+  }
+
+  const initialDetach = await addWorkspace(ctx)
+
+  async function close() {
+    closing ??= (async () => {
+      closed = true
+      for (const stopPump of workspacePumps.values()) stopPump()
+      workspacePumps.clear()
+      seenEvents.clear()
+      sessions.close()
+      approvals.close()
+      questions.clear()
+      live.clear()
+      models.clear()
+      await transport?.close()
+      dedupe.close()
+    })()
+    return closing
+  }
+
+  return {
+    identity,
+    methods,
+    capabilities: IMPLEMENTED_METHODS,
+    features: FEATURES,
+    router,
+    addWorkspace,
+    initialDetach,
+    handleEvent,
+    close,
+    endpoint: transport?.endpoint,
+    directory: runDirectory,
+  }
+}
+
+const SINGLETON_KEY = Symbol.for('whalerein.opencode.appServerHost')
+
+function singletonSlot() {
+  if (!globalThis[SINGLETON_KEY]) {
+    globalThis[SINGLETON_KEY] = { host: null, pending: null, generation: null }
+  }
+  return globalThis[SINGLETON_KEY]
+}
+
+async function moduleGeneration() {
+  try {
+    const info = await stat(fileURLToPath(import.meta.url))
+    return `${Math.trunc(info.mtimeMs)}:${info.size}`
+  } catch {
+    return OPENCODE_PRODUCT.serverVersion
+  }
+}
+
+/**
+ * Attach one OpenCode v2 workspace context to the process-wide singleton App
+ * Server. Uses a `globalThis` symbol slot keyed by the plugin file's
+ * `(mtime, size)` generation so cache-busted ESM imports for multiple
+ * workspaces share one Unix socket, while a hot-reloaded updated plugin file
+ * cleanly replaces the previous server.
+ */
+export async function attachWorkspace({ ctx, options = {} } = {}) {
+  const slot = singletonSlot()
+  const generation = await moduleGeneration()
+  while (slot.pending) {
+    await slot.pending.catch(() => {})
+  }
+  if (!slot.host || slot.generation !== generation) {
+    const stale = slot.host
+    slot.host = null
+    slot.generation = null
+    const start = (async () => {
+      if (stale) await stale.close().catch(() => {})
+      const server = await createAppServer({ ctx, options })
+      slot.host = server
+      slot.generation = generation
+      return server
+    })().finally(() => {
+      if (slot.pending === start) slot.pending = null
+    })
+    slot.pending = start
+    const server = await start
+    return async () => {
+      server.initialDetach()
+      if (server.router.size() === 0 && slot.host === server) {
+        slot.host = null
+        slot.generation = null
+        await server.close()
+      }
+    }
+  }
+  const server = slot.host
+  const detach = await server.addWorkspace(ctx)
+  return async () => {
+    detach()
+    if (server.router.size() === 0 && slot.host === server) {
+      slot.host = null
+      slot.generation = null
+      await server.close()
+    }
+  }
+}

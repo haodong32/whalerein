@@ -205,6 +205,31 @@ no-replace hard link so concurrent launches never observe a partial ID;
 `profileHash` (disable with `fallbackToHash: false`). `profileHash(path)` is
 the SHA-256 hex of the path.
 
+Workspace-based products can derive the ID instead of storing one:
+`profileId: {derive: canonicalProfileDir => string | Promise<string>}`.
+`createIdentity` awaits the hook with the `realpath`ed profile directory and
+validates the result with the same `/^[a-f0-9]{32,64}$/` pattern (invalid →
+`Invalid app-server profile ID`). Derive mode never reads or creates
+`run/profile-id`, so the ID is stable across launches and machines for the same
+canonical path and changes when the workspace moves. `derive` cannot be
+combined with `file` or `validate`. OpenCode-style example (profile = workspace
+directory name, ID = SHA-256 of product plus canonical workspace root):
+
+```js
+import { createHash } from 'node:crypto'
+import { defineProduct } from '@whalerein/app-server-kit'
+
+const product = defineProduct({
+  product: 'opencode',
+  displayName: 'OpenCode',
+  projection: 'whalerein/app-server/v1',
+  serverVersion: '0.1.0',
+  profileId: {
+    derive: dir => createHash('sha256').update(`opencode\0${dir}`).digest('hex'),
+  },
+})
+```
+
 Semver helpers: `parseVersion(version)`, `compareVersions(left, right)` and
 `assertMinimumVersion(version, minimum, message?)` implement semver
 precedence (release > prerelease, numeric identifier < alphanumeric) and never
@@ -225,7 +250,7 @@ normalized spec returns it unchanged. `toProduct(value)` accepts either form.
 | `runDirName` | path segment | `product` | final runtime-directory segment |
 | `runDirEnvs` | string[] | `[]` | product env overrides, checked after the generic one |
 | `legacyRunDirs` | `{darwin?, linux?, win32?}` of templates | `{}` | discovery only |
-| `profileId` | `{file?, validate?, fallbackToHash?}` | `run/profile-id`, `/^[a-f0-9]{32,64}$/`, `true` | durable ID file |
+| `profileId` | `{file?, validate?, fallbackToHash?}` or `{derive}` | `run/profile-id`, `/^[a-f0-9]{32,64}$/`, `true` | durable ID file or derived ID |
 | `knownMethods` | string[] | `[]` | bound-but-unsupported vocabulary → `-32001` |
 | `fencedMethods` | string[] | `[]` | unioned with `FENCED_METHODS` |
 | `dedupedMethods` | string[] | `[]` | honor `client_request_id` |
@@ -295,7 +320,7 @@ overflow}`) and is exported for embedding and unit tests.
 ## Approvals
 
 `createApprovalArbiter({ttlMs, capture, maxPending, maxReceipts,
-maxSubscriptions})` → `{requestApproval, hasPending, close, methods:
+maxSubscriptions})` → `{requestApproval, hold, hasPending, close, methods:
 {'approval.list', 'approval.subscribe', 'approval.unsubscribe',
 'approval.decide'}}`.
 
@@ -309,6 +334,34 @@ waterfall answer, a remote decision, expiry or caller abort wins; receipts
 keep `winner: local|remote|null`, `decision` and `settled_at_unix_ms`.
 Subscribers receive `approval.changed` with
 `{subscription_id, kind, approval, winner?, decision?, settled_at_unix_ms?}`.
+
+### Held approvals (event-sourced products)
+
+Products whose permission requests are discovered on a native event stream
+rather than raised through an in-process hook (OpenCode's `permission.asked`,
+for example) register them with
+`hold({approval, request?, next, signal?}) → Promise<outcome>`. The `approval`
+object supplies the product-visible fields — `approval_id` (required),
+`session_id`, `tool_name`, `call_id`, `reason`, optional `audit_id`,
+`expires_at_unix_ms` and the CAS pair `guard`/`version`. The kit generates
+`guard` when absent, defaults `version` to `1` and defaults
+`expires_at_unix_ms` to `now + ttlMs` (a supplied instant is used verbatim).
+`next()` is the local answerer for that request.
+
+Held entries use the same internal shape and arbitration as `requestApproval`:
+`approval.list`/`approval.subscribe` include them under the supplied
+`approval_id`, `approval.decide` races the local answer with `confirmed`/
+`already_resolved`/`expired` outcomes and the same
+`{winner, decision, settled_at_unix_ms}` receipt (local first → `winner:"local"`,
+remote first → `winner:"remote"`, abort/expiry → `winner:null`), and the caller
+`signal` (or `request.signal`) aborts the hold as `cancelled`. `request` is an
+optional carrier whose `signal` is temporarily replaced with the combined
+caller/broker signal for the duration of `next` and restored afterwards, exactly
+like `requestApproval`. The promise resolves with the winning local outcome, the
+remote `allowed-once`/`rejected`, `cancelled` for an abort, or `unavailable`
+for expiry/`close`. Held approvals obey `maxPending`, and a reused
+`approval_id` (still pending or retained as a receipt) throws. `requestApproval`
+delegates to the same internal registration path, so DSH behavior is unchanged.
 
 ## Watches
 

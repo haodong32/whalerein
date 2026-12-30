@@ -189,6 +189,7 @@ final class ScriptedCloud {
 
     var connectError: Error?
     var connectGateEnabled = true
+    var promoteOnConnect = true
     var hostsGateEnabled = false
     private(set) var hostsRequestCount = 0
     var hostsError: Error?
@@ -725,27 +726,29 @@ final class ScriptedCloud {
             deviceId: "device-1",
             fingerprint: "fingerprint-1"
         )
-        hosts = hosts.map { host in
-            guard host.hostId == hostId else { return host }
-            return CloudDirectoryHostEntry(
-                hostId: host.hostId,
-                displayName: host.displayName,
-                agentCount: host.agentCount,
-                connectedClients: host.connectedClients,
-                summaryObservedAtUnixMs: host.summaryObservedAtUnixMs,
-                summaryStale: host.summaryStale,
-                enrolled: true,
-                online: host.online,
-                presence: host.presence,
-                observation: host.observation,
-                enrollmentState: "enrolled",
-                pairingEligible: host.pairingEligible,
-                deviceAccess: "granted",
-                access: .authorized(online: host.online),
-                displayState: host.online ? .online : .offline,
-                displayedOnline: host.online,
-                canRemove: !host.online
-            )
+        if promoteOnConnect {
+            hosts = hosts.map { host in
+                guard host.hostId == hostId else { return host }
+                return CloudDirectoryHostEntry(
+                    hostId: host.hostId,
+                    displayName: host.displayName,
+                    agentCount: host.agentCount,
+                    connectedClients: host.connectedClients,
+                    summaryObservedAtUnixMs: host.summaryObservedAtUnixMs,
+                    summaryStale: host.summaryStale,
+                    enrolled: true,
+                    online: host.online,
+                    presence: host.presence,
+                    observation: host.observation,
+                    enrollmentState: "enrolled",
+                    pairingEligible: host.pairingEligible,
+                    deviceAccess: "granted",
+                    access: .authorized(online: host.online),
+                    displayState: host.online ? .online : .offline,
+                    displayedOnline: host.online,
+                    canRemove: !host.online
+                )
+            }
         }
         directoryFresh = true
     }

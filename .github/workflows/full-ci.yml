@@ -205,11 +205,12 @@ jobs:
         if: matrix.kind == 'node' && (contains(matrix.projects, 'ui') || contains(matrix.projects, 'hub-ui'))
         run: pnpm --filter @whalerein/ui exec playwright install --with-deps chromium
 
-      - name: Build Hub frontend
+      - name: Build Hub frontend and App Server plugin bundles
         if: contains(matrix.projects, 'hub-app')
         run: |
           pnpm install --frozen-lockfile
           pnpm --dir host/desktop/ui build
+          pnpm --filter @whalerein/opencode-app-server build
       - name: Check, build and test selected projects
         if: matrix.kind != 'rust'
         env:
@@ -618,12 +619,13 @@ jobs:
         with:
           node-version: '26.13.1'
 
-      - name: Build Hub frontend
+      - name: Build Hub frontend and App Server plugin bundles
         if: contains(matrix.projects, 'hub-app')
         run: |
           npm install --global pnpm@12.21.0
           pnpm install --frozen-lockfile
           pnpm --dir host/desktop/ui build
+          pnpm --filter @whalerein/opencode-app-server build
 
       - name: Build the Windows Hub pipe resource
         if: runner.os == 'Windows' && contains(matrix.projects, 'hub-app')

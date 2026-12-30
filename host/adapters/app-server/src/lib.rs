@@ -16,8 +16,11 @@ mod transport;
 
 pub use adapter::{AppServerAdapter, AppServerConfig, AppServerHealth, AppServerState};
 pub use connection::AppServerConnection;
-pub use installer::InstallOutcome;
-pub use spec::{BundleLayout, InstallHooks, ProductInstallerSpec, ProductSpec};
+pub use installer::{InstallOutcome, InstalledFilePlugin};
+pub use spec::{
+    BundleLayout, FileInstallSpec, InstallHooks, InstallStrategy, ProductInstallerSpec,
+    ProductSpec, SetupCandidate,
+};
 pub use whalerein_hub::{AdapterError, AgentAdapter, AgentConnection};
 
 pub use paths::RUN_DIR_ENV;

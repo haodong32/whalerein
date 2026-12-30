@@ -176,9 +176,15 @@ export interface SignInView {
   error: string | null;
 }
 
-export type AppServerState = 'missing' | 'update' | 'restart' | 'unhealthy' | 'conflict' | 'ready';
+/**
+ * App Server plugin health reported per product. `unsupported` means the
+ * product cannot host the App Server on this device (missing binary or an
+ * unsupported platform); its `detail` explains which.
+ */
+export type AppServerState =
+  'missing' | 'update' | 'restart' | 'unhealthy' | 'conflict' | 'unsupported' | 'ready';
 
-export interface DshAppServerHealth {
+export interface AppServerHealth {
   state: AppServerState;
   bundledVersion: string;
   installedVersion: string | null;
@@ -187,7 +193,10 @@ export interface DshAppServerHealth {
   repairable: boolean;
 }
 
-interface DshAppServerSetup {
+/** @deprecated App Server health is product-generic; use `AppServerHealth`. */
+export type DshAppServerHealth = AppServerHealth;
+
+export interface AppServerSetup {
   sources: SourceControl[];
   restartRequired: boolean;
 }
@@ -204,7 +213,7 @@ export interface SourceControl {
   profile: string | null;
   clients: number;
   conflict: boolean;
-  appServer: DshAppServerHealth | null;
+  appServer: AppServerHealth | null;
 }
 
 interface OwnerClient {
@@ -290,7 +299,8 @@ export interface HubBridge {
   openLogsFolder(): Promise<void>;
   openExternalUrl(url: string): Promise<void>;
   listSources(): Promise<SourceControl[]>;
-  applyDshAppServer(id: string): Promise<DshAppServerSetup>;
+  applyDshAppServer(id: string): Promise<AppServerSetup>;
+  applyOpenCodeAppServer(id: string): Promise<AppServerSetup>;
   setSourceRemoteEnabled(id: string, enabled: boolean): Promise<SourceControl[]>;
   beginStandalonePairing(): Promise<PairingInfo>;
   cancelStandalonePairing(): Promise<void>;

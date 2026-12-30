@@ -31,7 +31,8 @@
       "../../host/plugins/dsh-app-server/src": "dsh-app-server/src",
       "../../host/plugins/app-server-kit/package.json": "dsh-app-server/node_modules/@whalerein/app-server-kit/package.json",
       "../../host/plugins/app-server-kit/index.js": "dsh-app-server/node_modules/@whalerein/app-server-kit/index.js",
-      "../../host/plugins/app-server-kit/src": "dsh-app-server/node_modules/@whalerein/app-server-kit/src"
+      "../../host/plugins/app-server-kit/src": "dsh-app-server/node_modules/@whalerein/app-server-kit/src",
+      "../../host/plugins/opencode-app-server/dist": "opencode-app-server"
     },
     "category": "Utility",
     "shortDescription": "WhaleRein Hub",

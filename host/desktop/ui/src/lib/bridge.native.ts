@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 
-import type { HubBridge } from './bridge.types';
+import type { AppServerSetup, HubBridge } from './bridge.types';
 import {
   projectDiagnosticsEndpoint,
   projectEnrollResult,
@@ -16,6 +16,15 @@ import {
   projectSourceControls
 } from './bridge.project';
 import { HUB_STATE_CHANGED } from './bridge.types';
+
+/** Both bundled App Server products reply with the same setup shape. */
+async function applyAppServer(command: string, id: string): Promise<AppServerSetup> {
+  const result = await invoke<Record<string, unknown>>(command, { id });
+  return {
+    sources: projectSourceControls(result.sources),
+    restartRequired: result.restartRequired === true
+  };
+}
 
 export function createTauriBridge(): HubBridge {
   return {
@@ -98,11 +107,10 @@ export function createTauriBridge(): HubBridge {
       return projectSourceControls(await invoke<unknown>('list_sources'));
     },
     async applyDshAppServer(id) {
-      const result = await invoke<Record<string, unknown>>('apply_dsh_app_server', { id });
-      return {
-        sources: projectSourceControls(result.sources),
-        restartRequired: result.restartRequired === true
-      };
+      return applyAppServer('apply_dsh_app_server', id);
+    },
+    async applyOpenCodeAppServer(id) {
+      return applyAppServer('apply_opencode_app_server', id);
     },
     async setSourceRemoteEnabled(id, enabled) {
       return projectSourceControls(

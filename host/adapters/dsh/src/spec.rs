@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use whalerein_hub::OperationKind;
 use whalerein_hub_app_server::installer::package_present;
 use whalerein_hub_app_server::spec::{
-    default_valid_profile_id, default_valid_profile_name, BundleDependency, BundleLayout,
-    InstallHooks, ProductSpec,
+    always_available, always_supported, default_valid_profile_id, default_valid_profile_name,
+    BundleDependency, BundleLayout, InstallHooks, InstallStrategy, ProductSpec,
 };
 
 /// The legacy bridge package that must be removed before installing the App
@@ -101,6 +101,7 @@ pub const DSH_SPEC: ProductSpec = ProductSpec {
     projection: "whalerein/app-server/v1",
     home_envs: &["DSH_HOME"],
     home_dir_name: ".dsh",
+    home_resolver: None,
     profiles_dir: "profiles",
     runtime_dir_name: "dsh",
     runtime_envs: &["DSH_APP_SERVER_RUN_DIR"],
@@ -110,6 +111,10 @@ pub const DSH_SPEC: ProductSpec = ProductSpec {
     plugin_protocol: 1,
     bundle_version: dsh_bundle_version,
     bundle_layout: &DSH_BUNDLE_LAYOUT,
+    install: InstallStrategy::PackageManager,
+    platform_supported: always_supported,
+    binary_available: always_available,
+    setup_candidate: None,
     legacy_packages: LEGACY_PACKAGES,
     executable_env: "DSH_HOME",
     executable: "dsh",
@@ -274,6 +279,13 @@ mod tests {
             (DSH_SPEC.bundle_version)(),
             env!("WHALEREIN_DSH_APP_SERVER_VERSION")
         );
+        // Package-manager products keep their historical install/discovery
+        // behaviour: no setup hook, no platform or binary gate.
+        assert!(matches!(DSH_SPEC.install, InstallStrategy::PackageManager));
+        assert!(DSH_SPEC.home_resolver.is_none());
+        assert!(DSH_SPEC.setup_candidate.is_none());
+        assert!((DSH_SPEC.platform_supported)());
+        assert!((DSH_SPEC.binary_available)());
     }
 
     #[test]

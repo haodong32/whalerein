@@ -433,6 +433,9 @@ func (s *Service) completeClaim(ctx context.Context, done *completedClaim) (*wha
 			return nil, ErrHostUnavailable
 		}
 	}
+	if done.cloud && s.onCloudPairingCommitted != nil {
+		s.onCloudPairingCommitted(ctx)
+	}
 	done.response.Status = statusCommitted
 	return proto.Clone(done.response).(*whalereinv1.PairingClaimResponse), nil
 }

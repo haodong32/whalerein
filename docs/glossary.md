@@ -1,13 +1,13 @@
 # WhaleRein Conversation Glossary
 
 Terms for WhaleRein's Harness-neutral conversation and Hub identity contracts
-(currently implemented for DSH and Codex).
+(currently implemented for DSH, Codex and OpenCode).
 
 ## Language
 
 **Harness**:
 The agent execution environment that owns conversation history and actions, such
-as DSH or Codex.
+as DSH, Codex or OpenCode.
 _Avoid_: model provider
 
 **Hub**:
@@ -44,14 +44,15 @@ and actions.
 _Avoid_: provider (which may mean the model provider), backend
 
 **Product**:
-One agent implementation that a plugin serves (for example DSH), identified by
-a stable key and display name plus a `ProductSpec` of runtime, projection and
-installation configuration.
+One agent implementation that a plugin serves (for example DSH or OpenCode),
+identified by a stable key and display name plus a `ProductSpec` of runtime,
+projection and installation configuration.
 _Avoid_: connector, source
 
 **Connector**:
-The installed WhaleRein integration (such as `@whalerein/dsh-app-server` or a
-Host adapter) that bridges a Harness to a Host.
+The installed WhaleRein integration (such as `@whalerein/dsh-app-server`,
+`@whalerein/opencode-app-server` or a Host adapter) that bridges a Harness to a
+Host.
 _Avoid_: machine, agent engine
 
 **Host**:

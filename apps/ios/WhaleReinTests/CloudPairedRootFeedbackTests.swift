@@ -177,6 +177,56 @@ struct CloudHostSwitcherPresentationTests {
         await connect.value
     }
 
+    @Test("connecting a host opens it even when multiple online hosts keep landing as showPicker")
+    func connectingHostOpensWithMultipleOnlineHosts() async throws {
+        let fake = ScriptedCloud()
+        fake.account = CloudTestFixtures.account
+        fake.landingOverride = .showPicker
+        fake.connectGateEnabled = false
+        let hosts = [
+            CloudTestFixtures.host(id: "host-b", access: "none"),
+            CloudTestFixtures.host(id: "host-c", access: "none"),
+        ]
+        fake.hosts = hosts
+        fake.onConnectCloud = { hostId in
+            fake.hosts = fake.hosts.map { entry in
+                entry.hostId == hostId
+                    ? CloudTestFixtures.host(id: hostId, access: "ready")
+                    : entry
+            }
+        }
+        var opened: [String] = []
+        let cloud = CloudTestFixtures.model(fake)
+        cloud.onOpenHost = { opened.append($0) }
+        await cloud.restore()
+
+        let hostB = try #require(hosts.first { $0.hostId == "host-b" })
+        await cloud.directory.connect(hostB)
+
+        #expect(opened == ["host-b"])
+        #expect(cloud.errorCode == nil)
+    }
+
+    @Test("connecting a host surfaces unavailable when directory does not report authorized")
+    func connectingHostSurfacesUnavailableWhenUnconfirmed() async throws {
+        let fake = ScriptedCloud()
+        fake.account = CloudTestFixtures.account
+        fake.landingOverride = .showPicker
+        fake.connectGateEnabled = false
+        fake.promoteOnConnect = false
+        let host = CloudTestFixtures.host(id: "host-b", access: "none")
+        fake.hosts = [host]
+        var opened: [String] = []
+        let cloud = CloudTestFixtures.model(fake)
+        cloud.onOpenHost = { opened.append($0) }
+        await cloud.restore()
+
+        await cloud.directory.connect(host)
+
+        #expect(opened.isEmpty)
+        #expect(cloud.errorCode == .unavailable)
+    }
+
     @Test("paired, offline and already-authorized hosts are not offered for switching")
     func onlyUnpairedOnlineEligibleHostsAreOffered() async throws {
         let fake = ScriptedCloud()

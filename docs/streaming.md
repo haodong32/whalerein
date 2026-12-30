@@ -4,10 +4,11 @@
 [DSH plugin](architecture/dsh-plugin.md) · [Wire](../proto/v1/WIRE.md)
 
 Application protocol remains v1. The current implementation forwards typed
-conversation state, not raw native event JSON. DSH and Codex are the current
-connectors; other Harness implementations use the SourceAdapter seam in the
-shared Host. The local contract between a product plugin and the Host adapter is
-the [WhaleRein App Server Protocol v1](specs/app-server-protocol-v1.md).
+conversation state, not raw native event JSON. DSH, Codex and OpenCode are the
+current connectors; other Harness implementations use the SourceAdapter seam in
+the shared Host. The local contract between a product plugin and the Host
+adapter is the
+[WhaleRein App Server Protocol v1](specs/app-server-protocol-v1.md).
 
 ## Ownership
 
@@ -16,6 +17,9 @@ The DSH plugin interprets native committed events and assistant-stream frames
 positions and normalized live Attempt updates; native sequence arithmetic,
 payload shapes and error text stay inside the plugin. The product-neutral App
 Server adapter relays those normalized records into the Host adapter contract.
+The [OpenCode plugin](architecture/opencode-plugin.md) plays the same
+normalization role for OpenCode sessions and permission events, so the Host
+adapter contract is unchanged for both products.
 The Host owns watches, recipient selection, batching, bounded publication and
 cryptography. Access relays opaque envelopes. Rust Core sync owns committed cache
 writes, while its conversation reducer owns provisional state and final precedence.

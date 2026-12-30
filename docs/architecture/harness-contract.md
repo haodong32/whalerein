@@ -4,9 +4,10 @@
 [App Server Protocol v1](../specs/app-server-protocol-v1.md) ·
 [Wire schema](../../proto/v1/WIRE.md) · [Streaming](../streaming.md)
 
-WhaleRein uses one typed conversation model across Harness connectors. DSH is the
-only production connector. Other Harnesses are future work; this contract does
-not claim their APIs or behavior are implemented.
+WhaleRein uses one typed conversation model across Harness connectors. DSH and
+OpenCode are the production App Server connectors; Codex is a separate native
+adapter. Other Harnesses are future work; this contract does not claim their
+APIs or behavior are implemented.
 
 ## Ownership
 
@@ -145,9 +146,10 @@ restart. Source changes do not rotate identity or imply revocation.
 
 ## Scope and validation
 
-The current release targets DSH and keeps application protocol v1. It does not
-add a Pi connector, runtime registry, provider abstraction, second session store,
-new transport service or compatibility bridge for unpublished development builds.
+The current release targets DSH and OpenCode and keeps application protocol v1.
+It does not add a Pi connector, runtime registry, provider abstraction, second
+session store, new transport service or compatibility bridge for unpublished
+development builds.
 
 Resource limits and exact fragmentation rules are defined in the
 [wire contract](../../proto/v1/WIRE.md); streaming semantics are in

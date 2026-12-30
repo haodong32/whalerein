@@ -34,12 +34,24 @@ ROOT = Path(__file__).resolve().parents[3]
                 "hub-app-server",
                 "hub-codex",
                 "hub-dsh",
+                "hub-opencode",
                 "hub-app",
             },
         ),
         (
             ["host/plugins/app-server-kit/src/transport.js"],
-            {"app-server-kit", "dsh-app-server", "hub-dsh", "hub-app"},
+            {
+                "app-server-kit",
+                "dsh-app-server",
+                "opencode-app-server",
+                "hub-dsh",
+                "hub-opencode",
+                "hub-app",
+            },
+        ),
+        (
+            ["host/plugins/opencode-app-server/src/index.js"],
+            {"opencode-app-server", "hub-opencode", "hub-app"},
         ),
         (
             ["host/plugins/dsh-app-server/src/sessions.js"],
@@ -51,7 +63,11 @@ ROOT = Path(__file__).resolve().parents[3]
         ),
         (
             ["host/adapters/app-server/src/connection.rs"],
-            {"hub-app-server", "hub-dsh", "hub-app"},
+            {"hub-app-server", "hub-dsh", "hub-opencode", "hub-app"},
+        ),
+        (
+            ["host/adapters/opencode/src/spec.rs"],
+            {"hub-opencode", "hub-app"},
         ),
         (
             ["host/adapters/jsonrpc/src/lib.rs"],
@@ -77,6 +93,7 @@ ROOT = Path(__file__).resolve().parents[3]
                 "hub-app-server",
                 "hub-codex",
                 "hub-dsh",
+                "hub-opencode",
                 "hub-app",
                 "cloud-account",
                 "stream-markdown",
@@ -85,7 +102,16 @@ ROOT = Path(__file__).resolve().parents[3]
         ),
         (
             ["pnpm-lock.yaml"],
-            {"app-server-kit", "dsh-app-server", "hub-dsh", "hub-app", "hub-ui", "ui"},
+            {
+                "app-server-kit",
+                "dsh-app-server",
+                "opencode-app-server",
+                "hub-dsh",
+                "hub-opencode",
+                "hub-app",
+                "hub-ui",
+                "ui",
+            },
         ),
         (["apps/android/state/src/test/kotlin/SampleTest.kt"], {"android-state"}),
         (["apps/android/gradle/libs.versions.toml"], {"android-state"}),
@@ -281,6 +307,7 @@ def test_node_packages_measure_browser_coverage_when_src_runs_in_chromium():
     assert projects["ui"].coverage_source == "browser"
     assert projects["hub-ui"].coverage_source == "browser"
     assert projects["dsh-app-server"].coverage_source == ""
+    assert projects["opencode-app-server"].coverage_source == ""
 
 
 def test_ios_matrix_selects_the_requested_suite():
@@ -522,12 +549,14 @@ def test_shared_and_unknown_inputs_select_every_project(path):
         "core",
         "crypto",
         "app-server-kit",
+        "opencode-app-server",
         "dsh-app-server",
         "dsh-app-server-pipe",
         "endpoint",
         "hub",
         "hub-app",
         "hub-app-server",
+        "hub-opencode",
         "hub-codex",
         "hub-dsh",
         "hub-ui",

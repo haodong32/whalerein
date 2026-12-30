@@ -656,6 +656,63 @@ test('DSH App Server conflict copy stays grammatical and keeps the Plugin confli
   await expect(row).not.toContainText('Both DSH support are installed');
 });
 
+test('OpenCode App Server installs from the setup row with product-named copy', async (t) => {
+  const page = await windowTest(t, { scenario: 'opencode-installable' });
+  const row = page.locator('li.agent[data-agent-id="opencode_setup"]');
+  await expect(row).toBeVisible();
+  await expect(row.getByRole('img', { name: 'OpenCode' })).toBeVisible();
+  await expect(row).toContainText('Plugin not installed');
+  const install = row.getByRole('button', { name: 'Install OpenCode App Server for OpenCode' });
+  await expect(install).toBeVisible();
+  await expect(row.getByRole('switch')).toHaveCount(0);
+
+  await install.click();
+  await waitForCall(page, 'apply_opencode_app_server', { id: 'opencode_setup' });
+  await expect(row).toContainText('Restart this OpenCode profile');
+  await expect(row).toContainText(
+    'Quit and reopen OpenCode to finish setup. Restarting WhaleRein Hub is not enough.'
+  );
+  await expect(
+    page.getByText('Quit and reopen OpenCode to finish setup.', { exact: true })
+  ).toBeVisible();
+  await expect(row).not.toContainText('DSH');
+});
+
+test('OpenCode App Server update, ready, unsupported and missing-binary rows stay product-named', async (t) => {
+  const update = await windowTest(t, { scenario: 'opencode-update' });
+  const updateRow = update.locator('li.agent[data-agent-id="opencode_whalerein"]');
+  await expect(updateRow).toContainText('Plugin update required');
+  const updateButton = updateRow.getByRole('button', {
+    name: 'Update OpenCode App Server for OpenCode · whalerein'
+  });
+  await expect(updateButton).toBeVisible();
+  await updateButton.click();
+  await waitForCall(update, 'apply_opencode_app_server', { id: 'opencode_whalerein' });
+  await expect(updateRow).toContainText('Restart this OpenCode profile');
+
+  const ready = await windowTest(t, { scenario: 'opencode-ready' });
+  const readyRow = ready.locator('li.agent[data-agent-id="opencode_whalerein"]');
+  const toggle = readyRow.getByRole('switch', {
+    name: 'Remote control for OpenCode · whalerein'
+  });
+  await expect(toggle).toBeChecked();
+  await toggle.click();
+  await waitForCall(ready, 'set_source_remote_enabled', {
+    id: 'opencode_whalerein',
+    enabled: false
+  });
+
+  const unsupported = await windowTest(t, { scenario: 'opencode-unsupported' });
+  const unsupportedRow = unsupported.locator('li.agent[data-agent-id="opencode_setup"]');
+  await expect(unsupportedRow).toContainText('OpenCode is not supported on this device.');
+  await expect(unsupportedRow.getByRole('switch')).toBeDisabled();
+  await expect(unsupportedRow.getByRole('button', { name: /App Server/ })).toHaveCount(0);
+
+  const missing = await windowTest(t, { scenario: 'opencode-not-installed' });
+  const missingRow = missing.locator('li.agent[data-agent-id="opencode_setup"]');
+  await expect(missingRow).toContainText('OpenCode is not installed on this device.');
+});
+
 test('Diagnostics redact raw secrets and endpoints and stay inside Advanced', async (t) => {
   const page = await windowTest(t, { scenario: 'errors' });
   await expect(button(page, 'Sign in with browser')).toBeVisible();
@@ -1148,6 +1205,18 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
   await page.goto(harness.baseURL + '/bridge-contract');
   const result = await page.evaluate(async (moduleUrl) => {
     const source = { id: 'source-1', remoteEnabled: true, appServer: { state: 'ready' } };
+    const unsupportedSource = {
+      id: 'source-2',
+      remoteEnabled: false,
+      appServer: {
+        state: 'unsupported',
+        bundledVersion: '0.1.0',
+        installedVersion: null,
+        runningVersion: null,
+        detail: 'OpenCode is not installed on this device.',
+        repairable: false
+      }
+    };
     const replies = {
       runtime_snapshot: {
         schema_version: 2,
@@ -1176,8 +1245,9 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
         standaloneRelay: 'wss://relay.example.invalid/v1/ws'
       },
       sign_in_status: { state: 'waiting', url: 'https://example.invalid/login' },
-      list_sources: [null, {}, source],
+      list_sources: [null, {}, source, unsupportedSource],
       apply_dsh_app_server: { sources: [source], restartRequired: true },
+      apply_opencode_app_server: { sources: [source, unsupportedSource], restartRequired: true },
       set_source_remote_enabled: [source],
       begin_standalone_pairing: { invitation: 'fixture id', expiresAtUnixMs: 42 },
       pairing_status: { state: 'waiting' },
@@ -1212,6 +1282,7 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
     const zeroPortSignIn = await bridge.signInStatus();
     const sources = await bridge.listSources();
     const setup = await bridge.applyDshAppServer('source-1');
+    const opencodeSetup = await bridge.applyOpenCodeAppServer('source-2');
     const shared = await bridge.setSourceRemoteEnabled('source-1', true);
     const invitation = await bridge.beginStandalonePairing();
     const pairing = await bridge.pairingStatus();
@@ -1240,6 +1311,7 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
       zeroPortSignIn,
       sources,
       setup,
+      opencodeSetup,
       shared,
       invitation,
       pairing,
@@ -1287,10 +1359,12 @@ test('Native Hub bridge projects wire snapshots and keeps RPC identities intact'
   assert.equal(result.zeroPortSignIn.url, null);
   assert.deepEqual(
     result.sources.map((item) => item.appServer.state),
-    ['ready']
+    ['ready', 'unsupported']
   );
-  assert.deepEqual(result.setup, { sources: result.sources, restartRequired: true });
-  assert.deepEqual(result.shared, result.sources);
+  assert.equal(result.sources[1].appServer.detail, 'OpenCode is not installed on this device.');
+  assert.deepEqual(result.setup, { sources: result.sources.slice(0, 1), restartRequired: true });
+  assert.deepEqual(result.opencodeSetup, { sources: result.sources, restartRequired: true });
+  assert.deepEqual(result.shared, result.sources.slice(0, 1));
   assert.equal(result.invitation.invitation, 'fixtureid');
   assert.equal(result.pairing.state, 'waiting');
   assert.equal(result.confirmed, true);

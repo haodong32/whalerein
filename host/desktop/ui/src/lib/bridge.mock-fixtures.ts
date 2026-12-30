@@ -2,7 +2,7 @@ import { projectServiceSettings } from './bridge.project';
 import type {
   BuildChannel,
   CloudState,
-  DshAppServerHealth,
+  AppServerHealth,
   ErrorLayer,
   RecentError,
   ServiceSettings,
@@ -49,7 +49,14 @@ export type Scenario =
   | 'discovered'
   | 'identity-unstable'
   | 'codex-local'
-  | 'dsh-app-server-conflict';
+  | 'dsh-app-server-conflict'
+  | 'opencode-installable'
+  | 'opencode-update'
+  | 'opencode-restart'
+  | 'opencode-ready'
+  | 'opencode-unsupported'
+  | 'opencode-not-installed'
+  | 'opencode-mixed';
 
 export const SCENARIOS = new Set<Scenario>([
   'default',
@@ -89,7 +96,14 @@ export const SCENARIOS = new Set<Scenario>([
   'discovered',
   'identity-unstable',
   'codex-local',
-  'dsh-app-server-conflict'
+  'dsh-app-server-conflict',
+  'opencode-installable',
+  'opencode-update',
+  'opencode-restart',
+  'opencode-ready',
+  'opencode-unsupported',
+  'opencode-not-installed',
+  'opencode-mixed'
 ]);
 
 type MockAgentState =
@@ -115,7 +129,7 @@ interface MockAgent {
   canToggle: boolean;
   detail: string | null;
   lastError?: RecentError | null;
-  appServer?: DshAppServerHealth;
+  appServer?: AppServerHealth;
   /** Snapshot-only rows exercise the merge without a matching control. */
   snapshotOnly?: boolean;
   /**
@@ -127,6 +141,11 @@ interface MockAgent {
 
 export const RESTART_DETAIL =
   'Quit and reopen this DSH profile to finish setup. Restarting WhaleRein Hub is not enough.';
+export const OPENCODE_RESTART_DETAIL =
+  'Quit and reopen OpenCode to finish setup. Restarting WhaleRein Hub is not enough.';
+const OPENCODE_SETUP_DETAIL = 'Set up the WhaleRein plugin for OpenCode, then reopen OpenCode.';
+const OPENCODE_UPDATE_DETAIL = 'Update the WhaleRein plugin for OpenCode, then reopen OpenCode.';
+const OPENCODE_NOT_INSTALLED_DETAIL = 'OpenCode is not installed on this device.';
 const UNSUPPORTED_DETAIL = 'This agent type is not supported yet.';
 export const STARTUP_FAILURE_DETAIL =
   'the Hub service could not start: the state directory is unavailable.';
@@ -244,6 +263,138 @@ export function demoStudio(): MockAgent {
     status: 'ready',
     runtime: 'attached',
     remoteEnabled: true,
+    canToggle: true,
+    detail: null
+  };
+}
+
+/**
+ * OpenCode product fixtures. They stay out of `baseAgents()` on purpose: the
+ * mixed-product golden is its own scenario, so every existing settings golden
+ * keeps its DSH + Codex rows unchanged.
+ */
+const OPENCODE_LIVE_LABEL = 'OpenCode · whalerein';
+
+function opencodeReady(): MockAgent {
+  return {
+    id: 'opencode_whalerein',
+    product: 'OpenCode',
+    label: OPENCODE_LIVE_LABEL,
+    status: 'ready',
+    runtime: 'attached',
+    remoteEnabled: true,
+    canToggle: true,
+    detail: null,
+    appServer: {
+      state: 'ready',
+      bundledVersion: '0.1.0',
+      installedVersion: '0.1.0',
+      runningVersion: '0.1.0',
+      detail: null,
+      repairable: false
+    }
+  };
+}
+
+function opencodeInstallable(): MockAgent {
+  // Before the first OpenCode window there is no workspace profile, so the
+  // setup candidate has no durable agent key and is labelled with the product.
+  return {
+    id: 'opencode_setup',
+    product: 'OpenCode',
+    label: 'OpenCode',
+    status: 'needsSetup',
+    runtime: null,
+    remoteEnabled: false,
+    canToggle: true,
+    detail: OPENCODE_SETUP_DETAIL,
+    appServer: {
+      state: 'missing',
+      bundledVersion: '0.1.0',
+      installedVersion: null,
+      runningVersion: null,
+      detail: null,
+      repairable: true
+    }
+  };
+}
+
+function opencodeUpdate(profile = 'whalerein'): MockAgent {
+  return {
+    id: `opencode_${profile}`,
+    product: 'OpenCode',
+    label: `OpenCode · ${profile}`,
+    status: 'needsSetup',
+    runtime: null,
+    remoteEnabled: false,
+    canToggle: true,
+    detail: OPENCODE_UPDATE_DETAIL,
+    appServer: {
+      state: 'update',
+      bundledVersion: '0.1.0',
+      installedVersion: '0.0.9',
+      runningVersion: null,
+      detail: null,
+      repairable: true
+    }
+  };
+}
+
+function opencodeRestart(): MockAgent {
+  return {
+    id: 'opencode_whalerein',
+    product: 'OpenCode',
+    label: OPENCODE_LIVE_LABEL,
+    status: 'needsRestart',
+    runtime: null,
+    remoteEnabled: false,
+    canToggle: false,
+    detail: OPENCODE_RESTART_DETAIL,
+    appServer: {
+      state: 'restart',
+      bundledVersion: '0.1.0',
+      installedVersion: '0.1.0',
+      runningVersion: null,
+      detail: null,
+      repairable: false
+    }
+  };
+}
+
+/**
+ * The App Server cannot run for this product on this device. A backend detail
+ * (missing binary) outranks the product-named fallback the window renders for
+ * an otherwise unexplained unsupported state.
+ */
+function opencodeUnsupported(detail: string | null): MockAgent {
+  return {
+    id: 'opencode_setup',
+    product: 'OpenCode',
+    label: 'OpenCode',
+    status: 'unsupported',
+    runtime: null,
+    remoteEnabled: false,
+    canToggle: false,
+    detail: null,
+    appServer: {
+      state: 'unsupported',
+      bundledVersion: '0.1.0',
+      installedVersion: null,
+      runningVersion: null,
+      detail,
+      repairable: false
+    }
+  };
+}
+
+function dshLive(): MockAgent {
+  return {
+    id: 'dsh_3080',
+    product: 'DSH',
+    label: 'DSH · web · :3080',
+    status: 'off',
+    runtime: 'attached',
+    remoteEnabled: false,
     canToggle: true,
     detail: null
   };
@@ -392,6 +543,25 @@ export function demoAgents(scenario: Scenario): MockAgent[] {
         canToggle: true,
         detail: null
       }
+    ];
+  }
+  if (scenario === 'opencode-ready') return [opencodeReady()];
+  if (scenario === 'opencode-installable') return [opencodeInstallable()];
+  if (scenario === 'opencode-update') return [opencodeUpdate()];
+  if (scenario === 'opencode-restart') return [opencodeRestart()];
+  if (scenario === 'opencode-unsupported') return [opencodeUnsupported(null)];
+  if (scenario === 'opencode-not-installed') {
+    return [opencodeUnsupported(OPENCODE_NOT_INSTALLED_DETAIL)];
+  }
+  if (scenario === 'opencode-mixed') {
+    // Two OpenCode workspaces plus DSH and Codex rows: the second workspace has
+    // an older plugin, so the mixed screen shows setup, update and ready at once.
+    return [
+      demoStudio(),
+      dshLive(),
+      opencodeReady(),
+      opencodeInstallable(),
+      opencodeUpdate('sandbox')
     ];
   }
   if (scenario === 'empty') return [];

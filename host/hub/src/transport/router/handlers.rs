@@ -1186,10 +1186,22 @@ impl HostRouter {
                     model_selection_payload(&result).map(|response| response.encode_to_vec())
                 })
                 .unwrap_or_else(|| {
+                    let message_id = row
+                        .result
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                        .and_then(|value| {
+                            value
+                                .get("message_id")
+                                .and_then(|id| id.as_str())
+                                .filter(|id| !id.is_empty())
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_else(|| row.operation_id.clone());
                     ResponsePayload {
                         payload: Some(response_payload::Payload::CommandAccepted(
                             whalerein_proto::CommandAccepted {
-                                message_id: row.operation_id.clone(),
+                                message_id,
                                 delivery_id: row.operation_id.clone(),
                             },
                         )),
@@ -2169,10 +2181,18 @@ impl HostRouter {
                         return Ok(response);
                     }
                 }
+                let message_id = receipt
+                    .result
+                    .as_ref()
+                    .and_then(|value| value.get("message_id"))
+                    .and_then(|value| value.as_str())
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| receipt.operation_id.clone());
                 Ok(ResponsePayload {
                     payload: Some(response_payload::Payload::CommandAccepted(
                         whalerein_proto::CommandAccepted {
-                            message_id: receipt.operation_id.clone(),
+                            message_id,
                             delivery_id: receipt.operation_id.clone(),
                         },
                     )),

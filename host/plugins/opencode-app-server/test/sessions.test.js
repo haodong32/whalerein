@@ -1,0 +1,264 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+
+import { ERROR } from '@whalerein/app-server-kit'
+
+import {
+  addSession, assistantRow, createHarness, userRow,
+} from './harness.js'
+
+test('session.list sorts by updated time, paginates with cursor, and rejects stale cursor', async () => {
+  const { fake, server } = await createHarness()
+  addSession(fake, 'ses_a', [], { title: 'A', updated: 100 })
+  addSession(fake, 'ses_b', [], { title: 'B', updated: 300, busy: 300 })
+  addSession(fake, 'ses_c', [], { title: 'C', updated: 200, archived: 205 })
+
+  const p1 = await server.methods['session.list']({ limit: 2 })
+  assert.deepEqual(p1.items.map(i => i.session_id), ['ses_b', 'ses_c'])
+  assert.equal(p1.items[0].running, true)
+  assert.equal(p1.items[1].archived, true)
+  assert.ok(p1.next_cursor)
+
+  const p2 = await server.methods['session.list']({ limit: 2, cursor: p1.next_cursor })
+  assert.deepEqual(p2.items.map(i => i.session_id), ['ses_a'])
+  assert.equal(p2.next_cursor, undefined)
+
+  // Mutate updated time -> stale cursor rejects with GUARD_MISMATCH.
+  fake.state.sessions.get('ses_a').time.updated = 999
+  await assert.rejects(
+    server.methods['session.list']({ cursor: p1.next_cursor }),
+    error => error.code === ERROR.GUARD_MISMATCH,
+  )
+  await assert.rejects(
+    server.methods['session.list']({ cursor: 'bad-cursor' }),
+    error => error.code === ERROR.INVALID_PARAMS,
+  )
+  await server.close()
+})
+
+test('session.state and session.wait_state reflect running state and hydrated permissions', async () => {
+  const { fake, server } = await createHarness()
+  addSession(fake, 'ses_1', [
+    userRow('msg_u1', 'hi'),
+    assistantRow('msg_a1', { finish: undefined, time: { created: 2 } }),
+  ], { busy: 50 })
+  fake.state.permissions.set('ses_1', [{
+    id: 'per_1',
+    sessionID: 'ses_1',
+    action: 'bash',
+    resources: ['echo hi'],
+    source: { type: 'tool', messageID: 'msg_a1', id: 'call_1' },
+  }])
+
+  const st = await server.methods['session.state']({ session_id: 'ses_1' })
+  assert.equal(st.state.running, true)
+  assert.equal(st.state.phase, 'running')
+  assert.equal(st.state.turn_id, 'msg_a1')
+
+  const wst = await server.methods['session.wait_state']({ session_id: 'ses_1' })
+  assert.equal(wst.state.running, true)
+  assert.deepEqual(wst.state.pending_input, ['approval'])
+
+  fake.state.sessions.get('ses_1').time.idle = 60
+  const idleSt = await server.methods['session.state']({ session_id: 'ses_1' })
+  assert.equal(idleSt.state.running, false)
+  assert.equal(idleSt.state.phase, 'idle')
+  await server.close()
+})
+
+test('session.history normalizes v2 context messages and drops internal plumbing', async () => {
+  const { fake, server } = await createHarness()
+  addSession(fake, 'ses_1', [
+    { id: 'msg_p1', type: 'model-switched', time: { created: 1 } },
+    userRow('msg_u1', 'hello'),
+    assistantRow('msg_a1', { text: 'world' }),
+    { id: 'msg_p2', type: 'idle', time: { created: 4 } },
+  ])
+
+  const page = await server.methods['session.history']({ session_id: 'ses_1' })
+  assert.equal(page.head_seq, 2)
+  assert.deepEqual(page.messages.map(m => m.message_id), ['msg_u1', 'msg_a1'])
+  assert.equal(page.messages[0].text, 'hello')
+  assert.equal(page.messages[1].text, 'world')
+  await server.close()
+})
+
+test('session.watch delivers opening batch, gap on stale from_seq, live stream, settled batch, and turn end', async () => {
+  const { fake, server, client, event, tick } = await createHarness()
+  addSession(fake, 'ses_1', [userRow('msg_u1', 'hi')])
+
+  const activityWatch = server.methods['session.watch_activity']({}, client)
+  const watched = await server.methods['session.watch']({ session_id: 'ses_1', from_seq: 0 }, client)
+  await tick()
+  const openingBatches = client.take('history.batch')
+  assert.equal(openingBatches.length, 1)
+  assert.equal(openingBatches[0].session_id, 'ses_1')
+  const gaps = client.take('session.gap')
+  assert.equal(gaps.length, 1)
+  assert.equal(gaps[0].reason, 'resume_unavailable')
+
+  // Stream a full OpenCode v2 turn.
+  await event('session.execution.started', { sessionID: 'ses_1' })
+  await event('session.step.started', { sessionID: 'ses_1', assistantMessageID: 'msg_a1' })
+  await event('session.reasoning.delta', { sessionID: 'ses_1', assistantMessageID: 'msg_a1', ordinal: 0, delta: 'hmm' })
+  await event('session.reasoning.ended', { sessionID: 'ses_1', assistantMessageID: 'msg_a1', ordinal: 0, text: 'hmm!' })
+  await event('session.text.delta', { sessionID: 'ses_1', assistantMessageID: 'msg_a1', ordinal: 0, delta: 'hel' })
+  await event('session.text.ended', { sessionID: 'ses_1', assistantMessageID: 'msg_a1', ordinal: 0, text: 'hello' })
+
+  // Commit assistant message in fake context before step/execution end.
+  fake.appendMessage('ses_1', assistantRow('msg_a1', { text: 'hello' }))
+  await event('session.step.ended', { sessionID: 'ses_1', assistantMessageID: 'msg_a1', finish: 'stop' })
+  await event('session.execution.succeeded', { sessionID: 'ses_1' })
+
+  const methods = client.notifications.map(n => n.method)
+  assert.ok(methods.includes('run_phase'))
+  assert.ok(methods.includes('live.started'))
+  assert.ok(methods.includes('live.delta'))
+  assert.ok(methods.includes('history.batch'))
+  assert.ok(methods.includes('live.ended'))
+  const ended = client.notifications.find(n => n.method === 'live.ended').params
+  assert.equal(ended.committed, true)
+  assert.equal(ended.attempt, 'msg_a1')
+  assert.equal(ended.committed_seq, 2)
+
+  // Activity watch saw turn_started and turn_ended.
+  const activities = client.take('session.activity')
+  assert.ok(activities.some(a => a.kind === 'turn_started'))
+  assert.ok(activities.some(a => a.kind === 'turn_ended' && a.committed === true))
+
+  server.methods['session.unwatch']({ watch_id: watched.watch_id }, client)
+  server.methods['session.unwatch_activity']({ watch_id: activityWatch.watch_id }, client)
+  await server.close()
+})
+
+test('session.create validates cwd/workspace_id/preset and switches agent', async () => {
+  const { fixture, fake, server } = await createHarness()
+  const created = await server.methods['session.create']({ cwd: fixture.directory, preset: 'plan' })
+  assert.equal(created.disposition, 'created')
+  assert.deepEqual(fake.state.switchAgentCalls, [{ sessionID: created.session_id, agent: 'plan' }])
+
+  await assert.rejects(
+    server.methods['session.create']({ cwd: '/elsewhere' }),
+    error => error.code === ERROR.INVALID_PARAMS,
+  )
+  await assert.rejects(
+    server.methods['session.create']({ cwd: fixture.directory, workspace_id: fixture.directory }),
+    error => error.code === ERROR.INVALID_PARAMS,
+  )
+  await assert.rejects(
+    server.methods['session.create']({ preset: 'missing-agent' }),
+    error => error.code === ERROR.CREATE_PRESET_NOT_FOUND,
+  )
+  await server.close()
+})
+
+test('session.send validates content/mode/expected_turn, calls ctx.session.prompt, and session.cancel interrupts', async () => {
+  const { fake, server } = await createHarness()
+  addSession(fake, 'ses_1', [assistantRow('msg_a1', { finish: undefined, time: { created: 2 } })], { busy: 10 })
+
+  const sent = await server.methods['session.send']({
+    session_id: 'ses_1',
+    content: [{ type: 'text', text: 'line1' }, { type: 'text', text: 'line2' }],
+    request_id: 'msg_custom123',
+    expected_turn: 'msg_a1',
+  })
+  assert.equal(sent.outcome, 'accepted')
+  assert.equal(sent.message_id, 'msg_custom123')
+  assert.deepEqual(fake.state.promptCalls[0], { sessionID: 'ses_1', id: 'msg_custom123', text: 'line1\nline2' })
+
+  const sentStr = await server.methods['session.send']({ session_id: 'ses_1', content: 'plain text' })
+  assert.equal(sentStr.outcome, 'accepted')
+
+  await assert.rejects(
+    server.methods['session.send']({ session_id: 'ses_1', content: '   ' }),
+    error => error.code === ERROR.INVALID_PARAMS,
+  )
+  await assert.rejects(
+    server.methods['session.send']({ session_id: 'ses_1', content: 'hi', attachments: [{ id: 'a1' }] }),
+    error => error.code === ERROR.INVALID_PARAMS,
+  )
+  await server.methods['session.send']({ session_id: 'ses_1', content: 'steer now', mode: 'steer' })
+  assert.equal(fake.state.promptCalls.at(-1).delivery, 'steer')
+  await assert.rejects(
+    server.methods['session.send']({ session_id: 'ses_1', content: 'hi', mode: 'invalid' }),
+    error => error.code === ERROR.INVALID_PARAMS,
+  )
+  await assert.rejects(
+    server.methods['session.send']({ session_id: 'ses_1', content: 'hi', expected_turn: 'wrong' }),
+    error => error.code === ERROR.GUARD_MISMATCH,
+  )
+
+  const cancelled = await server.methods['session.cancel']({ session_id: 'ses_1' })
+  assert.deepEqual(cancelled, { outcome: 'accepted' })
+  assert.deepEqual(fake.state.interruptCalls, ['ses_1'])
+  await server.close()
+})
+
+test('session.message_reply reports committed, input_required, pending, and uncertain states', async () => {
+  const { fake, server } = await createHarness()
+  addSession(fake, 'ses_1', [
+    userRow('msg_u1', 'question'),
+    assistantRow('msg_a1', { text: 'answer' }),
+  ])
+
+  const committed = await server.methods['session.message_reply']({
+    session_id: 'ses_1',
+    submitted_message_id: 'msg_u1',
+  })
+  assert.deepEqual(committed, {
+    state: 'committed',
+    message_id: 'msg_a1',
+    source_locator: 'oc:msg:msg_a1',
+    projection_id: 'whalerein/opencode/v1',
+  })
+
+  addSession(fake, 'ses_2', [userRow('msg_u2', 'q2')], { busy: 10 })
+  assert.deepEqual(
+    await server.methods['session.message_reply']({ session_id: 'ses_2', submitted_message_id: 'msg_u2' }),
+    { state: 'pending' },
+  )
+
+  fake.state.permissions.set('ses_2', [{
+    id: 'per_1', sessionID: 'ses_2', action: 'bash', resources: ['ls'],
+  }])
+  assert.deepEqual(
+    await server.methods['session.message_reply']({ session_id: 'ses_2', submitted_message_id: 'msg_u2' }),
+    { state: 'input_required', kinds: ['approval'] },
+  )
+
+  addSession(fake, 'ses_3', [userRow('msg_u3', 'q3')])
+  assert.deepEqual(
+    await server.methods['session.message_reply']({ session_id: 'ses_3', submitted_message_id: 'msg_u3' }),
+    { state: 'uncertain' },
+  )
+  await server.close()
+})
+
+test('handles permission, failure/interrupt, deletion, and model catalog invalidation events', async () => {
+  const { fake, server, client, event } = await createHarness()
+  addSession(fake, 'ses_1', [])
+  server.methods['session.watch_activity']({}, client)
+  await server.methods['session.watch']({ session_id: 'ses_1' }, client)
+
+  await event('session.renamed', { sessionID: 'ses_1', title: 'Renamed' })
+  await event('session.execution.started', { sessionID: 'ses_1' })
+  await event('permission.asked', { id: 'per_x', sessionID: 'ses_1', action: 'bash', resources: ['rm'] })
+  await event('permission.replied', { sessionID: 'ses_1', requestID: 'per_x', reply: 'once' })
+  await event('session.execution.failed', { sessionID: 'ses_1', error: { message: 'err' } })
+  const endedFailed = client.take('live.ended')
+  assert.equal(endedFailed[0].committed, false)
+
+  await event('session.execution.started', { sessionID: 'ses_1' })
+  await event('session.execution.interrupted', { sessionID: 'ses_1', reason: 'user' })
+  assert.equal(client.take('live.ended')[0].committed, false)
+
+  await event('session.execution.started', { sessionID: 'ses_1' })
+  await event('session.idle', { sessionID: 'ses_1' })
+  assert.equal(client.take('live.ended')[0].committed, false)
+
+  await event('model.updated', {})
+  await event('provider.updated', {})
+  await event('session.deleted', { sessionID: 'ses_1' })
+  await event('unknown.event', { foo: 'bar' })
+  await server.close()
+})

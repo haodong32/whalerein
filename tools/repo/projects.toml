@@ -84,6 +84,12 @@ path = "host/plugins/app-server-kit"
 kind = "node"
 
 [[projects]]
+id = "opencode-app-server"
+depends_on = ["app-server-kit"]
+path = "host/plugins/opencode-app-server"
+kind = "node"
+
+[[projects]]
 id = "dsh-app-server-pipe"
 path = "host/plugins/dsh-app-server/native"
 kind = "rust"
@@ -95,6 +101,12 @@ path = "host/adapters/app-server"
 kind = "rust"
 
 [[projects]]
+id = "hub-opencode"
+depends_on = ["hub", "hub-app-server", "opencode-app-server"]
+path = "host/adapters/opencode"
+kind = "rust"
+
+[[projects]]
 id = "hub-dsh"
 depends_on = ["hub", "hub-app-server", "dsh-app-server", "dsh-app-server-pipe", "adapter-jsonrpc"]
 path = "host/adapters/dsh"
@@ -102,7 +114,7 @@ kind = "rust"
 
 [[projects]]
 id = "hub-app"
-depends_on = ["hub", "hub-codex", "hub-dsh", "cloud-account", "endpoint"]
+depends_on = ["hub", "hub-codex", "hub-dsh", "hub-opencode", "cloud-account", "endpoint"]
 path = "host/desktop"
 kind = "rust"
 

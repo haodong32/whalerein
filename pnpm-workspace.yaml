@@ -2,3 +2,6 @@ packages:
   - ui
   - host/desktop/ui
   - host/plugins/*
+allowBuilds:
+  esbuild: true
+  msgpackr-extract: false

@@ -1361,9 +1361,9 @@ fn initialize_service<R: tauri::Runtime>(
              restore it from a backup before retrying."
         )
     })?);
-    state
-        .products()
-        .set_dsh(register_builtin_adapters(&hub, app));
+    let builtins = register_builtin_adapters(&hub, app);
+    state.products().set_dsh(builtins.dsh);
+    state.products().set_opencode(builtins.opencode);
     let fingerprint = identity.fingerprint();
     let runtime = Runtime::start(
         hub,
@@ -1419,6 +1419,15 @@ async fn monitor_cloud<R: tauri::Runtime>(app: AppHandle<R>) {
     }
 }
 
+/// The App Server adapters resolved from this build's bundled plugins.
+///
+/// Each slot degrades independently: a missing or unusable bundle for one
+/// product must not stop the other products from registering.
+struct BuiltinAdapters {
+    dsh: Option<Arc<whalerein_hub_dsh::DshAdapter>>,
+    opencode: Option<Arc<whalerein_hub_opencode::OpencodeAdapter>>,
+}
+
 /// Register the adapters shipped with this build.
 ///
 /// Production connectors register here. No dynamic loading and no branch on a
@@ -1426,27 +1435,54 @@ async fn monitor_cloud<R: tauri::Runtime>(app: AppHandle<R>) {
 fn register_builtin_adapters<R: tauri::Runtime>(
     hub: &Arc<Hub>,
     app: &tauri::AppHandle<R>,
-) -> Option<Arc<whalerein_hub_dsh::DshAdapter>> {
+) -> BuiltinAdapters {
     let state_dir = hub.config().state_dir.clone();
 
     let codex =
         whalerein_hub_codex::CodexAdapter::new(whalerein_hub_codex::CodexAdapterConfig::default());
     let _ = hub.register_adapter(Arc::new(codex));
 
-    let bundle_dir = dsh_bundle_dir(app).unwrap_or_else(|| state_dir.join("dsh-app-server"));
-    if bundle_dir.exists() {
-        let mut config = whalerein_hub_dsh::DshConfig::new(bundle_dir);
-        config.bundle_cache = Some(state_dir.join("dsh-app-server-bundles"));
-        if let Some(bin) = dsh_bin_override() {
-            config = config.with_dsh_bin(bin);
-        }
-        if let Ok(dsh) = whalerein_hub_dsh::DshAdapter::new(config) {
-            let dsh = Arc::new(dsh);
-            let _ = hub.register_adapter(dsh.clone());
-            return Some(dsh);
-        }
+    BuiltinAdapters {
+        dsh: register_dsh_adapter(hub, app, &state_dir),
+        opencode: register_opencode_adapter(hub, app, &state_dir),
     }
-    None
+}
+
+fn register_dsh_adapter<R: tauri::Runtime>(
+    hub: &Arc<Hub>,
+    app: &tauri::AppHandle<R>,
+    state_dir: &std::path::Path,
+) -> Option<Arc<whalerein_hub_dsh::DshAdapter>> {
+    let bundle_dir = dsh_bundle_dir(app).unwrap_or_else(|| state_dir.join("dsh-app-server"));
+    if !bundle_dir.exists() {
+        return None;
+    }
+    let mut config = whalerein_hub_dsh::DshConfig::new(bundle_dir);
+    config.bundle_cache = Some(state_dir.join("dsh-app-server-bundles"));
+    if let Some(bin) = dsh_bin_override() {
+        config = config.with_dsh_bin(bin);
+    }
+    let dsh = Arc::new(whalerein_hub_dsh::DshAdapter::new(config).ok()?);
+    let _ = hub.register_adapter(dsh.clone());
+    Some(dsh)
+}
+
+fn register_opencode_adapter<R: tauri::Runtime>(
+    hub: &Arc<Hub>,
+    app: &tauri::AppHandle<R>,
+    state_dir: &std::path::Path,
+) -> Option<Arc<whalerein_hub_opencode::OpencodeAdapter>> {
+    let bundle_dir =
+        opencode_bundle_dir(app).unwrap_or_else(|| state_dir.join("opencode-app-server"));
+    if !bundle_dir.exists() {
+        return None;
+    }
+    let adapter = Arc::new(
+        whalerein_hub_opencode::OpencodeAdapter::new(whalerein_hub_opencode::config(bundle_dir))
+            .ok()?,
+    );
+    let _ = hub.register_adapter(adapter.clone());
+    Some(adapter)
 }
 
 /// Read or create the durable installation id.
@@ -1513,6 +1549,38 @@ fn dsh_bundle_dir<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<std::p
     let development = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../host/plugins/dsh-app-server");
     if development.join("package.json").exists() {
+        return Some(development);
+    }
+    None
+}
+
+/// The single-file OpenCode plugin shipped beside the Hub.
+const OPENCODE_BUNDLE_FILE: &str = "whalerein-opencode-app-server.mjs";
+
+/// Resolve the packaged OpenCode App Server bundle, an explicit override, or
+/// the development build output.
+///
+/// The OpenCode plugin is a single `.mjs` file, so unlike DSH the bundle
+/// directory is identified by that file rather than a package manifest.
+fn opencode_bundle_dir<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<std::path::PathBuf> {
+    use tauri::Manager;
+    if let Ok(path) = app
+        .path()
+        .resolve("opencode-app-server", tauri::path::BaseDirectory::Resource)
+    {
+        if path.join(OPENCODE_BUNDLE_FILE).exists() {
+            return Some(path);
+        }
+    }
+    if let Some(path) = std::env::var_os("WHALEREIN_OPENCODE_BUNDLE").map(std::path::PathBuf::from)
+    {
+        if path.join(OPENCODE_BUNDLE_FILE).exists() {
+            return Some(path);
+        }
+    }
+    let development = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../host/plugins/opencode-app-server/dist");
+    if development.join(OPENCODE_BUNDLE_FILE).exists() {
         return Some(development);
     }
     None
@@ -1805,6 +1873,11 @@ mod harness_tests {
             state.products().dsh().is_some(),
             dsh_bundle_available(&app.handle())
         );
+        assert!(state.products().get("opencode").is_some());
+        assert_eq!(
+            state.products().opencode().is_some(),
+            opencode_bundle_available(&app.handle())
+        );
         let view = state.sign_in_status();
         assert!(
             matches!(view.state, SignInState::Idle | SignInState::Error),
@@ -1827,6 +1900,10 @@ mod harness_tests {
 
     fn dsh_bundle_available(app: &tauri::AppHandle<tauri::test::MockRuntime>) -> bool {
         dsh_bundle_dir(app).is_some()
+    }
+
+    fn opencode_bundle_available(app: &tauri::AppHandle<tauri::test::MockRuntime>) -> bool {
+        opencode_bundle_dir(app).is_some()
     }
 
     #[test]
@@ -2226,18 +2303,28 @@ mod harness_tests {
             ServiceMode::Standalone,
         )
         .unwrap();
-        let saved = ["HOME", "USERPROFILE", "DSH_HOME"].map(|name| (name, std::env::var_os(name)));
-        for name in ["HOME", "USERPROFILE", "DSH_HOME"] {
+        // Clear every home the built-in products derive a profile home from, so
+        // registration has to degrade instead of resolving a real directory.
+        let homes = [
+            "HOME",
+            "USERPROFILE",
+            "DSH_HOME",
+            "XDG_CONFIG_HOME",
+            "OPENCODE_HOME",
+        ];
+        let saved = homes.map(|name| (name, std::env::var_os(name)));
+        for name in homes {
             std::env::set_var(name, "");
         }
-        let dsh = register_builtin_adapters(&hub, &app.handle());
+        let builtins = register_builtin_adapters(&hub, &app.handle());
         for (name, value) in saved {
             match value {
                 Some(value) => std::env::set_var(name, value),
                 None => std::env::remove_var(name),
             }
         }
-        assert!(dsh.is_none());
+        assert!(builtins.dsh.is_none());
+        assert!(builtins.opencode.is_none());
     }
 
     #[tokio::test]
@@ -2336,16 +2423,83 @@ mod harness_tests {
     }
 
     #[test]
-    fn builtin_adapters_register_codex_and_the_packaged_dsh_bundle() {
-        // `dsh_bundle_dir` reads the process-global WHALEREIN_DSH_BUNDLE set by
-        // `dsh_bundle_resolution_prefers_a_packaged_or_overridden_checkout`;
-        // without the same lock the two tests race and this assertion flaps.
+    fn opencode_bundle_resolution_prefers_a_packaged_or_overridden_checkout() {
+        let _guard = env_lock();
+        let app = MockApp::new();
+        let handle = app.handle();
+        let override_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            override_dir.path().join(OPENCODE_BUNDLE_FILE),
+            b"// whalerein-plugin version=0.1.0\n",
+        )
+        .unwrap();
+        std::env::set_var("WHALEREIN_OPENCODE_BUNDLE", override_dir.path());
+        assert_eq!(
+            opencode_bundle_dir(&handle).as_deref(),
+            Some(override_dir.path())
+        );
+        // A directory without the bundled plugin falls through to the
+        // development build output.
+        let empty = tempfile::tempdir().unwrap();
+        std::env::set_var("WHALEREIN_OPENCODE_BUNDLE", empty.path());
+        let development = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../host/plugins/opencode-app-server/dist");
+        assert_eq!(
+            opencode_bundle_dir(&handle),
+            development
+                .join(OPENCODE_BUNDLE_FILE)
+                .exists()
+                .then_some(development)
+        );
+        std::env::remove_var("WHALEREIN_OPENCODE_BUNDLE");
+    }
+
+    #[test]
+    fn builtin_adapters_register_every_packaged_app_server_bundle() {
+        // The bundle resolvers read process-global environment variables set by
+        // the other resolution tests; without the same lock these assertions
+        // flap.
         let _guard = env_lock();
         let app = MockApp::new();
         let dir = tempfile::tempdir().unwrap();
         let hub = Hub::open(HubConfig::new(dir.path().join("host"))).unwrap();
-        let dsh = register_builtin_adapters(&hub, &app.handle());
-        assert_eq!(dsh.is_some(), dsh_bundle_dir(&app.handle()).is_some());
+        let builtins = register_builtin_adapters(&hub, &app.handle());
+        assert_eq!(
+            builtins.dsh.is_some(),
+            dsh_bundle_dir(&app.handle()).is_some()
+        );
+        assert_eq!(
+            builtins.opencode.is_some(),
+            opencode_bundle_dir(&app.handle()).is_some()
+        );
+    }
+
+    #[test]
+    fn builtin_adapters_register_both_app_server_products_from_overrides() {
+        let _guard = env_lock();
+        let app = MockApp::new();
+        let dsh_bundle = tempfile::tempdir().unwrap();
+        std::fs::write(dsh_bundle.path().join("package.json"), b"{}").unwrap();
+        let opencode_bundle = tempfile::tempdir().unwrap();
+        std::fs::write(
+            opencode_bundle.path().join(OPENCODE_BUNDLE_FILE),
+            b"// whalerein-plugin version=0.1.0\n",
+        )
+        .unwrap();
+        std::env::set_var("WHALEREIN_DSH_BUNDLE", dsh_bundle.path());
+        std::env::set_var("WHALEREIN_OPENCODE_BUNDLE", opencode_bundle.path());
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(HubConfig::new(dir.path().join("host"))).unwrap();
+        let builtins = register_builtin_adapters(&hub, &app.handle());
+
+        std::env::remove_var("WHALEREIN_DSH_BUNDLE");
+        std::env::remove_var("WHALEREIN_OPENCODE_BUNDLE");
+        assert!(builtins.dsh.is_some(), "DSH adapter must register");
+        assert!(
+            builtins.opencode.is_some(),
+            "OpenCode adapter must register next to DSH"
+        );
     }
 
     #[test]

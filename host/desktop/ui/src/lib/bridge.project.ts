@@ -1,6 +1,7 @@
 import { HubBridgeError } from './bridge.types';
 import type {
   AgentIncarnation,
+  AppServerHealth,
   AppServerState,
   BuildChannel,
   BuildInfo,
@@ -8,7 +9,6 @@ import type {
   CloudEnvironment,
   CloudState,
   DiagnosticsEndpoint,
-  DshAppServerHealth,
   EnrollResult,
   EnrollStep,
   EnrollStepId,
@@ -566,7 +566,7 @@ function projectSourceControl(raw: unknown): SourceControl | null {
     profile: safeText(value.profile, 80) || null,
     clients: count(value.clients),
     conflict: value.conflict === true,
-    appServer: projectDshAppServer(value.appServer)
+    appServer: projectAppServer(value.appServer)
   };
 }
 
@@ -693,10 +693,11 @@ const APP_SERVER_STATES = new Set<AppServerState>([
   'restart',
   'unhealthy',
   'conflict',
+  'unsupported',
   'ready'
 ]);
 
-function projectDshAppServer(raw: unknown): DshAppServerHealth | null {
+function projectAppServer(raw: unknown): AppServerHealth | null {
   if (!raw || typeof raw !== 'object') return null;
   const value = raw as Record<string, unknown>;
   if (!APP_SERVER_STATES.has(value.state as AppServerState)) return null;

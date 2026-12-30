@@ -7324,8 +7324,10 @@ dependencies = [
  "whalerein-cloud-account",
  "whalerein-endpoint",
  "whalerein-hub",
+ "whalerein-hub-app-server",
  "whalerein-hub-codex",
  "whalerein-hub-dsh",
+ "whalerein-hub-opencode",
  "zeroize",
 ]
 
@@ -7386,6 +7388,17 @@ dependencies = [
  "whalerein-hub",
  "whalerein-hub-app-server",
  "whalerein-hub-codex",
+]
+
+[[package]]
+name = "whalerein-hub-opencode"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "whalerein-hub",
+ "whalerein-hub-app-server",
 ]
 
 [[package]]

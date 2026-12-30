@@ -225,3 +225,37 @@ func TestCommittedFinishRetriesWithALegacyHostGrantID(t *testing.T) {
 		t.Fatalf("retry contacted the Host again: %d -> %d", hostCalls, len(f.transport.requests))
 	}
 }
+
+func TestCloudPairingTriggersPostCommitSync(t *testing.T) {
+	f := newFixture(t)
+	var syncCalls int
+	f.service.onCloudPairingCommitted = func(context.Context) {
+		syncCalls++
+	}
+	ctx := context.Background()
+	scope := CloudScope{
+		Issuer: "issuer", Audience: "https://regional.fixture.test", RegionID: "region",
+		WorkspaceID: "workspace", Revision: "revision", HostID: "h1", DeviceID: "device", OperationID: "op-sync",
+		HostKey: identity.PublicKey(testHostEd, testHostPQ), DeviceKey: identity.PublicKey(testDeviceEd, testDevicePQ), ExpiresAt: f.now.Add(time.Hour),
+	}
+	hello := &whalereinv1.PairingClaimRequest{ClaimId: scope.OperationID, DeviceId: scope.DeviceID,
+		HandshakeMessage: []byte("initial-proof"), Phase: whalereinv1.PairingPhase_PAIRING_PHASE_HELLO, ProtocolVersion: 1}
+	finish := proto.Clone(hello).(*whalereinv1.PairingClaimRequest)
+	finish.Phase = whalereinv1.PairingPhase_PAIRING_PHASE_FINISH
+	finish.HandshakeMessage = []byte("final-proof")
+	finish.Confirmed = true
+	finish.DeviceToken = base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{4}, 32))
+
+	if _, err := f.service.ClaimCloud(ctx, hello, scope); err != nil {
+		t.Fatalf("HELLO: %v", err)
+	}
+	if syncCalls != 0 {
+		t.Fatalf("HELLO must not trigger post-commit sync, got %d", syncCalls)
+	}
+	if _, err := f.service.ClaimCloud(ctx, finish, scope); err != nil {
+		t.Fatalf("FINISH: %v", err)
+	}
+	if syncCalls != 1 {
+		t.Fatalf("FINISH must trigger post-commit sync once, got %d", syncCalls)
+	}
+}

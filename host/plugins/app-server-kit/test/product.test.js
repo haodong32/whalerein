@@ -127,3 +127,22 @@ test('normalizes method sets, error extensions, profile identity and channels', 
   assert.equal(product.activityChannel.method, 'session.activity')
   assert.deepEqual(product.activityChannel.channelOf({ watch_id: 'w' }), 'w')
 })
+
+test('accepts a derived profile identity and rejects ambiguous derive specs', () => {
+  const derive = () => 'a'.repeat(32)
+  const product = defineProduct({ ...BASE, profileId: { derive } })
+  assert.equal(product.profileId.derive, derive)
+  assert.equal(product.profileId.file, undefined)
+  assert.equal(product.profileId.fallbackToHash, undefined)
+  assert.equal(Object.isFrozen(product.profileId), true)
+
+  assert.throws(() => defineProduct({ ...BASE, profileId: { derive: 'nope' } }), /profileId\.derive/)
+  assert.throws(
+    () => defineProduct({ ...BASE, profileId: { derive, file: 'state/id' } }),
+    /either derive or file/,
+  )
+  assert.throws(
+    () => defineProduct({ ...BASE, profileId: { derive, validate: /^[a-f0-9]+$/ } }),
+    /either derive or validate/,
+  )
+})

@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::paths::{profile_dir, valid_profile_name};
-use crate::spec::ProductSpec;
+use crate::spec::{FileInstallSpec, InstallStrategy, ProductSpec};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstallOutcome {
@@ -128,6 +128,13 @@ pub(crate) struct InstalledAppServer {
     pub compatible: bool,
 }
 
+/// Installed single-file plugin state derived from the version marker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledFilePlugin {
+    /// Version parsed from the first-line marker, if it is well formed.
+    pub version: Option<String>,
+}
+
 impl PluginInstaller {
     pub(crate) fn new(
         spec: &'static ProductSpec,
@@ -148,6 +155,13 @@ impl PluginInstaller {
     }
 
     pub async fn install(&self, profile: &str, repair: bool) -> InstallOutcome {
+        match self.spec.install {
+            InstallStrategy::PackageManager => self.install_package_manager(profile, repair).await,
+            InstallStrategy::FileCopy(file) => self.install_file(file, repair),
+        }
+    }
+
+    async fn install_package_manager(&self, profile: &str, repair: bool) -> InstallOutcome {
         if !valid_profile_name(self.spec, profile)
             || !profile_dir(self.spec, &self.home, profile).is_dir()
         {
@@ -164,6 +178,41 @@ impl PluginInstaller {
             },
             Ok(false) => InstallOutcome::AlreadyInstalled,
             Err(detail) => InstallOutcome::Failed { detail },
+        }
+    }
+
+    fn install_file(&self, file: &FileInstallSpec, repair: bool) -> InstallOutcome {
+        let display = self.spec.display_name;
+        if !(self.spec.platform_supported)() {
+            return InstallOutcome::Unsupported {
+                detail: format!("{display} is not supported on this platform."),
+            };
+        }
+        if !(self.spec.binary_available)() {
+            return InstallOutcome::Unsupported {
+                detail: format!("{display} is not installed on this device."),
+            };
+        }
+        let source = self.bundle_dir.join(file.bundle_relative_file);
+        let bytes = match std::fs::read(&source) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return InstallOutcome::Failed {
+                    detail: format!("The bundled {display} App Server plugin is missing."),
+                }
+            }
+        };
+        let target = self.home.join(file.install_relative_path);
+        if !repair && std::fs::read(&target).ok().as_deref() == Some(bytes.as_slice()) {
+            return InstallOutcome::AlreadyInstalled;
+        }
+        match write_plugin_file(&target, &bytes) {
+            Ok(()) => InstallOutcome::Installed {
+                restart_required: true,
+            },
+            Err(_) => InstallOutcome::Failed {
+                detail: format!("The {display} App Server plugin could not be written."),
+            },
         }
     }
 
@@ -212,6 +261,13 @@ impl PluginInstaller {
     }
 
     pub(crate) async fn uninstall(&self, profile: &str) -> Result<(), String> {
+        match self.spec.install {
+            InstallStrategy::PackageManager => self.uninstall_package_manager(profile).await,
+            InstallStrategy::FileCopy(file) => self.uninstall_file(file),
+        }
+    }
+
+    async fn uninstall_package_manager(&self, profile: &str) -> Result<(), String> {
         if !valid_profile_name(self.spec, profile)
             || !profile_dir(self.spec, &self.home, profile).is_dir()
         {
@@ -222,6 +278,18 @@ impl PluginInstaller {
         }
         self.command(profile, "remove", self.spec.plugin_package)
             .await
+    }
+
+    fn uninstall_file(&self, file: &FileInstallSpec) -> Result<(), String> {
+        let target = self.home.join(file.install_relative_path);
+        match std::fs::remove_file(&target) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(format!(
+                "The {} App Server plugin could not be removed.",
+                self.spec.display_name
+            )),
+        }
     }
 
     fn prepare_bundle(&self) -> Result<PreparedBundle, String> {
@@ -339,6 +407,105 @@ pub(crate) fn installed_app_server(
         version: None,
         compatible: false,
     })
+}
+
+/// Absolute install path of a single-file plugin, for file-copy products.
+pub fn file_install_path(spec: &ProductSpec, home: &Path) -> Option<PathBuf> {
+    match spec.install {
+        InstallStrategy::FileCopy(file) => Some(home.join(file.install_relative_path)),
+        InstallStrategy::PackageManager => None,
+    }
+}
+
+/// Detect the installed single-file plugin and its marker version.
+///
+/// `Some` means the plugin file exists (even when its marker is unreadable or
+/// malformed, in which case `version` is `None` and health treats it as a stale
+/// install). `None` means no file is installed.
+pub fn installed_file_plugin(spec: &ProductSpec, home: &Path) -> Option<InstalledFilePlugin> {
+    let InstallStrategy::FileCopy(file) = spec.install else {
+        return None;
+    };
+    let path = home.join(file.install_relative_path);
+    if !path.is_file() {
+        return None;
+    }
+    let version = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|contents| parse_version_marker(&contents, file.version_marker));
+    Some(InstalledFilePlugin { version })
+}
+
+/// Parse `version=<semver>` from the first-line metadata marker.
+///
+/// The plugin file is never executed; Rust only reads this one line. A marker
+/// that is missing, malformed or carries a non-semver token yields `None`.
+pub fn parse_version_marker(contents: &str, marker: &str) -> Option<String> {
+    let marker = marker.trim_end();
+    if marker.is_empty() {
+        return None;
+    }
+    let line = contents.lines().next()?.trim_end();
+    let rest = line.strip_prefix(marker)?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    rest.split_whitespace()
+        .filter_map(|token| token.strip_prefix("version="))
+        .find_map(valid_version)
+}
+
+fn valid_version(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let valid = !value.is_empty()
+        && value.len() <= 64
+        && bytes.first().is_some_and(u8::is_ascii_digit)
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".+-".contains(byte));
+    valid.then(|| value.to_owned())
+}
+
+/// Write `bytes` to `target` atomically: private parent directories, a 0644
+/// temporary file in the same directory, then a rename over the target.
+fn write_plugin_file(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = target.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "plugin target has no parent",
+        )
+    })?;
+    create_private_directories(parent)?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".whalerein-plugin-")
+        .tempfile_in(parent)?;
+    temp.write_all(bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o644))?;
+    }
+    temp.persist(target)?;
+    Ok(())
+}
+
+/// Create `path` and any missing ancestors with mode 0700 on Unix.
+fn create_private_directories(path: &Path) -> std::io::Result<()> {
+    if path.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        create_private_directories(parent)?;
+    }
+    std::fs::create_dir(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn previous_plugin_installed(spec: &ProductSpec, profile: &Path) -> bool {

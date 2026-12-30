@@ -40,8 +40,10 @@ hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 hostname = "0.4"
 whalerein-hub = { path = "../../host/hub" }
+whalerein-hub-app-server = { path = "../../host/adapters/app-server" }
 whalerein-hub-codex = { path = "../../host/adapters/codex" }
 whalerein-hub-dsh = { path = "../../host/adapters/dsh" }
+whalerein-hub-opencode = { path = "../../host/adapters/opencode" }
 hex = { workspace = true }
 rand = { workspace = true }
 serde = { version = "1", features = ["derive"] }
