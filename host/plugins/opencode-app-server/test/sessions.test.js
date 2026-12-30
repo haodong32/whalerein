@@ -262,3 +262,98 @@ test('handles permission, failure/interrupt, deletion, and model catalog invalid
   await event('unknown.event', { foo: 'bar' })
   await server.close()
 })
+
+test('commands.list aggregates OpenCode v2 commands and skills and gates unknown sessions', async () => {
+  const { fake, server } = await createHarness({
+    fake: {
+      commands: [
+        { name: 'compact', description: 'Compact session history' },
+        { name: '/compact', description: 'Duplicate command' },
+        { name: '   ', description: 'Blank ignored' },
+      ],
+      skills: [
+        { id: 'sk_1', name: 'review', description: 'Review current diff', path: '/tmp/SKILL.md', content: '' },
+        { name: 'review', description: 'Duplicate skill', path: '/tmp/SKILL2.md', content: '' },
+        { name: '', description: 'Empty ignored' },
+      ],
+    },
+  })
+  addSession(fake, 'ses_1', [])
+  assert.equal(server.capabilities.includes('commands.list'), true)
+  assert.equal(server.capabilities.includes('session.send.staged_file'), true)
+  assert.equal(server.capabilities.includes('session.send.remote_ref'), true)
+
+  const res = await server.methods['commands.list']({ session_id: 'ses_1' })
+  assert.deepEqual(res, {
+    entries: [
+      { id: 'command:compact', triggerName: 'compact', description: 'Compact session history', kind: 'command', instant: false },
+      { id: 'skill:sk_1', triggerName: 'review', description: 'Review current diff', kind: 'skill', instant: false },
+    ],
+  })
+  assert.deepEqual(await server.methods['commands.list']({}), res)
+  await assert.rejects(
+    server.methods['commands.list']({ session_id: 'ses_missing' }),
+    { code: ERROR.NOT_FOUND },
+  )
+  await server.close()
+})
+
+test('session.send forwards staged_file as inline data URI and remote_ref as file URI or @dir/', async t => {
+  const { mkdtemp, rm, writeFile } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { pathToFileURL } = await import('node:url')
+
+  const dir = await mkdtemp(join(tmpdir(), 'oc-send-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const staged = join(dir, 'notes.txt')
+  await writeFile(staged, 'hello-bytes')
+
+  const { fake, server } = await createHarness()
+  addSession(fake, 'ses_1', [])
+
+  await server.methods['session.send']({
+    session_id: 'ses_1',
+    content: [
+      { type: 'text', text: 'inspect' },
+      { type: 'staged_file', path: staged, mediaType: 'text/plain', name: 'notes.txt' },
+      { type: 'staged_file', path: staged, mediaType: '', name: '' },
+      { type: 'remote_ref', path: '/host/src/main.rs', kind: 'file' },
+      { type: 'remote_ref', path: '/host/docs', kind: 'directory' },
+      { type: 'remote_ref', path: '/host/my docs', kind: 'directory' },
+    ],
+  })
+  const call = fake.state.promptCalls.at(-1)
+  assert.equal(call.text, 'inspect\n@/host/docs/\n@"/host/my docs/"')
+  assert.deepEqual(call.files, [
+    {
+      uri: `data:text/plain;base64,${Buffer.from('hello-bytes').toString('base64')}`,
+      source: { type: 'inline' },
+      name: 'notes.txt',
+    },
+    {
+      uri: `data:application/octet-stream;base64,${Buffer.from('hello-bytes').toString('base64')}`,
+      source: { type: 'inline' },
+      name: 'notes.txt',
+    },
+    {
+      uri: pathToFileURL('/host/src/main.rs').href,
+      source: { type: 'uri', uri: pathToFileURL('/host/src/main.rs').href },
+      name: 'main.rs',
+    },
+  ])
+
+  for (const bad of [
+    { type: 'staged_file', path: 'relative.txt', mediaType: 'text/plain', name: 'relative.txt' },
+    { type: 'staged_file', path: dir, mediaType: 'text/plain', name: 'dir' },
+    { type: 'remote_ref', path: 'relative/path', kind: 'file' },
+    { type: 'remote_ref', path: '/host/a"b', kind: 'file' },
+    { type: 'remote_ref', path: '/host/x', kind: 'socket' },
+  ]) {
+    await assert.rejects(
+      server.methods['session.send']({ session_id: 'ses_1', content: [bad] }),
+      { code: ERROR.INVALID_PARAMS },
+    )
+  }
+  await server.close()
+})

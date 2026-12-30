@@ -16,7 +16,7 @@ import {
 } from '@whalerein/app-server-kit'
 
 import { createApprovals } from './approvals.js'
-import { FEATURES, IMPLEMENTED_METHODS } from './constants.js'
+import { FEATURES, IMPLEMENTED_METHODS, PROMPT_CAPABILITIES } from './constants.js'
 import { createIdentity } from './identity.js'
 import { createLive } from './live.js'
 import { createModels } from './models.js'
@@ -154,6 +154,7 @@ export async function createAppServer({ ctx, options = {} } = {}) {
     }
   }
 
+  const advertisedCapabilities = Object.freeze([...IMPLEMENTED_METHODS, ...PROMPT_CAPABILITIES])
   const runDirectory = options.directory ?? runtimeDirectory({ product: OPENCODE_PRODUCT })
   if (options.transport !== false) {
     await cleanupDeadEndpoints({ directory: runDirectory })
@@ -161,7 +162,7 @@ export async function createAppServer({ ctx, options = {} } = {}) {
       product: OPENCODE_PRODUCT,
       identity,
       methods,
-      capabilities: [...IMPLEMENTED_METHODS],
+      capabilities: [...advertisedCapabilities],
       features: FEATURES,
       directory: runDirectory,
       dedupe,
@@ -192,7 +193,7 @@ export async function createAppServer({ ctx, options = {} } = {}) {
   return {
     identity,
     methods,
-    capabilities: IMPLEMENTED_METHODS,
+    capabilities: advertisedCapabilities,
     features: FEATURES,
     router,
     addWorkspace,

@@ -90,6 +90,7 @@ const OPENCODE_OPERATION_MAP: &[(&str, OperationKind)] = &[
     ("model.select", OperationKind::SetModel),
     ("approval.decide", OperationKind::Approve),
     ("question.answer", OperationKind::AnswerQuestion),
+    ("commands.list", OperationKind::ListComposerCommands),
 ];
 
 /// Methods eligible for bulk transport when the plugin advertises `rpc.bulk`.

@@ -59,6 +59,13 @@ export const IMPLEMENTED_METHODS = Object.freeze([
   'question.answer',
   'question.answer_admission',
   'question.cancel',
+  'commands.list',
+])
+
+/** Additive `session.send` content-part capabilities advertised by this plugin. */
+export const PROMPT_CAPABILITIES = Object.freeze([
+  'session.send.staged_file',
+  'session.send.remote_ref',
 ])
 
 /**
