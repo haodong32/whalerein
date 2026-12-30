@@ -1,11 +1,11 @@
 /**
- * Composition root for one OpenCode directory instance.
+ * Composition root for one OpenCode v2 location instance.
  *
- * `src/index.js` is the OpenCode plugin entry (exactly one default export);
- * this module wires the product spec, identity, kit transport, approval
- * arbiter, model/session bridges and the runtime event hook into one server so
- * unit tests can drive the RPC methods and event pump without opening a socket
- * (`transport:false`) or with an injected transport.
+ * `src/index.js` is the OpenCode v2 plugin entry (`{ id, setup }`); this
+ * module wires the product spec, identity, kit transport, approval arbiter,
+ * model/session bridges and background `ctx.event.subscribe()` pump into one
+ * server so unit tests can drive RPC methods and events without opening a
+ * socket (`transport:false`) or with a live socket.
  */
 
 import {
@@ -24,31 +24,29 @@ import { createSessions } from './sessions.js'
 const WINDOWS_MESSAGE = 'The OpenCode app server does not support Windows'
 
 /**
- * Build one app server instance for an OpenCode directory instance.
+ * Build one app server instance for an OpenCode v2 location context.
  *
  * @param {object} options
- * @param {object} options.input OpenCode `PluginInput`
+ * @param {object} options.ctx OpenCode v2 `setup(ctx)` context
  * @param {object} [options.options] plugin options (all optional)
  * @param {boolean} [options.options.transport=true] start the kit transport
+ * @param {boolean} [options.options.subscribeEvents=true] consume `ctx.event.subscribe()`
  * @param {string} [options.options.productVersion] injected native version
  * @param {string} [options.options.directory] runtime-directory override
- * @param {() => number} [options.options.clock] clock, injectable for tests
- * @returns {Promise<object>} `{identity, methods, capabilities, features, hooks,
- *   close, endpoint, directory}`
+ * @returns {Promise<object>} `{identity, methods, capabilities, features,
+ *   handleEvent, close, endpoint, directory}`
  */
-export async function createAppServer({ input, options = {} } = {}) {
+export async function createAppServer({ ctx, options = {} } = {}) {
   if (process.platform === 'win32') throw new Error(WINDOWS_MESSAGE)
-  if (!input || typeof input !== 'object') throw new TypeError('OpenCode app server requires the OpenCode plugin input')
-  const directory = typeof input.directory === 'string' && input.directory.length > 0
-    ? input.directory
+  if (!ctx || typeof ctx !== 'object') throw new TypeError('OpenCode app server requires the OpenCode v2 plugin context')
+  const directory = typeof ctx.location?.directory === 'string' && ctx.location.directory.length > 0
+    ? ctx.location.directory
     : process.cwd()
-  const rawClient = input.client
-  const client = createClient(rawClient, directory)
+  const version = options.productVersion ?? ctx.app?.version
+  const client = createClient(ctx, directory)
   const identity = await createIdentity({
     directory,
-    serverUrl: input.serverUrl,
-    version: options.productVersion,
-    fetchImpl: options.fetchImpl,
+    version,
     configDir: options.configDir,
     env: options.env,
     home: options.home,
@@ -59,8 +57,6 @@ export async function createAppServer({ input, options = {} } = {}) {
   const approvals = createApprovals({ client, arbiter })
   const sessions = createSessions({ client, directory: identity.profile_dir, live, approvals, models })
   const methods = { ...sessions.methods, ...models.methods, ...approvals.methods }
-  // Only a definite admission is replayable; an uncertain native outcome must
-  // be retried rather than reported as the original request's result.
   const dedupe = createRequestDedupe({
     ttlMs: options.dedupeTtlMs,
     maxEntries: options.dedupeMaxEntries,
@@ -70,10 +66,9 @@ export async function createAppServer({ input, options = {} } = {}) {
   let transport
   let closed = false
   let closing
+  let eventIterator = null
   const runDirectory = options.directory ?? runtimeDirectory({ product: OPENCODE_PRODUCT })
   if (options.transport !== false) {
-    // A crashed predecessor can leave a dead socket behind; cleanup only
-    // removes entries that fail the connect probe (and never symlinks).
     await cleanupDeadEndpoints({ directory: runDirectory })
     transport = await startTransport({
       product: OPENCODE_PRODUCT,
@@ -88,9 +83,43 @@ export async function createAppServer({ input, options = {} } = {}) {
     })
   }
 
+  async function handleEvent(nativeEvent) {
+    if (closed) return
+    try {
+      await sessions.handleEvent(nativeEvent)
+    } catch {
+      // Event projections must never crash the host process.
+    }
+  }
+
+  function startEventPump() {
+    if (options.subscribeEvents === false || typeof ctx.event?.subscribe !== 'function') return
+    void (async () => {
+      try {
+        const stream = await client.eventSubscribe()
+        if (closed || !stream || typeof stream[Symbol.asyncIterator] !== 'function') return
+        eventIterator = stream[Symbol.asyncIterator]()
+        while (!closed) {
+          const step = await eventIterator.next()
+          if (step.done || closed) break
+          await handleEvent(step.value)
+        }
+      } catch {
+        // Stream shutdown during host teardown is expected.
+      }
+    })()
+  }
+
+  startEventPump()
+
   async function close() {
     closing ??= (async () => {
       closed = true
+      const iterator = eventIterator
+      eventIterator = null
+      if (iterator && typeof iterator.return === 'function') {
+        void Promise.resolve().then(() => iterator.return()).catch(() => {})
+      }
       sessions.close()
       approvals.close()
       live.clear()
@@ -101,37 +130,12 @@ export async function createAppServer({ input, options = {} } = {}) {
     return closing
   }
 
-  async function event({ event: nativeEvent } = {}) {
-    if (closed) return
-    try {
-      await sessions.handleEvent({ event: nativeEvent })
-    } catch {
-      // Hooks must never throw into OpenCode: a failed projection is recovered
-      // by the client re-reading history after a gap/reset.
-    }
-  }
-
-  // OpenCode calls the `config` hook once per instance with the full resolved
-  // config; its `model` is the project/global default selection.
-  function configHook(config) {
-    try {
-      models.setConfig(config)
-    } catch {
-      // A malformed config must not break plugin registration.
-    }
-    return undefined
-  }
-
-  async function dispose() {
-    await close()
-  }
-
   return {
     identity,
     methods,
     capabilities: IMPLEMENTED_METHODS,
     features: FEATURES,
-    hooks: { event, config: configHook, dispose },
+    handleEvent,
     close,
     endpoint: transport?.endpoint,
     directory: runDirectory,

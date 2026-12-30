@@ -7,6 +7,8 @@ import { spawnSync } from 'node:child_process'
 import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
 
+import { PLUGIN_ID } from '../src/constants.js'
+
 const PACKAGE_ROOT = new URL('..', import.meta.url).pathname
 const OUT = join(PACKAGE_ROOT, 'dist', 'whalerein-opencode-app-server.mjs')
 const BUILD = join(PACKAGE_ROOT, 'scripts', 'build.mjs')
@@ -39,13 +41,10 @@ test('the build script produces a self-contained deterministic ESM bundle', asyn
   await rm(OUT, { force: true })
   build(PACKAGE_ROOT)
   const first = await readFile(OUT, 'utf8')
-  assert.ok((await stat(OUT)).size > 100_000)
+  assert.ok((await stat(OUT)).size > 80_000)
   const lines = first.split('\n')
   assert.equal(lines[0], metadata)
-  assert.equal(lines[0], `// whalerein-plugin version=${manifest.version} protocol=1 projection=whalerein/app-server/v1 product=opencode`)
 
-  // The artifact imports only Node builtins and has no module dependency on the
-  // kit or on a relative path: everything product-neutral is bundled.
   const specifiers = importSpecifiers(first)
   assert.ok(specifiers.length > 0)
   for (const specifier of specifiers) {
@@ -56,27 +55,23 @@ test('the build script produces a self-contained deterministic ESM bundle', asyn
   assert.equal(/from\s+["']\.{1,2}\//.test(first), false)
   assert.equal(/require\(/.test(first), false)
 
-  // Exactly one export statement, and it is the default plugin function.
-  const exports = [...first.matchAll(/^export\s*(\{[^}]*\}|default\b[^\n]*|const\b|function\b|class\b)/gm)]
-  assert.equal(exports.length, 1)
-  assert.match(exports[0][1], /as default|default\b/)
-  assert.equal((first.match(/\bas default\b/g) ?? []).length, 1)
-
   // Deterministic output (no timestamps or path-dependent bytes).
   const before = createHash('sha256').update(first).digest('hex')
   build(PACKAGE_ROOT)
   const second = await readFile(OUT, 'utf8')
   assert.equal(createHash('sha256').update(second).digest('hex'), before)
 
-  // The artifact loads as a module whose only export is the plugin function.
+  // The artifact exports the OpenCode v2 plugin definition `{ id, setup }`.
   const module = await import(`${pathToFileURL(OUT).href}?v=${before}`)
   assert.deepEqual(Object.keys(module), ['default'])
-  assert.equal(typeof module.default, 'function')
+  assert.equal(module.default.id, PLUGIN_ID)
+  assert.equal(typeof module.default.setup, 'function')
 })
 
 test('the build script is independent of the working directory', async () => {
   build(tmpdir())
   const source = await readFile(OUT, 'utf8')
   assert.equal(source.split('\n')[0], metadata)
-  assert.equal(typeof (await import(`${pathToFileURL(OUT).href}?cwd=${Date.now()}`)).default, 'function')
+  const mod = await import(`${pathToFileURL(OUT).href}?cwd=${Date.now()}`)
+  assert.equal(typeof mod.default.setup, 'function')
 })

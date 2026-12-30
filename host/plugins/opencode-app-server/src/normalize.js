@@ -1,10 +1,11 @@
 /**
- * Pure normalization from OpenCode runtime payloads to RFC v1 records.
+ * Pure normalization from OpenCode v2 runtime payloads to RFC v1 records.
  *
- * No I/O, no state: every function maps a native object (or a small tuple of
- * them) onto the section 8 shape. Native names, payload JSON and display
- * heuristics never cross the socket; source context and raw tool arguments are
- * dropped rather than surfaced as conversation text.
+ * No I/O, no state: every function maps a native v2 object onto the RFC v1
+ * section 8 shape. Internal plumbing messages (`agent_selected`,
+ * `model_selected`, `location_switched`, `synthetic`, `system`, `skill`,
+ * `idle`) and raw tool arguments are dropped rather than surfaced as
+ * conversation text.
  */
 
 import {
@@ -45,15 +46,15 @@ function mediaTypeOf(value) {
 }
 
 /**
- * An attachment block/content for a native file part. OpenCode 1.19.6 has no
- * pull API, so the metadata renders but the bytes are not reachable:
- * `available:false` and `native:null` are the honest projection.
+ * An attachment block/content for a native file part. OpenCode v2 plugin
+ * contexts expose no binary pull API, so metadata renders honestly with
+ * `available:false` and `native:null`.
  */
 export function attachmentContent(part) {
   return {
-    media_type: mediaTypeOf(part?.mime),
-    name: sanitizeName(part?.filename ?? part?.url, 'attachment'),
-    size: 0,
+    media_type: mediaTypeOf(part?.mime ?? part?.mediaType),
+    name: sanitizeName(part?.filename ?? part?.name ?? part?.url ?? part?.path, 'attachment'),
+    size: Number.isSafeInteger(part?.size) && part.size >= 0 ? part.size : 0,
     available: false,
     native: null,
   }
@@ -63,40 +64,52 @@ function attachmentBlock(part) {
   return { type: 'attachment', ...attachmentContent(part) }
 }
 
+function toolContentBlocks(content) {
+  if (!Array.isArray(content)) return []
+  const result = []
+  for (const item of content) {
+    if (!item || typeof item !== 'object') continue
+    if (item.type === 'text' && typeof item.text === 'string' && item.text.length > 0) {
+      result.push({ type: 'text', text: item.text })
+    } else if (item.type === 'file') {
+      result.push({ type: 'attachment', ...attachmentContent(item) })
+    }
+  }
+  return result
+}
+
 /**
- * Map a native tool part onto an RFC `ToolActivity` block. Stages track the
- * native state; a running tool is preparation+execution, a settled one carries
- * its result text (or the native error string) and the settlement stage.
+ * Map a native OpenCode v2 assistant tool part (`Session.Message.Assistant.Tool`)
+ * onto an RFC `ToolActivity` block.
  */
 export function toolActivity(part) {
   const state = part?.state ?? {}
   const status = state.status
   const activity = {
     type: 'tool_activity',
-    call_id: displayText(part?.callID, MAX_NAME),
-    name: displayText(part?.tool, MAX_NAME) || 'tool',
+    call_id: displayText(part?.id, MAX_NAME),
+    name: displayText(part?.name, MAX_NAME) || 'tool',
     outcome: 'unspecified',
   }
-  const summary = displayText(state.title, MAX_TOOL_SUMMARY)
+  const summary = displayText(state.metadata?.title, MAX_TOOL_SUMMARY)
   if (summary.length > 0) activity.summary = summary
   if (status === 'completed') {
     activity.stages = ['preparation', 'execution', 'settlement']
     activity.outcome = 'succeeded'
-    const result = []
-    if (typeof state.output === 'string' && state.output.length > 0) result.push({ type: 'text', text: state.output })
-    if (Array.isArray(state.attachments)) {
-      for (const attachment of state.attachments) {
-        if (attachment?.type === 'file') result.push({ type: 'attachment', ...attachmentContent(attachment) })
-      }
-    }
+    const result = toolContentBlocks(state.content)
     if (result.length > 0) activity.result = result
   } else if (status === 'error') {
     activity.stages = ['preparation', 'execution', 'settlement']
     activity.outcome = 'failed'
     activity.failure_code = 'tool_error'
-    if (typeof state.error === 'string' && state.error.length > 0) {
-      activity.result = [{ type: 'text', text: state.error }]
+    const result = toolContentBlocks(state.content)
+    const errorMessage = typeof state.error === 'string'
+      ? state.error
+      : stringValue(state.error?.message)
+    if (errorMessage.length > 0 && result.length === 0) {
+      result.push({ type: 'text', text: errorMessage })
     }
+    if (result.length > 0) activity.result = result
   } else if (status === 'running') {
     activity.stages = ['preparation', 'execution']
   } else {
@@ -105,20 +118,13 @@ export function toolActivity(part) {
   return activity
 }
 
-const NOTICES = Object.freeze({
-  retry: { category: 'retry', state: 'scheduled', summary: 'Model request retry scheduled' },
-  compaction: { category: 'compaction', state: 'completed' },
-})
-
 /**
- * Project one native part onto a history block, or `null` when the part is
- * internal plumbing, synthetic context or otherwise not display content.
+ * Project one OpenCode v2 assistant content part onto a history block.
  */
 export function blockFromPart(part) {
   if (!part || typeof part !== 'object') return null
   switch (part.type) {
     case 'text': {
-      if (part.synthetic === true || part.ignored === true) return null
       const text = stringValue(part.text)
       return text.length > 0 ? { type: 'text', text } : null
     }
@@ -130,13 +136,7 @@ export function blockFromPart(part) {
       return toolActivity(part)
     case 'file':
       return attachmentBlock(part)
-    case 'retry':
-      return { type: 'notice', ...NOTICES.retry }
-    case 'compaction':
-      return { type: 'notice', ...NOTICES.compaction }
     default:
-      // step-start/step-finish/snapshot/patch/agent/subtask and unknown parts are
-      // internal plumbing with no normalized equivalent.
       return null
   }
 }
@@ -148,100 +148,184 @@ function textOfBlocks(blocks) {
     .join('\n')
 }
 
+function shellBlock(message) {
+  const status = message.status
+  const activity = {
+    type: 'tool_activity',
+    call_id: displayText(message.shellID, MAX_NAME),
+    name: 'shell',
+    outcome: 'unspecified',
+  }
+  const summary = displayText(message.command, MAX_TOOL_SUMMARY)
+  if (summary.length > 0) activity.summary = summary
+  const output = stringValue(message.output?.output)
+  if (status === 'exited' && (message.exit === 0 || message.exit === undefined)) {
+    activity.stages = ['preparation', 'execution', 'settlement']
+    activity.outcome = 'succeeded'
+    if (output.length > 0) activity.result = [{ type: 'text', text: output }]
+  } else if (status === 'exited' || status === 'timeout' || status === 'killed') {
+    activity.stages = ['preparation', 'execution', 'settlement']
+    activity.outcome = 'failed'
+    activity.failure_code = 'tool_error'
+    if (output.length > 0) activity.result = [{ type: 'text', text: output }]
+  } else {
+    activity.stages = ['preparation', 'execution']
+  }
+  return activity
+}
+
 /**
- * Normalize one committed OpenCode message (`{info, parts}`) into an RFC
- * `Message`. User messages carry the native id as both identity and delivery
- * id; assistant messages carry it as the origin attempt.
+ * Normalize one committed OpenCode v2 `Session.Message.Info` into an RFC
+ * `Message`, or `null` for internal plumbing records.
  */
-export function normalizeMessage(row) {
-  const info = row?.info
-  if (!info || typeof info !== 'object') return null
-  const parts = Array.isArray(row.parts) ? row.parts : []
-  const blocks = []
-  for (const part of parts) {
-    const block = blockFromPart(part)
-    if (block) blocks.push(block)
-  }
-  const id = stringValue(info.id)
-  const authored = clampTimestamp(info.time?.created)
-  if (info.role === 'user') {
-    return {
-      message_id: id,
-      role: 'user',
-      authored_at_unix_ms: authored,
-      text: textOfBlocks(blocks),
-      delivery_id: id,
-      ...(blocks.length > 0 ? { blocks } : {}),
+export function normalizeMessage(message) {
+  if (!message || typeof message !== 'object') return null
+  const id = stringValue(message.id)
+  if (id.length === 0) return null
+  const authored = clampTimestamp(message.time?.created)
+  switch (message.type) {
+    case 'user': {
+      const blocks = []
+      const text = stringValue(message.text)
+      if (text.length > 0) blocks.push({ type: 'text', text })
+      if (Array.isArray(message.files)) {
+        for (const file of message.files) blocks.push(attachmentBlock(file))
+      }
+      return {
+        message_id: id,
+        role: 'user',
+        authored_at_unix_ms: authored,
+        text,
+        delivery_id: id,
+        ...(blocks.length > 0 ? { blocks } : {}),
+      }
     }
-  }
-  if (info.role === 'assistant') {
-    return {
-      message_id: id,
-      role: 'assistant',
-      authored_at_unix_ms: authored,
-      text: textOfBlocks(blocks),
-      origin_attempt: id,
-      ...(blocks.length > 0 ? { blocks } : {}),
+    case 'assistant': {
+      const content = Array.isArray(message.content) ? message.content : []
+      const blocks = []
+      for (const part of content) {
+        const block = blockFromPart(part)
+        if (block) blocks.push(block)
+      }
+      if (message.retry && typeof message.retry === 'object') {
+        blocks.push({
+          type: 'notice',
+          category: 'retry',
+          state: 'scheduled',
+          summary: 'Model request retry scheduled',
+        })
+      }
+      return {
+        message_id: id,
+        role: 'assistant',
+        authored_at_unix_ms: authored,
+        text: textOfBlocks(blocks),
+        origin_attempt: id,
+        ...(blocks.length > 0 ? { blocks } : {}),
+      }
     }
-  }
-  return {
-    message_id: id,
-    role: 'notice',
-    authored_at_unix_ms: authored,
-    text: '',
-    blocks: [{ type: 'notice', category: 'unsupported_content', state: 'completed' }],
+    case 'shell': {
+      return {
+        message_id: id,
+        role: 'assistant',
+        authored_at_unix_ms: authored,
+        text: '',
+        origin_attempt: id,
+        blocks: [shellBlock(message)],
+      }
+    }
+    case 'compaction': {
+      const state = message.status === 'failed'
+        ? 'failed'
+        : message.status === 'running'
+          ? 'active'
+          : 'completed'
+      return {
+        message_id: id,
+        role: 'notice',
+        authored_at_unix_ms: authored,
+        text: '',
+        blocks: [{ type: 'notice', category: 'compaction', state }],
+      }
+    }
+    case 'agent-switched':
+    case 'model-switched':
+    case 'location-switched':
+    case 'synthetic':
+    case 'system':
+    case 'skill':
+    case 'idle':
+      return null
+    default:
+      return {
+        message_id: id,
+        role: 'notice',
+        authored_at_unix_ms: authored,
+        text: '',
+        blocks: [{ type: 'notice', category: 'unsupported_content', state: 'completed' }],
+      }
   }
 }
 
-/** Normalize one native session into an RFC `SessionSummary`. */
+/** Whether an OpenCode v2 `Session.Info` is currently executing a turn. */
+export function isSessionRunning(session) {
+  const busy = session?.time?.busy
+  if (!Number.isFinite(busy)) return false
+  const idle = session?.time?.idle
+  return !Number.isFinite(idle) || busy > idle
+}
+
+/** Normalize one native OpenCode v2 `Session.Info` into an RFC `SessionSummary`. */
 export function normalizeSessionSummary(session, { directory, running, needsConfirmation } = {}) {
+  const sessionDir = typeof session?.location?.directory === 'string' && session.location.directory.length > 0
+    ? session.location.directory
+    : directory
   return {
     session_id: stringValue(session?.id),
     title: stringValue(session?.title),
-    ...(typeof directory === 'string' && directory.length > 0 ? { cwd: directory } : {}),
+    ...(typeof sessionDir === 'string' && sessionDir.length > 0 ? { cwd: sessionDir } : {}),
     updated_at_unix_ms: clampTimestamp(session?.time?.updated),
     running: running === true,
     queued_prompts: 0,
-    archived: false,
+    archived: Number.isFinite(session?.time?.archived),
     needs_confirmation: needsConfirmation === true,
   }
 }
 
-function defaultSelection(payload) {
-  const defaults = payload?.default
-  if (!defaults || typeof defaults !== 'object' || Array.isArray(defaults)) return null
-  for (const [provider, model] of Object.entries(defaults)) {
-    if (typeof provider === 'string' && provider.length > 0 && typeof model === 'string' && model.length > 0) {
-      return { provider, model }
-    }
-  }
-  return null
+function selectionFromModelRef(ref) {
+  if (!ref || typeof ref !== 'object') return null
+  const provider = stringValue(ref.providerID)
+  const model = stringValue(ref.id) || stringValue(ref.modelID)
+  if (provider.length === 0 || model.length === 0) return null
+  return { provider, model }
 }
 
 /**
- * Normalize `config.providers` onto the RFC `model.list` result. OpenCode
- * exposes only a boolean reasoning capability, so models carry no `reasoning`
- * effort catalog and the plugin never invents one.
+ * Normalize OpenCode v2 `model.list` + `provider.list` + `model.default` onto
+ * the RFC `model.list` result.
  */
-export function normalizeModelCatalog(payload) {
-  const providers = Array.isArray(payload?.providers) ? payload.providers : []
-  const groups = []
-  for (const provider of providers) {
+export function normalizeModelCatalog({ models = [], providers = [], defaultModel = null } = {}) {
+  const providerNames = new Map()
+  for (const provider of Array.isArray(providers) ? providers : []) {
     const id = stringValue(provider?.id)
-    if (id.length === 0) continue
-    const models = []
-    const entries = provider?.models && typeof provider.models === 'object' ? Object.entries(provider.models) : []
-    for (const [key, model] of entries) {
-      const modelId = stringValue(model?.id) || key
-      if (typeof modelId !== 'string' || modelId.length === 0) continue
-      models.push({ id: modelId, name: stringValue(model?.name) || modelId })
+    if (id.length > 0) providerNames.set(id, stringValue(provider?.name) || id)
+  }
+  const byProvider = new Map()
+  for (const model of Array.isArray(models) ? models : []) {
+    const providerId = stringValue(model?.providerID)
+    const modelId = stringValue(model?.id) || stringValue(model?.modelID)
+    if (providerId.length === 0 || modelId.length === 0) continue
+    let group = byProvider.get(providerId)
+    if (!group) {
+      group = { id: providerId, name: providerNames.get(providerId) ?? providerId, models: [] }
+      byProvider.set(providerId, group)
     }
-    if (models.length === 0) continue
-    groups.push({ id, name: stringValue(provider?.name) || id, models })
+    if (group.models.some(existing => existing.id === modelId)) continue
+    group.models.push({ id: modelId, name: stringValue(model?.name) || modelId })
   }
   return {
-    groups,
-    default_selection: defaultSelection(payload),
+    groups: [...byProvider.values()],
+    default_selection: selectionFromModelRef(defaultModel),
     failures: [],
     effect_scope: MODEL_EFFECT_SCOPE,
     complete: true,
@@ -249,34 +333,34 @@ export function normalizeModelCatalog(payload) {
 }
 
 function approvalReason(payload) {
-  const patterns = Array.isArray(payload?.patterns)
-    ? payload.patterns.filter(pattern => typeof pattern === 'string' && pattern.length > 0)
-    : typeof payload?.patterns === 'string' && payload.patterns.length > 0 ? [payload.patterns] : []
+  const explicit = displayText(payload?.message, MAX_REASON)
+  if (explicit.length > 0) return explicit
+  const resources = Array.isArray(payload?.resources)
+    ? payload.resources.filter(item => typeof item === 'string' && item.length > 0)
+    : []
   const command = stringValue(payload?.metadata?.command)
-  const raw = patterns.length > 0 ? patterns.join(', ') : command
+  const raw = resources.length > 0 ? resources.join(', ') : command
   return displayText(raw, MAX_REASON) || 'Approval requested'
 }
 
 /**
- * Normalize one runtime `permission.asked` payload into the kit's held-approval
- * shape. The native payload may contain a full command line; only the
- * display-safe reason, tool name and call id are exposed. The guard, version and
- * creation time are generated by the kit arbiter.
+ * Normalize one OpenCode v2 `Permission.Request` (`permission.asked` data or
+ * `permission.list` element) into the kit's held-approval shape.
  */
 export function approvalFromPermission(payload, { now = Date.now, expiresInMs = PERMISSION_TTL_MS } = {}) {
   if (!payload || typeof payload !== 'object') return null
   const approvalId = stringValue(payload.id)
   const sessionId = stringValue(payload.sessionID)
   if (approvalId.length === 0 || sessionId.length === 0) return null
-  const permission = displayText(payload.permission, MAX_NAME)
+  const action = displayText(payload.action, MAX_NAME)
   return {
     approval_id: approvalId,
     session_id: sessionId,
-    tool_name: permission.length > 0 ? permission : 'permission',
-    call_id: displayText(payload.tool?.callID, MAX_NAME),
+    tool_name: action.length > 0 ? action : 'permission',
+    call_id: displayText(payload.source?.id, MAX_NAME),
     reason: approvalReason(payload),
     expires_at_unix_ms: now() + expiresInMs,
   }
 }
 
-export { DEFAULT_HISTORY_LIMIT }
+export { DEFAULT_HISTORY_LIMIT, selectionFromModelRef }

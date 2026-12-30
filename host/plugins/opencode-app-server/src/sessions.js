@@ -1,12 +1,11 @@
 /**
- * RPC handlers and the instance event pump for the OpenCode app server.
+ * RPC handlers and the OpenCode v2 event pump for one location instance.
  *
  * This module owns the native session lifecycle: inventory and state, history
- * paging, watches and activity watches, create/send/cancel/fork/message_reply,
- * and the mapping from OpenCode runtime events (`session.status`,
- * `message.updated`, `message.part.*`, `permission.*`) to RFC v1 notifications.
- * Normalization itself lives in `normalize.js`/`history.js`; live text state in
- * `live.js`; approval arbitration in `approvals.js`; model state in `models.js`.
+ * paging, watches and activity watches, create/send/cancel/message_reply, and
+ * the mapping from OpenCode v2 events (`session.execution.*`, `session.text.*`,
+ * `session.reasoning.*`, `session.step.*`, `permission.*`, `model.updated`) to
+ * RFC v1 notifications.
  */
 
 import { randomUUID } from 'node:crypto'
@@ -15,14 +14,15 @@ import {
   createActivityBook, createWatchBook, fingerprint, rpcError, ERROR, requiredString, sessionIdOf,
 } from '@whalerein/app-server-kit'
 
-import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT } from './constants.js'
+import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT, SOURCE_PROJECTION } from './constants.js'
 import { buildHistoryPage, encodeHistoryCursor } from './history.js'
-import { normalizeMessage, normalizeSessionSummary } from './normalize.js'
+import { isSessionRunning, normalizeMessage, normalizeSessionSummary } from './normalize.js'
 
 const MAX_WATCHES = 64
 const MAX_REQUEST_ID_BYTES = 128
 const MAX_SAFE = Number.MAX_SAFE_INTEGER
 const LIST_CURSOR = /^oclist:([0-9a-f]{64}):(\d{1,9})$/
+const OPENCODE_MESSAGE_ID = /^msg_[A-Za-z0-9_-]+$/
 
 function stringOf(value) {
   return typeof value === 'string' && value.length > 0 ? value : undefined
@@ -37,47 +37,40 @@ function optionalInteger(params, name, { min, max }) {
   return value
 }
 
-function statusRunning(status) {
-  return status?.type === 'busy' || status?.type === 'retry'
-}
-
-function settledAssistant(info) {
-  return Number.isFinite(info?.time?.completed)
+function settledAssistant(message) {
+  return Number.isFinite(message?.time?.completed) || typeof message?.finish === 'string'
 }
 
 function requestIdOf(value) {
-  if (value === undefined || value === null) return `msg_${randomUUID().replace(/-/g, '')}`
+  if (value === undefined || value === null) return undefined
   if (typeof value !== 'string' || value.length === 0 || Buffer.byteLength(value) > MAX_REQUEST_ID_BYTES) {
     throw rpcError(ERROR.INVALID_PARAMS, 'invalid request_id')
   }
   return value
 }
 
-function contentParts(params) {
+function promptText(params) {
   if (params.attachments !== undefined) {
     if (!Array.isArray(params.attachments)) throw rpcError(ERROR.INVALID_PARAMS, 'invalid message content')
-    // `features.attachments` is false: OpenCode 1.19.6 has no attachment upload
-    // or pull API, so a request carrying parts is refused rather than dropped.
     if (params.attachments.length > 0) throw rpcError(ERROR.INVALID_PARAMS, 'unsupported content part')
   }
   const content = params.content
   if (typeof content === 'string') {
     if (content.trim().length === 0) throw rpcError(ERROR.INVALID_PARAMS, 'empty message content')
-    return [{ type: 'text', text: content }]
+    return content
   }
-  const items = content
-  if (!Array.isArray(items) || items.length === 0) throw rpcError(ERROR.INVALID_PARAMS, 'invalid message content')
-  const parts = []
+  if (!Array.isArray(content) || content.length === 0) throw rpcError(ERROR.INVALID_PARAMS, 'invalid message content')
+  const texts = []
   let hasText = false
-  for (const item of items) {
+  for (const item of content) {
     if (!item || item.type !== 'text' || typeof item.text !== 'string') {
       throw rpcError(ERROR.INVALID_PARAMS, 'unsupported content part')
     }
-    parts.push({ type: 'text', text: item.text })
+    texts.push(item.text)
     if (item.text.trim().length > 0) hasText = true
   }
   if (!hasText) throw rpcError(ERROR.INVALID_PARAMS, 'empty message content')
-  return parts
+  return texts.join('\n')
 }
 
 function decodeListCursor(value) {
@@ -87,11 +80,16 @@ function decodeListCursor(value) {
   return { inventory: match[1], offset: Number(match[2]) }
 }
 
+function blockIdOf(prefix, ordinal) {
+  const index = Number.isSafeInteger(ordinal) && ordinal >= 0 ? ordinal : 0
+  return `${prefix}:${index}`
+}
+
 /**
- * Create the session layer for one OpenCode directory instance.
+ * Create the session layer for one OpenCode v2 location instance.
  *
  * @param {object} options
- * @param {object} options.client wrapped OpenCode client
+ * @param {object} options.client wrapped OpenCode v2 client
  * @param {string} options.directory canonical served directory
  * @param {object} options.live live tracker
  * @param {object} options.approvals approval bridge
@@ -116,10 +114,9 @@ export function createSessions({ client, directory, live, approvals, models } = 
         cursor: undefined,
         emitted: new Set(),
         baseline: false,
-        lastAssistant: null,
+        lastAssistantId: null,
+        lastOutcome: null,
         title: '',
-        model: null,
-        agent: null,
       }
       books.set(sessionId, book)
     }
@@ -128,52 +125,43 @@ export function createSessions({ client, directory, live, approvals, models } = 
 
   function updateSessionInfo(value) {
     if (!value || typeof value !== 'object') return undefined
-    const id = stringOf(value.id)
+    const id = stringOf(value.id) ?? stringOf(value.sessionID)
     if (!id) return undefined
     const book = bookOf(id)
     if (typeof value.title === 'string') book.title = value.title
-    if (typeof value.agent === 'string' && value.agent.length > 0) book.agent = value.agent
-    const model = value.model
-    if (model && typeof model === 'object') {
-      const provider = stringOf(model.providerID)
-      const modelId = stringOf(model.id) ?? stringOf(model.modelID)
-      if (provider && modelId) book.model = { provider, model: modelId }
-    }
     return book
   }
 
-  async function statusMap() {
-    const payload = await client.sessionStatus()
-    return payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}
-  }
-
   async function syncMessages(sessionId) {
-    const payload = await client.sessionMessages(sessionId)
-    const rows = Array.isArray(payload) ? payload : []
+    const raw = await client.sessionContext(sessionId)
+    const rows = Array.isArray(raw) ? raw : []
+    const normalized = []
     const book = bookOf(sessionId)
-    book.head = rows.length
     book.ids = new Map()
-    for (let index = 0; index < rows.length; index += 1) {
-      const id = stringOf(rows[index]?.info?.id)
-      if (id) book.ids.set(id, index + 1)
+    for (const row of rows) {
+      const msg = normalizeMessage(row)
+      if (!msg) continue
+      normalized.push({ raw: row, message: msg })
+      book.ids.set(msg.message_id, normalized.length)
     }
-    return rows
+    book.head = normalized.length
+    return normalized
   }
 
   async function currentTurnId(sessionId) {
     const attempt = live.attemptOf(sessionId)
     if (attempt) return attempt
-    let rows
+    let entries
     try {
-      rows = await syncMessages(sessionId)
+      entries = await syncMessages(sessionId)
     } catch {
       return undefined
     }
-    for (let index = rows.length - 1; index >= 0; index -= 1) {
-      const info = rows[index]?.info
-      if (info?.role === 'assistant' && !settledAssistant(info)) return stringOf(info.id)
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+      const raw = entries[index].raw
+      if (raw?.type === 'assistant' && !settledAssistant(raw)) return stringOf(raw.id)
     }
-    return undefined
+    return bookOf(sessionId).lastAssistantId ?? undefined
   }
 
   function addWatch(sessionId, entry) {
@@ -204,33 +192,21 @@ export function createSessions({ client, directory, live, approvals, models } = 
     activity.broadcast(payload)
   }
 
-  /**
-   * Emit `history.batch` for settled messages that were not delivered yet.
-   *
-   * The first run for a session marks the already-committed history as the
-   * baseline (a client reads it through `session.history`, never through the
-   * watch), so only the triggering message and later settlements are batched.
-   * Runs before `live.ended` so a turn that goes idle without a second
-   * `message.updated` still delivers its committed message first.
-   */
-  function deliverSettled(sessionId, rows, triggerId) {
+  function deliverSettled(sessionId, entries, triggerId) {
     const book = bookOf(sessionId)
     const baseline = book.baseline !== true
     book.baseline = true
     const frames = []
-    for (const row of rows) {
-      const info = row?.info
-      const id = stringOf(info?.id)
+    for (const { raw, message } of entries) {
+      const id = message.message_id
       if (!id || book.emitted.has(id)) continue
-      const settled = info.role === 'user' || (info.role === 'assistant' && settledAssistant(info))
+      const settled = raw.type !== 'assistant' || settledAssistant(raw)
       if (!settled) continue
       if (baseline && id !== triggerId) {
         book.emitted.add(id)
         continue
       }
-      const message = normalizeMessage(row)
       book.emitted.add(id)
-      if (!message) continue
       const cursor = encodeHistoryCursor({ head: book.head, before: book.head })
       const from = book.cursor
       book.cursor = cursor
@@ -243,43 +219,44 @@ export function createSessions({ client, directory, live, approvals, models } = 
   }
 
   async function flushSettled(sessionId, triggerId) {
-    let rows
+    let entries
     try {
-      rows = await syncMessages(sessionId)
+      entries = await syncMessages(sessionId)
     } catch {
       return
     }
-    deliverSettled(sessionId, rows, triggerId)
+    deliverSettled(sessionId, entries, triggerId)
   }
 
-  async function finishTurn(sessionId) {
+  async function finishTurn(sessionId, outcome) {
     if (!live.isRunning(sessionId)) return
     const book = bookOf(sessionId)
-    let last = book.lastAssistant
+    let lastRaw
     try {
-      const rows = await syncMessages(sessionId)
-      if (!last) {
-        for (let index = rows.length - 1; index >= 0; index -= 1) {
-          const info = rows[index]?.info
-          if (info?.role === 'assistant') {
-            last = info
-            break
-          }
+      const entries = await syncMessages(sessionId)
+      for (let index = entries.length - 1; index >= 0; index -= 1) {
+        if (entries[index].raw?.type === 'assistant') {
+          lastRaw = entries[index].raw
+          break
         }
       }
-      // Deliver the committed ending turn before the terminal boundary.
-      deliverSettled(sessionId, rows, stringOf(last?.id))
+      deliverSettled(sessionId, entries, stringOf(lastRaw?.id) ?? book.lastAssistantId ?? undefined)
     } catch {
       // A failed re-read still ends the turn so the client is not stuck.
     }
-    const committed = Boolean(last?.finish) && !last?.error
-    const committedSeq = committed && stringOf(last?.id) ? book.ids.get(last.id) : undefined
-    const attempt = live.attemptOf(sessionId) ?? stringOf(last?.id)
+    const effectiveOutcome = outcome ?? book.lastOutcome
+    const committed = effectiveOutcome !== 'failed'
+      && effectiveOutcome !== 'interrupted'
+      && Boolean(lastRaw && settledAssistant(lastRaw) && !lastRaw.error)
+    const lastId = stringOf(lastRaw?.id) ?? book.lastAssistantId ?? undefined
+    const committedSeq = committed && lastId ? book.ids.get(lastId) : undefined
+    const attempt = live.attemptOf(sessionId) ?? lastId
     const result = live.end(sessionId, { attempt, committed, committedSeq })
     if (!result.ended) return
     broadcast(sessionId, result.frames)
     approvals.closeSession(sessionId)
-    book.lastAssistant = null
+    book.lastAssistantId = null
+    book.lastOutcome = null
     broadcastActivity({ session_id: sessionId, kind: 'turn_ended', committed })
   }
 
@@ -287,15 +264,14 @@ export function createSessions({ client, directory, live, approvals, models } = 
 
   async function list(params = {}) {
     const limit = optionalInteger(params, 'limit', { min: 1, max: MAX_HISTORY_LIMIT }) ?? DEFAULT_HISTORY_LIMIT
-    const [payload, statuses] = await Promise.all([client.sessionList(), statusMap()])
-    const sessions = Array.isArray(payload) ? payload : []
+    const sessions = await client.sessionList()
     const items = []
-    for (const session of sessions) {
+    for (const session of Array.isArray(sessions) ? sessions : []) {
       if (!session || typeof session.id !== 'string' || session.id.length === 0) continue
       updateSessionInfo(session)
       items.push(normalizeSessionSummary(session, {
         directory,
-        running: statusRunning(statuses?.[session.id]),
+        running: live.isRunning(session.id) || isSessionRunning(session),
         needsConfirmation: approvals.hasPending(session.id),
       }))
     }
@@ -322,8 +298,9 @@ export function createSessions({ client, directory, live, approvals, models } = 
 
   async function state(params = {}) {
     const sessionId = sessionIdOf(params)
-    const statuses = await statusMap()
-    if (statusRunning(statuses?.[sessionId])) {
+    const session = await client.sessionGet(sessionId)
+    const running = live.isRunning(sessionId) || isSessionRunning(session)
+    if (running) {
       const turnId = await currentTurnId(sessionId)
       return { state: { running: true, active: true, phase: 'running', ...(turnId ? { turn_id: turnId } : {}) } }
     }
@@ -332,11 +309,15 @@ export function createSessions({ client, directory, live, approvals, models } = 
 
   async function waitState(params = {}) {
     const sessionId = sessionIdOf(params)
-    const statuses = await statusMap()
+    const [session] = await Promise.all([
+      client.sessionGet(sessionId),
+      approvals.hydrate(sessionId),
+    ])
+    const running = live.isRunning(sessionId) || isSessionRunning(session)
     return {
       state: {
         active: true,
-        running: statusRunning(statuses?.[sessionId]),
+        running,
         queue_available: false,
         pending_input: approvals.hasPending(sessionId) ? ['approval'] : [],
       },
@@ -345,16 +326,19 @@ export function createSessions({ client, directory, live, approvals, models } = 
 
   async function history(params = {}) {
     const sessionId = sessionIdOf(params)
-    const rows = await syncMessages(sessionId)
-    const messages = rows.map(normalizeMessage).filter(Boolean)
+    const entries = await syncMessages(sessionId)
+    const messages = entries.map(entry => entry.message)
     return buildHistoryPage({ messages, params })
   }
 
   async function watch(params = {}, transportClient) {
     const sessionId = sessionIdOf(params)
     const fromSeq = optionalInteger(params, 'from_seq', { min: 0, max: MAX_SAFE })
-    const rows = await syncMessages(sessionId)
-    const baseline = rows.length
+    const [entries] = await Promise.all([
+      syncMessages(sessionId),
+      approvals.hydrate(sessionId),
+    ])
+    const baseline = entries.length
     const entry = watches.open(transportClient, {
       session_id: sessionId,
       from_seq: fromSeq,
@@ -362,8 +346,6 @@ export function createSessions({ client, directory, live, approvals, models } = 
     })
     addWatch(sessionId, entry)
     const openingCursor = encodeHistoryCursor({ head: baseline, before: baseline })
-    // The transport has not answered `session.watch` yet; defer the opening
-    // frames so the client always receives its watch id first.
     setImmediate(() => {
       if (entry.closed) return
       transportClient.notify('history.batch', {
@@ -408,86 +390,71 @@ export function createSessions({ client, directory, live, approvals, models } = 
     if (cwd !== undefined && workspaceId !== undefined) throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
     if (cwd !== undefined && cwd !== directory) throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
     if (workspaceId !== undefined && workspaceId !== directory) throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
-    let agent
+    let agentId
     if (params.preset !== undefined) {
       if (typeof params.preset !== 'string' || params.preset.length === 0) {
         throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
       }
-      const agents = await client.agents().catch(() => null)
-      if (!Array.isArray(agents) || !agents.some(candidate => candidate?.name === params.preset)) {
-        throw rpcError(ERROR.CREATE_PRESET_NOT_FOUND, 'create_preset_not_found')
-      }
-      agent = params.preset
+      const agents = await client.agentList().catch(() => null)
+      const match = Array.isArray(agents)
+        ? agents.find(candidate => candidate?.id === params.preset || candidate?.name === params.preset)
+        : undefined
+      if (!match) throw rpcError(ERROR.CREATE_PRESET_NOT_FOUND, 'create_preset_not_found')
+      agentId = stringOf(match.id) ?? params.preset
     }
     const created = await client.sessionCreate({})
     const sessionId = stringOf(created?.id)
     if (!sessionId) throw rpcError(ERROR.UNAVAILABLE, 'unavailable')
     updateSessionInfo(created)
-    if (agent) bookOf(sessionId).agent = agent
+    if (agentId) await client.sessionSwitchAgent(sessionId, agentId)
     return { session_id: sessionId, disposition: 'created' }
   }
 
   async function send(params = {}) {
     const sessionId = sessionIdOf(params)
-    const parts = contentParts(params)
+    const text = promptText(params)
     const mode = params.mode ?? 'queue'
-    // There is no native steering (or queue) surface in the v1 SDK.
     if (mode !== 'queue') throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
-    const requestId = requestIdOf(params.request_id)
+    const requestedId = requestIdOf(params.request_id)
     if (params.expected_turn !== undefined) {
       if (typeof params.expected_turn !== 'string' || params.expected_turn.length === 0) {
         throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
       }
-      const statuses = await statusMap()
-      const running = statusRunning(statuses?.[sessionId])
+      const session = await client.sessionGet(sessionId)
+      const running = live.isRunning(sessionId) || isSessionRunning(session)
       const current = running ? await currentTurnId(sessionId) : undefined
       if (!running || current !== params.expected_turn) throw rpcError(ERROR.GUARD_MISMATCH, 'guard_mismatch')
     }
-    const book = bookOf(sessionId)
-    const model = await models.sendModel(sessionId, book.model)
-    const body = {
-      messageID: requestId,
-      parts,
-      ...(model === undefined ? {} : { model }),
-      ...(book.agent === null ? {} : { agent: book.agent }),
-    }
-    await client.promptAsync(sessionId, body)
-    return { outcome: 'accepted', message_id: requestId }
+    const body = { text }
+    if (requestedId && OPENCODE_MESSAGE_ID.test(requestedId)) body.id = requestedId
+    const res = await client.sessionPrompt(sessionId, body)
+    const messageId = stringOf(res?.id) ?? requestedId ?? `msg_${randomUUID().replace(/-/g, '')}`
+    return { outcome: 'accepted', message_id: messageId }
   }
 
   async function cancel(params = {}) {
     const sessionId = sessionIdOf(params)
-    const aborted = await client.abort(sessionId)
-    return { outcome: aborted === true ? 'accepted' : 'rejected' }
-  }
-
-  async function fork(params = {}) {
-    const sessionId = sessionIdOf(params)
-    const rows = await syncMessages(sessionId)
-    const atSeq = optionalInteger(params, 'at_seq', { min: 1, max: MAX_SAFE })
-    let messageId
-    if (atSeq !== undefined) {
-      if (atSeq > rows.length) throw rpcError(ERROR.GUARD_MISMATCH, 'guard_mismatch')
-      messageId = stringOf(rows[atSeq - 1]?.info?.id)
-    } else {
-      messageId = stringOf(rows[rows.length - 1]?.info?.id)
-    }
-    if (!messageId) throw rpcError(ERROR.GUARD_MISMATCH, 'guard_mismatch')
-    const created = await client.fork(sessionId, { messageID: messageId })
-    const forkedId = stringOf(created?.id)
-    if (!forkedId) throw rpcError(ERROR.UNAVAILABLE, 'unavailable')
-    return { session_id: forkedId, parent_session_id: sessionId }
+    await client.sessionInterrupt(sessionId)
+    return { outcome: 'accepted' }
   }
 
   async function messageReply(params = {}) {
     const sessionId = sessionIdOf(params)
     const submitted = requiredString(params.submitted_message_id, 'submitted_message_id')
-    const payload = await client.sessionMessages(sessionId)
-    const rows = Array.isArray(payload) ? payload : []
+    const [rawMessages, session] = await Promise.all([
+      client.sessionContext(sessionId),
+      client.sessionGet(sessionId),
+      approvals.hydrate(sessionId),
+    ])
+    const rows = Array.isArray(rawMessages) ? rawMessages : []
+    const userIndex = rows.findIndex(row => row?.type === 'user' && row.id === submitted)
     let match
-    for (const row of rows) {
-      const info = row?.info
-      if (info?.role === 'assistant' && info.parentID === submitted) match = info
+    if (userIndex >= 0) {
+      for (let index = userIndex + 1; index < rows.length; index += 1) {
+        const row = rows[index]
+        if (row?.type === 'user') break
+        if (row?.type === 'assistant') match = row
+      }
     }
     if (match && settledAssistant(match)) {
       const messageId = String(match.id)
@@ -495,40 +462,31 @@ export function createSessions({ client, directory, live, approvals, models } = 
         state: 'committed',
         message_id: messageId,
         source_locator: `oc:msg:${messageId}`,
-        projection_id: 'whalerein/opencode/v1',
+        projection_id: SOURCE_PROJECTION,
       }
     }
     if (approvals.hasPending(sessionId)) return { state: 'input_required', kinds: ['approval'] }
-    const statuses = await statusMap()
-    if (statusRunning(statuses?.[sessionId])) return { state: 'pending' }
+    if (live.isRunning(sessionId) || isSessionRunning(session)) return { state: 'pending' }
     return { state: 'uncertain' }
   }
 
-  // -- Native event pump ----------------------------------------------------
+  // -- Native OpenCode v2 event pump ----------------------------------------
 
   const sessionQueues = new Map()
 
-  function eventSessionId(type, properties) {
-    if (type === 'session.deleted' || type === 'session.status' || type === 'session.idle'
-        || type === 'message.part.delta' || type === 'permission.asked' || type === 'permission.replied') {
-      return stringOf(properties.sessionID) ?? stringOf(properties.info?.id)
-    }
-    if (type === 'message.updated') {
-      return stringOf(properties.sessionID) ?? stringOf(properties.info?.sessionID)
-    }
-    if (type === 'message.part.updated') {
-      return stringOf(properties.part?.sessionID) ?? stringOf(properties.sessionID)
-    }
-    return undefined
+  function eventSessionId(data) {
+    return stringOf(data?.sessionID) ?? stringOf(data?.id)
   }
 
-  function handleEvent({ event } = {}) {
+  function handleEvent(event = {}) {
     const type = event?.type
-    const properties = event?.properties ?? {}
-    const sessionId = eventSessionId(type, properties)
-    if (!sessionId) return dispatchEvent(type, properties)
+    const data = event?.data ?? {}
+    const sessionId = type && (type.startsWith('session.') || type.startsWith('permission.'))
+      ? eventSessionId(data)
+      : undefined
+    if (!sessionId) return dispatchEvent(type, data)
     const previous = sessionQueues.get(sessionId) ?? Promise.resolve()
-    const next = previous.catch(() => {}).then(() => dispatchEvent(type, properties))
+    const next = previous.catch(() => {}).then(() => dispatchEvent(type, data))
     sessionQueues.set(sessionId, next)
     void next.finally(() => {
       if (sessionQueues.get(sessionId) === next) sessionQueues.delete(sessionId)
@@ -536,83 +494,144 @@ export function createSessions({ client, directory, live, approvals, models } = 
     return next
   }
 
-  async function dispatchEvent(type, properties) {
+  async function dispatchEvent(type, data) {
     switch (type) {
       case 'session.created':
-      case 'session.updated': {
-        updateSessionInfo(properties.info ?? properties)
+      case 'session.renamed': {
+        updateSessionInfo(data)
         return
       }
       case 'session.deleted': {
-        const sessionId = stringOf(properties.sessionID) ?? stringOf(properties.info?.id)
+        const sessionId = stringOf(data.sessionID)
         if (sessionId) forget(sessionId)
         return
       }
-      case 'session.status': {
-        const sessionId = stringOf(properties.sessionID)
+      case 'session.execution.started': {
+        const sessionId = stringOf(data.sessionID)
         if (!sessionId) return
-        const statusType = properties.status?.type
-        // Busy/retry starts the run phase; idle is the authoritative turn end
-        // even when no separate `session.idle` event follows.
-        if (statusType === 'idle') {
-          await finishTurn(sessionId)
-          return
-        }
-        const change = live.status(sessionId, statusType)
+        const change = live.start(sessionId)
         if (change.started) broadcastActivity({ session_id: sessionId, kind: 'turn_started' })
         if (change.frames.length > 0) broadcast(sessionId, change.frames)
         return
       }
-      case 'session.idle': {
-        const sessionId = stringOf(properties.sessionID)
-        if (sessionId) await finishTurn(sessionId)
+      case 'session.step.started': {
+        const sessionId = stringOf(data.sessionID)
+        const assistantId = stringOf(data.assistantMessageID)
+        if (sessionId && assistantId) bookOf(sessionId).lastAssistantId = assistantId
         return
       }
-      case 'message.updated': {
-        const info = properties.info
-        const sessionId = stringOf(properties.sessionID) ?? stringOf(info?.sessionID)
-        if (!sessionId || !info) return
-        if (info.role === 'assistant') bookOf(sessionId).lastAssistant = info
-        const settled = info.role === 'user' || (info.role === 'assistant' && settledAssistant(info))
-        if (settled) await flushSettled(sessionId, stringOf(info.id))
-        return
-      }
-      case 'message.part.delta': {
-        const sessionId = stringOf(properties.sessionID)
-        if (!sessionId || properties.field !== 'text') return
-        const text = typeof properties.delta === 'string' ? properties.delta : ''
-        if (text.length === 0) return
+      case 'session.text.delta': {
+        const sessionId = stringOf(data.sessionID)
+        if (!sessionId) return
         const change = live.delta(sessionId, {
-          messageID: stringOf(properties.messageID),
-          partID: stringOf(properties.partID),
-          text,
+          messageID: stringOf(data.assistantMessageID),
+          blockID: blockIdOf('text', data.ordinal),
+          kind: 'text',
+          text: data.delta,
         })
         if (change.started) broadcastActivity({ session_id: sessionId, kind: 'turn_started' })
         if (change.frames.length > 0) broadcast(sessionId, change.frames)
         return
       }
-      case 'message.part.updated': {
-        const sessionId = stringOf(properties.sessionID) ?? stringOf(properties.part?.sessionID)
-        if (!sessionId || !properties.part) return
-        const change = live.part(sessionId, properties.part)
+      case 'session.text.ended': {
+        const sessionId = stringOf(data.sessionID)
+        if (!sessionId) return
+        const change = live.reconcile(sessionId, {
+          messageID: stringOf(data.assistantMessageID),
+          blockID: blockIdOf('text', data.ordinal),
+          kind: 'text',
+          text: data.text,
+        })
         if (change.frames.length > 0) broadcast(sessionId, change.frames)
         return
       }
+      case 'session.reasoning.delta': {
+        const sessionId = stringOf(data.sessionID)
+        if (!sessionId) return
+        const change = live.delta(sessionId, {
+          messageID: stringOf(data.assistantMessageID),
+          blockID: blockIdOf('reasoning', data.ordinal),
+          kind: 'reasoning',
+          text: data.delta,
+        })
+        if (change.started) broadcastActivity({ session_id: sessionId, kind: 'turn_started' })
+        if (change.frames.length > 0) broadcast(sessionId, change.frames)
+        return
+      }
+      case 'session.reasoning.ended': {
+        const sessionId = stringOf(data.sessionID)
+        if (!sessionId) return
+        const change = live.reconcile(sessionId, {
+          messageID: stringOf(data.assistantMessageID),
+          blockID: blockIdOf('reasoning', data.ordinal),
+          kind: 'reasoning',
+          text: data.text,
+        })
+        if (change.frames.length > 0) broadcast(sessionId, change.frames)
+        return
+      }
+      case 'session.inbox.delivered': {
+        const sessionId = stringOf(data.sessionID)
+        if (sessionId) await flushSettled(sessionId, stringOf(data.inboxID))
+        return
+      }
+      case 'session.step.ended':
+      case 'session.step.failed': {
+        const sessionId = stringOf(data.sessionID)
+        const assistantId = stringOf(data.assistantMessageID)
+        if (sessionId && assistantId) {
+          bookOf(sessionId).lastAssistantId = assistantId
+          await flushSettled(sessionId, assistantId)
+        }
+        return
+      }
+      case 'session.execution.succeeded': {
+        const sessionId = stringOf(data.sessionID)
+        if (sessionId) {
+          bookOf(sessionId).lastOutcome = 'succeeded'
+          await finishTurn(sessionId, 'succeeded')
+        }
+        return
+      }
+      case 'session.execution.failed': {
+        const sessionId = stringOf(data.sessionID)
+        if (sessionId) {
+          bookOf(sessionId).lastOutcome = 'failed'
+          await finishTurn(sessionId, 'failed')
+        }
+        return
+      }
+      case 'session.execution.interrupted': {
+        const sessionId = stringOf(data.sessionID)
+        if (sessionId) {
+          bookOf(sessionId).lastOutcome = 'interrupted'
+          await finishTurn(sessionId, 'interrupted')
+        }
+        return
+      }
+      case 'session.idle': {
+        const sessionId = stringOf(data.sessionID)
+        if (sessionId) await finishTurn(sessionId)
+        return
+      }
       case 'permission.asked': {
-        const approval = approvals.asked(properties)
+        const approval = approvals.asked(data)
         if (approval) broadcastActivity({ session_id: approval.session_id, kind: 'questions_changed' })
         return
       }
       case 'permission.replied': {
-        const sessionId = stringOf(properties.sessionID)
-        if (approvals.replied(properties) && sessionId) {
+        const sessionId = stringOf(data.sessionID)
+        if (approvals.replied(data) && sessionId) {
           broadcastActivity({ session_id: sessionId, kind: 'questions_changed' })
         }
         return
       }
+      case 'model.updated':
+      case 'provider.updated': {
+        models.invalidateCatalog()
+        return
+      }
       default:
-        // Unknown/irrelevant runtime events are ignored per the protocol's
-        // forward-compatibility rules.
         return
     }
   }
@@ -625,7 +644,6 @@ export function createSessions({ client, directory, live, approvals, models } = 
     }
     books.delete(sessionId)
     live.forget(sessionId)
-    models.forget(sessionId)
     approvals.closeSession(sessionId)
   }
 
@@ -648,7 +666,6 @@ export function createSessions({ client, directory, live, approvals, models } = 
     'session.create': create,
     'session.send': send,
     'session.cancel': cancel,
-    'session.fork': fork,
     'session.message_reply': messageReply,
   }
 

@@ -1,21 +1,13 @@
 /**
- * Event-sourced approvals for OpenCode.
+ * Event-sourced and list-hydrated approvals for OpenCode v2.
  *
- * OpenCode 1.19.6 has no permission list endpoint and its declared
- * `permission.ask` plugin hook is not wired, so pending approvals are only
- * observable on the runtime event stream plus the native reply endpoint. Each
- * `permission.asked` becomes one held item in the kit arbiter; the arbiter owns
- * listing, subscriptions, `guard`/`version` CAS, expiry and the single-winner
- * race between a remote `approval.decide` and a local TUI answer. This module
- * owns the native lifecycle:
- *
- * - a remote decision is posted to the native reply endpoint *after* the kit has
- *   claimed the winner, so a second decision can only observe
- *   `already_resolved`;
- * - `permission.replied` resolves the local waiter (winner `local`) for replies
- *   the plugin did not send;
- * - turn idle/abort closes a still-pending item as a local `cancelled` terminal
- *   event (the kit has no product-driven expiry hook; clients gate on `kind`).
+ * OpenCode v2 emits `permission.asked` / `permission.replied` on the event
+ * stream and exposes `ctx.permission.list({ sessionID })` and
+ * `ctx.permission.reply({ sessionID, requestID, decision })` (`once` |
+ * `always` | `reject`). Each pending permission becomes one held item in the
+ * kit arbiter; the arbiter owns listing, subscriptions, `guard`/`version` CAS,
+ * expiry and the single-winner race between a remote `approval.decide` and a
+ * local UI answer.
  */
 
 import { ERROR, rpcError } from '@whalerein/app-server-kit'
@@ -32,34 +24,32 @@ const REPLIES = Object.freeze({
  * Create the approval bridge for one plugin instance.
  *
  * @param {object} options
- * @param {object} options.client wrapped OpenCode client
+ * @param {object} options.client wrapped OpenCode v2 client
  * @param {object} options.arbiter kit approval arbiter (`createApprovalArbiter`)
  * @param {() => number} [options.now] clock, injectable for tests
  */
 export function createApprovals({ client, arbiter, now = Date.now } = {}) {
   if (!arbiter || typeof arbiter.hold !== 'function') throw new TypeError('OpenCode approvals require the kit arbiter hold API')
-  if (!client || typeof client.replyPermission !== 'function') throw new TypeError('OpenCode approvals require the OpenCode client')
+  if (!client || typeof client.permissionReply !== 'function') throw new TypeError('OpenCode approvals require the OpenCode client')
   const held = new Map()
 
-  function reply(nativeId, sessionId, response) {
+  function reply(nativeId, sessionId, decision) {
     // The decision is already final; a native reply failure cannot be undone.
-    // Swallow it rather than fabricating a second outcome.
-    void client.replyPermission(sessionId, nativeId, response).catch(() => {})
+    void client.permissionReply(sessionId, nativeId, decision).catch(() => {})
   }
 
   function settle(nativeId, outcome) {
     const entry = held.get(nativeId)
     held.delete(nativeId)
     if (!entry || (entry.locallyAnswered === true && entry.remoteWon !== true)) return
-    if (outcome === 'allowed-once' || outcome === 'allowed-always') reply(nativeId, entry.sessionId, 'once')
+    if (outcome === 'allowed-always') reply(nativeId, entry.sessionId, 'always')
+    else if (outcome === 'allowed-once') reply(nativeId, entry.sessionId, 'once')
     else if (outcome === 'rejected') reply(nativeId, entry.sessionId, 'reject')
-    // `cancelled`/`unavailable` are local/expiry terminations with no native post.
   }
 
   /**
-   * Register one `permission.asked` payload. Returns the created item (or
-   * `null` when the payload is malformed or the id is already known); the
-   * caller reports the inventory change.
+   * Register one `Permission.Request` payload. Returns the created item (or
+   * `null` when malformed, duplicate, or rejected by arbiter capacity).
    */
   function asked(payload) {
     const approval = approvalFromPermission(payload, { now })
@@ -88,10 +78,28 @@ export function createApprovals({ client, arbiter, now = Date.now } = {}) {
     return approval
   }
 
+  /** Seed any already-pending permissions for a session from `permission.list`. */
+  async function hydrate(sessionId) {
+    if (typeof client.permissionList !== 'function' || typeof sessionId !== 'string' || sessionId.length === 0) {
+      return 0
+    }
+    let items
+    try {
+      items = await client.permissionList(sessionId)
+    } catch {
+      return 0
+    }
+    if (!Array.isArray(items)) return 0
+    let added = 0
+    for (const item of items) {
+      if (asked(item)) added += 1
+    }
+    return added
+  }
+
   /**
-   * Resolve a held item from a native `permission.replied` event. A reply the
-   * plugin itself posted arrives after the kit already settled the item, so it
-   * is ignored; any other reply is the local TUI winning.
+   * Resolve a held item from a native `permission.replied` event. Replies sent
+   * by this plugin are ignored because `remoteWon` is already set.
    */
   function replied(payload) {
     const nativeId = typeof payload?.requestID === 'string' ? payload.requestID : ''
@@ -103,11 +111,7 @@ export function createApprovals({ client, arbiter, now = Date.now } = {}) {
     return true
   }
 
-  /**
-   * Close every pending approval of one session as a local cancellation. Used
-   * when a turn goes idle or aborts: the native request can no longer be
-   * answered and the kit has no product-driven expiry hook.
-   */
+  /** Close every pending approval of one session as a local cancellation. */
   function closeSession(sessionId) {
     let closed = false
     for (const entry of held.values()) {
@@ -145,6 +149,7 @@ export function createApprovals({ client, arbiter, now = Date.now } = {}) {
 
   return {
     asked,
+    hydrate,
     replied,
     closeSession,
     hasPending,

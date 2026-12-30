@@ -41,6 +41,11 @@ pub const OPENCODE_SETUP_LABEL: &str = "OpenCode";
 /// verification). A non-empty value names the binary path to probe.
 pub const OPENCODE_BIN_ENV: &str = "WHALEREIN_OPENCODE_BIN";
 
+/// Environment override for the macOS `OpenCode.app` bundle probe. When unset,
+/// `/Applications/OpenCode.app` and `$HOME/Applications/OpenCode.app` are
+/// probed; an empty value disables the bundle probe (for hermetic tests).
+pub const OPENCODE_APP_ENV: &str = "WHALEREIN_OPENCODE_APP";
+
 /// The bundled plugin artifact is one file; package-manager staging does not
 /// apply, so the bundle layout stays empty.
 const OPENCODE_BUNDLE_LAYOUT: BundleLayout = BundleLayout {
@@ -79,7 +84,6 @@ const OPENCODE_OPERATION_MAP: &[(&str, OperationKind)] = &[
     ("session.watch", OperationKind::Watch),
     ("session.send", OperationKind::Send),
     ("session.cancel", OperationKind::Interrupt),
-    ("session.fork", OperationKind::Fork),
     ("session.message_reply", OperationKind::ReadMessageReply),
     ("model.list", OperationKind::ListModels),
     ("model.read", OperationKind::ReadModel),
@@ -97,7 +101,6 @@ const OPENCODE_BULK_METHODS: &[&str] = &["session.state", "session.send", "sessi
 const OPENCODE_FENCED_METHODS: &[&str] = &[
     "session.send",
     "session.cancel",
-    "session.fork",
     "model.select",
     "approval.decide",
 ];
@@ -174,14 +177,36 @@ fn unix_supported() -> bool {
     cfg!(unix)
 }
 
-/// Whether the `opencode` binary is available on this device.
+/// Whether the `opencode` CLI or macOS `OpenCode.app` bundle is available on
+/// this device.
 fn opencode_binary_available() -> bool {
     if let Some(value) = std::env::var_os(OPENCODE_BIN_ENV) {
         if !value.is_empty() {
             return std::path::Path::new(&value).is_file();
         }
     }
-    executable_on_path("opencode")
+    if executable_on_path("opencode") {
+        return true;
+    }
+    macos_desktop_bundle_available()
+}
+
+#[cfg(target_os = "macos")]
+fn macos_desktop_bundle_available() -> bool {
+    const CLI_REL: &str = "Contents/Resources/opencode-cli";
+    if let Some(value) = std::env::var_os(OPENCODE_APP_ENV) {
+        return !value.is_empty() && PathBuf::from(value).join(CLI_REL).is_file();
+    }
+    let home_app = env_path("HOME").map(|home| home.join("Applications").join("OpenCode.app"));
+    [Some(PathBuf::from("/Applications/OpenCode.app")), home_app]
+        .into_iter()
+        .flatten()
+        .any(|bundle| bundle.join(CLI_REL).is_file())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_desktop_bundle_available() -> bool {
+    false
 }
 
 /// One installation-wide setup row so the owner can install the plugin before

@@ -1,11 +1,11 @@
 /**
- * Identity for the OpenCode app server.
+ * Identity for the OpenCode v2 app server.
  *
- * OpenCode has no durable profile store: the workspace directory the instance
+ * OpenCode has no durable profile store: the workspace directory the location
  * serves is the profile dimension. The kit derives the profile ID from
  * `profileId.derive`, canonical paths and the incarnation; this module owns the
- * OpenCode parts: config-directory resolution, profile-name sanitizing, the
- * native version probe and the minimum-version gate.
+ * OpenCode parts: config-directory resolution, profile-name sanitizing, and the
+ * minimum-version gate against `ctx.app.version`.
  */
 
 import { basename } from 'node:path'
@@ -44,52 +44,12 @@ export function configDirectory({ env = process.env, home } = {}) {
 }
 
 /**
- * Read the OpenCode version from the instance's unauthenticated loopback health
- * endpoint and fail closed below the pinned minimum. The same value becomes the
- * handshake's `product_version`.
- */
-export async function detectServerVersion(serverUrl, fetchImpl = globalThis.fetch) {
-  if (typeof fetchImpl !== 'function') throw new Error(MINIMUM_VERSION_MESSAGE)
-  const base = typeof serverUrl === 'string' ? serverUrl : serverUrl?.href
-  let url
-  try {
-    url = new URL('/global/health', base)
-  } catch {
-    throw new Error(MINIMUM_VERSION_MESSAGE)
-  }
-  let response
-  try {
-    response = await fetchImpl(url)
-  } catch {
-    throw new Error(MINIMUM_VERSION_MESSAGE)
-  }
-  if (!response || response.ok !== true) throw new Error(MINIMUM_VERSION_MESSAGE)
-  let payload
-  try {
-    payload = await response.json()
-  } catch {
-    throw new Error(MINIMUM_VERSION_MESSAGE)
-  }
-  const version = payload?.version
-  assertMinimumVersion(version, MIN_OPENCODE_VERSION, MINIMUM_VERSION_MESSAGE)
-  return version
-}
-
-/**
- * Build the RFC v1 handshake identity for one OpenCode directory instance.
+ * Build the RFC v1 handshake identity for one OpenCode v2 location instance.
  *
- * `version` may be injected by tests; otherwise it is probed from
- * `/global/health` (a global route) and gated. The identity fails closed on an
- * older OpenCode.
- *
- * The product home is resolved from OpenCode's documented XDG config-directory
- * rule rather than `client.path.get().config`. Verified on OpenCode 1.19.6:
- * `server()` runs inside instance creation, so any *instance-scoped* native call
- * made from it (including `path.get`) waits for the very instance that is
- * waiting for the plugin and deadlocks. `/global/health` is not instance-scoped
- * and is safe.
+ * `version` comes from `ctx.app.version` (or may be overridden by tests) and is
+ * gated against `MIN_OPENCODE_VERSION`.
  */
-export async function createIdentity({ directory, serverUrl, version, fetchImpl, configDir, env, home } = {}) {
+export async function createIdentity({ directory, version, configDir, env, home } = {}) {
   if (typeof directory !== 'string' || directory.length === 0) {
     throw new Error('OpenCode app server requires the served directory')
   }
@@ -99,17 +59,15 @@ export async function createIdentity({ directory, serverUrl, version, fetchImpl,
   } catch {
     throw new Error('OpenCode app server requires the served directory to exist')
   }
-  const productVersion = version ?? await detectServerVersion(serverUrl, fetchImpl)
-  if (version !== undefined && version !== null) assertMinimumVersion(productVersion, MIN_OPENCODE_VERSION, MINIMUM_VERSION_MESSAGE)
+  assertMinimumVersion(version, MIN_OPENCODE_VERSION, MINIMUM_VERSION_MESSAGE)
   const canonicalConfig = typeof configDir === 'string' && configDir.length > 0 ? configDir : configDirectory({ env, home })
-  const base = await createKitIdentity({
+  return createKitIdentity({
     product: OPENCODE_PRODUCT,
     profileContext: {
       dir: canonicalDirectory,
       home: canonicalConfig,
       name: sanitizeProfile(basename(canonicalDirectory)),
     },
-    describeVersion: () => productVersion,
+    describeVersion: () => version,
   })
-  return base
 }

@@ -5,12 +5,12 @@ import { test } from 'node:test'
 import { OPENCODE_PRODUCT, deriveProfileId } from '../src/product.js'
 import {
   BULK_METHODS, DEDUPED_METHODS, FEATURES, IMPLEMENTED_METHODS, KNOWN_METHODS, MIN_OPENCODE_VERSION,
-  PROTOCOL_PROJECTION, SERVER_VERSION, SOURCE_PROJECTION, WATCH_METHODS,
+  PLUGIN_ID, PROTOCOL_PROJECTION, SERVER_VERSION, SOURCE_PROJECTION, WATCH_METHODS,
 } from '../src/constants.js'
 
 const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
 
-test('declares the frozen OpenCode product identity', () => {
+test('declares the frozen OpenCode v2 product identity', () => {
   assert.equal(OPENCODE_PRODUCT.product, 'opencode')
   assert.equal(OPENCODE_PRODUCT.displayName, 'OpenCode')
   assert.equal(OPENCODE_PRODUCT.projection, 'whalerein/app-server/v1')
@@ -20,16 +20,18 @@ test('declares the frozen OpenCode product identity', () => {
   assert.deepEqual([...OPENCODE_PRODUCT.runDirEnvs], [])
   assert.deepEqual(OPENCODE_PRODUCT.legacyRunDirs, {})
   assert.equal(OPENCODE_PRODUCT.protocolVersion, 1)
+  assert.equal(PLUGIN_ID, 'whalerein-opencode-app-server')
 })
 
 test('keeps package and protocol versions in sync', () => {
   assert.equal(SERVER_VERSION, manifest.version)
-  assert.equal(MIN_OPENCODE_VERSION, '1.19.6')
+  assert.equal(MIN_OPENCODE_VERSION, '2.0.0')
   assert.equal(SOURCE_PROJECTION, 'whalerein/opencode/v1')
   assert.equal(manifest.name, '@whalerein/opencode-app-server')
   assert.equal(manifest.type, 'module')
   assert.deepEqual(manifest.dependencies, {})
   assert.equal(manifest.engines.node, '>=20')
+  assert.equal(manifest.engines.opencode, '>=2.0.0')
 })
 
 test('derives a stable profile id from the canonical workspace path', () => {
@@ -64,7 +66,9 @@ test('declares the method policy: implemented, known, deduped and bulk sets', ()
   assert.ok(IMPLEMENTED_METHODS.includes('session.message_reply'))
   assert.ok(IMPLEMENTED_METHODS.includes('model.list'))
   assert.ok(IMPLEMENTED_METHODS.includes('approval.decide'))
+  assert.ok(!IMPLEMENTED_METHODS.includes('session.fork'))
   assert.ok(!IMPLEMENTED_METHODS.includes('session.wait'))
+  assert.ok(KNOWN_METHODS.includes('session.fork'))
   assert.ok(KNOWN_METHODS.includes('queue.read'))
   assert.ok(KNOWN_METHODS.includes('question.answer'))
   assert.ok(KNOWN_METHODS.includes('attachment.open'))

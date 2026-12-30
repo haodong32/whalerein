@@ -1,41 +1,34 @@
 /**
- * In-memory fake of the OpenCode 1.19.6 plugin client used by unit tests.
- *
- * It models the narrow native surface the plugin consumes (path, session,
- * config, app, permission reply) and records calls so tests can assert the
- * native effects. The event hook is captured from the plugin and driven
- * directly; no socket or network is involved.
+ * In-memory fake of the OpenCode v2 plugin context (`setup(ctx)`) used by unit
+ * tests.
  */
 
 import { mkdir, mkdtemp, realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-export function message(id, sessionID, role, overrides = {}) {
-  const base = {
+export function userMessage(id, text = 'hi', overrides = {}) {
+  return {
     id,
-    sessionID,
-    role,
+    type: 'user',
+    text,
     time: { created: 1_700_000_000_000 },
     ...overrides,
   }
-  if (role === 'assistant') {
-    Object.assign(base, {
-      parentID: overrides.parentID ?? 'user-1',
-      providerID: overrides.providerID ?? 'fake',
-      modelID: overrides.modelID ?? 'fake-model',
-      mode: 'build',
-      path: { cwd: '/tmp', root: '/' },
-      cost: 0,
-      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-      ...overrides,
-    })
-  }
-  return base
 }
 
-export function textPart(id, sessionID, messageID, text, overrides = {}) {
-  return { id, sessionID, messageID, type: 'text', text, ...overrides }
+export function assistantMessage(id, overrides = {}) {
+  const { text = 'done', content, ...rest } = overrides
+  return {
+    id,
+    type: 'assistant',
+    agent: 'build',
+    model: { providerID: 'fake', id: 'fake-model' },
+    content: content ?? (text ? [{ type: 'text', text }] : []),
+    finish: 'stop',
+    time: { created: 1_700_000_000_002, completed: 1_700_000_000_003 },
+    ...rest,
+  }
 }
 
 /** Create a temporary OpenCode instance fixture with a config directory. */
@@ -49,59 +42,50 @@ export async function createFixture() {
 }
 
 /**
- * Create a fake OpenCode client.
- *
- * @param {object} [options]
- * @param {string} [options.directory] served directory (path.get value)
- * @param {string} [options.configDir]
- * @param {object[]} [options.sessions] initial `Session` rows
- * @param {object} [options.statuses] initial status map
+ * Create a fake OpenCode v2 plugin context (`ctx`).
  */
 export function createFakeOpenCode({
   directory = '/tmp/oc',
   configDir = '/tmp/oc-config',
   sessions = [],
-  statuses = {},
-  version = '1.19.6',
-  providers = {
-    providers: [
-      {
-        id: 'fake',
-        name: 'Fake',
-        models: {
-          'fake-model': { id: 'fake-model', name: 'Fake Model', providerID: 'fake' },
-          'other-model': { id: 'other-model', name: 'Other Model', providerID: 'fake' },
-        },
-      },
-      { id: 'empty', name: 'Empty', models: {} },
-    ],
-    default: { fake: 'fake-model' },
-  },
-  agents = [{ name: 'build', mode: 'primary' }, { name: 'plan', mode: 'primary' }],
+  version = '2.7.0',
+  models = [
+    { id: 'fake-model', modelID: 'fake-model', providerID: 'fake', name: 'Fake Model' },
+    { id: 'other-model', modelID: 'other-model', providerID: 'fake', name: 'Other Model' },
+  ],
+  providers = [
+    { id: 'fake', name: 'Fake' },
+    { id: 'empty', name: 'Empty' },
+  ],
+  defaultModel = { id: 'fake-model', providerID: 'fake' },
+  agents = [{ id: 'build', name: 'Build', mode: 'primary' }, { id: 'plan', name: 'Plan', mode: 'primary' }],
 } = {}) {
   const state = {
     directory,
     configDir,
     version,
+    models,
     providers,
-    config: {},
+    defaultModel,
     agents,
     sessions: new Map(),
     messages: new Map(),
-    statuses: { ...statuses },
+    permissions: new Map(),
     promptCalls: [],
-    abortCalls: [],
-    forkCalls: [],
+    interruptCalls: [],
+    switchModelCalls: [],
+    switchAgentCalls: [],
     replyCalls: [],
     createCalls: [],
-    tupleMode: false,
     errors: {},
-    abortResult: true,
-    health: { ok: true, version },
+    eventQueue: [],
+    eventWaiters: [],
+    eventsClosed: false,
   }
   for (const session of sessions) {
     state.sessions.set(session.id, session)
     state.messages.set(session.id, [])
+    state.permissions.set(session.id, [])
   }
 
   function fail(method) {
@@ -111,84 +95,159 @@ export function createFakeOpenCode({
     throw error
   }
 
-  function wrap(value) {
-    return state.tupleMode ? { data: value, request: {}, response: { status: 200 } } : value
+  function notFound(label) {
+    const error = new Error(`${label} not found`)
+    error.status = 404
+    return error
   }
 
-  const client = {
-    path: {
-      async get() {
-        fail('path.get')
-        return wrap({ home: '/tmp', config: configDir, directory, worktree: directory, state: '/tmp' })
-      },
+  function pushEvent(event) {
+    if (state.eventsClosed) return
+    if (state.eventWaiters.length > 0) {
+      state.eventWaiters.shift()({ value: event, done: false })
+    } else {
+      state.eventQueue.push(event)
+    }
+  }
+
+  function closeEvents() {
+    state.eventsClosed = true
+    while (state.eventWaiters.length > 0) {
+      state.eventWaiters.shift()({ value: undefined, done: true })
+    }
+  }
+
+  const ctx = {
+    app: { name: 'cli', version, channel: 'latest' },
+    location: {
+      directory,
+      project: { id: 'proj_fake', directory, canonical: directory },
     },
     session: {
       async list() {
         fail('session.list')
-        return wrap([...state.sessions.values()])
+        return { data: [...state.sessions.values()], cursor: { previous: null, next: null } }
       },
-      async status() {
-        fail('session.status')
-        return wrap({ ...state.statuses })
+      async get({ sessionID }) {
+        fail('session.get')
+        const session = state.sessions.get(sessionID)
+        if (!session) throw notFound(`Session ${sessionID}`)
+        return session
       },
-      async messages({ path }) {
-        fail('session.messages')
-        if (!state.messages.has(path.id)) {
-          const error = new Error('not found')
-          error.status = 404
-          throw error
-        }
-        return wrap(state.messages.get(path.id))
+      async context({ sessionID }) {
+        fail('session.context')
+        if (!state.messages.has(sessionID)) throw notFound(`Session ${sessionID}`)
+        return state.messages.get(sessionID)
       },
-      async create({ body } = {}) {
+      async create(body = {}) {
         fail('session.create')
         state.createCalls.push(body)
         const id = `ses_created_${state.createCalls.length}`
-        const session = { id, directory, title: '', time: { created: 1, updated: 1 } }
+        const session = {
+          id,
+          projectID: 'proj_fake',
+          title: body.title ?? '',
+          cost: 0,
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          time: { created: 1, updated: 1 },
+          location: { directory },
+        }
         state.sessions.set(id, session)
         state.messages.set(id, [])
-        return wrap(session)
+        state.permissions.set(id, [])
+        return session
       },
-      async promptAsync(call) {
-        fail('session.promptAsync')
+      async prompt(call) {
+        fail('session.prompt')
         state.promptCalls.push(call)
-        return wrap({})
+        const id = call.id ?? `msg_prompt_${state.promptCalls.length}`
+        return {
+          id,
+          sessionID: call.sessionID,
+          time: { created: Date.now() },
+          type: 'user',
+          payload: { text: call.text },
+          delivery: 'queue',
+        }
       },
-      async abort({ path }) {
-        fail('session.abort')
-        state.abortCalls.push(path.id)
-        return wrap(state.abortResult)
+      async interrupt({ sessionID }) {
+        fail('session.interrupt')
+        state.interruptCalls.push(sessionID)
+        return undefined
       },
-      async fork(call) {
-        fail('session.fork')
-        state.forkCalls.push(call)
-        const id = `ses_fork_${state.forkCalls.length}`
-        const session = { id, directory, title: '', time: { created: 1, updated: 1 } }
-        state.sessions.set(id, session)
-        state.messages.set(id, [])
-        return wrap(session)
+      async switchModel({ sessionID, model }) {
+        fail('session.switchModel')
+        state.switchModelCalls.push({ sessionID, model })
+        const session = state.sessions.get(sessionID)
+        if (!session) throw notFound(`Session ${sessionID}`)
+        session.model = { providerID: model.providerID, id: model.id }
+        return undefined
+      },
+      async switchAgent({ sessionID, agent }) {
+        fail('session.switchAgent')
+        state.switchAgentCalls.push({ sessionID, agent })
+        const session = state.sessions.get(sessionID)
+        if (!session) throw notFound(`Session ${sessionID}`)
+        session.agent = agent
+        return undefined
       },
     },
-    config: {
-      async providers() {
-        fail('config.providers')
-        return wrap(state.providers)
+    permission: {
+      async list({ sessionID }) {
+        fail('permission.list')
+        return state.permissions.get(sessionID) ?? []
       },
-      async get() {
-        fail('config.get')
-        return wrap(state.config)
-      },
-    },
-    app: {
-      async agents() {
-        fail('app.agents')
-        return wrap(state.agents)
+      async reply(call) {
+        fail('permission.reply')
+        state.replyCalls.push(call)
+        return undefined
       },
     },
-    async postSessionIdPermissionsPermissionId(call) {
-      fail('permission.reply')
-      state.replyCalls.push(call)
-      return wrap(true)
+    model: {
+      async list() {
+        fail('model.list')
+        return { location: { directory }, data: state.models }
+      },
+      async default() {
+        fail('model.default')
+        return { location: { directory }, data: state.defaultModel }
+      },
+    },
+    provider: {
+      async list() {
+        fail('provider.list')
+        return { location: { directory }, data: state.providers }
+      },
+    },
+    agent: {
+      async list() {
+        fail('agent.list')
+        return { location: { directory }, data: state.agents }
+      },
+    },
+    event: {
+      async subscribe() {
+        fail('event.subscribe')
+        return {
+          [Symbol.asyncIterator]() {
+            return {
+              next() {
+                if (state.eventQueue.length > 0) {
+                  return Promise.resolve({ value: state.eventQueue.shift(), done: false })
+                }
+                if (state.eventsClosed) {
+                  return Promise.resolve({ value: undefined, done: true })
+                }
+                return new Promise(resolve => { state.eventWaiters.push(resolve) })
+              },
+              return() {
+                closeEvents()
+                return Promise.resolve({ value: undefined, done: true })
+              },
+            }
+          },
+        }
+      },
     },
   }
 
@@ -196,9 +255,9 @@ export function createFakeOpenCode({
     state.messages.set(sessionId, rows)
   }
 
-  function appendMessage(sessionId, info, parts = []) {
+  function appendMessage(sessionId, msg) {
     const rows = state.messages.get(sessionId) ?? []
-    rows.push({ info, parts })
+    rows.push(msg)
     state.messages.set(sessionId, rows)
     return rows
   }
@@ -206,10 +265,11 @@ export function createFakeOpenCode({
   function addSession(session, rows = []) {
     state.sessions.set(session.id, session)
     state.messages.set(session.id, rows)
+    state.permissions.set(session.id, [])
     return session
   }
 
-  return { client, state, setMessages, appendMessage, addSession }
+  return { ctx, state, setMessages, appendMessage, addSession, pushEvent, closeEvents }
 }
 
 /** A JSON-RPC transport client stand-in that records notifications. */

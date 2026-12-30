@@ -1,14 +1,15 @@
 /**
- * Thin adapter over the OpenCode v1 SDK client used by the plugin.
+ * Thin adapter over the OpenCode v2 plugin context (`setup(ctx)`).
  *
- * The shipped generated client can return either the unwrapped payload or the
- * hey-api result tuple `{data, error, request, response}` depending on the build
- * and call options, so this adapter accepts both shapes and maps native HTTP
- * failures onto the protocol's fixed error table. Product code never touches a
- * native client result directly.
+ * Wraps the native in-process v2 context methods (`ctx.session.*`,
+ * `ctx.permission.*`, `ctx.model.*`, `ctx.provider.*`, `ctx.agent.*`,
+ * `ctx.event.subscribe`) and maps native failures onto the protocol's fixed
+ * error table. Product code never touches raw context errors directly.
  */
 
 import { ERROR, rpcError } from '@whalerein/app-server-kit'
+
+const MAX_SESSION_PAGES = 20
 
 const STATUS_MESSAGES = Object.freeze({
   [ERROR.NOT_FOUND]: 'not_found',
@@ -17,21 +18,6 @@ const STATUS_MESSAGES = Object.freeze({
   [ERROR.GUARD_MISMATCH]: 'guard_mismatch',
   [ERROR.UNAVAILABLE]: 'unavailable',
 })
-
-function isResultTuple(value) {
-  return Boolean(
-    value
-    && typeof value === 'object'
-    && !Array.isArray(value)
-    && Object.hasOwn(value, 'data')
-    && (Object.hasOwn(value, 'request') || Object.hasOwn(value, 'response') || Object.hasOwn(value, 'error')),
-  )
-}
-
-/** Return the payload of an SDK call result (tuple or already unwrapped). */
-export function unwrapResult(result) {
-  return isResultTuple(result) ? result.data : result
-}
 
 function statusOf(error) {
   if (!error || typeof error !== 'object') return undefined
@@ -50,10 +36,8 @@ function statusOf(error) {
 }
 
 /**
- * Map a native failure onto the protocol error table. An already classified
- * `RpcError` passes through unchanged; `overrides` lets one call pick a more
- * precise code for a native status (for example a native `400` on fork is a
- * position guard mismatch, not a parameter error).
+ * Map a native OpenCode v2 failure onto the protocol error table. An already
+ * classified `RpcError` passes through unchanged.
  */
 export function classifyError(error, overrides = {}, fallbackStatus) {
   if (error && error.name === 'RpcError' && Number.isInteger(error.code) && error.code < 0) return error
@@ -63,38 +47,33 @@ export function classifyError(error, overrides = {}, fallbackStatus) {
   if (status === 404) return rpcError(ERROR.NOT_FOUND, 'not_found')
   if (status === 400 || status === 422) return rpcError(ERROR.INVALID_PARAMS, 'invalid_params')
   if (status === 401 || status === 403) return rpcError(ERROR.UNAUTHORIZED, 'unauthorized')
+  const message = typeof error?.message === 'string' ? error.message : ''
+  if (/not found/i.test(message)) return rpcError(ERROR.NOT_FOUND, 'not_found')
+  if (/SchemaError|InvalidRequest|Missing key|Expected /i.test(message)) {
+    return rpcError(ERROR.INVALID_PARAMS, 'invalid_params')
+  }
   return rpcError(ERROR.UNAVAILABLE, 'unavailable')
 }
 
-function scoped(directory) {
-  return typeof directory === 'string' && directory.length > 0 ? { query: { directory } } : {}
+function unwrapData(payload) {
+  if (Array.isArray(payload)) return payload
+  if (payload && typeof payload === 'object' && Array.isArray(payload.data)) return payload.data
+  return []
 }
 
 /**
- * Wrap the native OpenCode client. Every call is scoped to the instance's
- * directory so a plugin can never act on another project's instance.
+ * Wrap the native OpenCode v2 plugin context.
  */
-export function createClient(raw, directory) {
-  if (!raw || typeof raw !== 'object') throw new TypeError('OpenCode app server requires an OpenCode client')
-  const scope = scoped(directory)
+export function createClient(ctx, directory) {
+  if (!ctx || typeof ctx !== 'object') throw new TypeError('OpenCode app server requires an OpenCode v2 plugin context')
 
   async function call(run, overrides) {
-    let result
     try {
-      result = await run()
+      return await run()
     } catch (error) {
-      // A programming error (missing native API on an unexpected client shape)
-      // is not a native failure and must not be reported as `unavailable`.
       if (error instanceof TypeError) throw error
       throw classifyError(error, overrides)
     }
-    if (isResultTuple(result)) {
-      if (result.error !== undefined && result.error !== null) {
-        throw classifyError(result.error, overrides, result.response?.status)
-      }
-      return result.data
-    }
-    return result
   }
 
   function requireMethod(value, name) {
@@ -102,39 +81,61 @@ export function createClient(raw, directory) {
     return value
   }
 
+  async function sessionList() {
+    const fn = requireMethod(ctx.session?.list, 'session.list')
+    const items = []
+    let cursor
+    for (let page = 0; page < MAX_SESSION_PAGES; page += 1) {
+      const payload = await call(() => fn.call(ctx.session, cursor ? { cursor } : undefined))
+      if (Array.isArray(payload)) return payload
+      const data = Array.isArray(payload?.data) ? payload.data : []
+      items.push(...data)
+      const next = typeof payload?.cursor?.next === 'string' && payload.cursor.next.length > 0
+        ? payload.cursor.next
+        : undefined
+      if (!next || next === cursor) break
+      cursor = next
+    }
+    return items
+  }
+
   return {
     directory,
-    pathGet: () => call(() => requireMethod(raw.path?.get, 'path.get').call(raw.path)),
-    sessionList: () => call(() => requireMethod(raw.session?.list, 'session.list').call(raw.session, { ...scope })),
-    sessionStatus: () => call(() => requireMethod(raw.session?.status, 'session.status').call(raw.session, { ...scope })),
-    sessionMessages: sessionId => call(() => requireMethod(raw.session?.messages, 'session.messages').call(raw.session, {
-      path: { id: sessionId },
-      ...scope,
-    })),
-    sessionCreate: body => call(() => requireMethod(raw.session?.create, 'session.create').call(raw.session, {
-      body,
-      ...scope,
-    })),
-    promptAsync: (sessionId, body) => call(() => requireMethod(raw.session?.promptAsync, 'session.promptAsync').call(raw.session, {
-      path: { id: sessionId },
-      body,
-      ...scope,
-    })),
-    abort: sessionId => call(() => requireMethod(raw.session?.abort, 'session.abort').call(raw.session, {
-      path: { id: sessionId },
-      ...scope,
-    })),
-    fork: (sessionId, body) => call(() => requireMethod(raw.session?.fork, 'session.fork').call(raw.session, {
-      path: { id: sessionId },
-      body,
-      ...scope,
-    }), { 400: ERROR.GUARD_MISMATCH }),
-    replyPermission: (sessionId, permissionId, response) => call(() => requireMethod(
-      raw.postSessionIdPermissionsPermissionId,
-      'permission reply',
-    ).call(raw, { path: { id: sessionId, permissionID: permissionId }, body: { response }, ...scope })),
-    providers: () => call(() => requireMethod(raw.config?.providers, 'config.providers').call(raw.config, { ...scope })),
-    configGet: () => call(() => requireMethod(raw.config?.get, 'config.get').call(raw.config, { ...scope })),
-    agents: () => call(() => requireMethod(raw.app?.agents, 'app.agents').call(raw.app, { ...scope })),
+    sessionList,
+    sessionGet: sessionId => call(() => requireMethod(ctx.session?.get, 'session.get')
+      .call(ctx.session, { sessionID: sessionId })),
+    sessionContext: sessionId => call(async () => unwrapData(
+      await requireMethod(ctx.session?.context, 'session.context').call(ctx.session, { sessionID: sessionId }),
+    )),
+    sessionCreate: body => call(() => requireMethod(ctx.session?.create, 'session.create')
+      .call(ctx.session, body ?? {})),
+    sessionPrompt: (sessionId, body) => call(() => requireMethod(ctx.session?.prompt, 'session.prompt')
+      .call(ctx.session, { sessionID: sessionId, ...body })),
+    sessionInterrupt: sessionId => call(() => requireMethod(ctx.session?.interrupt, 'session.interrupt')
+      .call(ctx.session, { sessionID: sessionId })),
+    sessionSwitchModel: (sessionId, model) => call(() => requireMethod(ctx.session?.switchModel, 'session.switchModel')
+      .call(ctx.session, { sessionID: sessionId, model })),
+    sessionSwitchAgent: (sessionId, agent) => call(() => requireMethod(ctx.session?.switchAgent, 'session.switchAgent')
+      .call(ctx.session, { sessionID: sessionId, agent })),
+    permissionList: sessionId => call(async () => unwrapData(
+      await requireMethod(ctx.permission?.list, 'permission.list').call(ctx.permission, { sessionID: sessionId }),
+    )),
+    permissionReply: (sessionId, requestId, decision) => call(() => requireMethod(ctx.permission?.reply, 'permission.reply')
+      .call(ctx.permission, { sessionID: sessionId, requestID: requestId, decision })),
+    modelList: () => call(async () => unwrapData(
+      await requireMethod(ctx.model?.list, 'model.list').call(ctx.model),
+    )),
+    modelDefault: () => call(async () => {
+      const payload = await requireMethod(ctx.model?.default, 'model.default').call(ctx.model)
+      if (!payload || typeof payload !== 'object') return null
+      return Object.hasOwn(payload, 'data') ? (payload.data ?? null) : payload
+    }),
+    providerList: () => call(async () => unwrapData(
+      await requireMethod(ctx.provider?.list, 'provider.list').call(ctx.provider),
+    )),
+    agentList: () => call(async () => unwrapData(
+      await requireMethod(ctx.agent?.list, 'agent.list').call(ctx.agent),
+    )),
+    eventSubscribe: () => call(() => requireMethod(ctx.event?.subscribe, 'event.subscribe').call(ctx.event)),
   }
 }

@@ -1,7 +1,7 @@
 {
   "name": "@whalerein/opencode-app-server",
   "version": "0.1.0",
-  "description": "A native OpenCode plugin that exposes OpenCode directory instances over the WhaleRein App Server Protocol v1",
+  "description": "A native OpenCode v2 plugin that exposes OpenCode directory instances over the WhaleRein App Server Protocol v1",
   "license": "AGPL-3.0-only",
   "publishConfig": {
     "access": "public"
@@ -18,12 +18,10 @@
   ],
   "engines": {
     "node": ">=20",
-    "opencode": ">=1.19.6"
+    "opencode": ">=2.0.0"
   },
   "dependencies": {},
   "devDependencies": {
-    "@opencode-ai/plugin": "1.19.6",
-    "@opencode-ai/sdk": "1.19.6",
     "@whalerein/app-server-kit": "workspace:*",
     "esbuild": "^0.28.2"
   },

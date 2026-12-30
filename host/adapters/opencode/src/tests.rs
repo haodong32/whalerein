@@ -19,7 +19,7 @@ use whalerein_hub_app_server::spec::{executable_on_path, InstallStrategy};
 use whalerein_hub_app_server::{AppServerState, InstallOutcome};
 
 use crate::spec::{
-    OPENCODE_BIN_ENV, OPENCODE_INSTALLED_FILE, OPENCODE_INSTALL_RELATIVE_PATH,
+    OPENCODE_APP_ENV, OPENCODE_BIN_ENV, OPENCODE_INSTALLED_FILE, OPENCODE_INSTALL_RELATIVE_PATH,
     OPENCODE_PLUGIN_FILE, OPENCODE_SETUP_LABEL, OPENCODE_SETUP_PROFILE, OPENCODE_SPEC,
     OPENCODE_SPEC_REF, OPENCODE_VERSION_MARKER,
 };
@@ -172,7 +172,7 @@ fn spec_carries_the_frozen_product_identity() {
     assert_eq!(OPENCODE_PLUGIN_FILE, "whalerein-opencode-app-server.mjs");
     assert_eq!(file.version_marker, OPENCODE_VERSION_MARKER);
 
-    // Capability map: RFC Core required group + model.* + fork, no queue,
+    // Capability map: RFC Core required group + model.*, no fork, queue,
     // question, attachment or wait groups.
     for method in [
         "session.list",
@@ -182,7 +182,6 @@ fn spec_carries_the_frozen_product_identity() {
         "session.watch",
         "session.send",
         "session.cancel",
-        "session.fork",
         "session.message_reply",
         "model.list",
         "model.read",
@@ -199,7 +198,8 @@ fn spec_carries_the_frozen_product_identity() {
     }
     for (method, kind) in OPENCODE_SPEC.operation_map {
         assert!(
-            !method.starts_with("queue.")
+            *method != "session.fork"
+                && !method.starts_with("queue.")
                 && !method.starts_with("question.")
                 && !method.starts_with("attachment.")
                 && !method.starts_with("session.wait"),
@@ -225,7 +225,6 @@ fn spec_carries_the_frozen_product_identity() {
         [
             "session.send",
             "session.cancel",
-            "session.fork",
             "model.select",
             "approval.decide"
         ]
@@ -460,8 +459,10 @@ async fn setup_row_install_and_health_matrix_for_a_present_binary() {
 async fn missing_binary_reports_unsupported_setup_row() {
     let fixture = Fixture::new();
     let missing = fixture.base.join("bin").join("not-installed");
-    let env = EnvGuard::new(&[OPENCODE_BIN_ENV, "PATH"]);
+    let env = EnvGuard::new(&[OPENCODE_BIN_ENV, OPENCODE_APP_ENV, "PATH", "HOME"]);
+    env.set_path("HOME", Some(&fixture.base.join("fake-home")));
     env.set_path(OPENCODE_BIN_ENV, Some(&missing));
+    env.set_path(OPENCODE_APP_ENV, Some(Path::new("")));
     let adapter = fixture.adapter();
 
     let rows = adapter.discover().await.unwrap();
@@ -496,6 +497,45 @@ async fn missing_binary_reports_unsupported_setup_row() {
     let adapter = fixture.adapter();
     let rows = adapter.discover().await.unwrap();
     assert_eq!(rows[0].install, InstallState::NotInstalled);
+
+    // On macOS, an installed OpenCode.app bundle satisfies binary detection
+    // even when `opencode` is not on PATH.
+    #[cfg(target_os = "macos")]
+    {
+        let app = fixture.base.join("OpenCode.app");
+        let bundled_cli = app.join("Contents").join("Resources").join("opencode-cli");
+        std::fs::create_dir_all(bundled_cli.parent().unwrap()).unwrap();
+        std::fs::write(&bundled_cli, b"#!/bin/sh\n").unwrap();
+        env.set_path(OPENCODE_APP_ENV, Some(&app));
+        let adapter = fixture.adapter();
+        let rows = adapter.discover().await.unwrap();
+        assert_eq!(rows[0].install, InstallState::InstalledWithoutPlugin);
+
+        // Also cover the default (unset OPENCODE_APP_ENV) fallback path.
+        let home_app_cli = fixture
+            .base
+            .join("fake-home")
+            .join("Applications")
+            .join("OpenCode.app")
+            .join("Contents")
+            .join("Resources")
+            .join("opencode-cli");
+        std::fs::create_dir_all(home_app_cli.parent().unwrap()).unwrap();
+        std::fs::write(&home_app_cli, b"#!/bin/sh\n").unwrap();
+        env.set_path("HOME", Some(&fixture.base.join("fake-home")));
+        env.set_path(OPENCODE_APP_ENV, None);
+        let adapter = fixture.adapter();
+        let rows = adapter.discover().await.unwrap();
+        assert_eq!(rows[0].install, InstallState::InstalledWithoutPlugin);
+    }
+
+    // Binary found on PATH satisfies detection when env overrides are unset.
+    env.set_path(OPENCODE_BIN_ENV, None);
+    env.set_path(OPENCODE_APP_ENV, Some(Path::new("")));
+    env.set_path("PATH", Some(fixture.binary.parent().unwrap()));
+    let adapter = fixture.adapter();
+    let rows = adapter.discover().await.unwrap();
+    assert_eq!(rows[0].install, InstallState::InstalledWithoutPlugin);
 }
 
 #[cfg(unix)]

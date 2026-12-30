@@ -1957,9 +1957,9 @@ registers for fields the body leaves product-owned.
 
 ### C.1 OpenCode
 
-`@whalerein/opencode-app-server` is a native OpenCode plugin (OpenCode 1.19.6
-minimum) that serves one workspace directory instance. It is a product
-implementation of this RFC, not a new protocol version: the wire, the
+`@whalerein/opencode-app-server` is a native OpenCode v2 plugin (OpenCode 2.0.0
+minimum, verified on 2.7.0) that serves one workspace directory location. It is
+a product implementation of this RFC, not a new protocol version: the wire, the
 projection and the capability vocabulary are unchanged (section 13.2).
 
 | Field | OpenCode value |
@@ -1968,10 +1968,10 @@ projection and the capability vocabulary are unchanged (section 13.2).
 | `display_name` | `OpenCode` |
 | `projection` | `whalerein/app-server/v1` |
 | `server_version` | plugin package version |
-| `product_version` | OpenCode version from `GET /global/health` |
+| `product_version` | OpenCode version from `ctx.app.version` |
 | `profile` | sanitized `basename` of the canonical workspace directory |
 | `profile_id` | `sha256("opencode\0" + canonical workspace directory)`, derived on every start and never persisted |
-| `profile_dir` | the workspace directory the OpenCode instance serves |
+| `profile_dir` | the workspace directory the OpenCode location serves |
 | `home_dir` | the OpenCode config directory (`$XDG_CONFIG_HOME/opencode` or `~/.config/opencode`) |
 | Runtime directory | `<root>/opencode` (generic `WHALEREIN_APP_SERVER_RUN_DIR` override only; no product variable) |
 | Source projection (reply evidence only) | `whalerein/opencode/v1`, locator `oc:msg:<assistant message id>` |
@@ -1989,34 +1989,31 @@ methods this product serves) is:
 session.list, session.create, session.history, session.state,
 session.watch, session.unwatch,
 session.watch_activity, session.unwatch_activity,
-session.wait_state, session.fork, session.message_reply,
+session.wait_state, session.message_reply,
 session.send, session.cancel,
 model.list, model.read, model.select,
 approval.list, approval.subscribe, approval.unsubscribe, approval.decide,
 rpc.bulk
 ```
 
-`queue.*`, `question.*`, `attachment.*`, `session.wait` and
-`session.cancel_wait` are omitted because OpenCode 1.19.6 exposes no native
-queue, question, attachment-pull or blocking-wait surface. `features` reports
+`session.fork`, `queue.*`, `question.*`, `attachment.*`, `session.wait` and
+`session.cancel_wait` are omitted because the OpenCode v2 plugin context exposes
+no fork, queue, attachment-pull or blocking-wait surface. `features` reports
 `live_text`, `live_reasoning`, `tool_activity` and `conversation_notices` as
-`true` and `attachments` as `false`; `questions.changed` is never emitted.
+`true` and `attachments` as `false`; `questions.changed` is emitted when
+approval state changes.
 
 Product behavior the body reserves:
 
 - **Capability negotiation.** The product advertises only callable method
   names; clients that do not know a token or `features` key ignore it
   (sections 5.5 and 13.4).
-- **Approvals.** There is no native permission inventory, so the product is
-  event-sourced: `permission.asked` registers a held approval and
-  `permission.replied` settles it. `approval.list`/`approval.subscribe` cover
-  only approvals observed since the plugin started; an approval that predates
-  the process (for example across a plugin restart) cannot be reconstructed and
-  is never fabricated. A turn idle or abort resolves a still-pending item as a
-  local, terminal `cancelled`, not as a TTL `expired`. The `approval_id` is the
-  native request id and stays opaque to clients. Arbitration is the section 11
-  contract: one winner among the local OpenCode UI and any subscribed client,
-  claimed before the native reply is posted.
+- **Approvals.** Pending permissions are observed on the `ctx.event.subscribe()`
+  stream (`permission.asked` / `permission.replied`) and hydrated on demand via
+  `ctx.permission.list({ sessionID })`. A turn end or abort resolves any
+  still-pending item as a local, terminal `cancelled`. Arbitration is the
+  section 11 contract: one winner among the local OpenCode UI and any
+  subscribed client, claimed before `ctx.permission.reply` is posted.
 - **Source facts.** Reply evidence uses the product-owned source projection
   `whalerein/opencode/v1` and an `oc:msg:<assistant message id>` locator. The
   handshake `projection` and every `session.history` page are
@@ -2026,18 +2023,17 @@ Product behavior the body reserves:
   `head_seq`, cursors and `latest_seq` are plugin-owned and opaque. A plugin
   restart keeps the profile identity; clients resynchronize after a gap or
   reset as section 10.4 requires.
-- **Agent presets.** `session.create.preset` maps to an OpenCode agent name
-  validated against the native agent list and is applied to later prompts. The
-  protocol defines no mid-session mode method, so changing the agent of a
-  running session stays an OpenCode-side action.
-- **Version pin.** OpenCode's shipped plugin types lag its runtime (the
-  declared `permission.ask` hook is not wired and the runtime event stream is a
-  superset of the SDK union), so the product gates on `>= 1.19.6`, ignores
-  unknown events and part types, and does not assume a different surface.
-- **Platform.** macOS and Linux are supported. Windows is unsupported in this
-  release (the product reports `Unsupported`; the kit's Windows transport needs
-  the DSH-branded native pipe helper), so a Hub on Windows never offers the
-  OpenCode product as installable.
+- **Agent presets.** `session.create.preset` maps to an OpenCode v2 agent ID or
+  name validated against `ctx.agent.list()` and applied via
+  `ctx.session.switchAgent`.
+- **Version pin.** The plugin targets OpenCode v2 (`>= 2.0.0`, default export
+  `{ id, setup(ctx) }` returning a dispose callback), ignores unknown events
+  and message types, and does not support OpenCode v1.
+- **Platform.** macOS and Linux are supported (on macOS, Hub detects both
+  `opencode` on `PATH` and `OpenCode.app/Contents/Resources/opencode-cli`).
+  Windows is unsupported in this release (the product reports `Unsupported`;
+  the kit's Windows transport needs a product-neutral native pipe helper), so a
+  Hub on Windows never offers the OpenCode product as installable.
 
 ### C.2 DSH
 

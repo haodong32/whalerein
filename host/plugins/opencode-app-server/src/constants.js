@@ -1,10 +1,10 @@
 /**
- * Product-specific constants for the OpenCode App Server plugin.
+ * Product-specific constants for the OpenCode v2 App Server plugin.
  *
  * The wire constants (protocol version, limits, error table) belong to the
  * shared kit; this module keeps only what is genuinely OpenCode-specific: the
- * pinned native version, the product/source projections, the method policy and
- * the history limits.
+ * minimum OpenCode v2 version, the product/source projections, the method
+ * policy and the history limits.
  */
 
 export { ERROR, FENCED_METHODS } from '@whalerein/app-server-kit'
@@ -12,8 +12,11 @@ export { ERROR, FENCED_METHODS } from '@whalerein/app-server-kit'
 /** Plugin implementation version reported as `server_version`. */
 export const SERVER_VERSION = '0.1.0'
 
-/** Exact OpenCode version the plugin is written and verified against. */
-export const MIN_OPENCODE_VERSION = '1.19.6'
+/** Minimum OpenCode v2 version supported by this plugin. */
+export const MIN_OPENCODE_VERSION = '2.0.0'
+
+/** OpenCode v2 plugin definition ID. */
+export const PLUGIN_ID = 'whalerein-opencode-app-server'
 
 /** RFC v1 normalized projection (handshake and `session.history`). */
 export const PROTOCOL_PROJECTION = 'whalerein/app-server/v1'
@@ -28,7 +31,7 @@ export const DEFAULT_HISTORY_LIMIT = 100
 export const MAX_HISTORY_LIMIT = 500
 
 /** Effect scope echoed by `model.list`/`model.select`. */
-export const MODEL_EFFECT_SCOPE = 'next_message'
+export const MODEL_EFFECT_SCOPE = 'session'
 
 /** Method-name capabilities bound by this plugin (kit adds `rpc.bulk`). */
 export const IMPLEMENTED_METHODS = Object.freeze([
@@ -43,7 +46,6 @@ export const IMPLEMENTED_METHODS = Object.freeze([
   'session.create',
   'session.send',
   'session.cancel',
-  'session.fork',
   'session.message_reply',
   'model.list',
   'model.read',
@@ -57,11 +59,12 @@ export const IMPLEMENTED_METHODS = Object.freeze([
 /**
  * Protocol v1 vocabulary known to this product. Methods that are known but not
  * bound answer `unsupported_capability`; genuinely unknown names answer
- * `method_not_found`. OpenCode 1.19.6 exposes no queue, question, attachment or
- * blocking-wait surface, so those stay deliberately unadvertised.
+ * `method_not_found`. OpenCode v2's plugin context exposes no fork, queue,
+ * attachment or blocking-wait surface, so those stay deliberately unadvertised.
  */
 export const KNOWN_METHODS = Object.freeze([
   ...IMPLEMENTED_METHODS,
+  'session.fork',
   'session.wait',
   'session.cancel_wait',
   'queue.read',
