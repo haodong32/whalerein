@@ -119,8 +119,8 @@ export function buildHistoryPage({ messages, params = {} }) {
   if (afterSeq !== undefined && cursor !== undefined) {
     throw rpcError(ERROR.INVALID_PARAMS, 'invalid history window')
   }
-  if (cursor !== undefined && cursor.head !== null && cursor.head !== head) throw guardMismatch()
   const cut = throughSeq !== undefined && throughSeq !== -1 ? throughSeq : head
+  if (cursor !== undefined && cursor.head !== null && cursor.head !== cut) throw guardMismatch()
 
   if (forward) {
     let base
