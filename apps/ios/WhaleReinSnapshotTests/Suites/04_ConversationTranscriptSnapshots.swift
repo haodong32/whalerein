@@ -388,6 +388,36 @@ final class ConversationBucketMessageRowSnapshots: XCTestCase {
         )
     }
 
+    func test_retryAndTurnFailedNotices() throws {
+        let bridge = try ConversationFixtures.makeBridge()
+        let items = ConversationFixtures.retryAndTurnFailedItems()
+        let surface = ConversationFixtures.paddedSurface(
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(items, id: \.itemId) { item in
+                    MessageRowView(
+                        bridge: bridge,
+                        item: item,
+                        reasoningVisible: true,
+                        hostId: ConversationFixtures.hostId,
+                        sessionId: ConversationFixtures.sessionId,
+                        showsTimeDivider: false,
+                        isTurnEnd: false
+                    )
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        )
+        assertSnapshotView(
+            surface,
+            bucket: .conversation,
+            kind: .component,
+            component: "message-row-notice",
+            state: "retry-and-turn-failed",
+            canvas: CGSize(width: 393, height: 92),
+            settle: .async(seconds: 0.2)
+        )
+    }
+
     func test_assistantWorkCollapsed() throws {
         let bridge = try ConversationFixtures.makeBridge()
         assertSnapshotView(

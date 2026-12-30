@@ -378,6 +378,7 @@ pub(crate) fn committed_block_payload(
             category: notice.category.as_str_name().to_owned(),
             state: notice.state.as_str_name().to_owned(),
             summary: notice.summary.clone(),
+            count: None,
         },
         Content::Attachment(attachment) => BlockPayload::Attachment {
             media_type: attachment.media_type.clone(),

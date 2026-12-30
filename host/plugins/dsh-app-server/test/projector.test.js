@@ -1278,6 +1278,37 @@ test('max-tokens turn end orders notice before ended and run phase', () => {
   assert.equal(paramsOf(output, 'live.ended')[0].committed_seq, undefined)
 })
 
+test('failed and cancelled turn ends project turn notices before ended and run phase', () => {
+  for (const [kind, expectedState, expectedSummary] of [
+    ['error', 'failed', 'Turn failed'],
+    ['blocked', 'failed', 'Turn blocked'],
+    ['interrupted', 'failed', 'Turn interrupted'],
+    ['aborted', 'cancelled', 'Turn cancelled'],
+  ]) {
+    const state = createWatchState(CTX)
+    const output = projectWatchFrame(state, {
+      type: 'event',
+      event: event('turn/end', { turn: 4, reason: { kind } }, { seq: 9 }),
+    })
+    assert.deepEqual(methods(output), ['history.batch', 'live.ended', 'run_phase'], kind)
+    const messages = paramsOf(output, 'history.batch')[0].messages
+    assert.equal(messages[0].message_id, 'notice-9', kind)
+    assert.equal(messages[0].role, 'notice', kind)
+    assert.equal(messages[0].blocks[0].category, 'turn', kind)
+    assert.equal(messages[0].blocks[0].state, expectedState, kind)
+    assert.equal(messages[0].blocks[0].summary, expectedSummary, kind)
+    assert.equal(paramsOf(output, 'live.ended')[0].committed, false, kind)
+  }
+  for (const kind of ['completed', 'forked', 'plugin-extended']) {
+    const state = createWatchState(CTX)
+    const output = projectWatchFrame(state, {
+      type: 'event',
+      event: event('turn/end', { turn: 4, reason: { kind } }, { seq: 10 }),
+    })
+    assert.deepEqual(methods(output), ['live.ended', 'run_phase'], kind)
+  }
+})
+
 test('legacy session interruption is not a completed turn', () => {
   const state = createWatchState(CTX)
   projectWatchFrame(state, { type: 'event', event: event('turn/start', { turn: 3 }) })

@@ -269,6 +269,7 @@ fn coalesce_tool_calls(items: &mut Vec<TimelineItem>) {
 
     if settled.is_empty() {
         bound_unconsumed_tool_outputs(items);
+        coalesce_retry_notices(items);
         annotate_turn_durations(items);
         return;
     }
@@ -341,7 +342,98 @@ fn coalesce_tool_calls(items: &mut Vec<TimelineItem>) {
         }
     }
     bound_unconsumed_tool_outputs(items);
+    coalesce_retry_notices(items);
     annotate_turn_durations(items);
+}
+
+fn is_retry_notice_category(category: &str) -> bool {
+    category.eq_ignore_ascii_case("RETRY") || category.eq_ignore_ascii_case("NOTICE_CATEGORY_RETRY")
+}
+
+fn is_retry_notice_item(item: &TimelineItem) -> bool {
+    item.role == ItemRole::Notice
+        && item.blocks.len() == 1
+        && matches!(
+            &item.blocks[0].payload,
+            BlockPayload::Notice { category, .. } if is_retry_notice_category(category)
+        )
+}
+
+fn strip_retry_count_suffix(summary: &str) -> &str {
+    if let Some(prefix) = summary.strip_suffix(')') {
+        if let Some((base, digits)) = prefix.rsplit_once(" (") {
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                return base;
+            }
+        }
+    }
+    summary
+}
+
+fn format_retry_summary(summary: Option<&str>, count: u32) -> Option<String> {
+    let base = summary.map(strip_retry_count_suffix)?;
+    if count > 1 {
+        Some(format!("{base} ({count})"))
+    } else {
+        Some(base.to_owned())
+    }
+}
+
+/// Collapse consecutive retry notice rows into a single row keeping the first
+/// item's identity and timestamp while advancing the state and attempt count.
+///
+/// The merge rule is associative so live one-by-one arrivals produce the exact
+/// same collapsed row as a full history page reload.
+fn coalesce_retry_notices(items: &mut Vec<TimelineItem>) {
+    if items.len() < 2 {
+        return;
+    }
+    let mut write = 0usize;
+    for read in 0..items.len() {
+        let should_merge = write > 0
+            && is_retry_notice_item(&items[write - 1])
+            && is_retry_notice_item(&items[read]);
+        if !should_merge {
+            if write != read {
+                items.swap(write, read);
+            }
+            write += 1;
+            continue;
+        }
+        let next = items[read].blocks[0].payload.clone();
+        if let (
+            BlockPayload::Notice {
+                state: prev_state,
+                summary: prev_summary,
+                count: prev_count,
+                ..
+            },
+            BlockPayload::Notice {
+                state: next_state,
+                summary: next_summary,
+                count: next_count,
+                ..
+            },
+        ) = (&mut items[write - 1].blocks[0].payload, next)
+        {
+            let prev_n = prev_count.unwrap_or(1);
+            let next_n = next_count.unwrap_or(1);
+            let merged_count = if prev_state.eq_ignore_ascii_case("SCHEDULED")
+                && next_state.eq_ignore_ascii_case("STARTED")
+            {
+                prev_n.saturating_add(next_n.saturating_sub(1))
+            } else if next_state.eq_ignore_ascii_case("CANCELLED") {
+                prev_n
+            } else {
+                prev_n.saturating_add(next_n)
+            };
+            *prev_state = next_state;
+            *prev_count = (merged_count > 1).then_some(merged_count);
+            let chosen_summary = next_summary.as_deref().or(prev_summary.as_deref());
+            *prev_summary = format_retry_summary(chosen_summary, merged_count);
+        }
+    }
+    items.truncate(write);
 }
 
 /// A result row keeps the complete answer envelope so a prompt block can
@@ -1763,6 +1855,7 @@ mod tests {
                     category: category.into(),
                     state: "completed".into(),
                     summary: Some(summary.into()),
+                    count: None,
                 },
             }],
             authored_at_unix_ms: ts,
@@ -2414,5 +2507,115 @@ mod tests {
         assert_eq!(preview.tools.len(), 1);
         assert_eq!(preview.tools[0].call_id, "c1");
         assert_eq!(preview.active_tool_label.as_deref(), Some("bash"));
+    }
+
+    #[test]
+    fn coalesce_retry_notices_matches_between_live_and_history_reload() {
+        let retry_item = |id: &str, state: &str, summary: &str, ts: i64| TimelineItem {
+            item_id: id.into(),
+            role: ItemRole::Notice,
+            state: ItemState::Committed,
+            blocks: vec![TimelineBlock {
+                block_id: format!("{id}:b"),
+                streaming: false,
+                payload: BlockPayload::Notice {
+                    category: "RETRY".into(),
+                    state: state.into(),
+                    summary: Some(summary.into()),
+                    count: None,
+                },
+            }],
+            authored_at_unix_ms: ts,
+            attempt_id: None,
+            client_id: None,
+            operation_id: None,
+            turn_duration_ms: None,
+            is_work_only: false,
+        };
+        let turn_failed = |id: &str, ts: i64| TimelineItem {
+            item_id: id.into(),
+            role: ItemRole::Notice,
+            state: ItemState::Committed,
+            blocks: vec![TimelineBlock {
+                block_id: format!("{id}:b"),
+                streaming: false,
+                payload: BlockPayload::Notice {
+                    category: "TURN".into(),
+                    state: "FAILED".into(),
+                    summary: Some("Turn failed".into()),
+                    count: None,
+                },
+            }],
+            authored_at_unix_ms: ts,
+            attempt_id: None,
+            client_id: None,
+            operation_id: None,
+            turn_duration_ms: None,
+            is_work_only: false,
+        };
+
+        let raw = vec![
+            retry_item("n-1", "SCHEDULED", "Model request retry scheduled", 100),
+            retry_item("n-2", "STARTED", "Model request retry started", 110),
+            retry_item("n-3", "SCHEDULED", "Model request retry scheduled", 120),
+            retry_item("n-4", "STARTED", "Model request retry started", 130),
+            retry_item("n-5", "SCHEDULED", "Model request retry scheduled", 140),
+            retry_item("n-6", "STARTED", "Model request retry started", 150),
+            turn_failed("n-7", 160),
+            retry_item("n-8", "SCHEDULED", "Model request retry scheduled", 200),
+            retry_item("n-9", "CANCELLED", "Model request retry cancelled", 210),
+        ];
+
+        // 1. Live incremental arrival
+        let mut live = Vec::new();
+        for item in raw.clone() {
+            insert_committed(&mut live, item);
+        }
+
+        // 2. Full history replacement
+        let mut batch = Vec::new();
+        replace_history(&mut batch, raw.clone(), EmptyReplacement::Authoritative);
+
+        assert_eq!(live, batch);
+        assert_eq!(live.len(), 3);
+        assert_eq!(live[0].item_id, "n-1");
+        assert_eq!(live[0].authored_at_unix_ms, 100);
+        assert!(matches!(
+            &live[0].blocks[0].payload,
+            BlockPayload::Notice {
+                category,
+                state,
+                summary: Some(summary),
+                count: Some(3),
+            } if category == "RETRY"
+                && state == "STARTED"
+                && summary == "Model request retry started (3)"
+        ));
+        assert_eq!(live[1].item_id, "n-7");
+        assert!(matches!(
+            &live[1].blocks[0].payload,
+            BlockPayload::Notice {
+                category,
+                state,
+                summary: Some(summary),
+                count: None,
+            } if category == "TURN" && state == "FAILED" && summary == "Turn failed"
+        ));
+        assert_eq!(live[2].item_id, "n-8");
+        assert!(matches!(
+            &live[2].blocks[0].payload,
+            BlockPayload::Notice {
+                category,
+                state,
+                summary: Some(summary),
+                count: None,
+            } if category == "RETRY"
+                && state == "CANCELLED"
+                && summary == "Model request retry cancelled"
+        ));
+
+        // 3. Re-applying a tail history reload must not double-count.
+        merge_tail_history(&mut live, raw);
+        assert_eq!(live, batch);
     }
 }

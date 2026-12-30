@@ -671,8 +671,20 @@ function projectOne(event) {
     }
     case 'turn/end': {
       const kind = asString(get(get(data, 'reason'), 'kind'))
-      if (kind !== 'max-tokens') return null
-      return noticeMessage(event, 'max_output', 'reached', 'Output limit reached')
+      switch (kind) {
+        case 'max-tokens':
+          return noticeMessage(event, 'max_output', 'reached', 'Output limit reached')
+        case 'error':
+          return noticeMessage(event, 'turn', 'failed', 'Turn failed', 'Turn failed')
+        case 'blocked':
+          return noticeMessage(event, 'turn', 'failed', 'Turn blocked', 'Turn blocked')
+        case 'interrupted':
+          return noticeMessage(event, 'turn', 'failed', 'Turn interrupted', 'Turn interrupted')
+        case 'aborted':
+          return noticeMessage(event, 'turn', 'cancelled', 'Turn cancelled', 'Turn cancelled')
+        default:
+          return null
+      }
     }
     case 'llm/retry':
       return noticeMessage(
