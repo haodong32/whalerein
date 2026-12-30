@@ -60,6 +60,7 @@ struct ToolAttachmentStripView: View {
                 state: state,
                 attachment: attachment,
                 frame: CGSize(width: 48, height: 48),
+                cornerRadius: 10,
                 onOpen: { openLightbox(at: index) },
                 onCancel: { cancel(attachment) },
                 onDownload: { ensure(attachment, manual: true) },
@@ -76,32 +77,72 @@ struct ToolAttachmentStripView: View {
         attachment: InlineImageAttachment,
         state: InlineImageState
     ) -> some View {
-        Button {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        return Button {
             openFile(attachment, state: state)
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 Image(systemName: fileSymbol(for: attachment.mediaType))
-                    .font(.system(size: 12, weight: .medium))
-                Text(verbatim: displayName(attachment))
-                    .font(.caption2)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                if case .downloading = state {
-                    ProgressView()
-                        .controlSize(.mini)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .background(
+                        Color(.secondarySystemFill),
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    )
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(verbatim: displayName(attachment))
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let subtitle = fileSubtitle(attachment) {
+                        Text(verbatim: subtitle)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
+                fileTrailingIndicator(state: state)
             }
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 8)
             .frame(height: 48)
-            .background(
-                Color(.tertiarySystemFill),
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-            )
-            .contentShape(Rectangle())
+            .frame(maxWidth: 190, alignment: .leading)
+            .background(Color(.tertiarySystemFill), in: shape)
+            .overlay { shape.strokeBorder(Color(.separator).opacity(0.35), lineWidth: 0.5) }
+            .contentShape(shape)
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("tool.attachment.\(attachment.reference)")
+    }
+
+    @ViewBuilder
+    private func fileTrailingIndicator(state: InlineImageState) -> some View {
+        switch state {
+        case .downloading:
+            ProgressView()
+                .controlSize(.mini)
+        case .loaded:
+            EmptyView()
+        case .needsManualDownload:
+            Image(systemName: "arrow.down.circle")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.tertiary)
+        case .failed:
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(.red)
+        case .unavailable:
+            EmptyView()
+        }
+    }
+
+    private func fileSubtitle(_ attachment: InlineImageAttachment) -> String? {
+        if attachment.size > 0 {
+            return InlineImageAttachmentModel.byteCount(attachment.size)
+        }
+        let ext = URL(fileURLWithPath: attachment.name).pathExtension
+        return ext.isEmpty ? nil : ext.uppercased()
     }
 
     private func transfer(for attachment: InlineImageAttachment) -> AttachmentTransfer? {
