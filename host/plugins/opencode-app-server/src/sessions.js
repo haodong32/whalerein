@@ -479,6 +479,7 @@ export function createSessions({ client, directory, live, approvals, models, que
       client.sessionContext(sessionId),
       client.sessionGet(sessionId),
       approvals.hydrate(sessionId),
+      questions?.hydrate(sessionId),
     ])
     const rows = Array.isArray(rawMessages) ? rawMessages : []
     const nativeSubmitted = bookOf(sessionId).clientToNative.get(submitted) ?? submitted
@@ -500,7 +501,10 @@ export function createSessions({ client, directory, live, approvals, models, que
         projection_id: SOURCE_PROJECTION,
       }
     }
-    if (approvals.hasPending(sessionId)) return { state: 'input_required', kinds: ['approval'] }
+    const pendingKinds = []
+    if (approvals.hasPending(sessionId)) pendingKinds.push('approval')
+    if (questions?.hasOpen(sessionId)) pendingKinds.push('question')
+    if (pendingKinds.length > 0) return { state: 'input_required', kinds: pendingKinds }
     if (live.isRunning(sessionId) || isSessionRunning(session)) return { state: 'pending' }
     return { state: 'uncertain' }
   }
@@ -692,6 +696,7 @@ export function createSessions({ client, directory, live, approvals, models, que
     books.delete(sessionId)
     live.forget(sessionId)
     approvals.closeSession(sessionId)
+    questions?.closeSession?.(sessionId)
   }
 
   function close() {

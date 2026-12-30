@@ -150,6 +150,7 @@ export function toFormAnswer(form, answerPayload) {
  */
 export function createQuestions({ client, onChanged } = {}) {
   const open = new Map()
+  const inFlight = new Set()
   const epoch = randomUUID()
   let revision = 0
   let nextVersion = 1
@@ -253,12 +254,16 @@ export function createQuestions({ client, onChanged } = {}) {
     const questionId = requiredString(params.question_id, 'question_id')
     const guard = requiredString(params.guard, 'guard')
     const entry = open.get(questionId)
-    if (!entry) return { outcome: 'already_resolved' }
+    if (!entry || inFlight.has(questionId)) return { outcome: 'already_resolved' }
     if (entry.item.guard !== guard) throw rpcError(ERROR.GUARD_MISMATCH, 'guard_mismatch')
     const formAnswer = toFormAnswer(entry.form, params.answer)
-    await client.formReply(entry.sessionId, questionId, formAnswer)
-    open.delete(questionId)
-    notify(entry.sessionId)
+    inFlight.add(questionId)
+    try {
+      await client.formReply(entry.sessionId, questionId, formAnswer)
+    } finally {
+      inFlight.delete(questionId)
+    }
+    if (open.delete(questionId)) notify(entry.sessionId)
     return { outcome: 'confirmed' }
   }
 
@@ -266,16 +271,32 @@ export function createQuestions({ client, onChanged } = {}) {
     const questionId = requiredString(params.question_id, 'question_id')
     const guard = requiredString(params.guard, 'guard')
     const entry = open.get(questionId)
-    if (!entry) return { outcome: 'already_resolved' }
+    if (!entry || inFlight.has(questionId)) return { outcome: 'already_resolved' }
     if (entry.item.guard !== guard) throw rpcError(ERROR.GUARD_MISMATCH, 'guard_mismatch')
-    await client.formCancel(entry.sessionId, questionId)
-    open.delete(questionId)
-    notify(entry.sessionId)
+    inFlight.add(questionId)
+    try {
+      await client.formCancel(entry.sessionId, questionId)
+    } finally {
+      inFlight.delete(questionId)
+    }
+    if (open.delete(questionId)) notify(entry.sessionId)
     return { outcome: 'cancelled' }
+  }
+
+  function closeSession(sessionId) {
+    let removed = false
+    for (const [id, entry] of open) {
+      if (entry.sessionId === sessionId) {
+        open.delete(id)
+        removed = true
+      }
+    }
+    if (removed) notify(sessionId)
   }
 
   function clear() {
     open.clear()
+    inFlight.clear()
   }
 
   return {
@@ -284,6 +305,7 @@ export function createQuestions({ client, onChanged } = {}) {
     cancelled,
     hydrate,
     hasOpen,
+    closeSession,
     clear,
     methods: {
       'question.list': list,

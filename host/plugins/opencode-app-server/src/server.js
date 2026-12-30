@@ -94,11 +94,11 @@ export async function createAppServer({ ctx, options = {} } = {}) {
 
   async function handleEvent(nativeEvent, workspaceDir) {
     if (closed) return
-    if (!rememberEventId(nativeEvent?.id)) return
     const eventDir = nativeEvent?.location?.directory
     if (workspaceDir && typeof eventDir === 'string' && eventDir.length > 0 && eventDir !== workspaceDir) {
       return
     }
+    if (!rememberEventId(nativeEvent?.id)) return
     const sid = nativeEvent?.data?.sessionID ?? nativeEvent?.data?.id
     if (workspaceDir && typeof sid === 'string' && sid.length > 0 && nativeEvent?.type?.startsWith('session.')) {
       router.rememberSession(sid, workspaceDir)
@@ -170,7 +170,7 @@ export async function createAppServer({ ctx, options = {} } = {}) {
     })
   }
 
-  await addWorkspace(ctx)
+  const initialDetach = await addWorkspace(ctx)
 
   async function close() {
     closing ??= (async () => {
@@ -196,6 +196,7 @@ export async function createAppServer({ ctx, options = {} } = {}) {
     features: FEATURES,
     router,
     addWorkspace,
+    initialDetach,
     handleEvent,
     close,
     endpoint: transport?.endpoint,
@@ -231,25 +232,26 @@ async function moduleGeneration() {
 export async function attachWorkspace({ ctx, options = {} } = {}) {
   const slot = singletonSlot()
   const generation = await moduleGeneration()
-  if (slot.pending) await slot.pending
-  if (slot.host && slot.generation !== generation) {
+  while (slot.pending) {
+    await slot.pending.catch(() => {})
+  }
+  if (!slot.host || slot.generation !== generation) {
     const stale = slot.host
     slot.host = null
     slot.generation = null
-    await stale.close().catch(() => {})
-  }
-  if (!slot.host) {
-    slot.pending = createAppServer({ ctx, options }).then(server => {
+    const start = (async () => {
+      if (stale) await stale.close().catch(() => {})
+      const server = await createAppServer({ ctx, options })
       slot.host = server
       slot.generation = generation
       return server
-    }).finally(() => {
-      slot.pending = null
+    })().finally(() => {
+      if (slot.pending === start) slot.pending = null
     })
-    const server = await slot.pending
-    const dir = await canonicalDirectory(ctx.location?.directory)
+    slot.pending = start
+    const server = await start
     return async () => {
-      server.router.unregister(dir)
+      server.initialDetach()
       if (server.router.size() === 0 && slot.host === server) {
         slot.host = null
         slot.generation = null

@@ -126,15 +126,18 @@ test('starts transport, pumps and deduplicates ctx.event.subscribe(), and closes
     const watched = await rpc.call('session.watch', { session_id: created.session_id })
     assert.ok(watched.watch_id)
 
-    // Duplicate event.id is deduplicated; foreign location events are ignored.
+    // Duplicate event.id is deduplicated; foreign location events are ignored
+    // WITHOUT poisoning seenEvents for the owning workspace.
     fake.pushEvent({ id: 'ev_1', type: 'session.execution.started', data: { sessionID: created.session_id } })
     fake.pushEvent({ id: 'ev_2', type: 'session.text.delta', data: { sessionID: created.session_id, assistantMessageID: 'm_a1', ordinal: 0, delta: 'hello' } })
     fake.pushEvent({ id: 'ev_2', type: 'session.text.delta', data: { sessionID: created.session_id, assistantMessageID: 'm_a1', ordinal: 0, delta: 'hello' } })
-    fake.pushEvent({ id: 'ev_3', type: 'session.text.delta', location: { directory: '/other' }, data: { sessionID: created.session_id, assistantMessageID: 'm_a1', ordinal: 0, delta: 'skip' } })
+    await server.handleEvent({ id: 'ev_3', type: 'session.text.delta', location: { directory: fixture.directory }, data: { sessionID: created.session_id, assistantMessageID: 'm_a1', ordinal: 0, delta: ' world' } }, '/other')
+    fake.pushEvent({ id: 'ev_3', type: 'session.text.delta', location: { directory: fixture.directory }, data: { sessionID: created.session_id, assistantMessageID: 'm_a1', ordinal: 0, delta: ' world' } })
     await new Promise(resolve => setTimeout(resolve, 40))
     const deltas = rpc.notifications.filter(n => n.method === 'live.delta')
-    assert.equal(deltas.length, 1)
+    assert.equal(deltas.length, 2)
     assert.equal(deltas[0].params.text, 'hello')
+    assert.equal(deltas[1].params.text, ' world')
 
     // Known-but-unimplemented method returns unsupported_capability.
     await assert.rejects(

@@ -209,6 +209,8 @@ test('createQuestions hydrates, answers with guard CAS, cancels, and notifies on
     questions.methods['question.cancel']({ question_id: 'frm_2', guard: 'wrong-guard' }),
     { code: ERROR.GUARD_MISMATCH },
   )
+  questions.closeSession('ses_1')
+  assert.equal(questions.hasOpen('ses_1'), false)
   questions.clear()
 })
 
