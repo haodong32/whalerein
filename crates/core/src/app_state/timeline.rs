@@ -55,7 +55,7 @@ pub(crate) fn item_from_message(
 }
 
 /// Build the optimistic user item shown before the Host confirms it.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn optimistic_user_item(
     client_id: &str,
     text: &str,

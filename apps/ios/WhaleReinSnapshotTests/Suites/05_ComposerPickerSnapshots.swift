@@ -169,14 +169,14 @@ final class Composer05PickerDraftTraySnapshots: XCTestCase {
                 id: "r1",
                 hostName: "MacBook Pro",
                 displayPath: "apps/ios/ComposerView.swift",
-                fullPath: "/Users/haodong/workspace/whalerein/apps/ios/ComposerView.swift",
+                fullPath: "/Users/dev/workspace/whalerein/apps/ios/ComposerView.swift",
                 kind: .file
             ),
             .remoteRef(
                 id: "r2",
                 hostName: "MacBook Pro",
                 displayPath: "crates/core/app_state",
-                fullPath: "/Users/haodong/workspace/whalerein/crates/core/app_state",
+                fullPath: "/Users/dev/workspace/whalerein/crates/core/app_state",
                 kind: .directory
             ),
         ]
@@ -223,7 +223,7 @@ final class Composer05PickerCompletionSnapshots: XCTestCase {
     private var remoteCompletionItems: [ComposerCompletionItem] {
         [
             ComposerCompletionItem(
-                id: "/Users/haodong/workspace/whalerein/apps/ios",
+                id: "/Users/dev/workspace/whalerein/apps/ios",
                 section: "Folder",
                 symbolName: "folder.fill",
                 title: "ios",
@@ -231,14 +231,14 @@ final class Composer05PickerCompletionSnapshots: XCTestCase {
                 accentSymbol: true
             ),
             ComposerCompletionItem(
-                id: "/Users/haodong/workspace/whalerein/apps/ios/ComposerView.swift",
+                id: "/Users/dev/workspace/whalerein/apps/ios/ComposerView.swift",
                 section: "File",
                 symbolName: "doc.text",
                 title: "ComposerView.swift",
                 subtitle: "apps/ios/ComposerView.swift"
             ),
             ComposerCompletionItem(
-                id: "/Users/haodong/workspace/whalerein/crates/core/app_state/action.rs",
+                id: "/Users/dev/workspace/whalerein/crates/core/app_state/action.rs",
                 section: "File",
                 symbolName: "doc.text",
                 title: "action.rs",
@@ -437,17 +437,17 @@ private struct RemoteBrowserSnapshotHost: View {
 @MainActor
 final class Composer05PickerBrowserSnapshots: XCTestCase {
     private var iosEntries: [RemoteBrowserEntry] {
-        PickerUIShowcaseData.defaultRemoteTree()["/Users/haodong/workspace/whalerein/apps/ios"] ?? []
+        PickerUIShowcaseData.defaultRemoteTree()["/Users/dev/workspace/whalerein/apps/ios"] ?? []
     }
 
     private var rootEntries: [RemoteBrowserEntry] {
-        PickerUIShowcaseData.defaultRemoteTree()["/Users/haodong/workspace/whalerein"] ?? []
+        PickerUIShowcaseData.defaultRemoteTree()["/Users/dev/workspace/whalerein"] ?? []
     }
 
     private var crossDirSelected: Set<String> {
         [
-            "/Users/haodong/workspace/whalerein/apps/ios/ComposerView.swift",
-            "/Users/haodong/workspace/whalerein/crates/core/app_state/action.rs",
+            "/Users/dev/workspace/whalerein/apps/ios/ComposerView.swift",
+            "/Users/dev/workspace/whalerein/crates/core/app_state/action.rs",
         ]
     }
 
@@ -470,7 +470,7 @@ final class Composer05PickerBrowserSnapshots: XCTestCase {
             background: conversationBackground(bridge),
             sheet: RemoteBrowserSnapshotHost(
                 mode: .multiSelectReference,
-                currentPath: "/Users/haodong/workspace/whalerein/apps/ios",
+                currentPath: "/Users/dev/workspace/whalerein/apps/ios",
                 entries: iosEntries,
                 selectedPaths: crossDirSelected
             ),
@@ -487,7 +487,7 @@ final class Composer05PickerBrowserSnapshots: XCTestCase {
             background: conversationBackground(bridge),
             sheet: RemoteBrowserSnapshotHost(
                 mode: .multiSelectReference,
-                currentPath: "/Users/haodong/workspace/whalerein/apps/ios",
+                currentPath: "/Users/dev/workspace/whalerein/apps/ios",
                 entries: iosEntries,
                 selectedPaths: crossDirSelected
             ),
@@ -505,7 +505,7 @@ final class Composer05PickerBrowserSnapshots: XCTestCase {
             background: conversationBackground(bridge),
             sheet: RemoteBrowserSnapshotHost(
                 mode: .singleDirectory,
-                currentPath: "/Users/haodong/workspace/whalerein",
+                currentPath: "/Users/dev/workspace/whalerein",
                 entries: rootEntries
             ),
             detent: .large,
@@ -521,7 +521,7 @@ final class Composer05PickerBrowserSnapshots: XCTestCase {
             background: conversationBackground(bridge),
             sheet: RemoteBrowserSnapshotHost(
                 mode: .singleDirectory,
-                currentPath: "/Users/haodong/workspace/whalerein",
+                currentPath: "/Users/dev/workspace/whalerein",
                 entries: rootEntries
             ),
             detent: .large,
@@ -538,7 +538,7 @@ final class Composer05PickerBrowserSnapshots: XCTestCase {
             background: conversationBackground(bridge),
             sheet: RemoteBrowserSnapshotHost(
                 mode: .multiSelectReference,
-                currentPath: "/Users/haodong/workspace/whalerein/apps/ios",
+                currentPath: "/Users/dev/workspace/whalerein/apps/ios",
                 loadState: .loading,
                 entries: []
             ),
@@ -555,7 +555,7 @@ final class Composer05PickerBrowserSnapshots: XCTestCase {
             background: conversationBackground(bridge),
             sheet: RemoteBrowserSnapshotHost(
                 mode: .singleDirectory,
-                currentPath: "/Users/haodong/workspace/whalerein",
+                currentPath: "/Users/dev/workspace/whalerein",
                 loadState: .offline(message: "Reconnect MacBook Pro or enter a path manually."),
                 entries: []
             ),
@@ -572,7 +572,7 @@ final class Composer05PickerBrowserSnapshots: XCTestCase {
             background: conversationBackground(bridge),
             sheet: RemoteBrowserSnapshotHost(
                 mode: .multiSelectReference,
-                currentPath: "/Users/haodong/workspace/whalerein/apps/ios",
+                currentPath: "/Users/dev/workspace/whalerein/apps/ios",
                 loadState: .loaded(truncatedTotal: 1420),
                 entries: iosEntries
             ),
@@ -611,18 +611,18 @@ final class Composer05PickerWindowsPathSnapshots: XCTestCase {
             sheet: RemoteBrowserSnapshotHost(
                 mode: .singleDirectory,
                 breadcrumbs: RemoteBrowserPath.breadcrumbs(
-                    for: "C:\\Users\\haodong\\workspace"
+                    for: "C:\\Users\\dev\\workspace"
                 ),
                 entries: [
                     RemoteBrowserEntry(
                         name: "whalerein",
-                        fullPath: "C:\\Users\\haodong\\workspace\\whalerein",
+                        fullPath: "C:\\Users\\dev\\workspace\\whalerein",
                         relativePath: "whalerein",
                         kind: .directory
                     ),
                     RemoteBrowserEntry(
                         name: "notes.md",
-                        fullPath: "C:\\Users\\haodong\\workspace\\notes.md",
+                        fullPath: "C:\\Users\\dev\\workspace\\notes.md",
                         relativePath: "notes.md",
                         kind: .file
                     ),
@@ -683,7 +683,7 @@ final class Composer05PickerPreviewSnapshots: XCTestCase {
                     id: "r1",
                     hostName: "MacBook Pro",
                     displayPath: "apps/ios/ComposerView.swift",
-                    fullPath: "/Users/haodong/workspace/whalerein/apps/ios/ComposerView.swift",
+                    fullPath: "/Users/dev/workspace/whalerein/apps/ios/ComposerView.swift",
                     kind: .file
                 )
             ),

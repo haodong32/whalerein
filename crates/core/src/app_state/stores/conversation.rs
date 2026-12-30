@@ -1368,7 +1368,7 @@ impl ConversationStore {
     }
 
     /// Project one attachment's upload progress.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn set_upload_state(
         &mut self,
         id: &str,
@@ -1581,7 +1581,7 @@ impl ConversationStore {
     ///
     /// Returns the staged uploads whose temporary files the controller must
     /// delete.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn clear_composer_after_accepted_send(&mut self) -> Vec<AppDraftLocalUpload> {
         let cleared = std::mem::take(&mut self.draft_local_uploads);
         let had_refs = !self.draft_remote_refs.is_empty();
@@ -2469,7 +2469,7 @@ impl ConversationStore {
 
     /// Insert the optimistic user bubble (for non-Queue deliveries) and return
     /// its stable client id.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn begin_send(
         &mut self,
         text: &str,

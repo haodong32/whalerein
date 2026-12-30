@@ -10,44 +10,44 @@ import Testing
 struct RemoteBrowserPathTests {
     @Test func posixBreadcrumbsCarryCumulativePaths() {
         let breadcrumbs = RemoteBrowserPath.breadcrumbs(
-            for: "/Users/haodong/workspace/whalerein"
+            for: "/Users/dev/workspace/whalerein"
         )
 
-        #expect(breadcrumbs.map(\.name) == ["Users", "haodong", "workspace", "whalerein"])
+        #expect(breadcrumbs.map(\.name) == ["Users", "dev", "workspace", "whalerein"])
         #expect(breadcrumbs.map(\.fullPath) == [
             "/Users",
-            "/Users/haodong",
-            "/Users/haodong/workspace",
-            "/Users/haodong/workspace/whalerein",
+            "/Users/dev",
+            "/Users/dev/workspace",
+            "/Users/dev/workspace/whalerein",
         ])
         #expect(RemoteBrowserPath.displaySeparator(for: breadcrumbs) == "/")
     }
 
     @Test func windowsBreadcrumbsKeepTheDriveRootAndBackslashSeparator() {
         let breadcrumbs = RemoteBrowserPath.breadcrumbs(
-            for: "C:\\Users\\haodong\\workspace"
+            for: "C:\\Users\\dev\\workspace"
         )
 
-        #expect(breadcrumbs.map(\.name) == ["C:", "Users", "haodong", "workspace"])
+        #expect(breadcrumbs.map(\.name) == ["C:", "Users", "dev", "workspace"])
         #expect(breadcrumbs.first?.fullPath == "C:\\")
-        #expect(breadcrumbs.last?.fullPath == "C:\\Users\\haodong\\workspace")
+        #expect(breadcrumbs.last?.fullPath == "C:\\Users\\dev\\workspace")
         #expect(RemoteBrowserPath.displaySeparator(for: breadcrumbs) == "\\")
     }
 
     @Test func leafAndParentFollowTheHostSeparator() {
         #expect(
-            RemoteBrowserPath.leafName(of: "/Users/haodong/notes.md") == "notes.md"
+            RemoteBrowserPath.leafName(of: "/Users/dev/notes.md") == "notes.md"
         )
         #expect(
-            RemoteBrowserPath.parentPath(of: "/Users/haodong/notes.md")
-                == "/Users/haodong"
+            RemoteBrowserPath.parentPath(of: "/Users/dev/notes.md")
+                == "/Users/dev"
         )
         #expect(
-            RemoteBrowserPath.leafName(of: "C:\\Users\\haodong\\notes.md") == "notes.md"
+            RemoteBrowserPath.leafName(of: "C:\\Users\\dev\\notes.md") == "notes.md"
         )
         #expect(
-            RemoteBrowserPath.parentPath(of: "C:\\Users\\haodong\\notes.md")
-                == "C:\\Users\\haodong"
+            RemoteBrowserPath.parentPath(of: "C:\\Users\\dev\\notes.md")
+                == "C:\\Users\\dev"
         )
     }
 
