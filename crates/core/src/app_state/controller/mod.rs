@@ -1377,39 +1377,55 @@ impl AppController {
             AppAction::LoadDraft { session } => self.load_draft(&session).await,
             AppAction::SaveDraft { session, text } => self.save_draft(&session, &text).await,
             AppAction::ClearDraft { session } => self.clear_draft(&session).await,
-            AppAction::OpenRemoteBrowser {
-                host_id,
-                mode,
-                initial_path,
-                workspace_path,
-                initial_selected_paths,
-            } => {
-                self.open_remote_browser(
-                    &host_id,
+            AppAction::RemoteBrowser { action } => match action {
+                crate::app_state::action::RemoteBrowserAction::Open {
+                    host_id,
                     mode,
                     initial_path,
                     workspace_path,
                     initial_selected_paths,
-                )
-                .await
-            }
-            AppAction::RemoteBrowserNavigate { path } => self.remote_browser_navigate(&path).await,
-            AppAction::RemoteBrowserSelectAnchor { anchor } => {
-                self.remote_browser_select_anchor(anchor).await
-            }
-            AppAction::RemoteBrowserSearch { query } => self.remote_browser_search(&query).await,
-            AppAction::RemoteBrowserSetFilter { filter } => self.remote_browser_set_filter(filter),
-            AppAction::RemoteBrowserToggleSelect { path } => {
-                self.remote_browser_toggle_select(&path)
-            }
-            AppAction::RemoteBrowserClearSelection => self.remote_browser_clear_selection(),
-            AppAction::RemoteBrowserCreateFolder { name } => {
-                self.remote_browser_create_folder(&name).await
-            }
-            AppAction::RemoteBrowserApplySelection => self.remote_browser_apply_selection(),
-            AppAction::RemoteBrowserRefresh => self.remote_browser_refresh().await,
-            AppAction::RemoteBrowserLoadMore => self.remote_browser_load_more().await,
-            AppAction::CloseRemoteBrowser => self.close_remote_browser(),
+                } => {
+                    self.open_remote_browser(
+                        &host_id,
+                        mode,
+                        initial_path,
+                        workspace_path,
+                        initial_selected_paths,
+                    )
+                    .await
+                }
+                crate::app_state::action::RemoteBrowserAction::Navigate { path } => {
+                    self.remote_browser_navigate(&path).await
+                }
+                crate::app_state::action::RemoteBrowserAction::SelectAnchor { anchor } => {
+                    self.remote_browser_select_anchor(anchor).await
+                }
+                crate::app_state::action::RemoteBrowserAction::Search { query } => {
+                    self.remote_browser_search(&query).await
+                }
+                crate::app_state::action::RemoteBrowserAction::SetFilter { filter } => {
+                    self.remote_browser_set_filter(filter)
+                }
+                crate::app_state::action::RemoteBrowserAction::ToggleSelect { path } => {
+                    self.remote_browser_toggle_select(&path)
+                }
+                crate::app_state::action::RemoteBrowserAction::ClearSelection => {
+                    self.remote_browser_clear_selection()
+                }
+                crate::app_state::action::RemoteBrowserAction::CreateFolder { name } => {
+                    self.remote_browser_create_folder(&name).await
+                }
+                crate::app_state::action::RemoteBrowserAction::ApplySelection => {
+                    self.remote_browser_apply_selection()
+                }
+                crate::app_state::action::RemoteBrowserAction::Refresh => {
+                    self.remote_browser_refresh().await
+                }
+                crate::app_state::action::RemoteBrowserAction::LoadMore => {
+                    self.remote_browser_load_more().await
+                }
+                crate::app_state::action::RemoteBrowserAction::Close => self.close_remote_browser(),
+            },
             AppAction::UpdateComposerCursor { text, cursor_utf16 } => {
                 self.update_composer_cursor(text, cursor_utf16).await
             }

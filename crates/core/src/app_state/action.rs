@@ -48,6 +48,46 @@ impl NetworkTier {
     }
 }
 
+/// User intent targeting the remote Host filesystem browser.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum RemoteBrowserAction {
+    /// Open the remote Host filesystem picker.
+    Open {
+        host_id: String,
+        mode: AppRemoteBrowserMode,
+        #[serde(default)]
+        initial_path: Option<String>,
+        #[serde(default)]
+        workspace_path: Option<String>,
+        #[serde(default)]
+        initial_selected_paths: Vec<String>,
+    },
+    /// Read one directory in the open remote browser.
+    Navigate { path: String },
+    /// Switch the browser to one anchor root.
+    SelectAnchor { anchor: AppRemoteBrowserAnchor },
+    /// Search the workspace (or the current directory) from the browser.
+    Search { query: String },
+    /// Change the local entry filter.
+    SetFilter { filter: AppRemoteBrowserFilter },
+    /// Toggle one path in the cross-directory selection.
+    ToggleSelect { path: String },
+    /// Clear the whole browser selection.
+    ClearSelection,
+    /// Create one directory below the current path.
+    CreateFolder { name: String },
+    /// Apply the picker selection to the composer draft and close the browser.
+    ApplySelection,
+    /// Reload the current directory or search from page one.
+    Refresh,
+    /// Fetch the next page of entries for the current directory.
+    LoadMore,
+    /// Close the remote browser.
+    Close,
+}
+
 /// One cross-platform user intent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -238,43 +278,8 @@ pub enum AppAction {
     /// Clear the persisted composer draft for one session.
     ClearDraft { session: SessionRef },
 
-    /// Open the remote Host filesystem picker.
-    ///
-    /// `initial_path` wins over the anchor when present; `workspace_path` is the
-    /// Session working directory used by the `@` search and the workspace
-    /// anchor. `initial_selected_paths` seeds a persisted multi-selection.
-    OpenRemoteBrowser {
-        host_id: String,
-        mode: AppRemoteBrowserMode,
-        #[serde(default)]
-        initial_path: Option<String>,
-        #[serde(default)]
-        workspace_path: Option<String>,
-        #[serde(default)]
-        initial_selected_paths: Vec<String>,
-    },
-    /// Read one directory in the open remote browser.
-    RemoteBrowserNavigate { path: String },
-    /// Switch the browser to one anchor root.
-    RemoteBrowserSelectAnchor { anchor: AppRemoteBrowserAnchor },
-    /// Search the workspace (or the current directory) from the browser.
-    RemoteBrowserSearch { query: String },
-    /// Change the local entry filter.
-    RemoteBrowserSetFilter { filter: AppRemoteBrowserFilter },
-    /// Toggle one path in the cross-directory selection.
-    RemoteBrowserToggleSelect { path: String },
-    /// Clear the whole browser selection.
-    RemoteBrowserClearSelection,
-    /// Create one directory below the current path.
-    RemoteBrowserCreateFolder { name: String },
-    /// Apply the picker selection to the composer draft and close the browser.
-    RemoteBrowserApplySelection,
-    /// Reload the current directory or search from page one.
-    RemoteBrowserRefresh,
-    /// Fetch the next page of entries for the current directory.
-    RemoteBrowserLoadMore,
-    /// Close the remote browser.
-    CloseRemoteBrowser,
+    /// Dispatch one remote Host filesystem browser intent.
+    RemoteBrowser { action: RemoteBrowserAction },
 
     /// Project the composer text and caret so Core can open `/` or `@`.
     UpdateComposerCursor { text: String, cursor_utf16: u32 },

@@ -545,8 +545,10 @@ mod picker_scenario_tests {
         let controller =
             AppController::for_scenario("picker.remote-browser-workspace").expect("controller");
         controller
-            .dispatch(AppAction::RemoteBrowserSetFilter {
-                filter: AppRemoteBrowserFilter::Images,
+            .dispatch(AppAction::RemoteBrowser {
+                action: crate::app_state::RemoteBrowserAction::SetFilter {
+                    filter: AppRemoteBrowserFilter::Images,
+                },
             })
             .await
             .expect("filter");
@@ -555,8 +557,10 @@ mod picker_scenario_tests {
         assert_eq!(snapshot.entries.len(), 1);
         assert_eq!(snapshot.entries[0].name, "photo.png");
         controller
-            .dispatch(AppAction::RemoteBrowserSetFilter {
-                filter: AppRemoteBrowserFilter::All,
+            .dispatch(AppAction::RemoteBrowser {
+                action: crate::app_state::RemoteBrowserAction::SetFilter {
+                    filter: AppRemoteBrowserFilter::All,
+                },
             })
             .await
             .expect("filter all");
@@ -564,8 +568,10 @@ mod picker_scenario_tests {
 
         // A `@`-style workspace search is served by the seeded backend.
         controller
-            .dispatch(AppAction::RemoteBrowserSearch {
-                query: "read".to_owned(),
+            .dispatch(AppAction::RemoteBrowser {
+                action: crate::app_state::RemoteBrowserAction::Search {
+                    query: "read".to_owned(),
+                },
             })
             .await
             .expect("search");
@@ -579,8 +585,10 @@ mod picker_scenario_tests {
 
         // Navigating back to the home directory reads the seeded page.
         controller
-            .dispatch(AppAction::RemoteBrowserNavigate {
-                path: "/Users/me".to_owned(),
+            .dispatch(AppAction::RemoteBrowser {
+                action: crate::app_state::RemoteBrowserAction::Navigate {
+                    path: "/Users/me".to_owned(),
+                },
             })
             .await
             .expect("navigate");
@@ -591,8 +599,10 @@ mod picker_scenario_tests {
 
         // Select, clear and create-folder actions project their transitions.
         controller
-            .dispatch(AppAction::RemoteBrowserToggleSelect {
-                path: "/Users/me/notes.md".to_owned(),
+            .dispatch(AppAction::RemoteBrowser {
+                action: crate::app_state::RemoteBrowserAction::ToggleSelect {
+                    path: "/Users/me/notes.md".to_owned(),
+                },
             })
             .await
             .expect("toggle");
@@ -600,19 +610,25 @@ mod picker_scenario_tests {
             .selected_paths
             .contains(&"/Users/me/notes.md".to_owned()));
         controller
-            .dispatch(AppAction::RemoteBrowserClearSelection)
+            .dispatch(AppAction::RemoteBrowser {
+                action: crate::app_state::RemoteBrowserAction::ClearSelection,
+            })
             .await
             .expect("clear");
         assert!(browser(&controller).selected_paths.is_empty());
         controller
-            .dispatch(AppAction::RemoteBrowserCreateFolder {
-                name: "new-folder".to_owned(),
+            .dispatch(AppAction::RemoteBrowser {
+                action: crate::app_state::RemoteBrowserAction::CreateFolder {
+                    name: "new-folder".to_owned(),
+                },
             })
             .await
             .expect("create folder");
         controller
-            .dispatch(AppAction::RemoteBrowserCreateFolder {
-                name: "../escape".to_owned(),
+            .dispatch(AppAction::RemoteBrowser {
+                action: crate::app_state::RemoteBrowserAction::CreateFolder {
+                    name: "../escape".to_owned(),
+                },
             })
             .await
             .expect_err("invalid folder name");
@@ -623,8 +639,10 @@ mod picker_scenario_tests {
         let controller =
             AppController::for_scenario("picker.remote-browser-offline").expect("controller");
         controller
-            .dispatch(AppAction::RemoteBrowserNavigate {
-                path: "/Users/me".to_owned(),
+            .dispatch(AppAction::RemoteBrowser {
+                action: crate::app_state::RemoteBrowserAction::Navigate {
+                    path: "/Users/me".to_owned(),
+                },
             })
             .await
             .expect("navigate");
@@ -641,7 +659,9 @@ mod picker_scenario_tests {
         let controller =
             AppController::for_scenario("picker.remote-browser-offline").expect("controller");
         controller
-            .dispatch(AppAction::RemoteBrowserApplySelection)
+            .dispatch(AppAction::RemoteBrowser {
+                action: crate::app_state::RemoteBrowserAction::ApplySelection,
+            })
             .await
             .expect("apply selection");
         let snapshot = browser(&controller);
@@ -658,17 +678,21 @@ mod picker_scenario_tests {
             AppController::for_scenario("picker.remote-browser-workspace").expect("controller");
         // Seed the single-directory mode explicitly for the create flow.
         controller
-            .dispatch(AppAction::OpenRemoteBrowser {
-                host_id: "host-local".to_owned(),
-                mode: AppRemoteBrowserMode::SingleDirectory,
-                initial_path: None,
-                workspace_path: Some("/Users/me/whalerein".to_owned()),
-                initial_selected_paths: Vec::new(),
+            .dispatch(AppAction::RemoteBrowser {
+                action: crate::app_state::RemoteBrowserAction::Open {
+                    host_id: "host-local".to_owned(),
+                    mode: AppRemoteBrowserMode::SingleDirectory,
+                    initial_path: None,
+                    workspace_path: Some("/Users/me/whalerein".to_owned()),
+                    initial_selected_paths: Vec::new(),
+                },
             })
             .await
             .expect("open");
         controller
-            .dispatch(AppAction::RemoteBrowserApplySelection)
+            .dispatch(AppAction::RemoteBrowser {
+                action: crate::app_state::RemoteBrowserAction::ApplySelection,
+            })
             .await
             .expect("apply");
         let snapshot = browser(&controller);
@@ -685,13 +709,17 @@ mod picker_scenario_tests {
         let controller =
             AppController::for_scenario("picker.remote-browser-workspace").expect("controller");
         controller
-            .dispatch(AppAction::RemoteBrowserToggleSelect {
-                path: "/Users/me/whalerein/src".to_owned(),
+            .dispatch(AppAction::RemoteBrowser {
+                action: crate::app_state::RemoteBrowserAction::ToggleSelect {
+                    path: "/Users/me/whalerein/src".to_owned(),
+                },
             })
             .await
             .expect("toggle");
         controller
-            .dispatch(AppAction::RemoteBrowserApplySelection)
+            .dispatch(AppAction::RemoteBrowser {
+                action: crate::app_state::RemoteBrowserAction::ApplySelection,
+            })
             .await
             .expect("apply");
         let snapshot = conversation(&controller);
@@ -721,7 +749,9 @@ mod picker_scenario_tests {
             ]
         );
         controller
-            .dispatch(AppAction::CloseRemoteBrowser)
+            .dispatch(AppAction::RemoteBrowser {
+                action: crate::app_state::RemoteBrowserAction::Close,
+            })
             .await
             .expect("close");
         assert!(browser(&controller).entries.is_empty());
@@ -732,17 +762,21 @@ mod picker_scenario_tests {
         let controller =
             AppController::for_scenario("picker.remote-browser-offline").expect("controller");
         controller
-            .dispatch(AppAction::CloseRemoteBrowser)
+            .dispatch(AppAction::RemoteBrowser {
+                action: crate::app_state::RemoteBrowserAction::Close,
+            })
             .await
             .expect("close");
         assert!(browser(&controller).entries.is_empty());
         controller
-            .dispatch(AppAction::OpenRemoteBrowser {
-                host_id: "host-local".to_owned(),
-                mode: AppRemoteBrowserMode::MultiSelectReference,
-                initial_path: None,
-                workspace_path: Some("/Users/me/whalerein".to_owned()),
-                initial_selected_paths: Vec::new(),
+            .dispatch(AppAction::RemoteBrowser {
+                action: crate::app_state::RemoteBrowserAction::Open {
+                    host_id: "host-local".to_owned(),
+                    mode: AppRemoteBrowserMode::MultiSelectReference,
+                    initial_path: None,
+                    workspace_path: Some("/Users/me/whalerein".to_owned()),
+                    initial_selected_paths: Vec::new(),
+                },
             })
             .await
             .expect("open");

@@ -133,13 +133,13 @@ extension AppStateBridge {
         workspacePath: String? = nil,
         initialSelectedPaths: [String] = []
     ) {
-        dispatchIgnoringFailure(.openRemoteBrowser(
+        dispatchIgnoringFailure(.remoteBrowser(action: .open(
             hostId: hostId,
             mode: Self.core(mode),
             initialPath: initialPath,
             workspacePath: workspacePath,
             initialSelectedPaths: initialSelectedPaths
-        ))
+        )))
     }
 
     /// Opens the browser for the open conversation: the workspace roots the
@@ -157,31 +157,31 @@ extension AppStateBridge {
     }
 
     func refreshRemoteBrowser() async {
-        await dispatchBestEffort(.remoteBrowserRefresh)
+        await dispatchBestEffort(.remoteBrowser(action: .refresh))
     }
 
     func loadMoreRemoteBrowser() {
-        dispatchIgnoringFailure(.remoteBrowserLoadMore)
+        dispatchIgnoringFailure(.remoteBrowser(action: .loadMore))
     }
 
     func navigateRemoteBrowser(to path: String) {
-        dispatchIgnoringFailure(.remoteBrowserNavigate(path: path))
+        dispatchIgnoringFailure(.remoteBrowser(action: .navigate(path: path)))
     }
 
     func selectRemoteBrowserAnchor(_ anchor: RemoteBrowserAnchor) {
-        dispatchIgnoringFailure(.remoteBrowserSelectAnchor(anchor: Self.core(anchor)))
+        dispatchIgnoringFailure(.remoteBrowser(action: .selectAnchor(anchor: Self.core(anchor))))
     }
 
     func searchRemoteBrowser(_ query: String) {
-        dispatchIgnoringFailure(.remoteBrowserSearch(query: query))
+        dispatchIgnoringFailure(.remoteBrowser(action: .search(query: query)))
     }
 
     func setRemoteBrowserFilter(_ filter: RemoteBrowserFilter) {
-        dispatchIgnoringFailure(.remoteBrowserSetFilter(filter: Self.core(filter)))
+        dispatchIgnoringFailure(.remoteBrowser(action: .setFilter(filter: Self.core(filter))))
     }
 
     func toggleRemoteBrowserSelection(_ path: String) {
-        dispatchIgnoringFailure(.remoteBrowserToggleSelect(path: path))
+        dispatchIgnoringFailure(.remoteBrowser(action: .toggleSelect(path: path)))
     }
 
     /// Translates the browser's whole-set binding into ordered Core toggles, so
@@ -201,19 +201,19 @@ extension AppStateBridge {
     }
 
     func clearRemoteBrowserSelection() {
-        dispatchIgnoringFailure(.remoteBrowserClearSelection)
+        dispatchIgnoringFailure(.remoteBrowser(action: .clearSelection))
     }
 
     func createRemoteFolder(named name: String) {
-        dispatchIgnoringFailure(.remoteBrowserCreateFolder(name: name))
+        dispatchIgnoringFailure(.remoteBrowser(action: .createFolder(name: name)))
     }
 
     func applyRemoteBrowserSelection() {
-        dispatchIgnoringFailure(.remoteBrowserApplySelection)
+        dispatchIgnoringFailure(.remoteBrowser(action: .applySelection))
     }
 
     func closeRemoteBrowser() {
-        dispatchIgnoringFailure(.closeRemoteBrowser)
+        dispatchIgnoringFailure(.remoteBrowser(action: .close))
     }
 
     // MARK: - Completion intents
