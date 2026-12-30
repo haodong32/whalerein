@@ -121,6 +121,9 @@ fn encrypted_send_envelope_fits_its_actual_wire_budget_at_the_boundary() {
                 text: "x".repeat(text_len),
                 delivery_mode: DeliveryMode::EnqueueAfterRun as i32,
                 images: Vec::new(),
+                remote_refs: Vec::new(),
+                uploaded_files: Vec::new(),
+                inline_files: Vec::new(),
             })),
         };
         let frame = channel

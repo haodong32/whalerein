@@ -760,6 +760,7 @@ mod model;
 mod observation;
 mod pairing;
 mod push;
+mod remote;
 #[cfg(test)]
 mod tests;
 
@@ -769,3 +770,4 @@ pub use observation::*;
 use pairing::hex_bytes;
 pub use pairing::*;
 pub use push::*;
+pub use remote::*;

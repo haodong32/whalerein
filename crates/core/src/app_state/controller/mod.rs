@@ -232,13 +232,14 @@ impl Drop for Shared {
     }
 }
 
-const SCOPES: [StoreScope; 6] = [
+const SCOPES: [StoreScope; 7] = [
     StoreScope::Shell,
     StoreScope::SessionList,
     StoreScope::Conversation,
     StoreScope::SessionManagement,
     StoreScope::Attachments,
     StoreScope::Diagnostics,
+    StoreScope::RemoteBrowser,
 ];
 
 impl Shared {
@@ -1376,6 +1377,66 @@ impl AppController {
             AppAction::LoadDraft { session } => self.load_draft(&session).await,
             AppAction::SaveDraft { session, text } => self.save_draft(&session, &text).await,
             AppAction::ClearDraft { session } => self.clear_draft(&session).await,
+            AppAction::OpenRemoteBrowser {
+                host_id,
+                mode,
+                initial_path,
+                workspace_path,
+                initial_selected_paths,
+            } => {
+                self.open_remote_browser(
+                    &host_id,
+                    mode,
+                    initial_path,
+                    workspace_path,
+                    initial_selected_paths,
+                )
+                .await
+            }
+            AppAction::RemoteBrowserNavigate { path } => self.remote_browser_navigate(&path).await,
+            AppAction::RemoteBrowserSelectAnchor { anchor } => {
+                self.remote_browser_select_anchor(anchor).await
+            }
+            AppAction::RemoteBrowserSearch { query } => self.remote_browser_search(&query).await,
+            AppAction::RemoteBrowserSetFilter { filter } => self.remote_browser_set_filter(filter),
+            AppAction::RemoteBrowserToggleSelect { path } => {
+                self.remote_browser_toggle_select(&path)
+            }
+            AppAction::RemoteBrowserClearSelection => self.remote_browser_clear_selection(),
+            AppAction::RemoteBrowserCreateFolder { name } => {
+                self.remote_browser_create_folder(&name).await
+            }
+            AppAction::RemoteBrowserApplySelection => self.remote_browser_apply_selection(),
+            AppAction::CloseRemoteBrowser => self.close_remote_browser(),
+            AppAction::UpdateComposerCursor { text, cursor_utf16 } => {
+                self.update_composer_cursor(text, cursor_utf16).await
+            }
+            AppAction::ApplyComposerCompletion { item_id } => {
+                self.apply_composer_completion(&item_id).await
+            }
+            AppAction::DismissComposerCompletion => {
+                let (session, generation) = self.session_scope()?;
+                self.shared
+                    .update_conversation(generation, &session, |conv| {
+                        conv.dismiss_completion();
+                    });
+                Ok(())
+            }
+            AppAction::LoadComposerCommands { session } => {
+                self.load_composer_commands(&session).await
+            }
+            AppAction::StageLocalUpload {
+                staging_path,
+                name,
+                media_type,
+                size_bytes,
+                kind,
+            } => {
+                self.stage_local_upload(staging_path, name, media_type, size_bytes, kind)
+                    .await
+            }
+            AppAction::RemoveDraftItem { id } => self.remove_draft_item(&id).await,
+            AppAction::ClearActiveSkill => self.clear_active_skill().await,
             AppAction::SendMessage { text, delivery } => self.send_message(&text, delivery).await,
             AppAction::ResendMessage { text, item_id } => {
                 self.resend_message(&text, item_id.as_deref()).await
@@ -1786,6 +1847,7 @@ fn wait_phase(result: crate::api::CoreResult<WaitObservation>) -> WaitPhase {
 
 mod attachments_and_diagnostics;
 mod conversation;
+mod remote_browser;
 mod session_management;
 mod shell;
 

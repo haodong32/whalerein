@@ -539,6 +539,14 @@ impl FixtureSpec {
                 })
                 .collect(),
             materialize_attachments: false,
+            remote_fs: None,
+            remote_browser: None,
+            composer_commands: Vec::new(),
+            completion: None,
+            draft_text: None,
+            draft_remote_refs: Vec::new(),
+            draft_local_uploads: Vec::new(),
+            draft_active_skill: None,
         }
     }
 }

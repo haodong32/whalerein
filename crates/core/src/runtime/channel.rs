@@ -562,6 +562,14 @@ pub fn required_capability(payload: &RequestPayload) -> Option<Capability> {
         // requires the same read capability as session data. It grants no
         // mutation or approval right by itself.
         Payload::ListSources(_) | Payload::GetRuntimeSnapshot(_) => Some(Capability::Sessions),
+        // Remote filesystem reads and directory creation, plus the composer
+        // command catalog, are checked against the same read authority as the
+        // session inventory. A peer that does not serve the family rejects the
+        // payload with `unsupported_capability` instead.
+        Payload::ListDirectory(_)
+        | Payload::SearchWorkspaceFiles(_)
+        | Payload::CreateDirectory(_)
+        | Payload::ListComposerCommands(_) => Some(Capability::Sessions),
         Payload::ReadMessageReply(_) => None,
         Payload::OpenAttachment(_) => Some(Capability::Messages),
         Payload::Ping(_) | Payload::GetHostCapabilities(_) => None,
@@ -1232,6 +1240,9 @@ mod fake_host_tests {
                     text: "hello".into(),
                     delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
                     images: Vec::new(),
+                    remote_refs: Vec::new(),
+                    uploaded_files: Vec::new(),
+                    inline_files: Vec::new(),
                 })),
             },
             RequestPayload {

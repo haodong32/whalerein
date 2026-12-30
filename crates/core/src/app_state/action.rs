@@ -7,8 +7,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::app_state::snapshot::{
-    AppDeliveryChoice, AppExportOutcome, AppMessageReference, PushEnvironment, PushPlatform,
-    PushPreferences, QuestionAnswerInput, QueueItemAction, SessionCreateRequest, SessionRef,
+    AppDeliveryChoice, AppDraftLocalUploadKind, AppExportOutcome, AppMessageReference,
+    AppRemoteBrowserAnchor, AppRemoteBrowserFilter, AppRemoteBrowserMode, PushEnvironment,
+    PushPlatform, PushPreferences, QuestionAnswerInput, QueueItemAction, SessionCreateRequest,
+    SessionRef,
 };
 
 /// Network budget Core applies to automatic attachment downloads.
@@ -235,6 +237,63 @@ pub enum AppAction {
     SaveDraft { session: SessionRef, text: String },
     /// Clear the persisted composer draft for one session.
     ClearDraft { session: SessionRef },
+
+    /// Open the remote Host filesystem picker.
+    ///
+    /// `initial_path` wins over the anchor when present; `workspace_path` is the
+    /// Session working directory used by the `@` search and the workspace
+    /// anchor. `initial_selected_paths` seeds a persisted multi-selection.
+    OpenRemoteBrowser {
+        host_id: String,
+        mode: AppRemoteBrowserMode,
+        #[serde(default)]
+        initial_path: Option<String>,
+        #[serde(default)]
+        workspace_path: Option<String>,
+        #[serde(default)]
+        initial_selected_paths: Vec<String>,
+    },
+    /// Read one directory in the open remote browser.
+    RemoteBrowserNavigate { path: String },
+    /// Switch the browser to one anchor root.
+    RemoteBrowserSelectAnchor { anchor: AppRemoteBrowserAnchor },
+    /// Search the workspace (or the current directory) from the browser.
+    RemoteBrowserSearch { query: String },
+    /// Change the local entry filter.
+    RemoteBrowserSetFilter { filter: AppRemoteBrowserFilter },
+    /// Toggle one path in the cross-directory selection.
+    RemoteBrowserToggleSelect { path: String },
+    /// Clear the whole browser selection.
+    RemoteBrowserClearSelection,
+    /// Create one directory below the current path.
+    RemoteBrowserCreateFolder { name: String },
+    /// Apply the picker selection to the composer draft and close the browser.
+    RemoteBrowserApplySelection,
+    /// Close the remote browser.
+    CloseRemoteBrowser,
+
+    /// Project the composer text and caret so Core can open `/` or `@`.
+    UpdateComposerCursor { text: String, cursor_utf16: u32 },
+    /// Commit one completion row.
+    ApplyComposerCompletion { item_id: String },
+    /// Dismiss the completion popup.
+    DismissComposerCompletion,
+    /// Load the owning Agent's `/` command and skill catalog.
+    LoadComposerCommands { session: SessionRef },
+
+    /// Stage one shell-copied local attachment on the composer draft.
+    StageLocalUpload {
+        staging_path: String,
+        name: String,
+        media_type: String,
+        size_bytes: u64,
+        kind: AppDraftLocalUploadKind,
+    },
+    /// Remove one draft attachment or remote reference.
+    RemoveDraftItem { id: String },
+    /// Clear the skill selected by a `/` commit.
+    ClearActiveSkill,
+
     /// Send text through the composer.
     SendMessage {
         text: String,

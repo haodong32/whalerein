@@ -50,6 +50,7 @@ mod messaging;
 mod models;
 mod pairing;
 mod push;
+mod remote_fs;
 pub(crate) mod revoked_commands;
 mod sessions;
 

@@ -1986,6 +1986,9 @@ fn safe_query_to_retry(payload: &RequestPayload) -> bool {
                 | Payload::ReadPendingQueue(_)
                 | Payload::ListQuestions(_)
                 | Payload::GetQuestion(_)
+                | Payload::ListDirectory(_)
+                | Payload::SearchWorkspaceFiles(_)
+                | Payload::ListComposerCommands(_)
         )
     )
 }

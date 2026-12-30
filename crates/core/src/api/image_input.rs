@@ -82,6 +82,36 @@ pub(super) fn validate_message_images(images: &[MessageImage]) -> CoreResult<()>
     Ok(())
 }
 
+/// Validate an attachment-prompt image set.
+///
+/// The unified composer bound is five images of at most 4 MiB each with an
+/// 8 MiB combined budget (the transport-safe envelope). The legacy CLI image
+/// path keeps its own tighter helper above.
+pub(super) fn validate_message_images_extended(images: &[MessageImage]) -> CoreResult<()> {
+    if images.len() > crate::api::MAX_ATTACHMENT_IMAGES {
+        return Err(CoreError::InvalidInput(
+            "at most five images may be attached".into(),
+        ));
+    }
+    let mut remaining = crate::api::MAX_ATTACHMENT_IMAGE_TOTAL_BYTES;
+    for image in images {
+        if !image.media_type.starts_with("image/") || image.data.is_empty() {
+            return Err(CoreError::InvalidInput("invalid image attachment".into()));
+        }
+        if image.data.len() as u64 > crate::api::MAX_ATTACHMENT_IMAGE_BYTES {
+            return Err(CoreError::InvalidInput(
+                "an image exceeds the 4 MiB bound".into(),
+            ));
+        }
+        remaining = remaining
+            .checked_sub(image.data.len() as u64)
+            .ok_or_else(|| {
+                CoreError::InvalidInput("image attachments exceed the 8 MiB budget".into())
+            })?;
+    }
+    Ok(())
+}
+
 fn check_count(len: usize) -> CoreResult<()> {
     if len > MAX_IMAGES {
         return Err(CoreError::InvalidInput(

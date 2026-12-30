@@ -1104,6 +1104,16 @@ impl Core {
             Some(whalerein_proto::request_payload::Payload::GetHostCapabilities(_)) => {
                 "get_host_capabilities"
             }
+            Some(whalerein_proto::request_payload::Payload::ListDirectory(_)) => "list_directory",
+            Some(whalerein_proto::request_payload::Payload::SearchWorkspaceFiles(_)) => {
+                "search_workspace_files"
+            }
+            Some(whalerein_proto::request_payload::Payload::CreateDirectory(_)) => {
+                "create_directory"
+            }
+            Some(whalerein_proto::request_payload::Payload::ListComposerCommands(_)) => {
+                "list_composer_commands"
+            }
             Some(whalerein_proto::request_payload::Payload::ListModels(_)) => "list_models",
             Some(whalerein_proto::request_payload::Payload::ReadSessionModel(_)) => {
                 "read_session_model"
@@ -1593,6 +1603,9 @@ impl Core {
                             text: text.to_owned(),
                             delivery_mode: whalerein_proto::DeliveryMode::from(mode) as i32,
                             images: Vec::new(),
+                            remote_refs: Vec::new(),
+                            uploaded_files: Vec::new(),
+                            inline_files: Vec::new(),
                         },
                     )),
                 },

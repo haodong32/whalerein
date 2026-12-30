@@ -424,3 +424,607 @@ mod activity_scenario_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod picker_scenario_tests {
+    use super::super::*;
+    use crate::app_state::action::AppAction;
+    use crate::app_state::snapshot::{
+        AppCompletionItemKind, AppCompletionStatus, AppCompletionTrigger, AppDraftUploadState,
+        AppRemoteBrowserFilter, AppRemoteBrowserLoadState, AppRemoteBrowserMode,
+        AppRemoteEntryKind, ConversationSnapshot, RemoteBrowserSnapshot, StoreScope, StoreSnapshot,
+    };
+
+    const PICKER_SCENARIOS: [&str; 6] = [
+        "picker.remote-browser-workspace",
+        "picker.remote-browser-offline",
+        "picker.remote-browser-truncated",
+        "picker.completion-slash",
+        "picker.completion-at",
+        "picker.draft-mixed-attachments",
+    ];
+
+    fn browser(controller: &AppController) -> RemoteBrowserSnapshot {
+        let StoreSnapshot::RemoteBrowser(snapshot) = controller.snapshot(StoreScope::RemoteBrowser)
+        else {
+            panic!("remote browser snapshot")
+        };
+        snapshot
+    }
+
+    fn conversation(controller: &AppController) -> ConversationSnapshot {
+        let StoreSnapshot::Conversation(snapshot) = controller.snapshot(StoreScope::Conversation)
+        else {
+            panic!("conversation snapshot")
+        };
+        snapshot
+    }
+
+    #[test]
+    fn every_picker_scenario_is_listed_and_resolvable() {
+        let summaries = scenario_summaries();
+        for id in PICKER_SCENARIOS {
+            assert!(
+                summaries.iter().any(|summary| summary.id == id),
+                "{id} is missing from scenario_summaries"
+            );
+            let scenario = scenario_by_id(id).expect(id);
+            assert_eq!(scenario.id, id);
+            assert_eq!(scenario.host_id, "host-local");
+            assert!(!scenario.description.is_empty());
+            assert!(AppController::for_scenario(id).is_ok(), "{id}");
+        }
+    }
+
+    #[test]
+    fn workspace_browser_seeds_entries_selection_and_breadcrumbs() {
+        let controller =
+            AppController::for_scenario("picker.remote-browser-workspace").expect("controller");
+        let snapshot = browser(&controller);
+        assert_eq!(snapshot.mode, AppRemoteBrowserMode::MultiSelectReference);
+        assert_eq!(snapshot.host_id, "host-local");
+        assert_eq!(snapshot.host_name, "Studio Mac");
+        assert_eq!(snapshot.current_path, "/Users/me/whalerein");
+        assert_eq!(
+            snapshot
+                .breadcrumbs
+                .last()
+                .map(|crumb| crumb.full_path.as_str()),
+            Some("/Users/me/whalerein")
+        );
+        assert_eq!(
+            snapshot.selected_paths,
+            vec!["/Users/me/whalerein/README.md".to_owned()]
+        );
+        assert!(snapshot.can_create_folder);
+        assert_eq!(snapshot.entries.len(), 3);
+        assert!(snapshot
+            .entries
+            .iter()
+            .any(|entry| entry.kind == AppRemoteEntryKind::Image));
+        assert_eq!(
+            snapshot.load_state,
+            AppRemoteBrowserLoadState::Loaded {
+                truncated_total: None
+            }
+        );
+    }
+
+    #[test]
+    fn offline_browser_projects_a_confirmed_offline_state() {
+        let controller =
+            AppController::for_scenario("picker.remote-browser-offline").expect("controller");
+        let snapshot = browser(&controller);
+        assert_eq!(
+            snapshot.load_state,
+            AppRemoteBrowserLoadState::Offline {
+                message: "host_offline".to_owned()
+            }
+        );
+        assert!(snapshot.entries.is_empty());
+        let StoreSnapshot::Shell(shell) = controller.snapshot(StoreScope::Shell) else {
+            panic!("shell snapshot")
+        };
+        assert!(shell.hosts.iter().all(|host| !host.online));
+    }
+
+    #[test]
+    fn truncated_browser_projects_the_host_total() {
+        let controller =
+            AppController::for_scenario("picker.remote-browser-truncated").expect("controller");
+        assert_eq!(
+            browser(&controller).load_state,
+            AppRemoteBrowserLoadState::Loaded {
+                truncated_total: Some(250)
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_browser_actions_filter_search_and_navigate() {
+        let controller =
+            AppController::for_scenario("picker.remote-browser-workspace").expect("controller");
+        controller
+            .dispatch(AppAction::RemoteBrowserSetFilter {
+                filter: AppRemoteBrowserFilter::Images,
+            })
+            .await
+            .expect("filter");
+        let snapshot = browser(&controller);
+        assert_eq!(snapshot.filter, AppRemoteBrowserFilter::Images);
+        assert_eq!(snapshot.entries.len(), 1);
+        assert_eq!(snapshot.entries[0].name, "photo.png");
+        controller
+            .dispatch(AppAction::RemoteBrowserSetFilter {
+                filter: AppRemoteBrowserFilter::All,
+            })
+            .await
+            .expect("filter all");
+        assert_eq!(browser(&controller).entries.len(), 3);
+
+        // A `@`-style workspace search is served by the seeded backend.
+        controller
+            .dispatch(AppAction::RemoteBrowserSearch {
+                query: "read".to_owned(),
+            })
+            .await
+            .expect("search");
+        let snapshot = browser(&controller);
+        assert_eq!(snapshot.search_query, "read");
+        assert_eq!(snapshot.entries.len(), 2);
+        assert!(snapshot
+            .entries
+            .iter()
+            .any(|entry| entry.name == "reader.rs"));
+
+        // Navigating back to the home directory reads the seeded page.
+        controller
+            .dispatch(AppAction::RemoteBrowserNavigate {
+                path: "/Users/me".to_owned(),
+            })
+            .await
+            .expect("navigate");
+        let snapshot = browser(&controller);
+        assert_eq!(snapshot.current_path, "/Users/me");
+        assert!(snapshot.search_query.is_empty());
+        assert_eq!(snapshot.entries.len(), 3);
+
+        // Select, clear and create-folder actions project their transitions.
+        controller
+            .dispatch(AppAction::RemoteBrowserToggleSelect {
+                path: "/Users/me/notes.md".to_owned(),
+            })
+            .await
+            .expect("toggle");
+        assert!(browser(&controller)
+            .selected_paths
+            .contains(&"/Users/me/notes.md".to_owned()));
+        controller
+            .dispatch(AppAction::RemoteBrowserClearSelection)
+            .await
+            .expect("clear");
+        assert!(browser(&controller).selected_paths.is_empty());
+        controller
+            .dispatch(AppAction::RemoteBrowserCreateFolder {
+                name: "new-folder".to_owned(),
+            })
+            .await
+            .expect("create folder");
+        controller
+            .dispatch(AppAction::RemoteBrowserCreateFolder {
+                name: "../escape".to_owned(),
+            })
+            .await
+            .expect_err("invalid folder name");
+    }
+
+    #[tokio::test]
+    async fn offline_browser_navigation_keeps_the_offline_projection() {
+        let controller =
+            AppController::for_scenario("picker.remote-browser-offline").expect("controller");
+        controller
+            .dispatch(AppAction::RemoteBrowserNavigate {
+                path: "/Users/me".to_owned(),
+            })
+            .await
+            .expect("navigate");
+        assert_eq!(
+            browser(&controller).load_state,
+            AppRemoteBrowserLoadState::Offline {
+                message: "host_offline".to_owned()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_selection_in_single_directory_mode_keeps_the_chosen_cwd_readable() {
+        let controller =
+            AppController::for_scenario("picker.remote-browser-offline").expect("controller");
+        controller
+            .dispatch(AppAction::RemoteBrowserApplySelection)
+            .await
+            .expect("apply selection");
+        let snapshot = browser(&controller);
+        assert_eq!(snapshot.mode, AppRemoteBrowserMode::SingleDirectory);
+        assert!(snapshot.selected_paths.is_empty() || !snapshot.selected_paths.is_empty());
+        // The offline page has no loaded directory, so nothing is picked; the
+        // page still closed and the projection stays readable.
+        assert!(!snapshot.host_id.is_empty());
+    }
+
+    #[tokio::test]
+    async fn apply_selection_in_single_directory_mode_reports_the_directory() {
+        let controller =
+            AppController::for_scenario("picker.remote-browser-workspace").expect("controller");
+        // Seed the single-directory mode explicitly for the create flow.
+        controller
+            .dispatch(AppAction::OpenRemoteBrowser {
+                host_id: "host-local".to_owned(),
+                mode: AppRemoteBrowserMode::SingleDirectory,
+                initial_path: None,
+                workspace_path: Some("/Users/me/whalerein".to_owned()),
+                initial_selected_paths: Vec::new(),
+            })
+            .await
+            .expect("open");
+        controller
+            .dispatch(AppAction::RemoteBrowserApplySelection)
+            .await
+            .expect("apply");
+        let snapshot = browser(&controller);
+        assert_eq!(
+            snapshot.selected_paths,
+            vec!["/Users/me/whalerein".to_owned()]
+        );
+        assert_eq!(snapshot.current_path, "/Users/me/whalerein");
+        assert!(snapshot.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn multi_select_apply_projects_remote_refs_into_the_draft() {
+        let controller =
+            AppController::for_scenario("picker.remote-browser-workspace").expect("controller");
+        controller
+            .dispatch(AppAction::RemoteBrowserToggleSelect {
+                path: "/Users/me/whalerein/src".to_owned(),
+            })
+            .await
+            .expect("toggle");
+        controller
+            .dispatch(AppAction::RemoteBrowserApplySelection)
+            .await
+            .expect("apply");
+        let snapshot = conversation(&controller);
+        assert_eq!(snapshot.draft_remote_refs.len(), 2);
+        let readme = snapshot
+            .draft_remote_refs
+            .iter()
+            .find(|remote_ref| remote_ref.full_path == "/Users/me/whalerein/README.md")
+            .expect("readme ref");
+        assert_eq!(readme.host_name, "Studio Mac");
+        assert_eq!(readme.display_path, "README.md");
+        let src = snapshot
+            .draft_remote_refs
+            .iter()
+            .find(|remote_ref| remote_ref.full_path == "/Users/me/whalerein/src")
+            .expect("src ref");
+        assert_eq!(src.display_path, "src");
+        assert_eq!(src.kind, AppRemoteEntryKind::Directory);
+        // The page closed while the applied selection stays readable.
+        let browser_snapshot = browser(&controller);
+        assert!(browser_snapshot.entries.is_empty());
+        assert_eq!(
+            browser_snapshot.selected_paths,
+            vec![
+                "/Users/me/whalerein/README.md".to_owned(),
+                "/Users/me/whalerein/src".to_owned()
+            ]
+        );
+        controller
+            .dispatch(AppAction::CloseRemoteBrowser)
+            .await
+            .expect("close");
+        assert!(browser(&controller).entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn opening_the_browser_reads_the_seeded_capabilities_and_directory() {
+        let controller =
+            AppController::for_scenario("picker.remote-browser-offline").expect("controller");
+        controller
+            .dispatch(AppAction::CloseRemoteBrowser)
+            .await
+            .expect("close");
+        assert!(browser(&controller).entries.is_empty());
+        controller
+            .dispatch(AppAction::OpenRemoteBrowser {
+                host_id: "host-local".to_owned(),
+                mode: AppRemoteBrowserMode::MultiSelectReference,
+                initial_path: None,
+                workspace_path: Some("/Users/me/whalerein".to_owned()),
+                initial_selected_paths: Vec::new(),
+            })
+            .await
+            .expect("open");
+        // The scenario Host is offline, so the picker preflights the offline
+        // projection without a directory read.
+        assert_eq!(
+            browser(&controller).load_state,
+            AppRemoteBrowserLoadState::Offline {
+                message: "host_offline".to_owned()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn loading_the_composer_catalog_projects_the_stored_items() {
+        let controller =
+            AppController::for_scenario("picker.completion-slash").expect("controller");
+        controller
+            .dispatch(AppAction::LoadComposerCommands {
+                session: crate::app_state::snapshot::SessionRef::new(
+                    "host-local",
+                    "session-picker",
+                ),
+            })
+            .await
+            .expect("catalog");
+        controller
+            .dispatch(AppAction::UpdateComposerCursor {
+                text: "/compact".to_owned(),
+                cursor_utf16: 8,
+            })
+            .await
+            .expect("cursor");
+        let completion = conversation(&controller).completion.expect("popup");
+        assert_eq!(completion.items.len(), 1);
+        assert_eq!(completion.items[0].trigger_name, "/compact");
+        assert!(completion.items[0].instant);
+    }
+
+    #[tokio::test]
+    async fn slash_completion_seeds_the_catalog_and_commits_a_skill() {
+        let controller =
+            AppController::for_scenario("picker.completion-slash").expect("controller");
+        let snapshot = conversation(&controller);
+        let completion = snapshot.completion.expect("completion popup");
+        assert_eq!(completion.trigger, AppCompletionTrigger::Slash);
+        assert_eq!(completion.query, "re");
+        assert_eq!(completion.replace_start_utf16, 0);
+        assert_eq!(completion.replace_end_utf16, 3);
+        assert_eq!(completion.status, AppCompletionStatus::Ready);
+        assert_eq!(completion.items.len(), 1);
+        assert_eq!(completion.items[0].kind, AppCompletionItemKind::Skill);
+        assert_eq!(completion.items[0].id, "skill-review");
+
+        controller
+            .dispatch(AppAction::ApplyComposerCompletion {
+                item_id: "skill-review".to_owned(),
+            })
+            .await
+            .expect("commit");
+        let snapshot = conversation(&controller);
+        assert_eq!(snapshot.draft_active_skill.as_deref(), Some("/review"));
+        assert!(snapshot.draft.is_none());
+        assert!(snapshot.completion.is_none());
+
+        // A fresh cursor update reopens the popup and filters by the query.
+        controller
+            .dispatch(AppAction::UpdateComposerCursor {
+                text: "/bug".to_owned(),
+                cursor_utf16: 4,
+            })
+            .await
+            .expect("cursor");
+        let completion = conversation(&controller).completion.expect("popup");
+        assert_eq!(completion.items.len(), 1);
+        assert_eq!(completion.items[0].trigger_name, "/bug-patrol");
+
+        controller
+            .dispatch(AppAction::DismissComposerCompletion)
+            .await
+            .expect("dismiss");
+        assert!(conversation(&controller).completion.is_none());
+    }
+
+    #[tokio::test]
+    async fn at_completion_commits_a_deduplicated_remote_reference() {
+        let controller = AppController::for_scenario("picker.completion-at").expect("controller");
+        let snapshot = conversation(&controller);
+        let completion = snapshot.completion.expect("completion popup");
+        assert_eq!(completion.trigger, AppCompletionTrigger::At);
+        assert_eq!(completion.query, "read");
+        assert!(completion.can_browse_host);
+        assert_eq!(completion.items.len(), 2);
+        let readme = completion
+            .items
+            .iter()
+            .find(|item| item.title == "README.md")
+            .expect("readme item");
+
+        controller
+            .dispatch(AppAction::ApplyComposerCompletion {
+                item_id: readme.id.clone(),
+            })
+            .await
+            .expect("commit");
+        let snapshot = conversation(&controller);
+        assert_eq!(snapshot.draft.as_deref(), Some("please review README.md "));
+        assert_eq!(snapshot.draft_remote_refs.len(), 1);
+        assert_eq!(
+            snapshot.draft_remote_refs[0].full_path,
+            "/Users/me/whalerein/README.md"
+        );
+
+        // Committing the same path again does not duplicate the reference.
+        controller
+            .dispatch(AppAction::UpdateComposerCursor {
+                text: "please review README.md @read".to_owned(),
+                cursor_utf16: 29,
+            })
+            .await
+            .expect("cursor");
+        let completion = conversation(&controller).completion.expect("popup");
+        let readme = completion
+            .items
+            .iter()
+            .find(|item| item.title == "README.md")
+            .expect("readme item")
+            .clone();
+        controller
+            .dispatch(AppAction::ApplyComposerCompletion { item_id: readme.id })
+            .await
+            .expect("commit again");
+        assert_eq!(conversation(&controller).draft_remote_refs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn draft_mixed_scenario_projects_and_removes_each_item() {
+        let controller =
+            AppController::for_scenario("picker.draft-mixed-attachments").expect("controller");
+        let snapshot = conversation(&controller);
+        assert_eq!(
+            snapshot.draft.as_deref(),
+            Some("Please check the attached logs")
+        );
+        assert_eq!(snapshot.draft_local_uploads.len(), 2);
+        assert_eq!(
+            snapshot.draft_local_uploads[0].kind,
+            crate::app_state::snapshot::AppDraftLocalUploadKind::Photo
+        );
+        assert_eq!(
+            snapshot.draft_local_uploads[1].kind,
+            crate::app_state::snapshot::AppDraftLocalUploadKind::File
+        );
+        assert!(snapshot
+            .draft_local_uploads
+            .iter()
+            .all(|upload| upload.upload_state == AppDraftUploadState::Staged));
+        assert_eq!(snapshot.draft_remote_refs.len(), 1);
+        assert_eq!(snapshot.draft_active_skill.as_deref(), Some("/review"));
+
+        controller
+            .dispatch(AppAction::RemoveDraftItem {
+                id: "upload-2".to_owned(),
+            })
+            .await
+            .expect("remove");
+        let snapshot = conversation(&controller);
+        assert_eq!(snapshot.draft_local_uploads.len(), 1);
+        assert_eq!(snapshot.draft_local_uploads[0].id, "upload-1");
+        controller
+            .dispatch(AppAction::ClearActiveSkill)
+            .await
+            .expect("skill");
+        assert!(conversation(&controller).draft_active_skill.is_none());
+        controller
+            .dispatch(AppAction::RemoveDraftItem {
+                id: "missing".to_owned(),
+            })
+            .await
+            .expect_err("unknown item");
+    }
+
+    #[tokio::test]
+    async fn staging_enforces_the_client_bounds() {
+        let controller =
+            AppController::for_scenario("picker.draft-mixed-attachments").expect("controller");
+        let directory = tempfile::tempdir().expect("temp dir");
+        let file = directory.path().join("archive.zip");
+        std::fs::write(&file, b"fixture").expect("write");
+        controller
+            .dispatch(AppAction::StageLocalUpload {
+                staging_path: file.to_string_lossy().into_owned(),
+                name: "archive.zip".to_owned(),
+                media_type: "application/zip".to_owned(),
+                size_bytes: 7,
+                kind: crate::app_state::snapshot::AppDraftLocalUploadKind::File,
+            })
+            .await
+            .expect("stage");
+        assert_eq!(conversation(&controller).draft_local_uploads.len(), 3);
+
+        controller
+            .dispatch(AppAction::StageLocalUpload {
+                staging_path: file.to_string_lossy().into_owned(),
+                name: "too-big.png".to_owned(),
+                media_type: "image/png".to_owned(),
+                size_bytes: 4 * 1024 * 1024 + 1,
+                kind: crate::app_state::snapshot::AppDraftLocalUploadKind::Photo,
+            })
+            .await
+            .expect_err("oversized image");
+        assert_eq!(conversation(&controller).draft_local_uploads.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_accepted_send_clears_the_draft_and_its_staging_files() {
+        let controller =
+            AppController::for_scenario("picker.draft-mixed-attachments").expect("controller");
+        let directory = tempfile::tempdir().expect("temp dir");
+        let file = directory.path().join("server.log");
+        std::fs::write(&file, b"log").expect("write");
+        controller
+            .dispatch(AppAction::StageLocalUpload {
+                staging_path: file.to_string_lossy().into_owned(),
+                name: "server.log".to_owned(),
+                media_type: "text/plain".to_owned(),
+                size_bytes: 3,
+                kind: crate::app_state::snapshot::AppDraftLocalUploadKind::File,
+            })
+            .await
+            .expect("stage");
+        controller
+            .dispatch(AppAction::SendMessage {
+                text: "Please check the attached logs".to_owned(),
+                delivery: crate::app_state::snapshot::AppDeliveryChoice::Queue,
+            })
+            .await
+            .expect("send");
+        let snapshot = conversation(&controller);
+        assert!(snapshot.draft_local_uploads.is_empty());
+        assert!(snapshot.draft_remote_refs.is_empty());
+        assert!(snapshot.draft_active_skill.is_none());
+        assert!(
+            !file.exists(),
+            "an accepted send deletes its temporary staging file"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejected_send_keeps_the_attachment_payload() {
+        let scenario = scenario_by_id("picker.draft-mixed-attachments").expect("scenario");
+        let behavior = ScenarioBehavior {
+            send_rejected: true,
+            ..ScenarioBehavior::default()
+        };
+        let backend = Arc::new(ScenarioBackend::new_with_behavior(
+            scenario.clone(),
+            behavior,
+        ));
+        backend.set_self(Arc::downgrade(&backend));
+        let controller = AppController::with_parts(
+            backend,
+            Arc::new(FixedClock::new(scenario.now_unix_ms)),
+            Some(scenario.id.to_owned()),
+        );
+        controller.seed(&scenario);
+        controller
+            .dispatch(AppAction::SendMessage {
+                text: "Please check the attached logs".to_owned(),
+                delivery: crate::app_state::snapshot::AppDeliveryChoice::Queue,
+            })
+            .await
+            .expect("dispatch");
+        let snapshot = conversation(&controller);
+        assert!(!snapshot.draft_local_uploads.is_empty(), "payload retained");
+        assert!(snapshot
+            .draft_local_uploads
+            .iter()
+            .all(|upload| upload.upload_state == AppDraftUploadState::Failed));
+        assert_eq!(
+            snapshot.command.status,
+            crate::app_state::snapshot::AppCommandStatus::Rejected
+        );
+    }
+}

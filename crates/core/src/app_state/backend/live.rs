@@ -5,12 +5,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::api::{
-    AttachmentReference, Cancellation, CommandHandle, ConnectionSnapshot, Core, CoreError,
-    CoreResult, CreateSessionInput, DeliveryMode, DiagnosticsSnapshot, DownloadOutcome,
-    DownloadProgress, DownloadRequest, ExportManifest, ForkOutcome, HostInfo, ModelCatalog,
-    ObservationInterests, PendingQueue, PendingQueueAction, QuestionAnswer, QuestionBatchInfo,
-    SessionCapabilities, SessionKey, SessionList, SessionListRequest, SessionModel, SessionSummary,
-    SourceInstance,
+    AttachmentReference, Cancellation, CommandHandle, ComposerCommandInfo, ConnectionSnapshot,
+    Core, CoreError, CoreResult, CreateSessionInput, DeliveryMode, DiagnosticsSnapshot,
+    DirectoryPage, DownloadOutcome, DownloadProgress, DownloadRequest, ExportManifest, ForkOutcome,
+    HostInfo, ModelCatalog, ObservationInterests, OutgoingAttachment, OutgoingMessageAttachments,
+    OutgoingRemoteRef, PendingQueue, PendingQueueAction, QuestionAnswer, QuestionBatchInfo,
+    RemoteFsCapabilities, SessionCapabilities, SessionKey, SessionList, SessionListRequest,
+    SessionModel, SessionSummary, SourceInstance, WorkspaceSearchPage,
 };
 use crate::conversation::ConversationMessage;
 use crate::history::{HistoryPage, HistoryPageRequest};
@@ -18,17 +19,22 @@ use tokio::sync::mpsc;
 
 use super::{
     AttachmentDescriptor, AttachmentRequest, BoxFuture, CachedAgentLookup, CachedAttachment,
-    CoreBackend, HostMonitorSubscription, LiveActivityRegistrationRequest, PushRegistrationRequest,
-    RetainedOperation, RetainedOperations, SendFollowResult, SessionSubscription, ShellLoadOptions,
-    ShellStatus,
+    CoreBackend, DraftDocument, HostMonitorSubscription, LiveActivityRegistrationRequest,
+    PushRegistrationRequest, RetainedOperation, RetainedOperations, SendAttachments,
+    SendFollowResult, SessionSubscription, ShellLoadOptions, ShellStatus,
 };
 use crate::app_state::error::AppError;
 use crate::app_state::policy::{operation_status_name, PAIRING_DECISION_TIMEOUT_MS};
 use crate::app_state::snapshot::{
-    CloudAccountProfile, CloudAccountSessionInfo, CloudAuthAttemptInfo, CloudClientDeviceInfo,
-    CloudClientDeviceState, CloudConnectOutcome, CloudDirectoryHostEntry, CloudHostAccess,
-    CloudSnapshot, LastSessionRef, PushSnapshot, RecoverySignal,
+    AppRemoteEntryKind, CloudAccountProfile, CloudAccountSessionInfo, CloudAuthAttemptInfo,
+    CloudClientDeviceInfo, CloudClientDeviceState, CloudConnectOutcome, CloudDirectoryHostEntry,
+    CloudHostAccess, CloudSnapshot, LastSessionRef, PushSnapshot, RecoverySignal,
 };
+
+/// Encrypted draft row that stores the composer attachment metadata.
+fn draft_metadata_key(session_id: &str) -> String {
+    format!("{session_id}{}", crate::drafts::ATTACHMENTS_KEY_SUFFIX)
+}
 
 fn cloud_attempt(value: crate::api::CloudAuthAttempt) -> CloudAuthAttemptInfo {
     CloudAuthAttemptInfo {
@@ -495,6 +501,71 @@ impl CoreBackend for LiveCoreBackend {
         Box::pin(async move { Ok(self.core.get_session(&key).await?.source_capabilities) })
     }
 
+    fn remote_fs_capabilities(
+        &self,
+        host_id: &str,
+    ) -> BoxFuture<'_, CoreResult<RemoteFsCapabilities>> {
+        let host_id = host_id.to_owned();
+        Box::pin(async move { self.core.remote_fs_capabilities(&host_id).await })
+    }
+
+    fn list_directory(
+        &self,
+        host_id: &str,
+        path: &str,
+        include_hidden: bool,
+        limit: u32,
+    ) -> BoxFuture<'_, CoreResult<DirectoryPage>> {
+        let host_id = host_id.to_owned();
+        let path = path.to_owned();
+        Box::pin(async move {
+            self.core
+                .list_directory(&host_id, &path, include_hidden, limit)
+                .await
+        })
+    }
+
+    fn search_workspace_files(
+        &self,
+        host_id: &str,
+        root_path: &str,
+        query: &str,
+        limit: u32,
+    ) -> BoxFuture<'_, CoreResult<WorkspaceSearchPage>> {
+        let host_id = host_id.to_owned();
+        let root_path = root_path.to_owned();
+        let query = query.to_owned();
+        Box::pin(async move {
+            self.core
+                .search_workspace_files(&host_id, &root_path, &query, limit)
+                .await
+        })
+    }
+
+    fn create_directory(
+        &self,
+        host_id: &str,
+        parent_path: &str,
+        name: &str,
+    ) -> BoxFuture<'_, CoreResult<String>> {
+        let host_id = host_id.to_owned();
+        let parent_path = parent_path.to_owned();
+        let name = name.to_owned();
+        Box::pin(async move {
+            self.core
+                .create_directory(&host_id, &parent_path, &name)
+                .await
+        })
+    }
+
+    fn composer_commands(
+        &self,
+        key: &SessionKey,
+    ) -> BoxFuture<'_, CoreResult<Vec<ComposerCommandInfo>>> {
+        let key = key.clone();
+        Box::pin(async move { self.core.composer_commands(&key).await })
+    }
+
     fn load_model_catalog(&self, key: &SessionKey) -> BoxFuture<'_, CoreResult<ModelCatalog>> {
         let key = key.clone();
         Box::pin(async move { self.core.list_session_models(&key).await })
@@ -788,6 +859,54 @@ impl CoreBackend for LiveCoreBackend {
         })
     }
 
+    fn send_message_with_attachments(
+        &self,
+        operation_id: &str,
+        key: &SessionKey,
+        text: &str,
+        delivery: DeliveryMode,
+        attachments: &SendAttachments,
+    ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+        let operation_id = operation_id.to_owned();
+        let key = key.clone();
+        let text = text.to_owned();
+        let attachments = OutgoingMessageAttachments {
+            local: attachments
+                .local_uploads
+                .iter()
+                .map(|upload| OutgoingAttachment {
+                    id: upload.id.clone(),
+                    name: upload.name.clone(),
+                    media_type: upload.media_type.clone(),
+                    staging_path: upload.staging_path.clone(),
+                    size_bytes: upload.size_bytes,
+                    image: upload.kind.is_image(),
+                })
+                .collect(),
+            remote_refs: attachments
+                .remote_refs
+                .iter()
+                .map(|remote_ref| OutgoingRemoteRef {
+                    path: remote_ref.full_path.clone(),
+                    directory: remote_ref.kind == AppRemoteEntryKind::Directory,
+                })
+                .collect(),
+        };
+        Box::pin(async move {
+            let operation = self
+                .core
+                .submit_message_operation_with_attachments(
+                    &operation_id,
+                    &key,
+                    &text,
+                    delivery,
+                    &attachments,
+                )
+                .await?;
+            operation.receipt.ok_or(CoreError::UnknownResult)
+        })
+    }
+
     fn load_queue(&self, key: &SessionKey) -> BoxFuture<'_, CoreResult<PendingQueue>> {
         let key = key.clone();
         Box::pin(async move { self.core.pending_queue(&key).await })
@@ -964,7 +1083,60 @@ impl CoreBackend for LiveCoreBackend {
 
     fn clear_draft(&self, key: &SessionKey) -> BoxFuture<'_, CoreResult<()>> {
         let key = key.clone();
-        Box::pin(async move { self.core.clear_draft(&key.host_id, &key.session_id) })
+        Box::pin(async move {
+            self.core.clear_draft(&key.host_id, &key.session_id)?;
+            let metadata_key = draft_metadata_key(&key.session_id);
+            self.core.clear_draft(&key.host_id, &metadata_key)
+        })
+    }
+
+    fn load_draft_document(
+        &self,
+        key: &SessionKey,
+    ) -> BoxFuture<'_, CoreResult<Option<DraftDocument>>> {
+        let key = key.clone();
+        Box::pin(async move {
+            let text = self
+                .core
+                .load_draft(&key.host_id, &key.session_id)?
+                .unwrap_or_default();
+            let metadata_key = draft_metadata_key(&key.session_id);
+            let metadata = self
+                .core
+                .load_draft(&key.host_id, &metadata_key)?
+                .and_then(|json| serde_json::from_str::<DraftDocument>(&json).ok())
+                .unwrap_or_default();
+            let document = DraftDocument {
+                text,
+                remote_refs: metadata.remote_refs,
+                local_uploads: metadata.local_uploads,
+            };
+            Ok((!document.is_empty()).then_some(document))
+        })
+    }
+
+    fn save_draft_document(
+        &self,
+        key: &SessionKey,
+        document: &DraftDocument,
+    ) -> BoxFuture<'_, CoreResult<()>> {
+        let key = key.clone();
+        let document = document.clone();
+        Box::pin(async move {
+            self.core
+                .save_draft(&key.host_id, &key.session_id, &document.text)?;
+            let metadata_key = draft_metadata_key(&key.session_id);
+            if document.remote_refs.is_empty() && document.local_uploads.is_empty() {
+                return self.core.clear_draft(&key.host_id, &metadata_key);
+            }
+            let metadata = DraftDocument {
+                text: String::new(),
+                ..document
+            };
+            let json = serde_json::to_string(&metadata)
+                .map_err(|_| CoreError::Internal("draft metadata encoding failed".into()))?;
+            self.core.save_draft(&key.host_id, &metadata_key, &json)
+        })
     }
 
     fn create_preference(

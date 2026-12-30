@@ -484,6 +484,7 @@ fn scope_label(snapshot: &StoreSnapshot) -> &'static str {
         StoreSnapshot::SessionManagement(_) => "session_management",
         StoreSnapshot::Attachments(_) => "attachments",
         StoreSnapshot::Diagnostics(_) => "diagnostics",
+        StoreSnapshot::RemoteBrowser(_) => "remote_browser",
         StoreSnapshot::All(_) => "all",
     }
 }
@@ -835,6 +836,13 @@ fn render_snapshot(snapshot: &StoreSnapshot) -> String {
             snapshot.capture_id.as_deref().unwrap_or("-"),
             snapshot.host_labels.len(),
             snapshot.document_bytes
+        ),
+        StoreSnapshot::RemoteBrowser(snapshot) => format!(
+            "host: {}\npath: {}\nentries: {}\nstate: {:?}",
+            snapshot.host_id,
+            snapshot.current_path,
+            snapshot.entries.len(),
+            snapshot.load_state
         ),
         StoreSnapshot::All(all) => [
             render_snapshot(&StoreSnapshot::Shell(all.shell.clone())),

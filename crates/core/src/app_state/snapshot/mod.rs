@@ -121,6 +121,7 @@ pub enum StoreScope {
     SessionManagement,
     Attachments,
     Diagnostics,
+    RemoteBrowser,
     All,
 }
 
@@ -139,6 +140,7 @@ pub enum StoreSnapshot {
     SessionManagement(SessionManagementSnapshot),
     Attachments(AttachmentsSnapshot),
     Diagnostics(DiagnosticsSnapshot),
+    RemoteBrowser(RemoteBrowserSnapshot),
     All(AllStoresSnapshot),
 }
 
@@ -152,6 +154,7 @@ impl StoreSnapshot {
             Self::SessionManagement(snapshot) => snapshot.revision,
             Self::Attachments(snapshot) => snapshot.revision,
             Self::Diagnostics(snapshot) => snapshot.revision,
+            Self::RemoteBrowser(snapshot) => snapshot.revision,
             Self::All(_) => 0,
         }
     }
@@ -164,6 +167,7 @@ impl StoreSnapshot {
             Self::SessionManagement(_) => StoreScope::SessionManagement,
             Self::Attachments(_) => StoreScope::Attachments,
             Self::Diagnostics(_) => StoreScope::Diagnostics,
+            Self::RemoteBrowser(_) => StoreScope::RemoteBrowser,
             Self::All(_) => StoreScope::All,
         }
     }
@@ -180,6 +184,8 @@ pub struct AllStoresSnapshot {
     pub session_management: SessionManagementSnapshot,
     pub attachments: AttachmentsSnapshot,
     pub diagnostics: DiagnosticsSnapshot,
+    #[serde(default)]
+    pub remote_browser: RemoteBrowserSnapshot,
 }
 
 /// Coarse load state shared by every store.
@@ -229,19 +235,25 @@ impl AppDeliveryChoice {
 }
 
 mod activity;
+mod completion;
 mod conversation;
+mod drafts;
 mod kinds;
 mod management;
 mod push;
+mod remote_browser;
 mod sessions;
 mod shell;
 #[cfg(test)]
 mod tests;
 
 pub use activity::*;
+pub use completion::*;
 pub use conversation::*;
+pub use drafts::*;
 pub use kinds::*;
 pub use management::*;
 pub use push::*;
+pub use remote_browser::*;
 pub use sessions::*;
 pub use shell::*;

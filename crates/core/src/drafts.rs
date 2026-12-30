@@ -13,6 +13,12 @@ use crate::security::channel::{open_with_key, seal_with_key};
 /// Maximum accepted draft size in UTF-8 bytes.
 pub(crate) const MAX_DRAFT_BYTES: usize = 256 * 1024;
 
+/// Suffix of the encrypted draft row that stores composer attachment metadata.
+///
+/// Kept as a separate row so the plain draft read (auxiliary send slots, CLI)
+/// still returns exactly the composer text.
+pub(crate) const ATTACHMENTS_KEY_SUFFIX: &str = "#attachments";
+
 fn validate_scope(host_id: &str, session_id: &str) -> CoreResult<()> {
     if host_id.trim().is_empty() {
         return Err(CoreError::InvalidInput("Host identity missing".into()));

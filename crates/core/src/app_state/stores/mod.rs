@@ -1,17 +1,22 @@
-//! The six cross-platform stores.
+//! The seven cross-platform stores.
 //!
 //! Each store owns one revision counter and one immutable snapshot. Stores never
 //! perform I/O; the controller translates user intents, calls the backend and
-//! then applies a pure transition here.
+//! then applies a pure transition here. `completion` and `draft_attachments`
+//! are conversation sub-stores: they hold the composer picker projection and
+//! its attachment bounds without adding a separate snapshot scope.
 
 pub(crate) mod attachments;
 pub(crate) mod cloud;
+pub(crate) mod completion;
 pub(crate) mod conversation;
 pub(crate) mod diagnostics;
+pub(crate) mod draft_attachments;
 #[cfg(test)]
 mod invariants_proptest;
 pub(crate) mod op_fence;
 pub(crate) mod pairing;
+pub(crate) mod remote_browser;
 pub(crate) mod session_list;
 pub(crate) mod session_management;
 pub(crate) mod shell;
@@ -19,7 +24,8 @@ pub(crate) mod shell;
 use crate::app_state::scope::{AccountEpoch, AccountScope, IdentityEpoch, ScopeToken};
 use crate::app_state::snapshot::{
     AllStoresSnapshot, AttachmentsSnapshot, ConversationSnapshot, DiagnosticsSnapshot,
-    SessionListSnapshot, SessionManagementSnapshot, ShellSnapshot, StoreScope, StoreSnapshot,
+    RemoteBrowserSnapshot, SessionListSnapshot, SessionManagementSnapshot, ShellSnapshot,
+    StoreScope, StoreSnapshot,
 };
 
 /// Page size Core asks the Host for; the Host clamps to its own limits.
@@ -34,6 +40,7 @@ pub(crate) struct AppState {
     pub session_management: session_management::SessionManagementStore,
     pub attachments: attachments::AttachmentStore,
     pub diagnostics: diagnostics::DiagnosticsStore,
+    pub remote_browser: remote_browser::RemoteBrowserStore,
     /// Reconciliation state for the session activity projection.
     pub activity: crate::app_state::activity::ActivityTracker,
     /// Monotonic identity fence, advanced by [`AppState::reset_identity`].
@@ -101,6 +108,7 @@ impl AppState {
             session_management,
             attachments,
             diagnostics,
+            remote_browser,
             activity,
             identity_epoch: _,
         } = self;
@@ -108,6 +116,7 @@ impl AppState {
         session_list.reset_identity();
         session_management.reset_identity();
         attachments.reset_identity();
+        remote_browser.reset_identity();
         activity.reset();
         // Diagnostics holds one redacted capture chosen by the user, not a
         // signed-in projection, so an identity reset leaves it intact.
@@ -402,6 +411,7 @@ impl AppState {
             session_management,
             attachments,
             diagnostics,
+            remote_browser,
             activity,
             identity_epoch: _,
         } = self;
@@ -409,6 +419,7 @@ impl AppState {
         session_list.clear_hosts(removed_hosts);
         session_management.clear_hosts(removed_hosts);
         attachments.clear_hosts(removed_hosts);
+        remote_browser.clear_hosts(removed_hosts);
         activity.clear_hosts(removed_hosts);
         // Diagnostics holds one redacted capture chosen by the user, not a
         // Host-scoped projection.
@@ -439,6 +450,10 @@ impl AppState {
         self.diagnostics.snapshot()
     }
 
+    pub(crate) fn remote_browser_snapshot(&self) -> RemoteBrowserSnapshot {
+        self.remote_browser.snapshot()
+    }
+
     pub(crate) fn all(&self) -> AllStoresSnapshot {
         AllStoresSnapshot {
             shell: self.shell_snapshot(),
@@ -447,6 +462,7 @@ impl AppState {
             session_management: self.session_management_snapshot(),
             attachments: self.attachments_snapshot(),
             diagnostics: self.diagnostics_snapshot(),
+            remote_browser: self.remote_browser_snapshot(),
         }
     }
 
@@ -461,6 +477,9 @@ impl AppState {
             }
             StoreScope::Attachments => StoreSnapshot::Attachments(self.attachments_snapshot()),
             StoreScope::Diagnostics => StoreSnapshot::Diagnostics(self.diagnostics_snapshot()),
+            StoreScope::RemoteBrowser => {
+                StoreSnapshot::RemoteBrowser(self.remote_browser_snapshot())
+            }
             StoreScope::All => StoreSnapshot::All(self.all()),
         }
     }
@@ -475,6 +494,7 @@ pub(crate) fn revision_of(state: &AppState, scope: StoreScope) -> u64 {
         StoreScope::SessionManagement => state.session_management.revision(),
         StoreScope::Attachments => state.attachments.revision(),
         StoreScope::Diagnostics => state.diagnostics.revision(),
+        StoreScope::RemoteBrowser => state.remote_browser.revision(),
         StoreScope::All => 0,
     }
 }
@@ -520,6 +540,7 @@ mod tests {
             session_management: _,
             attachments: _,
             diagnostics: _,
+            remote_browser: _,
             activity: _,
             identity_epoch: _,
         } = &state;
