@@ -314,8 +314,9 @@ test('session.send forwards staged_file as inline data URI and remote_ref as fil
 
   await server.methods['session.send']({
     session_id: 'ses_1',
-    content: [
-      { type: 'text', text: 'inspect' },
+    content: 'inspect',
+    attachments: [
+      { type: 'image', mediaType: 'image/png', name: 'shot.png', data: Buffer.from('png').toString('base64') },
       { type: 'staged_file', path: staged, mediaType: 'text/plain', name: 'notes.txt' },
       { type: 'staged_file', path: staged, mediaType: '', name: '' },
       { type: 'remote_ref', path: '/host/src/main.rs', kind: 'file' },
@@ -326,6 +327,11 @@ test('session.send forwards staged_file as inline data URI and remote_ref as fil
   const call = fake.state.promptCalls.at(-1)
   assert.equal(call.text, 'inspect\n@/host/docs/\n@"/host/my docs/"')
   assert.deepEqual(call.files, [
+    {
+      uri: `data:image/png;base64,${Buffer.from('png').toString('base64')}`,
+      source: { type: 'inline' },
+      name: 'shot.png',
+    },
     {
       uri: `data:text/plain;base64,${Buffer.from('hello-bytes').toString('base64')}`,
       source: { type: 'inline' },

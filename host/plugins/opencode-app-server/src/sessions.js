@@ -53,16 +53,14 @@ function requestIdOf(value) {
 }
 
 async function buildPromptInput(params) {
-  if (params.attachments !== undefined) {
-    if (!Array.isArray(params.attachments)) throw rpcError(ERROR.INVALID_PARAMS, 'invalid message content')
-    if (params.attachments.length > 0) throw rpcError(ERROR.INVALID_PARAMS, 'unsupported content part')
-  }
-  const content = params.content
-  if (typeof content === 'string') {
-    if (content.trim().length === 0) throw rpcError(ERROR.INVALID_PARAMS, 'empty message content')
-    return { text: content, files: [] }
-  }
-  if (!Array.isArray(content) || content.length === 0) throw rpcError(ERROR.INVALID_PARAMS, 'invalid message content')
+  const parts = typeof params.content === 'string'
+    ? (params.content.length > 0 ? [{ type: 'text', text: params.content }] : [])
+    : params.content
+  if (!Array.isArray(parts)) throw rpcError(ERROR.INVALID_PARAMS, 'invalid message content')
+  const attachments = params.attachments === undefined ? [] : params.attachments
+  if (!Array.isArray(attachments)) throw rpcError(ERROR.INVALID_PARAMS, 'invalid message content')
+  const content = [...parts, ...attachments]
+  if (content.length === 0) throw rpcError(ERROR.INVALID_PARAMS, 'empty message content')
   const texts = []
   const files = []
   let hasContent = false
@@ -71,6 +69,17 @@ async function buildPromptInput(params) {
     if (item.type === 'text' && typeof item.text === 'string') {
       texts.push(item.text)
       if (item.text.trim().length > 0) hasContent = true
+      continue
+    }
+    if (item.type === 'image' && typeof item.data === 'string' && typeof item.mediaType === 'string') {
+      const mime = item.mediaType.trim() || 'image/png'
+      const name = typeof item.name === 'string' && item.name.trim().length > 0 ? item.name.trim() : 'image'
+      files.push({
+        uri: `data:${mime};base64,${item.data}`,
+        source: { type: 'inline' },
+        name,
+      })
+      hasContent = true
       continue
     }
     if (item.type === 'staged_file' && typeof item.path === 'string') {
