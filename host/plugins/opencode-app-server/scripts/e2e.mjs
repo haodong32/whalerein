@@ -258,6 +258,11 @@ async function main() {
     await c.call('session.unwatch', { watch_id: watch.watch_id })
     pass('session.watch and session.unwatch')
 
+    const qlist = await c.call('question.list', { session_id: created1.session_id })
+    expectEqual(qlist.availability, 'available', 'question.list available on real OpenCode v2')
+    expect(Array.isArray(qlist.items), 'question.list returns items array')
+    pass('question.list works on real OpenCode v2')
+
     let forkRejected = false
     try {
       await c.call('session.fork', { session_id: created1.session_id, expected_incarnation_id: init.incarnation_id })

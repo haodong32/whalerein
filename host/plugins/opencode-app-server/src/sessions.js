@@ -442,7 +442,7 @@ export function createSessions({ client, directory, live, approvals, models, que
     const sessionId = sessionIdOf(params)
     const text = promptText(params)
     const mode = params.mode ?? 'queue'
-    if (mode !== 'queue') throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
+    if (mode !== 'queue' && mode !== 'steer') throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
     const requestedId = requestIdOf(params.client_request_id) ?? requestIdOf(params.request_id)
     if (params.expected_turn !== undefined) {
       if (typeof params.expected_turn !== 'string' || params.expected_turn.length === 0) {
@@ -453,7 +453,7 @@ export function createSessions({ client, directory, live, approvals, models, que
       const current = running ? await currentTurnId(sessionId) : undefined
       if (!running || current !== params.expected_turn) throw rpcError(ERROR.GUARD_MISMATCH, 'guard_mismatch')
     }
-    const body = { text }
+    const body = { text, ...(mode === 'steer' ? { delivery: 'steer' } : {}) }
     if (requestedId && OPENCODE_MESSAGE_ID.test(requestedId)) body.id = requestedId
     const res = await client.sessionPrompt(sessionId, body)
     const nativeId = stringOf(res?.id)

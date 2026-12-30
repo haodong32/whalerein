@@ -177,8 +177,10 @@ test('session.send validates content/mode/expected_turn, calls ctx.session.promp
     server.methods['session.send']({ session_id: 'ses_1', content: 'hi', attachments: [{ id: 'a1' }] }),
     error => error.code === ERROR.INVALID_PARAMS,
   )
+  await server.methods['session.send']({ session_id: 'ses_1', content: 'steer now', mode: 'steer' })
+  assert.equal(fake.state.promptCalls.at(-1).delivery, 'steer')
   await assert.rejects(
-    server.methods['session.send']({ session_id: 'ses_1', content: 'hi', mode: 'steer' }),
+    server.methods['session.send']({ session_id: 'ses_1', content: 'hi', mode: 'invalid' }),
     error => error.code === ERROR.INVALID_PARAMS,
   )
   await assert.rejects(
