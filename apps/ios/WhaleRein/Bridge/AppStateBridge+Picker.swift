@@ -242,11 +242,7 @@ extension AppStateBridge {
     }
 
     func applyComposerCompletion(_ itemID: String) {
-        Task { [weak self] in
-            guard let self else { return }
-            await self.dispatchBestEffort(.applyComposerCompletion(itemId: itemID))
-            self.draftText = self.conversation?.draft ?? ""
-        }
+        dispatchIgnoringFailure(.applyComposerCompletion(itemId: itemID))
     }
 
     func dismissComposerCompletion() {

@@ -716,11 +716,15 @@ final class AppStateBridge {
 
     private func applyConversation(_ value: ConversationSnapshot) {
         guard value.revision >= (conversation?.revision ?? 0) else { return }
-        let isInitial = conversation == nil
-        let becameLive = conversation?.availability != .live && value.availability == .live
+        let previous = conversation
+        let becameLive = previous?.availability != .live && value.availability == .live
         conversation = value
-        if isInitial, draftText.isEmpty, let initialDraft = value.draft, !initialDraft.isEmpty {
+        if previous == nil, draftText.isEmpty, let initialDraft = value.draft, !initialDraft.isEmpty {
             draftText = initialDraft
+        } else if previous?.completion != nil,
+                  value.completion == nil,
+                  value.draft != previous?.draft {
+            draftText = value.draft ?? ""
         }
         if becameLive { conversationActionError = nil }
         if !value.running

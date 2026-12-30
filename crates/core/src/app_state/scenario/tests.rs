@@ -652,6 +652,20 @@ mod picker_scenario_tests {
                 message: "host_offline".to_owned()
             }
         );
+
+        // Refreshing an offline browser stays cleanly in the Offline state.
+        controller
+            .dispatch(AppAction::RemoteBrowser {
+                action: crate::app_state::RemoteBrowserAction::Refresh,
+            })
+            .await
+            .expect("refresh offline");
+        assert_eq!(
+            browser(&controller).load_state,
+            AppRemoteBrowserLoadState::Offline {
+                message: "host_offline".to_owned()
+            }
+        );
     }
 
     #[tokio::test]
@@ -788,6 +802,50 @@ mod picker_scenario_tests {
                 message: "host_offline".to_owned()
             }
         );
+
+        // Refreshing an offline browser stays cleanly in the Offline state.
+        controller
+            .dispatch(AppAction::RemoteBrowser {
+                action: crate::app_state::RemoteBrowserAction::Refresh,
+            })
+            .await
+            .expect("refresh offline");
+        assert_eq!(
+            browser(&controller).load_state,
+            AppRemoteBrowserLoadState::Offline {
+                message: "host_offline".to_owned()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_browser_refresh_and_load_more_preserve_selection_and_handle_bounds() {
+        let controller =
+            AppController::for_scenario("picker.remote-browser-workspace").expect("controller");
+        let before = browser(&controller);
+        assert_eq!(before.entries.len(), 3);
+        assert!(!before.has_more);
+
+        // LoadMore when has_more is false is a clean no-op.
+        controller
+            .dispatch(AppAction::RemoteBrowser {
+                action: crate::app_state::RemoteBrowserAction::LoadMore,
+            })
+            .await
+            .expect("load more no-op");
+        assert_eq!(browser(&controller).entries.len(), 3);
+
+        // Refresh reloads the directory from page one and preserves selection.
+        controller
+            .dispatch(AppAction::RemoteBrowser {
+                action: crate::app_state::RemoteBrowserAction::Refresh,
+            })
+            .await
+            .expect("refresh");
+        let after = browser(&controller);
+        assert_eq!(after.current_path, before.current_path);
+        assert_eq!(after.entries.len(), 3);
+        assert_eq!(after.selected_paths, before.selected_paths);
     }
 
     #[tokio::test]

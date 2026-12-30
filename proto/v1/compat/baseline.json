@@ -2051,6 +2051,14 @@
           "number": 6,
           "repeated": false,
           "type": "TYPE_BOOL"
+        },
+        {
+          "json_name": "nextCursor",
+          "name": "next_cursor",
+          "number": 7,
+          "optional": true,
+          "repeated": false,
+          "type": "TYPE_STRING"
         }
       ]
     },
@@ -4086,6 +4094,14 @@
           "number": 4,
           "repeated": false,
           "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "cursor",
+          "name": "cursor",
+          "number": 5,
+          "optional": true,
+          "repeated": false,
+          "type": "TYPE_STRING"
         }
       ]
     },

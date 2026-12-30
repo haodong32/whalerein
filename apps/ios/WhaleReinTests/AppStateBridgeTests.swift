@@ -634,4 +634,52 @@ final class AppStateBridgeTests: XCTestCase {
         let settled = await waiter.value
         XCTAssertFalse(settled, "cancellation must release the waiter instead of stranding it")
     }
+
+    func testScenarioSeedsInitialDraftTextAndInlineTokenRanges() throws {
+        let bridge = try AppStateBridge.scenario("picker.draft-mixed-attachments")
+        XCTAssertEqual(bridge.draftText, "/review Please check the attached logs")
+        XCTAssertEqual(bridge.composerInlineTokenRanges, [NSRange(location: 0, length: 7)])
+    }
+
+    func testApplyComposerCompletionSyncsProjectedDraftTextForSlashAndAt() async throws {
+        let slashBridge = try AppStateBridge.scenario("picker.completion-slash")
+        XCTAssertEqual(slashBridge.draftText, "/re")
+        XCTAssertTrue(slashBridge.composerInlineTokenRanges.isEmpty)
+
+        slashBridge.applyComposerCompletion("skill-review")
+        let slashSettled = await slashBridge.waitForPushedProjection(timeout: .seconds(2)) {
+            slashBridge.conversation?.completion == nil
+        }
+        XCTAssertTrue(slashSettled)
+        await Task.yield()
+        XCTAssertEqual(slashBridge.draftText, "/review ")
+        XCTAssertEqual(slashBridge.composerInlineTokenRanges, [NSRange(location: 0, length: 7)])
+
+        let atBridge = try AppStateBridge.scenario("picker.completion-at")
+        XCTAssertEqual(atBridge.draftText, "please review @read")
+        let itemId = try XCTUnwrap(atBridge.composerCompletionPresentation?.items.first?.id)
+        atBridge.applyComposerCompletion(itemId)
+        let atSettled = await atBridge.waitForPushedProjection(timeout: .seconds(2)) {
+            atBridge.conversation?.completion == nil
+        }
+        XCTAssertTrue(atSettled)
+        await Task.yield()
+        XCTAssertFalse(atBridge.draftText.contains("@read"))
+        XCTAssertFalse(atBridge.composerDraftItems.isEmpty)
+    }
+
+    func testSubsequentConversationSnapshotDoesNotOverwriteActiveDraftText() throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        bridge.draftText = "user still typing"
+        var next = try XCTUnwrap(bridge.conversation)
+        next.revision += 1
+        next.draft = "stale debounced echo"
+        bridge.apply(.conversation(next))
+
+        XCTAssertEqual(
+            bridge.draftText,
+            "user still typing",
+            "a later snapshot must not clobber active typing with a stale debounced draft"
+        )
+    }
 }

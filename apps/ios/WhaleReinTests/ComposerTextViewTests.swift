@@ -268,4 +268,46 @@ final class ComposerTextViewTests: XCTestCase {
             textView.shortcutActionAvailability(for: #selector(UIResponderStandardEditActions.copy(_:)), isComposing: true)
         )
     }
+
+    // MARK: - Inline command/skill highlighting
+
+    func testApplyHighlightedRangesStylesRecognizedPrefixAndPreservesCaret() {
+        let textView = ComposerUITextView(textInsets: ComposerTextView.defaultInsets)
+        textView.tintColor = .systemBlue
+        textView.text = "/review check logs"
+        textView.selectedRange = NSRange(location: 12, length: 0)
+
+        textView.applyHighlightedRanges([NSRange(location: 0, length: 7)])
+
+        let attributed = try? XCTUnwrap(textView.attributedText)
+        XCTAssertEqual(attributed?.string, "/review check logs")
+        let tokenColor = attributed?.attribute(.foregroundColor, at: 1, effectiveRange: nil) as? UIColor
+        let bodyColor = attributed?.attribute(.foregroundColor, at: 10, effectiveRange: nil) as? UIColor
+        XCTAssertEqual(tokenColor, .systemBlue)
+        XCTAssertEqual(bodyColor, .label)
+        XCTAssertEqual(textView.selectedRange, NSRange(location: 12, length: 0))
+        XCTAssertEqual(textView.typingAttributes[.foregroundColor] as? UIColor, .label)
+    }
+
+    func testApplyHighlightedRangesIgnoresOutOfBoundsAndClearsCleanly() {
+        let textView = ComposerUITextView(textInsets: ComposerTextView.defaultInsets)
+        textView.tintColor = .systemBlue
+        textView.text = "/review"
+
+        textView.applyHighlightedRanges([
+            NSRange(location: 0, length: 7),
+            NSRange(location: 10, length: 5),
+            NSRange(location: -1, length: 3)
+        ])
+        let highlighted = textView.attributedText.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor
+        XCTAssertEqual(highlighted, .systemBlue)
+
+        textView.applyHighlightedRanges([])
+        let cleared = textView.attributedText.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor
+        XCTAssertEqual(cleared, .label)
+
+        textView.text = ""
+        textView.applyHighlightedRanges([NSRange(location: 0, length: 7)])
+        XCTAssertEqual(textView.typingAttributes[.foregroundColor] as? UIColor, .label)
+    }
 }
