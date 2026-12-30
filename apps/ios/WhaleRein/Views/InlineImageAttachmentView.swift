@@ -16,6 +16,7 @@ struct InlineImageAttachmentView: View {
     let hostId: String
     let sessionId: String
     var embeddedInBubble: Bool = false
+    var cornerRadius: CGFloat = InlineImageAttachmentModel.cornerRadius
 
     @State private var presentation: ImageLightboxPresentation?
     /// Set when Core rejects the ensure before any transfer exists, so the frame
@@ -49,6 +50,7 @@ struct InlineImageAttachmentView: View {
             attachment: attachment,
             frame: frame,
             embeddedInBubble: embeddedInBubble,
+            cornerRadius: cornerRadius,
             onOpen: openLightbox,
             onCancel: cancelActiveDownload,
             onDownload: { retry(manual: true) },

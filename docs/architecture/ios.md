@@ -203,7 +203,12 @@ the configuration document no longer lists. `NetworkTierMonitor` maps
 cellular/low-data/expensive); Core alone owns the byte thresholds and the
 queue.
 
-Conversation rows render images in original block order through
+On the user side the bubble follows the design: a message that only carries
+images shows the rounded image cluster with no gray bubble, and a mixed message
+puts the images flush against the bubble's top edge (the bubble clip supplies
+the outer radius) with the text below them at the shared 14pt/10pt inset; file
+cards use the same inline inset so one bubble never mixes edge alignments.
+Assistant rows render images in original block order through
 `Presentation/MessageDisplaySegment` (consecutive bitmap blocks become a gallery
 segment), `Views/InlineImageAttachmentView` (fixed frame locked before decode,
 progress, manual-download capsule, retry and unavailable placeholders) and

@@ -14,6 +14,7 @@ struct InlineImageGalleryView: View {
     let hostId: String
     let sessionId: String
     var embeddedInBubble: Bool = false
+    var cornerRadius: CGFloat = InlineImageAttachmentModel.cornerRadius
 
     @State private var presentation: ImageLightboxPresentation?
     /// References whose ensure Core rejected before a transfer existed.
@@ -91,6 +92,7 @@ struct InlineImageGalleryView: View {
                 attachment: attachment,
                 frame: frames[index],
                 embeddedInBubble: embeddedInBubble,
+                cornerRadius: cornerRadius,
                 onOpen: { openLightbox(at: index) },
                 onCancel: { cancelActiveDownload(attachment) },
                 onDownload: { ensure(attachment, manual: true) },

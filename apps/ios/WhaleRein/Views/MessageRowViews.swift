@@ -109,6 +109,8 @@ struct MessageRowView: View {
 
     private var userRow: some View {
         let segments = displaySegments
+        let images = segments.filter(\.isImageSegment)
+        let others = segments.filter { !$0.isImageSegment }
         let hasContent = !segments.isEmpty
         return Group {
             if hasContent || isUncertain || item.state == .failed {
@@ -120,24 +122,75 @@ struct MessageRowView: View {
                         statusButton(symbol: "exclamationmark.circle.fill", color: .red)
                     }
                     if hasContent {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(segments) { segment in
-                                userSegmentView(segment)
-                            }
-                        }
-                        .background(
-                            Color(.secondarySystemFill),
-                            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        )
-                        .opacity(item.state == .pending && !isUncertain ? 0.65 : 1)
+                        userBubble(images: images, others: others)
+                            .opacity(item.state == .pending && !isUncertain ? 0.65 : 1)
                     }
                 }
             }
         }
     }
 
+    /// Design: an image-only user message shows the rounded image cluster with
+    /// no gray bubble, and a mixed message puts the images flush against the
+    /// bubble's top edge with one shared inset for the text below.
     @ViewBuilder
-    private func userSegmentView(_ segment: MessageDisplaySegment) -> some View {
+    private func userBubble(
+        images: [MessageDisplaySegment],
+        others: [MessageDisplaySegment]
+    ) -> some View {
+        if images.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(others) { userSegmentView($0) }
+            }
+            .background(userBubbleFill, in: userBubbleShape)
+        } else if others.isEmpty {
+            VStack(spacing: InlineImageGalleryLayout.spacing) {
+                ForEach(images) { userSegmentView($0, flushInsideBubble: false) }
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(images) { userSegmentView($0, flushInsideBubble: true) }
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(others) { userSegmentView($0) }
+                }
+                .padding(.top, 6)
+            }
+            .frame(width: userImageClusterWidth(images), alignment: .leading)
+            .background(userBubbleFill)
+            .clipShape(userBubbleShape)
+        }
+    }
+
+    private var userBubbleFill: Color {
+        Color(.secondarySystemFill)
+    }
+
+    private var userBubbleShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: 20, style: .continuous)
+    }
+
+    /// Width the flush image cluster contributes to a mixed bubble: the gallery
+    /// grid width, or the single image's locked frame width.
+    private func userImageClusterWidth(_ images: [MessageDisplaySegment]) -> CGFloat {
+        guard let segment = images.first else { return InlineImageGalleryLayout.width }
+        switch segment {
+        case .imageGallery:
+            return InlineImageGalleryLayout.width
+        case .attachment(let block):
+            guard let attachment = InlineImageAttachment(block.payload) else {
+                return InlineImageGalleryLayout.width
+            }
+            return InlineImageAttachmentModel.frame(for: attachment).width
+        case .block:
+            return InlineImageGalleryLayout.width
+        }
+    }
+
+    @ViewBuilder
+    private func userSegmentView(
+        _ segment: MessageDisplaySegment,
+        flushInsideBubble: Bool = false
+    ) -> some View {
         switch segment {
         case .block(let block):
             switch block.payload {
@@ -157,9 +210,11 @@ struct MessageRowView: View {
                         .padding(.vertical, 8)
                 }
             default:
+                // File cards and other interactive blocks share the text inset
+                // so a bubble never mixes two different edge alignments.
                 blockView(block, embeddedInBubble: true)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
             }
         case .attachment(let block):
             if let attachment = InlineImageAttachment(block.payload) {
@@ -168,10 +223,9 @@ struct MessageRowView: View {
                     attachment: attachment,
                     hostId: hostId,
                     sessionId: sessionId,
-                    embeddedInBubble: true
+                    embeddedInBubble: false,
+                    cornerRadius: flushInsideBubble ? 0 : InlineImageAttachmentModel.cornerRadius
                 )
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
             }
         case .imageGallery(let payloads):
             InlineImageGalleryView(
@@ -179,10 +233,9 @@ struct MessageRowView: View {
                 payloads: payloads,
                 hostId: hostId,
                 sessionId: sessionId,
-                embeddedInBubble: true
+                embeddedInBubble: false,
+                cornerRadius: flushInsideBubble ? 0 : InlineImageAttachmentModel.cornerRadius
             )
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
         }
     }
 

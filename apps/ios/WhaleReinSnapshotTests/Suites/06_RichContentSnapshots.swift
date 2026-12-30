@@ -580,6 +580,50 @@ final class RichContentInlineImageSnapshots: XCTestCase {
         )
     }
 
+    func test_userBubbleWithMixedImages() async throws {
+        let first = try InlineImageFixtures.imageURL("user-mixed-a")
+        let second = try InlineImageFixtures.imageURL("user-mixed-b")
+        let frames = InlineImageGalleryLayout.cellFrames(count: 2)
+        await InlineImageFixtures.prewarmAnyScale(
+            [(first, frames[0].width), (second, frames[1].width)]
+        )
+        let bridge = try ConversationFixtures.makeBridge()
+        assertSnapshotView(
+            InlineImageFixtures.userBubbleMixedSurface(
+                imageURLs: [first, second],
+                bridge: bridge
+            ),
+            bucket: .richContent,
+            kind: .component,
+            component: "inline-image",
+            state: "user-bubble-mixed",
+            canvas: CGSize(width: 393, height: 380),
+            settle: .async(seconds: 0.3)
+        )
+    }
+
+    func test_userMessageWithImagesOnly() async throws {
+        let first = try InlineImageFixtures.imageURL("user-images-only-a")
+        let second = try InlineImageFixtures.imageURL("user-images-only-b")
+        let frames = InlineImageGalleryLayout.cellFrames(count: 2)
+        await InlineImageFixtures.prewarmAnyScale(
+            [(first, frames[0].width), (second, frames[1].width)]
+        )
+        let bridge = try ConversationFixtures.makeBridge()
+        assertSnapshotView(
+            InlineImageFixtures.userImagesOnlySurface(
+                imageURLs: [first, second],
+                bridge: bridge
+            ),
+            bucket: .richContent,
+            kind: .component,
+            component: "inline-image",
+            state: "user-images-only",
+            canvas: CGSize(width: 393, height: 260),
+            settle: .async(seconds: 0.3)
+        )
+    }
+
     // MARK: - Galleries
 
     private func galleryPayloads(_ references: [String]) throws -> (payloads: [BlockPayload], fittings: [(URL, CGFloat)]) {

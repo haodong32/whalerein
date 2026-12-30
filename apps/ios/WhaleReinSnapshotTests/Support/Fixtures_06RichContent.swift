@@ -576,6 +576,85 @@ enum InlineImageFixtures {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
+    /// Mixed user bubble: two consecutive images flush against the bubble top,
+    /// text below them with the shared inset.
+    static func userBubbleMixedSurface(
+        imageURLs: [URL],
+        bridge: AppStateBridge
+    ) -> some View {
+        let images = imageURLs.enumerated().map { index, url in
+            TimelineBlock(
+                blockId: "item-user-mixed-image-\(index)",
+                streaming: false,
+                payload: payload(reference: "user-mixed-image-\(index)", localPath: url.path)
+            )
+        }
+        let item = TimelineItem(
+            itemId: "item-user-mixed-images",
+            role: .user,
+            state: .committed,
+            blocks: [
+                TimelineBlock(
+                    blockId: "item-user-mixed-text",
+                    streaming: false,
+                    payload: .text(text: "Here are the two failing screenshots.")
+                ),
+            ] + images,
+            authoredAtUnixMs: ConversationFixtures.fixedUnixMs,
+            attemptId: nil,
+            clientId: nil,
+            operationId: "operation-user-mixed-images",
+            turnDurationMs: nil,
+            isWorkOnly: false
+        )
+        return MessageRowView(
+            bridge: bridge,
+            item: item,
+            reasoningVisible: true,
+            hostId: SnapshotFixtures.sampleHostId,
+            sessionId: SnapshotFixtures.sampleSessionId
+        )
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    /// Image-only user message: the rounded image cluster with no gray bubble.
+    static func userImagesOnlySurface(
+        imageURLs: [URL],
+        bridge: AppStateBridge
+    ) -> some View {
+        let images = imageURLs.enumerated().map { index, url in
+            TimelineBlock(
+                blockId: "item-user-images-only-\(index)",
+                streaming: false,
+                payload: payload(reference: "user-images-only-\(index)", localPath: url.path)
+            )
+        }
+        let item = TimelineItem(
+            itemId: "item-user-images-only",
+            role: .user,
+            state: .committed,
+            blocks: images,
+            authoredAtUnixMs: ConversationFixtures.fixedUnixMs,
+            attemptId: nil,
+            clientId: nil,
+            operationId: "operation-user-images-only",
+            turnDurationMs: nil,
+            isWorkOnly: false
+        )
+        return MessageRowView(
+            bridge: bridge,
+            item: item,
+            reasoningVisible: true,
+            hostId: SnapshotFixtures.sampleHostId,
+            sessionId: SnapshotFixtures.sampleSessionId
+        )
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
     static func toolAttachmentsSurface(imageURL: URL, fileURL: URL) -> some View {
         ToolLine(
             callId: "call-tool-attachments",

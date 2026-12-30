@@ -17,6 +17,14 @@ enum MessageDisplaySegment: Equatable, Identifiable {
     /// Two or more consecutive image attachments rendered as one gallery.
     case imageGallery([BlockPayload])
 
+    /// Bitmap attachments and galleries; these may sit flush inside a bubble.
+    var isImageSegment: Bool {
+        switch self {
+        case .attachment, .imageGallery: true
+        case .block: false
+        }
+    }
+
     var id: String {
         switch self {
         case .block(let block):
