@@ -606,6 +606,7 @@ const (
 	NoticeCategory_NOTICE_CATEGORY_CONTEXT             NoticeCategory = 5
 	NoticeCategory_NOTICE_CATEGORY_OMISSION            NoticeCategory = 6
 	NoticeCategory_NOTICE_CATEGORY_UNSUPPORTED_CONTENT NoticeCategory = 7
+	NoticeCategory_NOTICE_CATEGORY_TURN                NoticeCategory = 8
 )
 
 // Enum value maps for NoticeCategory.
@@ -619,6 +620,7 @@ var (
 		5: "NOTICE_CATEGORY_CONTEXT",
 		6: "NOTICE_CATEGORY_OMISSION",
 		7: "NOTICE_CATEGORY_UNSUPPORTED_CONTENT",
+		8: "NOTICE_CATEGORY_TURN",
 	}
 	NoticeCategory_value = map[string]int32{
 		"NOTICE_CATEGORY_UNSPECIFIED":         0,
@@ -629,6 +631,7 @@ var (
 		"NOTICE_CATEGORY_CONTEXT":             5,
 		"NOTICE_CATEGORY_OMISSION":            6,
 		"NOTICE_CATEGORY_UNSUPPORTED_CONTENT": 7,
+		"NOTICE_CATEGORY_TURN":                8,
 	}
 )
 
@@ -10481,7 +10484,7 @@ const file_session_proto_rawDesc = "" +
 	"\x16TOOL_OUTCOME_SUCCEEDED\x10\x01\x12\x17\n" +
 	"\x13TOOL_OUTCOME_FAILED\x10\x02\x12\x1c\n" +
 	"\x18TOOL_OUTCOME_INTERRUPTED\x10\x03\x12\x18\n" +
-	"\x14TOOL_OUTCOME_UNKNOWN\x10\x04*\x8d\x02\n" +
+	"\x14TOOL_OUTCOME_UNKNOWN\x10\x04*\xa7\x02\n" +
 	"\x0eNoticeCategory\x12\x1f\n" +
 	"\x1bNOTICE_CATEGORY_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15NOTICE_CATEGORY_RETRY\x10\x01\x12\x1e\n" +
@@ -10490,7 +10493,8 @@ const file_session_proto_rawDesc = "" +
 	"\x17NOTICE_CATEGORY_COMMAND\x10\x04\x12\x1b\n" +
 	"\x17NOTICE_CATEGORY_CONTEXT\x10\x05\x12\x1c\n" +
 	"\x18NOTICE_CATEGORY_OMISSION\x10\x06\x12'\n" +
-	"#NOTICE_CATEGORY_UNSUPPORTED_CONTENT\x10\a*\xcc\x01\n" +
+	"#NOTICE_CATEGORY_UNSUPPORTED_CONTENT\x10\a\x12\x18\n" +
+	"\x14NOTICE_CATEGORY_TURN\x10\b*\xcc\x01\n" +
 	"\vNoticeState\x12\x1c\n" +
 	"\x18NOTICE_STATE_UNSPECIFIED\x10\x00\x12\x1a\n" +
 	"\x16NOTICE_STATE_SCHEDULED\x10\x01\x12\x18\n" +

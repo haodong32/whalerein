@@ -591,6 +591,8 @@ fn notice_labels_cover_every_category_and_state() {
         (NoticeCategory::Command, "command"),
         (NoticeCategory::Context, "context"),
         (NoticeCategory::Omission, "omission"),
+        (NoticeCategory::UnsupportedContent, "unsupported-content"),
+        (NoticeCategory::Turn, "turn"),
     ] {
         let text = render_committed_blocks(
             &notice_message(category, NoticeState::Started, Some("bounded")),

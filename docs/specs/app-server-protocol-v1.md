@@ -790,7 +790,7 @@ header and option label, and 16 options per prompt.
 
 | Field | Type | Rules |
 | --- | --- | --- |
-| `category` | enum | `unspecified`, `retry`, `max_output`, `compaction`, `command`, `context`, `omission`, `unsupported_content`. |
+| `category` | enum | `unspecified`, `retry`, `max_output`, `compaction`, `command`, `context`, `omission`, `unsupported_content`, `turn`. |
 | `state` | enum | `unspecified`, `scheduled`, `started`, `cancelled`, `completed`, `failed`, `reached`. |
 | `summary` | string | Optional fixed, display-safe summary. |
 
@@ -1127,7 +1127,7 @@ is asynchronous and unconfirmed.
 | `role` | `user`, `assistant`, `tool`, `notice` |
 | `ToolStage` | `preparation`, `execution`, `progress`, `settlement` |
 | `ToolOutcome` | `unspecified`, `succeeded`, `failed`, `interrupted`, `unknown` |
-| `NoticeCategory` | `unspecified`, `retry`, `max_output`, `compaction`, `command`, `context`, `omission`, `unsupported_content` |
+| `NoticeCategory` | `unspecified`, `retry`, `max_output`, `compaction`, `command`, `context`, `omission`, `unsupported_content`, `turn` |
 | `NoticeState` | `unspecified`, `scheduled`, `started`, `cancelled`, `completed`, `failed`, `reached` |
 | `LiveBlockKind` | `text`, `reasoning` |
 | `SessionPhase` | `running`, `idle`, `inactive` |

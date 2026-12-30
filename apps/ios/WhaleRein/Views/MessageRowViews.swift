@@ -326,12 +326,20 @@ struct MessageRowView: View {
                 defaultWrapCodeLines: wrapCodeLines,
                 onInlineLayoutToggle: onInlineLayoutToggle
             )
-        case .notice(_, _, let summary):
-            if let summary, !summary.isEmpty {
-                Text(verbatim: summary)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+        case .notice(let category, let state, let summary, let count):
+            if let text = L10nKey.noticeText(category: category, state: state, summary: summary, count: count) {
+                let isFailure = L10nKey.isFailureNotice(category: category, state: state)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if isFailure {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                    Text(verbatim: text)
+                        .font(.footnote)
+                        .foregroundStyle(isFailure ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         case .attachment(let mediaType, let name, let size, let available, let reference):
             AttachmentBlockView(

@@ -3726,7 +3726,8 @@
                 "NOTICE_CATEGORY_COMMAND": 4,
                 "NOTICE_CATEGORY_CONTEXT": 5,
                 "NOTICE_CATEGORY_OMISSION": 6,
-                "NOTICE_CATEGORY_UNSUPPORTED_CONTENT": 7
+                "NOTICE_CATEGORY_UNSUPPORTED_CONTENT": 7,
+                "NOTICE_CATEGORY_TURN": 8
               }
             },
             "NoticeState": {
