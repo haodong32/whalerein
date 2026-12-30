@@ -367,14 +367,18 @@ impl Core {
                         .as_deref()
                         .ok_or(CoreError::NotPaired)?,
                 );
-                let decision = decide(&PairingPrompt {
-                    host_id: parsed.host_id.clone(),
-                    access_url: parsed.access_url.to_string(),
-                    fingerprint: fingerprint.clone(),
-                    fingerprint_display: crate::util::format_fingerprint(&fingerprint),
-                    display_name: directory.display_name.clone(),
-                    os_family: directory.os_family.clone(),
-                });
+                let decision = crate::pairing::resolve_pairing_decision(
+                    &parsed,
+                    &PairingPrompt {
+                        host_id: parsed.host_id.clone(),
+                        access_url: parsed.access_url.to_string(),
+                        fingerprint: fingerprint.clone(),
+                        fingerprint_display: crate::util::format_fingerprint(&fingerprint),
+                        display_name: directory.display_name.clone(),
+                        os_family: directory.os_family.clone(),
+                    },
+                    decide,
+                );
                 if !decision.approve {
                     return Err(CoreError::PairingCancelled);
                 }
@@ -444,7 +448,7 @@ impl Core {
             display_name: directory.display_name,
             os_family: directory.os_family,
         };
-        let decision = decide(&prompt);
+        let decision = crate::pairing::resolve_pairing_decision(&parsed, &prompt, decide);
         if !decision.approve {
             session.cancel();
             return Err(CoreError::PairingCancelled);

@@ -48,7 +48,6 @@ struct TrayState {
     sleep_guard_active: bool,
     sources: Vec<SourceView>,
     devices: Vec<Device>,
-    requests: Vec<(String, String)>,
 }
 
 impl TrayState {
@@ -58,12 +57,12 @@ impl TrayState {
         let login = state.sign_in_status();
         let owner = state.owner_view().ok();
         let sources = commands::source_views(state.inner()).await.ok();
-        if let (Some(owner), Some(sources)) = (owner.as_ref(), sources.as_ref()) {
+        if let Some(sources) = sources.as_ref() {
             // Reuse this discovery pass for OS notifications instead of running
             // a duplicate `source_views` query on every `hub-state-changed`.
             crate::notifications::publish(
                 app,
-                crate::notifications::NotificationInput::collect(owner, sources),
+                crate::notifications::NotificationInput::collect(sources),
             );
         }
         let owner = owner.unwrap_or_default();
@@ -111,11 +110,6 @@ impl TrayState {
             sleep_guard_active: state.sleep_guard_active(),
             sources,
             devices: devices.into_values().collect(),
-            requests: owner
-                .pairing_requests
-                .into_iter()
-                .map(|request| (request.claim_id, request.display_name))
-                .collect(),
         }
     }
 
@@ -142,9 +136,6 @@ impl TrayState {
     /// quiet (`None`).
     #[cfg(any(target_os = "macos", test))]
     fn status_title(&self) -> Option<String> {
-        if !self.requests.is_empty() {
-            return Some(format!(" {}", self.requests.len()));
-        }
         if !self.allow_sharing() {
             return None;
         }
@@ -385,16 +376,6 @@ fn menu_plan(view: &TrayState) -> Vec<MenuNode> {
             "Pair a device…",
             view.standalone_bound,
         ));
-        for (id, name) in &view.requests {
-            rows.push(MenuNode::Submenu {
-                label: format!("Pair {name}"),
-                enabled: true,
-                children: vec![
-                    item_node(format!("approve:{id}"), "Approve…", true),
-                    item_node(format!("reject:{id}"), "Reject…", true),
-                ],
-            });
-        }
     } else if view.waiting {
         rows.push(item_node("waiting", "Waiting for browser…", false));
         rows.push(item_node(
@@ -693,19 +674,6 @@ async fn act<R: tauri::Runtime>(
                     .await?
                     {
                         state.revoke_owner_device(target)?;
-                    }
-                }
-                "approve" | "reject" => {
-                    let (title, message) = if action == "approve" {
-                        (
-                            "Approve pairing?",
-                            "Allow this device to use shared agents?",
-                        )
-                    } else {
-                        ("Reject pairing?", "Deny this device's pairing request?")
-                    };
-                    if commands::confirm(app, title.into(), message.into()).await? {
-                        state.decide_owner_pairing(target, action == "approve")?;
                     }
                 }
                 "environment"
@@ -1019,7 +987,6 @@ mod harness_tests {
             sleep_guard_active: false,
             sources: Vec::new(),
             devices: Vec::new(),
-            requests: Vec::new(),
         }
     }
 
@@ -1183,7 +1150,6 @@ mod harness_tests {
         assert!(!read.signed_in);
         assert!(!read.waiting);
         assert!(read.sources.is_empty());
-        assert!(read.requests.is_empty());
         assert!(read.devices.is_empty());
         assert_eq!(
             read.debug_environment.is_some(),
@@ -1568,7 +1534,6 @@ mod menu_plan_tests {
             sleep_guard_active: false,
             sources: Vec::new(),
             devices: Vec::new(),
-            requests: Vec::new(),
         }
     }
 
@@ -1629,7 +1594,6 @@ mod menu_plan_tests {
         let mut state = view();
         state.standalone = true;
         state.standalone_bound = true;
-        state.requests = vec![("claim-1".to_string(), "Laptop".to_string())];
         state.devices = vec![
             Device {
                 id: "d1".to_string(),
@@ -1655,9 +1619,6 @@ mod menu_plan_tests {
                 "item open-logs | Open Logs Folder | true",
                 "separator",
                 "item pairing | Pair a device… | true",
-                "submenu Pair Laptop | true",
-                "  item approve:claim-1 | Approve… | true",
-                "  item reject:claim-1 | Reject… | true",
                 "separator",
                 "item agents-header | Agents | false",
                 "item agents-empty | No local agents found | false",
@@ -1927,7 +1888,7 @@ mod menu_plan_tests {
     }
 
     #[test]
-    fn status_title_surfaces_pairing_requests_and_active_faults_only() {
+    fn status_title_surfaces_active_faults_only() {
         // Signed-out Cloud and unbound Standalone are normal unconfigured states.
         let mut state = view();
         assert_eq!(state.status_title(), None);
@@ -1961,10 +1922,6 @@ mod menu_plan_tests {
         state.sources[0].conflict = false;
         state.sources[0].status = "identityUnstable".to_owned();
         assert_eq!(state.status_title().as_deref(), Some(" !"));
-
-        // Pending pairing claims win over fault indicator and show count.
-        state.requests = vec![("c1".into(), "iPhone".into()), ("c2".into(), "iPad".into())];
-        assert_eq!(state.status_title().as_deref(), Some(" 2"));
     }
 }
 
@@ -2027,6 +1984,5 @@ mod read_tests {
         assert!(view.devices[0].paired);
         assert!(!view.devices[0].connected);
         assert_eq!(view.live_count(), 0);
-        assert!(view.requests.is_empty());
     }
 }

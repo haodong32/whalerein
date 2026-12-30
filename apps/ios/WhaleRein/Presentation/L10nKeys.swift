@@ -24,7 +24,7 @@ extension L10nKey {
     /// This is the only place the shell turns a pairing outcome into copy; no
     /// business decision is made here. Attempt-level failures that need an
     /// action (TLS trust, local network) are derived from the retained legacy
-    /// `code` in `StandalonePairingFlowModel.presentationCode(for:)`.
+    /// `code` in `StandalonePairingOutcomeMapping.presentationCode(for:)`.
     static func pairingFailureKey(for failure: PairingFailure) -> L10nKey {
         switch failure {
         case .empty:

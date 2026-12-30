@@ -115,6 +115,11 @@ pub(super) fn compose(
         None
     };
     let router = HostRouter::new(Arc::clone(hub), &endpoint.host_id, identity.clone());
+    // Desktop owns Standalone pairing admission via the Pairing window from
+    // startup (never the retired manual approval queue). Installing a no-op
+    // hook enables active-window-only admission immediately; `begin_pairing`
+    // replaces it with the epoch-fenced hook whenever the window mints an invite.
+    router.set_pairing_completion_hook(Some(Arc::new(|_| {})));
     // Access reports the Host directory from `HostReady`; the persisted profile is
     // the only source of that name for a self-hosted deployment.
     router.set_host_directory(&profile.display_name, service::os_family());

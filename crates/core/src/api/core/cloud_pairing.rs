@@ -1066,6 +1066,7 @@ impl Core {
                 host_id: operation.host.clone(),
                 token: String::new(),
                 token_hash_hex: route.prologue_hash.clone(),
+                expected_fingerprint: None,
             };
             let (mut session, hello) = PairingInitiator::start_replayable(
                 &uri,
@@ -1905,6 +1906,7 @@ mod tests {
             host_id: operation.host.clone(),
             token: String::new(),
             token_hash_hex: route.prologue_hash,
+            expected_fingerprint: None,
         };
         let start = || {
             PairingInitiator::start_replayable(

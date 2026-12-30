@@ -13,6 +13,7 @@ import UIKit
 
 struct QRCodeScannerView: View {
     var isPaused: Bool = false
+    var hidesScanHint: Bool = false
     var onPairingLink: (URL) -> Void
     var onRequestManualEntry: () -> Void
     var onAuthorizationChange: ((QRCameraAuthorization) -> Void)? = nil
@@ -33,6 +34,7 @@ struct QRCodeScannerView: View {
     init(
         capture: (any QRCodeCapturing)? = nil,
         isPaused: Bool = false,
+        hidesScanHint: Bool = false,
         onPairingLink: @escaping (URL) -> Void,
         onRequestManualEntry: @escaping () -> Void,
         onAuthorizationChange: ((QRCameraAuthorization) -> Void)? = nil
@@ -44,6 +46,7 @@ struct QRCodeScannerView: View {
         _previewLayer = State(initialValue: capture?.previewLayer)
         _isRecognitionPaused = State(initialValue: isPaused)
         self.isPaused = isPaused
+        self.hidesScanHint = hidesScanHint
         self.onPairingLink = onPairingLink
         self.onRequestManualEntry = onRequestManualEntry
         self.onAuthorizationChange = onAuthorizationChange
@@ -117,6 +120,8 @@ struct QRCodeScannerView: View {
             .padding(.horizontal, 32)
             .frame(maxWidth: 340)
             .offset(y: 126)
+            .opacity(hidesScanHint ? 0 : 1)
+            .animation(.easeInOut(duration: 0.2), value: hidesScanHint)
 
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -163,12 +168,22 @@ struct QRCodeScannerView: View {
             guard authorization == .authorized, !isRecognitionPaused else { return }
             switch recognizer.accept(payload) {
             case .accepted(let url):
+                playAcceptFeedback()
                 onPairingLink(url)
             case .ignored, .duplicate:
                 break
             }
         }
         syncPreviewLayer(from: capture)
+    }
+
+    /// A light impact confirms that the camera read a pairing link, matching the
+    /// tactile feedback of a native scan surface. The flow itself then shows its
+    /// connecting state, so this is the only scan-time feedback.
+    private func playAcceptFeedback() {
+        #if canImport(UIKit)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        #endif
     }
 
     private func refreshAuthorization() {
@@ -189,103 +204,5 @@ struct QRCodeScannerView: View {
         if previewLayer !== capture.previewLayer {
             previewLayer = capture.previewLayer
         }
-    }
-}
-
-private struct ScannerScrimOverlay: View {
-    let cutoutSize: CGFloat
-    let cornerRadius: CGFloat
-    let verticalOffset: CGFloat
-
-    var body: some View {
-        ZStack {
-            Color.black.opacity(0.48)
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .frame(width: cutoutSize, height: cutoutSize)
-                .offset(y: verticalOffset)
-                .blendMode(.destinationOut)
-        }
-        .compositingGroup()
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
-}
-
-private struct ScannerReticle: View {
-    var body: some View {
-        ScannerCornerBrackets(length: 28, cornerRadius: 20)
-            .stroke(.white, style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
-            .shadow(color: .black.opacity(0.35), radius: 4, y: 1)
-            .accessibilityHidden(true)
-    }
-}
-
-private struct ScannerCornerBrackets: Shape {
-    let length: CGFloat
-    let cornerRadius: CGFloat
-
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        let r = min(cornerRadius, length)
-        let l = length
-
-        // Top-left
-        path.move(to: CGPoint(x: rect.minX, y: rect.minY + l))
-        path.addLine(to: CGPoint(x: rect.minX, y: rect.minY + r))
-        path.addQuadCurve(to: CGPoint(x: rect.minX + r, y: rect.minY), control: CGPoint(x: rect.minX, y: rect.minY))
-        path.addLine(to: CGPoint(x: rect.minX + l, y: rect.minY))
-        // Top-right
-        path.move(to: CGPoint(x: rect.maxX - l, y: rect.minY))
-        path.addLine(to: CGPoint(x: rect.maxX - r, y: rect.minY))
-        path.addQuadCurve(to: CGPoint(x: rect.maxX, y: rect.minY + r), control: CGPoint(x: rect.maxX, y: rect.minY))
-        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + l))
-        // Bottom-right
-        path.move(to: CGPoint(x: rect.maxX, y: rect.maxY - l))
-        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - r))
-        path.addQuadCurve(to: CGPoint(x: rect.maxX - r, y: rect.maxY), control: CGPoint(x: rect.maxX, y: rect.maxY))
-        path.addLine(to: CGPoint(x: rect.maxX - l, y: rect.maxY))
-        // Bottom-left
-        path.move(to: CGPoint(x: rect.minX + l, y: rect.maxY))
-        path.addLine(to: CGPoint(x: rect.minX + r, y: rect.maxY))
-        path.addQuadCurve(to: CGPoint(x: rect.minX, y: rect.maxY - r), control: CGPoint(x: rect.minX, y: rect.maxY))
-        path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY - l))
-
-        return path
-    }
-}
-
-private struct CameraPreviewLayerView: UIViewRepresentable {
-    let layer: CALayer?
-
-    func makeUIView(context: Context) -> PreviewContainerView {
-        let view = PreviewContainerView()
-        view.backgroundColor = .black
-        view.attach(layer)
-        return view
-    }
-
-    func updateUIView(_ uiView: PreviewContainerView, context: Context) {
-        uiView.attach(layer)
-    }
-}
-
-private final class PreviewContainerView: UIView {
-    private weak var preview: CALayer?
-
-    func attach(_ layer: CALayer?) {
-        guard preview !== layer else {
-            preview?.frame = bounds
-            return
-        }
-        preview?.removeFromSuperlayer()
-        preview = layer
-        guard let layer else { return }
-        layer.frame = bounds
-        self.layer.addSublayer(layer)
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        preview?.frame = bounds
     }
 }

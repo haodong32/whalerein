@@ -277,6 +277,12 @@
             {/if}
           {/if}
         </div>
+        {#if standalone && !legacy && settings.standalone}
+          <p class="group-detail">
+            Lost a computer or away from it? Run whalerein-access hosts list / revoke or devices
+            list / revoke on the server.
+          </p>
+        {/if}
         {#if settings.error}<Notice tone="danger" live>{settings.error}</Notice>{/if}
       </section>
 

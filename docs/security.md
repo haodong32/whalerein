@@ -166,10 +166,16 @@ and are removed when the last grant is revoked. Later re-enrollment cannot reviv
 those deleted credentials.
 Access commits first, disconnects the device and delivers applicable notices.
 Hosts wait for replay completion before new channels. Reconnect uses fresh keys.
-In Standalone mode, a verified hybrid `FINISH` creates a local `pending_approval`
-request; no grant is issued until the local Hub owner approves, and local
-revocation persists the tombstone before closing channels and notifies Access
-with a `(grant_id, grant_generation)`-signed `HostGrantRevocation` so delayed
+In Standalone mode, a verified hybrid `FINISH` never commits on the Device's
+word alone. An invitation is admitted only while the local Hub owner's Pairing
+window displays it: the window registers the single-use invitation token hash
+with the Host, a matching `FINISH` is recorded as `approved_pending_commit`
+immediately, and closing or replacing the window clears the registered hash so
+a later `FINISH` is fenced before any claim row exists. A Host composed without
+an owner UI (integration harness, CLI) keeps the manual decision path instead:
+`FINISH` records a `pending_approval` claim that the owner API approves or
+rejects. Local revocation persists the tombstone before closing channels and
+notifies Access with a `(grant_id, grant_generation)`-signed `HostGrantRevocation` so delayed
 retries never revoke a re-paired grant.
 
 Three lifetimes are deliberately distinct. Losing an observation connection or

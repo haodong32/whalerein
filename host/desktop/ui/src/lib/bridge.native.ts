@@ -34,9 +34,6 @@ export function createTauriBridge(): HubBridge {
     async revokeDevice(deviceId) {
       await invoke('revoke_device', { deviceId });
     },
-    async decidePairing(claimId, approve) {
-      await invoke('decide_pairing', { claimId, approve });
-    },
     async diagnosticsEndpoint() {
       return projectDiagnosticsEndpoint(await invoke<unknown>('diagnostics_endpoint'));
     },

@@ -84,26 +84,24 @@ those in unit or browser tests. See
   and a later active sync retries it. The preference is saved before it is
   applied and serialized with other config mutations, so a failed save changes
   neither memory nor OS state.
-- **Owner notifications.** A waiting pairing claim notifies immediately and is
-  deduplicated by `claim_id`; the dedupe entry is pruned once the claim is no
-  longer waiting, so a re-request notifies again. A shared-Agent fault
-  (`conflict` or `identityUnstable`) must persist for 2.5 s before one
-  notification is posted per episode; it re-arms after recovery or unshare, and
-  a change of fault class restarts the debounce. When macOS notification
-  permission is denied or unsupported, the answer is cached for the run and no
-  banner appears.
-- **Reopen routing.** Reopening the app while a pairing claim waits routes to
-  the Pairing window; otherwise it opens Settings.
+- **Owner notifications.** Pairing has no approval queue: an open Pairing
+  window admits the scanned invitation itself, so only shared-Agent faults
+  notify. A fault (`conflict` or `identityUnstable`) must persist for 2.5 s
+  before one notification is posted per episode; it re-arms after recovery or
+  unshare, and a change of fault class restarts the debounce. When macOS
+  notification permission is denied or unsupported, the answer is cached for
+  the run and no banner appears.
+- **Reopen routing.** Reopening the app opens Settings.
 - **Persistent Refresh agents.** The Agent section of the tray menu always ends
   with an enabled **Refresh agents** row, in both the inline list (up to four
   Agents) and the submenu form. It reuses the `refresh` menu event, so the
   empty and populated menus share one discovery action.
 - **Menu-bar status indicator & logs shortcut.** On macOS, the menu-bar title
   stays empty while healthy or unconfigured (signed-out Cloud or unbound
-  Standalone); it shows the pending Standalone pairing claim count while claims
-  wait, or `!` when a configured Cloud relay is degraded/offline or a shared
-  Agent reports `conflict` or `identityUnstable`. The tray menu also exposes
-  **Open Logs Folder** (reusing the `open_logs_folder` diagnostic command).
+  Standalone); it shows `!` when a configured Cloud relay is degraded/offline
+  or a shared Agent reports `conflict` or `identityUnstable`. The tray menu also
+  exposes **Open Logs Folder** (reusing the `open_logs_folder` diagnostic
+  command).
 
 ## Damaged state and startup errors
 
@@ -214,7 +212,14 @@ A `service.json` from an older build (a `host:port` relay, possibly fed by
 configures the standalone relay any more.
 
 `begin_standalone_pairing` mints an Access-issued invitation from the persisted
-server profile and its CA. It refuses while no server is bound or the relay has
+server profile and its CA, appends the Host fingerprint as `fp`, and registers
+the invitation token hash with the router. Over HTTPS the Device verifies that
+out-of-band fingerprint and completes pairing without a second confirmation;
+the router admits the matching `FINISH` immediately and tells the window which
+device paired. Closing or canceling the window, or minting a new invitation,
+clears the registered hash so a stale code is fenced with `pairing_fenced`.
+Plaintext invitations and legacy links without `fp` keep the Device's
+fingerprint page. The command refuses while no server is bound or the relay has
 not been composed by the runtime, instead of displaying a QR code that cannot
 be redeemed at all. A composed-but-disconnected relay can still mint an
 invitation; the pairing window waits for the link to recover or the invitation
@@ -223,8 +228,7 @@ one-time server-issued secret); switching back reuses it. Disconnecting clears
 the binding, stops the relay and removes the imported CA.
 
 The window renders the Rust `pairing_status` state machine
-(`idle|waiting|paired|expired`) and polls the owner snapshot only for the
-request list. The terminal `paired` outcome is recorded by the backend when an
-owner approval commits (from the tray, Settings or the window itself) and
-cleared by a new invitation or a cancel; the window never infers it from
-paired-device diffs. (F44 residual)
+(`idle|waiting|paired|expired`) and closes itself shortly after reporting the
+terminal `paired` outcome, which the backend records when the router admits the
+claim. A new invitation or a cancel clears it, and the window never infers it
+from paired-device diffs. (F44 residual)

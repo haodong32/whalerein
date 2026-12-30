@@ -150,11 +150,15 @@ from `UIPasteboard.hasStrings` only, because reading the contents on appearance
 raises the iOS paste prompt; the contents are read and validated on the explicit
 tap before use. A `tls_untrusted` pairing failure opens
 the CA sheet in place and retries automatically after import, and an insecure `http://` invitation shows a
-text and icon warning on the fingerprint page before it can be confirmed. The
-fingerprint page is driven by Core's side-effect-free `pairing_preflight` facts
-(canonical server origin, plaintext and local-network flags, bound-server
-conflict) plus the confirmed Host fingerprint. A conflict with a different bound
-self-hosted server is rejected before any pairing traffic starts. The active
+text and icon warning on the fingerprint page before it can be confirmed. An
+HTTPS invitation that carries the Hub fingerprint as an out-of-band `fp`
+parameter needs no fingerprint page: Core verifies the Noise responder against
+the scanned value and the flow shows a short connecting overlay and a paired
+checkmark instead. The fingerprint page remains the fallback for plaintext HTTP
+and for legacy links without `fp`, and is driven by Core's side-effect-free
+`pairing_preflight` facts (canonical server origin, plaintext and local-network
+flags, bound-server conflict) plus the confirmed Host fingerprint. A conflict
+with a different bound self-hosted server is rejected before any pairing traffic starts. The active
 instance's `isStandalone` flag is the only mode test; Cloud mode is never
 inferred from a missing Cloud model. Cloud Settings hides the device-management
 forget/revoke page, and a device reset can never route a Cloud instance into

@@ -11,6 +11,9 @@ const WINDOW_ICON: &[u8] = include_bytes!("../icons/preview/128x128@2x.png");
 #[cfg(not(feature = "preview"))]
 const WINDOW_ICON: &[u8] = include_bytes!("../../../assets/brand/png/whalerein-icon-192.png");
 
+/// Label of the window that owns Standalone pairing admission.
+pub(crate) const PAIRING_WINDOW_LABEL: &str = "pairing";
+
 #[derive(Clone, Copy)]
 pub enum WindowKind {
     Settings,
@@ -22,7 +25,7 @@ impl WindowKind {
     fn label(self) -> &'static str {
         match self {
             Self::Settings => "settings",
-            Self::Pairing => "pairing",
+            Self::Pairing => PAIRING_WINDOW_LABEL,
             Self::Advanced => "advanced",
         }
     }
@@ -46,7 +49,7 @@ impl WindowKind {
     fn size(self) -> (f64, f64) {
         match self {
             Self::Settings => (520.0, 580.0),
-            Self::Pairing => (460.0, 560.0),
+            Self::Pairing => (420.0, 480.0),
             Self::Advanced => (520.0, 580.0),
         }
     }
@@ -79,6 +82,17 @@ fn open_route<R: Runtime>(app: &AppHandle<R>, kind: WindowKind, route: &str) -> 
         .visible(true)
         .build()
         .map_err(|error| error.to_string())?;
+    if matches!(kind, WindowKind::Pairing) {
+        // Closing the window in any way (native close button, OS, or an app
+        // quirk that destroys it) must invalidate the invitation it displayed.
+        // The command paths clear it before closing; this covers the rest.
+        let app = app.clone();
+        window.on_window_event(move |event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                crate::commands::clear_pairing_invitation(&app);
+            }
+        });
+    }
     window.set_focus().map_err(|error| error.to_string())?;
     Ok(())
 }
@@ -98,8 +112,10 @@ mod tests {
     fn main_and_advanced_are_separate_compact_windows() {
         assert_ne!(WindowKind::Settings.label(), WindowKind::Advanced.label());
         assert_eq!(WindowKind::Settings.size(), (520.0, 580.0));
+        assert_eq!(WindowKind::Pairing.size(), (420.0, 480.0));
         assert_eq!(WindowKind::Advanced.size(), (520.0, 580.0));
         assert_eq!(WindowKind::Advanced.hash(), "#/advanced");
+        assert_eq!(WindowKind::Pairing.label(), PAIRING_WINDOW_LABEL);
     }
 }
 
@@ -123,7 +139,7 @@ mod mock_window_tests {
                 "pairing",
                 "Pair a device",
                 "#/pairing",
-                (460.0, 560.0),
+                (420.0, 480.0),
             ),
             (
                 WindowKind::Advanced,

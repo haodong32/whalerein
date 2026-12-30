@@ -82,9 +82,10 @@
     // Track the fields that build the enrollment code; the token never leaves
     // this component except as the one-shot URI handed to the bridge.
     if (manualIncomplete) {
+      // A half-built manual URI is not a code yet. Invalidate the in-flight
+      // verdict without clearing the last one shown: `currentParsed` already
+      // refuses to act on a verdict that does not belong to the exact input.
       parseSeq += 1;
-      parsed = null;
-      parsedFor = null;
       return;
     }
     void refreshParsed(rawEnrollment);
@@ -92,11 +93,15 @@
 
   async function refreshParsed(raw: string) {
     const seq = ++parseSeq;
-    parsed = null;
-    parsedFor = null;
     if (!raw.trim()) {
+      // An emptied field has no verdict at all.
+      parsed = null;
+      parsedFor = null;
       return;
     }
+    // Re-parse without clearing the previous verdict: the identity gate below
+    // keeps it unusable until the new response lands, so the field must not
+    // flicker through an empty state on every keystroke.
     try {
       const info = await bridge.parseStandaloneEnrollUri(raw);
       if (seq === parseSeq) {
@@ -271,26 +276,41 @@
 >
   {#if succeeded}
     <div class="enroll-success">
-      <Notice tone="success" title="Self-hosted server connected" live>
+      <div class="enroll-success-mark" aria-hidden="true">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+          <path
+            d="M5 12.5L9.5 17L19 7.5"
+            stroke="currentColor"
+            stroke-width="2.2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+      </div>
+      <h2 class="enroll-success-title" role="status">Self-hosted server connected</h2>
+      <p class="enroll-success-copy">
         This Hub is enrolled with <strong>{parsedOrigin || 'the server'}</strong> and the relay channel
         is reachable.
-      </Notice>
-      <section class="enroll-steps" aria-label="Enrollment diagnostics">
-        <h3>Connection check</h3>
-        {#each steps as step (step.id)}
-          <div class="enroll-step" data-step={step.id} data-status={step.status}>
-            <div class="enroll-step-head">
-              <span class="enroll-step-label">{step.label}</span>
-              <Badge tone={step.tone}>{step.statusLabel}</Badge>
-            </div>
-            {#if step.message}<p class="enroll-step-message">{step.message}</p>{/if}
-          </div>
-        {/each}
-      </section>
+      </p>
       <div class="enroll-actions">
-        <Button onclick={pairFirstPhone}>Pair the first phone</Button>
+        <Button onclick={pairFirstPhone}>Pair a device</Button>
         <Button variant="secondary" onclick={() => (open = false)}>Done</Button>
       </div>
+      <details class="enroll-diagnostics">
+        <summary>Show diagnostics</summary>
+        <section class="enroll-steps" aria-label="Enrollment diagnostics">
+          <h3>Connection check</h3>
+          {#each steps as step (step.id)}
+            <div class="enroll-step" data-step={step.id} data-status={step.status}>
+              <div class="enroll-step-head">
+                <span class="enroll-step-label">{step.label}</span>
+                <Badge tone={step.tone}>{step.statusLabel}</Badge>
+              </div>
+              {#if step.message}<p class="enroll-step-message">{step.message}</p>{/if}
+            </div>
+          {/each}
+        </section>
+      </details>
     </div>
   {:else}
     <form class="enroll-form" onsubmit={submit}>
@@ -477,6 +497,52 @@
     display: grid;
     gap: 12px;
   }
+  .enroll-success {
+    justify-items: center;
+    text-align: center;
+  }
+  .enroll-success-mark {
+    display: grid;
+    place-items: center;
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--wr-success) 16%, transparent);
+    color: var(--wr-success);
+  }
+  .enroll-success-title {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 650;
+  }
+  .enroll-success-copy {
+    max-width: 40ch;
+    margin: 0;
+    color: var(--wr-text-muted);
+    font-size: 12.5px;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+  }
+  .enroll-diagnostics {
+    width: 100%;
+    padding: 10px 12px;
+    border: 1px solid var(--hub-rim);
+    border-radius: 10px;
+    background: var(--hub-recessed);
+    text-align: start;
+  }
+  .enroll-diagnostics summary {
+    color: var(--wr-text-muted);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .enroll-diagnostics .enroll-steps {
+    margin-block-start: 10px;
+    padding: 0;
+    border: 0;
+    background: none;
+  }
   .enroll-field {
     display: grid;
     gap: 6px;
@@ -587,5 +653,8 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 8px;
+  }
+  .enroll-success .enroll-actions {
+    justify-content: center;
   }
 </style>

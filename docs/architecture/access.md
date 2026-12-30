@@ -1067,12 +1067,17 @@ Host signature through the authenticated route attachment channel. Retries
 preserve the receipt time and expire after the summary freshness window.
 The directory reports only the two counts and their server-observed freshness.
 
-In standalone pairing, a verified Noise `FINISH` returns `pending_approval`
-rather than committing immediately; the client polls the claim until the local
-Hub owner approves, rejects, or the claim expires. After approval, Host persists
-`approved_pending_commit` and replays `COMMIT` idempotently through Access if
-transport drops before activation. Host-origin revocations (`HostGrantRevocation`)
-bind `(grant_id, grant_generation)` in the Ed25519 signature; Access treats
+In standalone pairing, a verified Noise `FINISH` never commits from the Device's
+proof alone. When the local Hub owner is displaying the matching invitation in
+the Pairing window, the Host admits the claim immediately and returns
+`approved_pending_commit`, so Access continues with `AUTHORIZE` and `COMMIT` in
+the same round trip. A `FINISH` for any other invitation (closed window, newer
+invitation, stale QR) is fenced with `pairing_fenced` and stages nothing. A Host
+composed without an owner UI keeps the manual path: `FINISH` returns
+`pending_approval` until the owner API decides or the claim expires. Once
+approved, Host persists `approved_pending_commit` and replays `COMMIT`
+idempotently through Access if transport drops before activation. Host-origin
+revocations (`HostGrantRevocation`) bind `(grant_id, grant_generation)` in the Ed25519 signature; Access treats
 delayed retries for a superseded grant generation as idempotent no-ops so a
 newly re-paired grant stays active.
 
