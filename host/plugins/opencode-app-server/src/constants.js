@@ -10,7 +10,7 @@
 export { ERROR, FENCED_METHODS } from '@whalerein/app-server-kit'
 
 /** Plugin implementation version reported as `server_version`. */
-export const SERVER_VERSION = '0.1.0'
+export const SERVER_VERSION = '0.2.0'
 
 /** Minimum OpenCode v2 version supported by this plugin. */
 export const MIN_OPENCODE_VERSION = '2.0.0'
