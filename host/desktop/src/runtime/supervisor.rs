@@ -154,7 +154,7 @@ impl InventoryPolls {
                 poll.generation != agent.visibility_generation
                     || poll.incarnation != *incarnation
                     || now >= poll.next_full
-            });
+            }) || !hub.inventory_present(&agent.public_id).unwrap_or(false);
             let next_full = if full_sweep {
                 now + FULL_INVENTORY_INTERVAL
             } else {

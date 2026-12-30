@@ -1191,6 +1191,9 @@ impl crate::AgentConnection for CodexConnection {
         &self,
         session: &NativeSessionId,
     ) -> Result<crate::WaitState, AdapterError> {
+        if !self.rpc.is_alive() {
+            return Err(AdapterError::Transport("connection is closed".into()));
+        }
         // Passive activity/baseline reads must never call `thread/resume`,
         // which loads an idle thread into the child process and can race
         // Codex Desktop/CLI over the same profile. Prefer cached state and
@@ -4233,6 +4236,15 @@ mod tests {
             .await
             .expect("waiting thread");
         assert_eq!(waiting.pending_input, vec![crate::WaitInput::Approval]);
+
+        // Once the RPC transport closes, cached threads must not be reported as live.
+        connection.rpc.close();
+        assert!(matches!(
+            connection
+                .read_wait_state(&NativeSessionId("thread-active".into()))
+                .await,
+            Err(AdapterError::Transport(_))
+        ));
     }
 
     async fn cached_thread(
