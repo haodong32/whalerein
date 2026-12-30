@@ -230,6 +230,39 @@ against the Debug `conversation.inline-images` scenario, whose fixture downloads
 materialize deterministic PNG bytes so the real ensure, hydrate and viewer
 gestures run without a Host.
 
+## Composer attachments and the picker surface
+
+The composer is a thin renderer of two Core projections:
+`ConversationSnapshot.completion` (the unified `/` and `@` popup) and
+`ConversationSnapshot.draft_local_uploads` / `draft_remote_refs` /
+`draft_active_skill` (the draft tray and skill chip). The shell forwards the
+draft text and the UTF-16 caret offset to Core with `UpdateComposerCursor`; Core
+decides whether a trigger is open, what matches, and what a committed item does
+to the draft. Choosing a completion dispatches `ApplyComposerCompletion`, and a
+remote Host path is opened through `RemoteBrowserSnapshot` /
+`OpenRemoteBrowser` rather than a shell-owned file browser.
+
+Presentation stays in `Views/ComposerAttachAnchorView`,
+`ComposerDraftTrayView`, `ComposerCompletionPopupView`,
+`RemoteFileBrowserView` and `RemoteFileBrowserHeaderView`, which consume the
+display enums in `Views/ComposerPickerModels.swift`. `Bridge/AppStateBridge+Picker.swift`
+maps the Core records into those enums, so a view never sees a UniFFI type
+directly and no picker policy lives in Swift. The remote browser header renders
+Core's projected breadcrumb trail, so a Windows Host's drive letter and `\`
+separators need no shell-side path parsing.
+
+Local bytes are staged by `Platform/Staging/LocalUploadStaging.swift`, which
+copies a `PhotosPickerItem`, camera capture, a pasted `UIPasteboard` image or a
+security-scoped `.fileImporter` URL into
+`Application Support/UploadStaging/` with `completeFileProtection` and
+`isExcludedFromBackup`. An oversized photo is re-encoded to the 4 MiB image
+bound only through `ImagePipeline`; the shell never decodes the file itself.
+Staged paths are handed to Core with `StageLocalUpload`, which owns the prompt
+bounds, the draft projection and the eventual inline or encrypted-relay
+delivery. An accepted send clears the Core draft and best-effort removes the
+staged file; a startup sweep drops orphans that no Core draft references.
+Remote drafts re-read a Host path instead of copying bytes.
+
 ## App shell
 
 - `AppEnvironment` is the only assembly point: service factory, preferences
