@@ -194,6 +194,67 @@ final class ComposerTextViewTests: XCTestCase {
         })
     }
 
+    func testImagePasteInterceptionOnlyWhenClipboardHasOnlyAnImage() {
+        XCTAssertTrue(
+            ComposerUITextView.shouldInterceptImagePaste(
+                hasImages: true,
+                hasStrings: false,
+                hasHandler: true
+            )
+        )
+        XCTAssertFalse(
+            ComposerUITextView.shouldInterceptImagePaste(
+                hasImages: true,
+                hasStrings: true,
+                hasHandler: true
+            ),
+            "a mixed clipboard keeps the standard Paste item"
+        )
+        XCTAssertFalse(
+            ComposerUITextView.shouldInterceptImagePaste(
+                hasImages: true,
+                hasStrings: false,
+                hasHandler: false
+            ),
+            "without a stage handler the text view must not swallow Paste"
+        )
+        XCTAssertFalse(
+            ComposerUITextView.shouldInterceptImagePaste(
+                hasImages: false,
+                hasStrings: false,
+                hasHandler: true
+            )
+        )
+    }
+
+    func testCoordinatorReportsUTF16CursorAndText() {
+        var text = ""
+        var focused = false
+        var reported: [(String, Int)] = []
+        var representable = ComposerTextView(
+            text: Binding(get: { text }, set: { text = $0 }),
+            placeholder: "Message",
+            isFocused: Binding(get: { focused }, set: { focused = $0 })
+        )
+        representable.onSelectionChange = { reported.append(($0, $1)) }
+        let coordinator = representable.makeCoordinator()
+
+        let textView = ComposerUITextView(textInsets: ComposerTextView.defaultInsets)
+        coordinator.textView = textView
+        textView.text = "héllo @fi"
+        textView.selectedRange = NSRange(location: 9, length: 0)
+
+        coordinator.textViewDidChange(textView)
+        coordinator.textViewDidChangeSelection(textView)
+
+        XCTAssertEqual(reported.last?.0, "héllo @fi")
+        XCTAssertEqual(
+            reported.last?.1,
+            9,
+            "the reported offset must be UTF-16, matching Core's cursor contract"
+        )
+    }
+
     func testShortcutActionAvailabilityDefersToActiveIMEComposition() {
         let textView = ComposerUITextView(textInsets: ComposerTextView.defaultInsets)
         let submit = #selector(ComposerUITextView.handleSubmitKeyCommand)
@@ -206,5 +267,47 @@ final class ComposerTextViewTests: XCTestCase {
         XCTAssertNil(
             textView.shortcutActionAvailability(for: #selector(UIResponderStandardEditActions.copy(_:)), isComposing: true)
         )
+    }
+
+    // MARK: - Inline command/skill highlighting
+
+    func testApplyHighlightedRangesStylesRecognizedPrefixAndPreservesCaret() {
+        let textView = ComposerUITextView(textInsets: ComposerTextView.defaultInsets)
+        textView.tintColor = .systemBlue
+        textView.text = "/review check logs"
+        textView.selectedRange = NSRange(location: 12, length: 0)
+
+        textView.applyHighlightedRanges([NSRange(location: 0, length: 7)])
+
+        let attributed = try? XCTUnwrap(textView.attributedText)
+        XCTAssertEqual(attributed?.string, "/review check logs")
+        let tokenColor = attributed?.attribute(.foregroundColor, at: 1, effectiveRange: nil) as? UIColor
+        let bodyColor = attributed?.attribute(.foregroundColor, at: 10, effectiveRange: nil) as? UIColor
+        XCTAssertEqual(tokenColor, .systemBlue)
+        XCTAssertEqual(bodyColor, .label)
+        XCTAssertEqual(textView.selectedRange, NSRange(location: 12, length: 0))
+        XCTAssertEqual(textView.typingAttributes[.foregroundColor] as? UIColor, .label)
+    }
+
+    func testApplyHighlightedRangesIgnoresOutOfBoundsAndClearsCleanly() {
+        let textView = ComposerUITextView(textInsets: ComposerTextView.defaultInsets)
+        textView.tintColor = .systemBlue
+        textView.text = "/review"
+
+        textView.applyHighlightedRanges([
+            NSRange(location: 0, length: 7),
+            NSRange(location: 10, length: 5),
+            NSRange(location: -1, length: 3)
+        ])
+        let highlighted = textView.attributedText.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor
+        XCTAssertEqual(highlighted, .systemBlue)
+
+        textView.applyHighlightedRanges([])
+        let cleared = textView.attributedText.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor
+        XCTAssertEqual(cleared, .label)
+
+        textView.text = ""
+        textView.applyHighlightedRanges([NSRange(location: 0, length: 7)])
+        XCTAssertEqual(textView.typingAttributes[.foregroundColor] as? UIColor, .label)
     }
 }

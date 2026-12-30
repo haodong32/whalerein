@@ -25,16 +25,22 @@ use crate::history::{HistoryContinuation, HistoryPage, HistoryPageRequest, Histo
 use tokio::sync::mpsc;
 
 use crate::app_state::backend::{
-    AttachmentDescriptor, AttachmentRequest, BoxFuture, CoreBackend, HostMonitorSubscription,
-    LiveActivityRegistrationRequest, PushRegistrationRequest, RetainedOperation,
-    RetainedOperations, SendFollowResult, SessionSubscription, ShellStatus,
+    AttachmentDescriptor, AttachmentRequest, BoxFuture, ComposerCommandInfo, CoreBackend,
+    DirectoryPage, HostMonitorSubscription, LiveActivityRegistrationRequest,
+    PushRegistrationRequest, RemoteDirEntry, RemoteFsCapabilities, RetainedOperation,
+    RetainedOperations, SendAttachments, SendFollowResult, SessionSubscription, ShellStatus,
+    WorkspaceSearchPage,
 };
 use crate::app_state::controller::{AppController, FixedClock};
 use crate::app_state::error::{AppError, AppResult, ErrorCode};
 use crate::app_state::snapshot::{
+    AppCompletionItem, AppCompletionItemKind, AppCompletionStatus, AppDraftLocalUpload,
+    AppDraftRemoteRef, AppDraftUploadState, AppRemoteBrowserAnchor, AppRemoteBrowserEntry,
+    AppRemoteBrowserFilter, AppRemoteBrowserLoadState, AppRemoteBrowserMode, AppRemoteEntryKind,
     CloudAccountProfile, CloudAccountSessionInfo, CloudAuthAttemptInfo, CloudConnectOutcome,
     CloudDirectoryHostEntry, CloudHostAccess, CloudSnapshot, PushLiveActivityView,
-    PushRegistrationView, PushSnapshot, RecoverySignal, SessionActivityPhase, SessionRef,
+    PushRegistrationView, PushSnapshot, RecoverySignal, RemoteBrowserSnapshot,
+    SessionActivityPhase, SessionRef,
 };
 
 use std::sync::Arc;
@@ -83,6 +89,169 @@ pub struct Scenario {
     /// real inline-image -> lightbox path without a Host. Production scenarios
     /// never materialize bytes.
     pub materialize_attachments: bool,
+    /// Seeded remote filesystem policy for the picker scenarios.
+    pub remote_fs: Option<RemoteFsScenario>,
+    /// Seeded remote browser projection (already-loaded page, offline, ...).
+    pub remote_browser: Option<RemoteBrowserSnapshot>,
+    /// Seeded `/` catalog.
+    pub composer_commands: Vec<ComposerCommandInfo>,
+    /// Seeded completion popup for the completion scenarios.
+    pub completion: Option<CompletionSeed>,
+    /// Seeded composer draft attachment payload.
+    pub draft_text: Option<String>,
+    pub draft_remote_refs: Vec<AppDraftRemoteRef>,
+    pub draft_local_uploads: Vec<AppDraftLocalUpload>,
+}
+
+/// Seeded remote filesystem policy for deterministic picker scenarios.
+#[derive(Clone, Default)]
+pub struct RemoteFsScenario {
+    pub capabilities: RemoteFsCapabilities,
+    /// Directory pages keyed by requested path (`""` resolves to `$HOME`).
+    pub directories: HashMap<String, DirectoryPage>,
+    /// Search pages keyed by query.
+    pub searches: HashMap<String, WorkspaceSearchPage>,
+    /// Report a confirmed offline Host.
+    pub offline: bool,
+    /// Paths that fail with a permission error.
+    pub permission_denied: Vec<String>,
+}
+
+impl RemoteFsScenario {
+    /// Standard macOS-like picker tree used by the workspace scenario.
+    pub fn workspace() -> Self {
+        let home = "/Users/me".to_owned();
+        let workspace = "/Users/me/whalerein".to_owned();
+        let directories = HashMap::from([
+            (
+                String::new(),
+                DirectoryPage {
+                    canonical_path: home.clone(),
+                    home_path: home.clone(),
+                    parent_path: None,
+                    entries: vec![
+                        dir_entry("whalerein", &workspace, "whalerein"),
+                        dir_entry("Documents", "/Users/me/Documents", "Documents"),
+                        file_entry("notes.md", "/Users/me/notes.md", "notes.md", 1_024),
+                    ],
+                    total_count: 3,
+                    truncated: false,
+                    next_cursor: None,
+                },
+            ),
+            (
+                home.clone(),
+                DirectoryPage {
+                    canonical_path: home.clone(),
+                    home_path: home.clone(),
+                    parent_path: None,
+                    entries: vec![
+                        dir_entry("whalerein", &workspace, "whalerein"),
+                        dir_entry("Documents", "/Users/me/Documents", "Documents"),
+                        file_entry("notes.md", "/Users/me/notes.md", "notes.md", 1_024),
+                    ],
+                    total_count: 3,
+                    truncated: false,
+                    next_cursor: None,
+                },
+            ),
+            (
+                workspace.clone(),
+                DirectoryPage {
+                    canonical_path: workspace.clone(),
+                    home_path: home.clone(),
+                    parent_path: Some(home.clone()),
+                    entries: vec![
+                        dir_entry("src", &format!("{workspace}/src"), "src"),
+                        file_entry(
+                            "README.md",
+                            &format!("{workspace}/README.md"),
+                            "README.md",
+                            2_048,
+                        ),
+                        file_entry(
+                            "photo.png",
+                            &format!("{workspace}/photo.png"),
+                            "photo.png",
+                            4_096,
+                        ),
+                    ],
+                    total_count: 3,
+                    truncated: false,
+                    next_cursor: None,
+                },
+            ),
+        ]);
+        let searches = HashMap::from([(
+            "read".to_owned(),
+            WorkspaceSearchPage {
+                canonical_root: workspace.clone(),
+                entries: vec![
+                    file_entry(
+                        "README.md",
+                        &format!("{workspace}/README.md"),
+                        "README.md",
+                        2_048,
+                    ),
+                    file_entry(
+                        "reader.rs",
+                        &format!("{workspace}/src/reader.rs"),
+                        "src/reader.rs",
+                        8_192,
+                    ),
+                ],
+                truncated: false,
+            },
+        )]);
+        Self {
+            capabilities: RemoteFsCapabilities {
+                browse: true,
+                mkdir: true,
+                file_attachments: true,
+                composer_commands: true,
+            },
+            directories,
+            searches,
+            offline: false,
+            permission_denied: Vec::new(),
+        }
+    }
+}
+
+fn dir_entry(name: &str, full_path: &str, relative: &str) -> RemoteDirEntry {
+    RemoteDirEntry {
+        name: name.to_owned(),
+        full_path: full_path.to_owned(),
+        relative_path: relative.to_owned(),
+        kind: crate::api::RemoteEntryKind::Directory,
+        is_hidden: false,
+        size_bytes: 0,
+    }
+}
+
+fn file_entry(name: &str, full_path: &str, relative: &str, size: u64) -> RemoteDirEntry {
+    RemoteDirEntry {
+        name: name.to_owned(),
+        full_path: full_path.to_owned(),
+        relative_path: relative.to_owned(),
+        kind: if name.ends_with(".png") {
+            crate::api::RemoteEntryKind::Image
+        } else {
+            crate::api::RemoteEntryKind::File
+        },
+        is_hidden: false,
+        size_bytes: size,
+    }
+}
+
+/// Seeded completion popup for one scenario.
+#[derive(Clone)]
+pub struct CompletionSeed {
+    pub text: String,
+    pub cursor_utf16: u32,
+    pub status: AppCompletionStatus,
+    pub can_browse: bool,
+    pub items: Vec<AppCompletionItem>,
 }
 
 /// One scenario descriptor for shell menus and tests.
@@ -198,6 +367,51 @@ impl AppController {
             app.conversation
                 .apply_capabilities(state.capabilities.get(active).cloned(), state.running);
             app.conversation.seed_last_turn_phase(state.last_turn_phase);
+            if state.remote_fs.is_some() {
+                // The backend already serves the seeded tree; nothing to seed
+                // into the store until the picker opens.
+            }
+            if let Some(seed) = state.remote_browser.clone() {
+                app.remote_browser.seed(&seed);
+            }
+            app.conversation.seed_draft(
+                state.draft_text.clone(),
+                state.draft_local_uploads.clone(),
+                state.draft_remote_refs.clone(),
+            );
+            let catalog: Vec<AppCompletionItem> = state
+                .composer_commands
+                .iter()
+                .map(|command| AppCompletionItem {
+                    id: command.id.clone(),
+                    title: command.trigger_name.clone(),
+                    subtitle: command.description.clone(),
+                    trigger_name: command.trigger_name.clone(),
+                    kind: match command.kind {
+                        crate::api::ComposerCommandKind::Command => {
+                            crate::app_state::snapshot::AppCompletionItemKind::Command
+                        }
+                        crate::api::ComposerCommandKind::Skill => {
+                            crate::app_state::snapshot::AppCompletionItemKind::Skill
+                        }
+                    },
+                    instant: command.instant,
+                    path: None,
+                })
+                .collect();
+            if !catalog.is_empty() {
+                app.conversation.set_completion_catalog(catalog.clone());
+            }
+            if let Some(seed) = state.completion.clone() {
+                app.conversation.update_composer(
+                    seed.text.clone(),
+                    seed.cursor_utf16,
+                    &catalog,
+                    seed.can_browse,
+                    seed.status,
+                    seed.items.clone(),
+                );
+            }
             let page = HistoryPage {
                 source: HistorySource::Online,
                 projection: "projection".to_owned(),

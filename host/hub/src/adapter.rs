@@ -11,10 +11,10 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use crate::types::{
-    ActivityEvent, ApprovalRequest, CapabilitySet, Completeness, Decision, HistoryCursor,
-    HistoryMessage, HistoryPage, InstanceIdentity, Interests, MessageReplyEvidence, NativeCommand,
-    NativeSessionId, QuestionAnswer, QuestionRequest, QueueSnapshot, RejectCode, RuntimeState,
-    SessionPage, SessionSummary, SourceEvent, StoreKind,
+    ActivityEvent, ApprovalRequest, CapabilitySet, Completeness, ComposerCommand, Decision,
+    HistoryCursor, HistoryMessage, HistoryPage, InstanceIdentity, Interests, MessageReplyEvidence,
+    NativeCommand, NativeSessionId, QuestionAnswer, QuestionRequest, QueueSnapshot, RejectCode,
+    RuntimeState, SessionPage, SessionSummary, SourceEvent, StoreKind,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -403,6 +403,19 @@ pub trait AgentConnection: Send + Sync {
     }
 
     async fn close_attachment(&self, _handle: &str, _cancel: bool) -> Result<(), AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
+
+    /// Read the Source's composer `/` command and skill catalog for one Agent
+    /// instance (`session` is `None` for the instance-wide catalog).
+    ///
+    /// A Source that cannot prove a catalog returns [`AdapterError::Unsupported`]
+    /// so the Host advertises `HostCapabilities.composer_commands = false`
+    /// instead of fabricating entries.
+    async fn composer_commands(
+        &self,
+        _session: Option<&NativeSessionId>,
+    ) -> Result<Vec<ComposerCommand>, AdapterError> {
         Err(AdapterError::Unsupported)
     }
 }

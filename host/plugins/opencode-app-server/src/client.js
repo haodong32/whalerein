@@ -161,6 +161,14 @@ export function createClient(ctx, directory) {
     agentList: () => call(async () => unwrapData(
       await requireMethod(ctx.agent?.list, 'agent.list').call(ctx.agent),
     )),
+    commandList: () => call(async () => {
+      if (typeof ctx.command?.list !== 'function') return []
+      return unwrapData(await ctx.command.list())
+    }),
+    skillList: () => call(async () => {
+      if (typeof ctx.skill?.list !== 'function') return []
+      return unwrapData(await ctx.skill.list())
+    }),
     eventSubscribe: () => call(() => requireMethod(ctx.event?.subscribe, 'event.subscribe').call(ctx.event)),
   }
 }

@@ -16,12 +16,13 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc};
 use whalerein_hub::{
     ActivityEvent, AdapterError, AgentConnection, ApprovalRequest, CapabilitySet, Completeness,
-    CreateRequest, CreatedSession, Decision, DeliveryMode, ExecutionOutcome, HistoryCursor,
-    HistoryPage, InstanceIdentity, Interests, MessageReplyEvidence, ModelCatalog, ModelGroup,
-    ModelOption, NativeAttachmentRef, NativeCommand, NativeSessionId, NativeTurnId, QuestionAnswer,
-    QuestionOption, QuestionRequest, QueueEntry, QueueSnapshot, Receipt, RejectCode, RuntimeState,
-    ScopeProof, SessionPage, SessionSummary, SourceAttachment, SourceAttachmentChunk, SourceEvent,
-    TurnInput, WaitInput, WaitObservation, WaitReason, WaitState, WatchStream,
+    ComposerCommand, ComposerCommandKind, CreateRequest, CreatedSession, Decision, DeliveryMode,
+    ExecutionOutcome, HistoryCursor, HistoryPage, InstanceIdentity, Interests,
+    MessageReplyEvidence, ModelCatalog, ModelGroup, ModelOption, NativeAttachmentRef,
+    NativeCommand, NativeSessionId, NativeTurnId, QuestionAnswer, QuestionOption, QuestionRequest,
+    QueueEntry, QueueSnapshot, Receipt, RejectCode, RuntimeState, ScopeProof, SessionPage,
+    SessionSummary, SourceAttachment, SourceAttachmentChunk, SourceEvent, TurnInput, WaitInput,
+    WaitObservation, WaitReason, WaitState, WatchStream,
 };
 
 use whalerein_hub::question::{
@@ -31,10 +32,11 @@ use whalerein_hub::question::{
 
 use crate::discovery::Instance;
 use crate::protocol::{
-    ApprovalItem, Initialize, Notification, QuestionItem, WireHistoryBatch, WireHistoryReset,
-    WireLiveChunk, WireLiveEnded, WireLiveStarted, WireModelCatalog, WireModelSelection,
-    WireQueueChanged, WireQueuedItem, WireRunPhase, WireSessionList, WireSessionState,
-    WireSessionSummary, WireSessionUpserted, WireWaitResult, WireWaitState, WireWaitStateReply,
+    ApprovalItem, Initialize, Notification, QuestionItem, WireCommandList, WireHistoryBatch,
+    WireHistoryReset, WireLiveChunk, WireLiveEnded, WireLiveStarted, WireModelCatalog,
+    WireModelSelection, WireQueueChanged, WireQueuedItem, WireRunPhase, WireSessionList,
+    WireSessionState, WireSessionSummary, WireSessionUpserted, WireWaitResult, WireWaitState,
+    WireWaitStateReply, REMOTE_REF_CAPABILITY, STAGED_FILE_CAPABILITY,
 };
 use crate::spec::ProductSpec;
 use crate::transport::{RpcFailure, Transport};
@@ -1150,14 +1152,16 @@ impl AgentConnection for AppServerConnection {
                 if !request_id.is_empty() && request_id.len() <= 128 {
                     params["client_request_id"] = json!(request_id);
                 }
-                let (text, images) = match input {
-                    TurnInput::Text(text) => (text, Vec::new()),
+                let (text, images, files, remote_refs) = match input {
+                    TurnInput::Text(text) => (text, Vec::new(), Vec::new(), Vec::new()),
                     TurnInput::Steer { turn, text } => {
                         params["mode"] = json!("steer");
                         params["expected_turn"] = json!(turn.0);
-                        (text, Vec::new())
+                        (text, Vec::new(), Vec::new(), Vec::new())
                     }
-                    TurnInput::WithImages { text, images } => (text, images),
+                    TurnInput::WithImages { text, images } => {
+                        (text, images, Vec::new(), Vec::new())
+                    }
                     TurnInput::Deliver { text, images, mode } => {
                         if mode == DeliveryMode::StartIfIdle
                             && self.session_state(&session).await?.running
@@ -1172,17 +1176,75 @@ impl AgentConnection for AppServerConnection {
                         if mode == DeliveryMode::Steer {
                             params["mode"] = json!("steer");
                         }
-                        (text, images)
+                        (text, images, Vec::new(), Vec::new())
+                    }
+                    TurnInput::Content {
+                        text,
+                        images,
+                        files,
+                        remote_refs,
+                        mode,
+                    } => {
+                        if mode == DeliveryMode::StartIfIdle
+                            && self.session_state(&session).await?.running
+                        {
+                            return Ok(reject(
+                                RejectCode::Conflict,
+                                "session already has a running turn",
+                            ));
+                        }
+                        if mode == DeliveryMode::Steer {
+                            params["mode"] = json!("steer");
+                        }
+                        (text, images, files, remote_refs)
                     }
                 };
                 params["content"] = json!(text);
-                if !images.is_empty() {
-                    params["attachments"] = Value::Array(images.into_iter().map(|image| {
-                            json!({
-                                "type": "image", "mediaType": image.media_type, "name": image.name,
-                                "data": STANDARD.encode(image.data),
-                            })
-                    }).collect());
+                let mut attachments: Vec<Value> = images
+                    .into_iter()
+                    .map(|image| {
+                        json!({
+                            "type": "image", "mediaType": image.media_type, "name": image.name,
+                            "data": STANDARD.encode(image.data),
+                        })
+                    })
+                    .collect();
+                // Additive, capability-gated parts: a product that does not
+                // advertise the token must reject the whole submission instead
+                // of silently dropping content.
+                if !files.is_empty() {
+                    if !self.hello.supports(STAGED_FILE_CAPABILITY) {
+                        return Ok(reject(
+                            RejectCode::Unsupported,
+                            "App Server does not accept staged_file content parts",
+                        ));
+                    }
+                    attachments.extend(files.into_iter().map(|file| {
+                        json!({
+                            "type": "staged_file", "path": file.path,
+                            "mediaType": file.media_type, "name": file.name,
+                        })
+                    }));
+                }
+                if !remote_refs.is_empty() {
+                    if !self.hello.supports(REMOTE_REF_CAPABILITY) {
+                        return Ok(reject(
+                            RejectCode::Unsupported,
+                            "App Server does not accept remote_ref content parts",
+                        ));
+                    }
+                    attachments.extend(remote_refs.into_iter().map(|remote| {
+                        json!({
+                            "type": "remote_ref", "path": remote.path,
+                            "kind": match remote.kind {
+                                whalerein_hub::RemotePathKind::File => "file",
+                                whalerein_hub::RemotePathKind::Directory => "directory",
+                            },
+                        })
+                    }));
+                }
+                if !attachments.is_empty() {
+                    params["attachments"] = Value::Array(attachments);
                 }
                 ("session.send", params, request_id)
             }
@@ -1529,6 +1591,47 @@ impl AgentConnection for AppServerConnection {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(handle);
         Ok(())
+    }
+
+    async fn composer_commands(
+        &self,
+        session: Option<&NativeSessionId>,
+    ) -> Result<Vec<ComposerCommand>, AdapterError> {
+        // The product binds this method only when it can prove its own catalog;
+        // an unadvertised method means the Hub advertises no `composer_commands`
+        // capability instead of receiving fabricated entries.
+        let list: WireCommandList = self.call("commands.list", session_filter(session)).await?;
+        let mut seen = std::collections::HashSet::new();
+        let mut commands = Vec::with_capacity(list.entries.len());
+        for entry in list.entries {
+            if entry.id.is_empty() || entry.trigger_name.is_empty() {
+                return Err(AdapterError::Protocol(
+                    "App Server command catalog entry is missing an id or trigger name".into(),
+                ));
+            }
+            if !seen.insert(entry.id.clone()) {
+                return Err(AdapterError::Protocol(
+                    "App Server command catalog repeats an entry id".into(),
+                ));
+            }
+            let kind = match entry.kind.as_str() {
+                "command" => ComposerCommandKind::Command,
+                "skill" => ComposerCommandKind::Skill,
+                _ => {
+                    return Err(AdapterError::Protocol(
+                        "App Server command catalog has an unknown entry kind".into(),
+                    ))
+                }
+            };
+            commands.push(ComposerCommand {
+                id: entry.id,
+                trigger_name: entry.trigger_name,
+                description: entry.description,
+                kind,
+                instant: entry.instant,
+            });
+        }
+        Ok(commands)
     }
 }
 

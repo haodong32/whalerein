@@ -1,8 +1,8 @@
 use std::io::ErrorKind;
 
 use super::*;
-use crate::api::image_input::validate_message_images;
-use crate::api::{Environment, MessageImage};
+use crate::api::image_input::{validate_message_images, validate_message_images_extended};
+use crate::api::{Environment, MessageImage, OutgoingMessageAttachments};
 use crate::app_state::LastSessionRef;
 use crate::configuration::writer;
 
@@ -268,20 +268,104 @@ impl Core {
         mode: DeliveryMode,
         images: &[MessageImage],
     ) -> CoreResult<SendOperation> {
+        let mut images = images.to_vec();
+        self.submit_message_payload(
+            operation_id,
+            key,
+            text,
+            mode,
+            &mut images,
+            &OutgoingMessageAttachments::default(),
+        )
+        .await
+    }
+
+    /// Submit one message together with the draft attachments Core retained.
+    ///
+    /// Photo/camera images travel through `SendMessage.images`. General local
+    /// files are sealed locally and published as one Access relay object each in
+    /// Cloud (relay) mode, or attached inline on the Direct/Standalone path
+    /// within the tighter inline budget. Remote Host references are forwarded as
+    /// zero-byte paths.
+    pub async fn submit_message_operation_with_attachments(
+        &self,
+        operation_id: &str,
+        key: &SessionKey,
+        text: &str,
+        mode: DeliveryMode,
+        attachments: &OutgoingMessageAttachments,
+    ) -> CoreResult<SendOperation> {
+        let mut images = Vec::new();
+        self.submit_message_payload(operation_id, key, text, mode, &mut images, attachments)
+            .await
+    }
+
+    async fn submit_message_payload(
+        &self,
+        operation_id: &str,
+        key: &SessionKey,
+        text: &str,
+        mode: DeliveryMode,
+        images: &mut Vec<MessageImage>,
+        attachments: &OutgoingMessageAttachments,
+    ) -> CoreResult<SendOperation> {
         self.authorized_session(key)?;
-        if text.trim().is_empty() && images.is_empty() {
+        let (uploaded_files, inline_files) = self
+            .prepare_attachment_parts(key, images, attachments)
+            .await?;
+        if attachments.is_empty() && uploaded_files.is_empty() && inline_files.is_empty() {
+            // The plain CLI/legacy path keeps its original image bound.
+            validate_message_images(images)?;
+        } else {
+            validate_message_images_extended(images)?;
+        }
+        if text.trim().is_empty()
+            && images.is_empty()
+            && uploaded_files.is_empty()
+            && inline_files.is_empty()
+            && attachments.remote_refs.is_empty()
+        {
             return Err(CoreError::InvalidInput("message is empty".into()));
         }
-        validate_message_images(images)?;
+        let remote_refs: Vec<whalerein_proto::RemoteFileRef> = attachments
+            .remote_refs
+            .iter()
+            .map(|remote_ref| whalerein_proto::RemoteFileRef {
+                path: remote_ref.path.clone(),
+                kind: if remote_ref.directory {
+                    whalerein_proto::RemoteEntryKind::Directory as i32
+                } else {
+                    whalerein_proto::RemoteEntryKind::File as i32
+                },
+            })
+            .collect();
         let config = self.require_config()?;
         let path = self.send_record_path(operation_id)?;
         use sha2::{Digest, Sha256};
         let mut digest = Sha256::new();
         digest.update(format!("{}\n{text}", mode.as_str_name()));
-        for image in images {
+        for image in images.iter() {
             digest.update(image.media_type.as_bytes());
             digest.update([0]);
             digest.update(Sha256::digest(&image.data));
+        }
+        for remote_ref in &remote_refs {
+            digest.update(remote_ref.path.as_bytes());
+            digest.update((remote_ref.kind as u8).to_le_bytes());
+        }
+        for file in &uploaded_files {
+            digest.update(file.name.as_bytes());
+            digest.update([0]);
+            digest.update(file.media_type.as_bytes());
+            if let Some(object) = &file.object {
+                digest.update(&object.plaintext_sha256);
+            }
+        }
+        for file in &inline_files {
+            digest.update(file.name.as_bytes());
+            digest.update([0]);
+            digest.update(file.media_type.as_bytes());
+            digest.update(Sha256::digest(&file.data));
         }
         let intent = self
             .cache()?
@@ -331,6 +415,9 @@ impl Core {
                         .iter()
                         .map(whalerein_proto::ImageInput::from)
                         .collect(),
+                    remote_refs,
+                    uploaded_files,
+                    inline_files,
                 },
             )),
         };
@@ -356,6 +443,152 @@ impl Core {
         }
         self.write_send_record(&record)?;
         Ok(record.outcome)
+    }
+
+    /// Read the staged local bytes and build the file attachment wire parts.
+    ///
+    /// Images are appended to `images`; non-image files become either relay
+    /// objects (Cloud/relay deployments) or bounded inline files.
+    async fn prepare_attachment_parts(
+        &self,
+        key: &SessionKey,
+        images: &mut Vec<MessageImage>,
+        attachments: &OutgoingMessageAttachments,
+    ) -> CoreResult<(
+        Vec<whalerein_proto::UploadedFileRef>,
+        Vec<whalerein_proto::FileInput>,
+    )> {
+        if attachments.remote_refs.len() > 20 {
+            return Err(CoreError::InvalidInput("too many remote references".into()));
+        }
+        let relay = self
+            .instance
+            .as_ref()
+            .is_some_and(|instance| instance.cloud.is_some());
+        let mut uploaded_files = Vec::new();
+        let mut inline_files = Vec::new();
+        let mut inline_total = 0u64;
+        let mut file_count = 0usize;
+        for local in &attachments.local {
+            let data = std::fs::read(&local.staging_path).map_err(|_| {
+                CoreError::InvalidInput("attachment staging file is missing".into())
+            })?;
+            if local.image || crate::api::is_image_media_type(&local.media_type) {
+                images.push(MessageImage {
+                    media_type: local.media_type.clone(),
+                    name: local.name.clone(),
+                    data,
+                });
+                continue;
+            }
+            file_count += 1;
+            if file_count > crate::api::MAX_ATTACHMENT_FILES {
+                return Err(CoreError::InvalidInput("too many file attachments".into()));
+            }
+            if data.len() as u64 > crate::api::MAX_RELAY_ATTACHMENT_BYTES {
+                return Err(CoreError::payload_too_large(
+                    "a file attachment exceeds the 15 MiB relay object bound",
+                ));
+            }
+            if relay {
+                let object = self
+                    .publish_attachment_object(&key.host_id, &local.id, &data)
+                    .await?;
+                uploaded_files.push(whalerein_proto::UploadedFileRef {
+                    object: Some(object),
+                    media_type: local.media_type.clone(),
+                    name: local.name.clone(),
+                });
+            } else {
+                if data.len() as u64 > crate::api::MAX_INLINE_ATTACHMENT_BYTES {
+                    return Err(CoreError::Unsupported);
+                }
+                inline_total = inline_total.saturating_add(data.len() as u64);
+                if inline_total > crate::api::MAX_INLINE_ATTACHMENT_TOTAL_BYTES {
+                    return Err(CoreError::payload_too_large(
+                        "inline attachments exceed the 4 MiB budget",
+                    ));
+                }
+                inline_files.push(whalerein_proto::FileInput {
+                    media_type: local.media_type.clone(),
+                    name: local.name.clone(),
+                    data,
+                });
+            }
+        }
+        Ok((uploaded_files, inline_files))
+    }
+
+    /// Resolve the Host channel an attachment reservation is scoped to.
+    ///
+    /// Access rejects a relay reservation whose channel id is empty, so reuse the
+    /// cached Host channel and only establish one on a cold start. The
+    /// reservation then carries the same device/Host grant as the send it
+    /// belongs to.
+    pub(super) async fn attachment_channel_id(&self, host_id: &str) -> CoreResult<String> {
+        if let Some(channel) = self.runtime.channel(host_id) {
+            return Ok(channel.channel_id().to_owned());
+        }
+        Ok(self
+            .ensure_channel_inner(host_id, false, None)
+            .await?
+            .channel
+            .channel_id()
+            .to_owned())
+    }
+
+    /// Seal one staged file and publish it as one Access relay object.
+    async fn publish_attachment_object(
+        &self,
+        host_id: &str,
+        part_id: &str,
+        plaintext: &[u8],
+    ) -> CoreResult<whalerein_proto::AttachmentObject> {
+        use whalerein_proto::{AttachmentObject, PayloadReference, RelayObjectReserveRequest};
+        let key_bytes: [u8; 32] = crate::util::random_bytes(32)
+            .try_into()
+            .map_err(|_| CoreError::Internal("attachment key generation failed".into()))?;
+        let (nonce, ciphertext) =
+            whalerein_crypto::seal_local(&key_bytes, crate::api::UPLOAD_OBJECT_AAD, plaintext)
+                .map_err(|_| CoreError::Internal("attachment sealing failed".into()))?;
+        let config = self.require_config()?;
+        let channel_id = self.attachment_channel_id(host_id).await?;
+        let reserve = RelayObjectReserveRequest {
+            relay_version: crate::access::transport::RELAY_EPOCH_V6,
+            host_id: host_id.to_owned(),
+            device_id: config.device_id.clone(),
+            session_id: self.cloud_session_id()?.unwrap_or_default(),
+            channel_id,
+            purpose: whalerein_proto::PayloadPurpose::AttachmentPart as i32,
+            part_id: part_id.to_owned(),
+            ciphertext_bytes: ciphertext.len() as u64,
+            sha256: crate::util::sha256(&ciphertext).to_vec(),
+            // A user can sit on the composer or retry a queued prompt after the
+            // upload. Access keeps relay objects for its storage retention
+            // window, while the reference still has to be live when the Host
+            // fetches it, so bound the reference well above one send attempt.
+            expires_at_unix_ms: crate::util::now_unix_ms() + 10 * 60_000,
+            ..RelayObjectReserveRequest::default()
+        };
+        let access = self.access_client().await?;
+        let object = access
+            .publish_relay_object(&reserve, &ciphertext)
+            .await
+            .map_err(CoreError::from)?;
+        Ok(AttachmentObject {
+            object: Some(PayloadReference {
+                object_id: object.object_id,
+                owner_node_id: object.owner_node_id,
+                ciphertext_bytes: object.ciphertext_bytes,
+                sha256: object.sha256,
+                expires_at_unix_ms: object.expires_at_unix_ms,
+                purpose: object.purpose,
+            }),
+            key: key_bytes.to_vec(),
+            nonce: nonce.to_vec(),
+            plaintext_sha256: crate::util::sha256(plaintext).to_vec(),
+            plaintext_bytes: plaintext.len() as u64,
+        })
     }
 
     pub async fn recover_send_operation(&self, id: &str) -> CoreResult<SendOperation> {
@@ -2584,5 +2817,25 @@ mod tests {
             !authoritative.status.remote_signout_pending,
             "a confirmed remote revoke retires the pending state"
         );
+    }
+
+    #[tokio::test]
+    async fn attachment_reservations_bind_the_real_host_channel() {
+        let (_directory, _path, core, access, _secrets) = paired_instance().await;
+        // Access rejects a relay reservation with an empty channel id, so the
+        // first attachment upload must establish (or reuse) a real Host channel.
+        let channel_id = core.attachment_channel_id("host-1").await.unwrap();
+        assert!(
+            !channel_id.is_empty(),
+            "an attachment reservation needs a real channel id"
+        );
+        // A second upload reuses the cached channel instead of opening another.
+        assert_eq!(
+            core.attachment_channel_id("host-1").await.unwrap(),
+            channel_id
+        );
+        let channel = core.ensure_channel("host-1", false).await.unwrap();
+        assert_eq!(channel.channel_id(), channel_id);
+        drop(access);
     }
 }

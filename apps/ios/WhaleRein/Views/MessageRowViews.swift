@@ -81,7 +81,7 @@ struct MessageRowView: View {
                     Task { await bridge.recoverCurrentSend(operationId: item.operationId) }
                 }
                 Button(L10n.conversationMessageResendAnyway.key) {
-                    Task { await bridge.resend(text: fullText) }
+                    Task { await bridge.resend(itemId: item.itemId, text: fullText) }
                 }
             } else {
                 Button(L10n.conversationMessageResend.key) {
@@ -89,7 +89,7 @@ struct MessageRowView: View {
                 }
                 Button(L10n.conversationMessageEdit.key) {
                     bridge.draftText = fullText
-                    Task { await bridge.discardLocalItem(item.itemId) }
+                    Task { await bridge.discardLocalItem(item.itemId, restoreToDraft: true) }
                 }
                 Button(L10n.conversationMessageDelete.key, role: .destructive) {
                     Task { await bridge.discardLocalItem(item.itemId) }
@@ -166,21 +166,93 @@ struct MessageRowView: View {
             let cacheKey,
             _,
             _,
-            _
+            let localPath
         ) = block.payload {
-            AttachmentBlockView(
-                bridge: bridge,
-                mediaType: mediaType,
-                name: name,
-                size: size,
-                available: available,
-                attachmentRef: reference,
-                cacheKey: cacheKey,
-                hostId: hostId,
-                sessionId: sessionId,
-                embeddedInBubble: true
-            )
+            if reference.isEmpty {
+                optimisticAttachmentView(
+                    mediaType: mediaType,
+                    name: name,
+                    size: size,
+                    localPath: localPath
+                )
+            } else {
+                AttachmentBlockView(
+                    bridge: bridge,
+                    mediaType: mediaType,
+                    name: name,
+                    size: size,
+                    available: available,
+                    attachmentRef: reference,
+                    cacheKey: cacheKey,
+                    localPath: localPath,
+                    hostId: hostId,
+                    sessionId: sessionId,
+                    embeddedInBubble: true
+                )
+            }
         }
+    }
+
+    private func optimisticAttachmentView(
+        mediaType: String,
+        name: String,
+        size: UInt64,
+        localPath: String?
+    ) -> some View {
+        let isImage = AttachmentCardPresentation.isImage(mediaType: mediaType)
+        return HStack(spacing: 10) {
+            if isImage, let localPath, !localPath.isEmpty {
+                AttachmentThumbnail(url: URL(fileURLWithPath: localPath))
+            } else {
+                Image(systemName: optimisticAttachmentSymbol(mediaType: mediaType, name: name))
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 36, height: 36)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+                    .accessibilityHidden(true)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: AttachmentCardPresentation.displayName(name))
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if size > 0 {
+                    Text(verbatim: ByteCountFormatter.string(
+                        fromByteCount: Int64(size),
+                        countStyle: .file
+                    ))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 6)
+            if item.state == .pending && !isUncertain {
+                ProgressView()
+                    .controlSize(.mini)
+            }
+        }
+        .padding(10)
+        .background(
+            Color(.systemBackground),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color(.separator).opacity(0.25), lineWidth: 0.5)
+        }
+    }
+
+    private func optimisticAttachmentSymbol(mediaType: String, name: String) -> String {
+        if mediaType == "inode/directory" { return "folder" }
+        if AttachmentCardPresentation.isImage(mediaType: mediaType) { return "photo" }
+        if AttachmentCardPresentation.isText(name: name, mediaType: mediaType) {
+            return URL(fileURLWithPath: name).pathExtension.lowercased() == "md"
+                ? "text.document"
+                : "chevron.left.forwardslash.chevron.right"
+        }
+        if mediaType.contains("pdf") { return "doc.richtext" }
+        return "doc"
     }
 
     private func statusButton(symbol: String, color: Color) -> some View {
@@ -395,7 +467,7 @@ struct MessageRowView: View {
             let cacheKey,
             _,
             _,
-            _
+            let localPath
         ):
             AttachmentBlockView(
                 bridge: bridge,
@@ -405,6 +477,7 @@ struct MessageRowView: View {
                 available: available,
                 attachmentRef: reference,
                 cacheKey: cacheKey,
+                localPath: localPath,
                 hostId: hostId,
                 sessionId: sessionId
             )

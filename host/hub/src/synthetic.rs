@@ -112,6 +112,9 @@ pub struct SyntheticInstanceSpec {
     pub fingerprint: String,
     pub store: StoreKind,
     pub capabilities: CapabilitySet,
+    /// Composer `/` catalog served when the instance advertises
+    /// `OperationKind::ListComposerCommands`.
+    pub composer_commands: Vec<crate::ComposerCommand>,
     pub sessions: Vec<SessionSummary>,
     pub approvals: Vec<ApprovalRequest>,
     pub questions: Vec<QuestionRequest>,
@@ -160,6 +163,7 @@ impl SyntheticInstanceSpec {
             fingerprint: fingerprint.to_string(),
             store,
             capabilities: observation_only(),
+            composer_commands: Vec::new(),
             sessions: Vec::new(),
             approvals: Vec::new(),
             questions: Vec::new(),
@@ -241,6 +245,14 @@ impl SyntheticInstanceSpec {
 
     pub fn with_models(mut self) -> Self {
         self.capabilities.insert(OperationKind::ListModels);
+        self
+    }
+
+    /// Advertise and serve one composer `/` command and skill catalog.
+    pub fn with_composer_commands(mut self, commands: Vec<crate::ComposerCommand>) -> Self {
+        self.capabilities
+            .insert(OperationKind::ListComposerCommands);
+        self.composer_commands = commands;
         self
     }
 
@@ -452,6 +464,10 @@ struct Runtime {
     guards: Mutex<HashMap<String, String>>,
     resolved: Mutex<HashSet<String>>,
     answered: Mutex<HashSet<String>>,
+    /// Every `NativeCommand::Send` input observed, including the richer
+    /// `TurnInput::Content` shape produced for attachment prompts.
+    #[cfg(test)]
+    sent_inputs: Mutex<Vec<TurnInput>>,
 }
 
 impl Runtime {
@@ -504,6 +520,8 @@ impl Runtime {
             question_list_failure: Mutex::new(None),
             resolved: Mutex::new(HashSet::new()),
             answered: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            sent_inputs: Mutex::new(Vec::new()),
         }
     }
 
@@ -678,6 +696,20 @@ impl SyntheticAdapter {
             .runtime(registration)
             .expect("synthetic create instance");
         *runtime.create_failure.lock().unwrap() = Some(error);
+    }
+
+    /// Every `Send` prompt this instance received, in order.
+    #[cfg(test)]
+    pub fn sent_inputs(&self, registration: &str) -> Vec<TurnInput> {
+        self.runtime(registration)
+            .map(|runtime| {
+                runtime
+                    .sent_inputs
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+            })
+            .unwrap_or_default()
     }
 
     pub fn execute_count(&self, registration: &str) -> usize {
@@ -1329,6 +1361,19 @@ impl AgentConnection for SyntheticConnection {
         )))
     }
 
+    async fn composer_commands(
+        &self,
+        _session: Option<&crate::NativeSessionId>,
+    ) -> Result<Vec<crate::ComposerCommand>, AdapterError> {
+        if !self
+            .capabilities
+            .contains(&OperationKind::ListComposerCommands)
+        {
+            return Err(AdapterError::Unsupported);
+        }
+        Ok(self.runtime.spec.composer_commands.clone())
+    }
+
     async fn execute(&self, command: NativeCommand) -> Result<ExecutionOutcome, AdapterError> {
         if let Some(gate) = &self.runtime.spec.execute_gate {
             gate.signal_entered();
@@ -1344,9 +1389,17 @@ impl AgentConnection for SyntheticConnection {
             request_id, input, ..
         } = command
         {
+            #[cfg(test)]
+            self.runtime
+                .sent_inputs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(input.clone());
             let text = match input {
                 TurnInput::Text(text) => text,
-                TurnInput::WithImages { text, .. } | TurnInput::Deliver { text, .. } => text,
+                TurnInput::WithImages { text, .. }
+                | TurnInput::Deliver { text, .. }
+                | TurnInput::Content { text, .. } => text,
                 // Steering updates an existing turn; it is not a new user
                 // message and must not change history identity.
                 TurnInput::Steer { .. } => {

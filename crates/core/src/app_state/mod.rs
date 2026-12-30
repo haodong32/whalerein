@@ -45,7 +45,7 @@ mod snapshot;
 mod stores;
 mod timeline;
 
-pub use action::AppAction;
+pub use action::{AppAction, RemoteBrowserAction};
 pub use backend::{
     live_backend, AttachmentRequest, CoreBackend, LiveCoreBackend, SessionSubscription, ShellStatus,
 };

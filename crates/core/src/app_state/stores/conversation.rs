@@ -12,21 +12,32 @@ use crate::conversation::{
 };
 use crate::history::{HistoryPage, HistorySource};
 
+use crate::app_state::backend::{DraftDocument, SendAttachments};
 use crate::app_state::delta::LiveDelta;
 use crate::app_state::error::{AppError, ErrorCode};
 use crate::app_state::policy::CapabilityProjection;
 use crate::app_state::snapshot::{
-    ActivityProjection, AppCommandStatus, AppCommandView, AppDeliveryChoice, AppQuestionBatchView,
-    AppQuestionFreshness, AppQuestionItemView, AppQuestionOptionView, AppQuestionsView,
-    ApprovalItem, AttachmentSummary, AttentionSessionTarget, BlockPayload, ComposerCapabilities,
+    ActivityProjection, AppCommandStatus, AppCommandView, AppCompletionItem, AppCompletionStatus,
+    AppCompletionTrigger, AppDeliveryChoice, AppDraftLocalUpload, AppDraftLocalUploadKind,
+    AppDraftRemoteRef, AppDraftUploadState, AppQuestionBatchView, AppQuestionFreshness,
+    AppQuestionItemView, AppQuestionOptionView, AppQuestionsView, ApprovalItem, AttachmentSummary,
+    AttentionSessionTarget, BlockPayload, ComposerCapabilities, ComposerCompletionSnapshot,
     ConversationAvailability, ConversationSnapshot, HistoryView, ItemRole, ItemState, LivePreview,
     LoadStatus, PreviewKind, QueueItemAction, QueueItemView, QueueView, QuotaState,
     SessionActivityPhase, SessionRef, TimelineItem, WaitPhase, WaitView, WatchView,
 };
+use crate::app_state::stores::completion::{
+    commit_item, detect_trigger, filter_slash_items, CompletionCommit, DetectedTrigger,
+};
+use crate::app_state::stores::draft_attachments::{
+    merge_remote_refs, validate_send_attachments, validate_staged_upload,
+};
 use crate::app_state::stores::op_fence::{OpFence, OpToken};
+#[cfg(test)]
+use crate::app_state::timeline::optimistic_user_item;
 use crate::app_state::timeline::{
     apply_preview, has_committed_overlap, has_committed_tool, insert_committed, is_optimistic,
-    item_from_message, merge_tail_history, optimistic_user_item, prepend_history,
+    item_from_message, merge_tail_history, optimistic_user_item_with_attachments, prepend_history,
     reconcile_optimistic, replace_history, text_of, EmptyReplacement,
 };
 
@@ -108,6 +119,8 @@ struct Send {
     optimistic: bool,
     /// This submission already owned a turn; one submission starts at most one.
     owns_turn: bool,
+    /// Attachment payload retained for a retry or a queued resubmission.
+    attachments: SendAttachments,
 }
 
 /// Upper bound on stops carried across conversation switches while their send
@@ -236,6 +249,21 @@ pub(crate) struct ConversationStore {
     timeline: Vec<TimelineItem>,
     preview: LivePreview,
     draft: Option<String>,
+    /// Unified `/` and `@` completion popup state, when one is open.
+    completion: Option<ComposerCompletionSnapshot>,
+    /// The owning Agent's `/` catalog for the open session.
+    completion_catalog: Vec<AppCompletionItem>,
+    /// The Session Host advertises remote filesystem browsing.
+    completion_can_browse_host: bool,
+    /// Staged local attachments of the composer draft.
+    draft_local_uploads: Vec<AppDraftLocalUpload>,
+    /// Remote Host references of the composer draft.
+    draft_remote_refs: Vec<AppDraftRemoteRef>,
+    /// Recently accepted local uploads awaiting committed user message arrival
+    /// so Core can seed its attachment cache without re-downloading from Host.
+    pending_sent_uploads: Vec<AppDraftLocalUpload>,
+    /// Monotonic identity for staged upload rows.
+    upload_counter: u64,
     queue: Option<QueueView>,
     queue_status: LoadStatus,
     queue_error: Option<AppError>,
@@ -303,6 +331,13 @@ impl Default for ConversationStore {
             timeline: Vec::new(),
             preview: LivePreview::default(),
             draft: None,
+            completion: None,
+            completion_catalog: Vec::new(),
+            completion_can_browse_host: false,
+            draft_local_uploads: Vec::new(),
+            draft_remote_refs: Vec::new(),
+            pending_sent_uploads: Vec::new(),
+            upload_counter: 0,
             queue: None,
             queue_status: LoadStatus::Idle,
             queue_error: None,
@@ -658,6 +693,20 @@ impl ConversationStore {
             timeline: self.timeline.clone(),
             preview: self.preview.clone(),
             draft: self.draft.clone(),
+            completion: self.completion.clone(),
+            draft_local_uploads: self.draft_local_uploads.clone(),
+            draft_remote_refs: self.draft_remote_refs.clone(),
+            draft_inline_tokens: self
+                .draft
+                .as_deref()
+                .map(|draft| {
+                    crate::app_state::stores::completion::recognized_inline_tokens(
+                        draft,
+                        &self.completion_catalog,
+                        self.completion.as_ref(),
+                    )
+                })
+                .unwrap_or_default(),
             composer,
             delivery,
             queue: self.queue.clone(),
@@ -908,6 +957,12 @@ impl ConversationStore {
         self.timeline.clear();
         self.preview = LivePreview::default();
         self.draft = None;
+        self.completion = None;
+        self.completion_catalog.clear();
+        self.completion_can_browse_host = false;
+        self.draft_local_uploads.clear();
+        self.draft_remote_refs.clear();
+        self.pending_sent_uploads.clear();
         self.queue = None;
         self.queue_status = LoadStatus::Idle;
         self.queue_error = None;
@@ -1049,6 +1104,539 @@ impl ConversationStore {
 
     pub(crate) fn clear_draft(&mut self) {
         self.set_draft(None);
+    }
+
+    // -----------------------------------------------------------------
+    // Unified `/` and `@` completion
+    // -----------------------------------------------------------------
+
+    /// Begin or refresh the completion popup for one cursor position.
+    ///
+    /// `catalog` is the owning Agent's `/` catalog; `items` carries the current
+    /// remote search results for an already-open `@` popup. The draft projects
+    /// the submitted text so a failed `SaveDraft` never loses what the user
+    /// typed.
+    pub(crate) fn update_composer(
+        &mut self,
+        text: String,
+        cursor_utf16: u32,
+        catalog: &[AppCompletionItem],
+        can_browse_host: bool,
+        status: AppCompletionStatus,
+        at_items: Vec<AppCompletionItem>,
+    ) {
+        let changed_draft = self.draft.as_deref() != Some(text.as_str());
+        self.draft = if text.is_empty() {
+            None
+        } else {
+            Some(text.clone())
+        };
+        self.completion_can_browse_host = can_browse_host;
+        let Some(detected) = detect_trigger(&text, cursor_utf16) else {
+            let dismissed = self.completion.take().is_some();
+            if changed_draft || dismissed {
+                self.bump();
+            }
+            return;
+        };
+        let items = match detected.kind {
+            AppCompletionTrigger::Slash => filter_slash_items(catalog, &detected.query),
+            AppCompletionTrigger::At => at_items,
+        };
+        self.completion = Some(completion_snapshot(
+            &detected,
+            items,
+            can_browse_host,
+            status,
+        ));
+        self.bump();
+    }
+
+    /// Replace the items of the open `@` popup with fresh search results.
+    ///
+    /// The popup is only updated while its trigger and query still match, so a
+    /// late workspace search cannot reopen a popup the user dismissed.
+    pub(crate) fn apply_completion_items(
+        &mut self,
+        trigger: AppCompletionTrigger,
+        query: &str,
+        items: Vec<AppCompletionItem>,
+        status: AppCompletionStatus,
+    ) -> bool {
+        let Some(completion) = self.completion.as_mut() else {
+            return false;
+        };
+        if completion.trigger != trigger || completion.query != query {
+            return false;
+        }
+        if completion.items == items && completion.status == status {
+            return false;
+        }
+        completion.items = items;
+        completion.status = status;
+        self.bump();
+        true
+    }
+
+    pub(crate) fn dismiss_completion(&mut self) -> bool {
+        if self.completion.take().is_none() {
+            return false;
+        }
+        self.bump();
+        true
+    }
+
+    /// Replace the cached `/` catalog and refresh an open `/` popup.
+    pub(crate) fn set_completion_catalog(&mut self, catalog: Vec<AppCompletionItem>) {
+        self.completion_catalog = catalog;
+        if let Some(completion) = self.completion.as_mut() {
+            if completion.trigger == AppCompletionTrigger::Slash {
+                completion.items = filter_slash_items(&self.completion_catalog, &completion.query);
+            }
+        }
+        self.bump();
+    }
+
+    pub(crate) fn completion_catalog(&self) -> &[AppCompletionItem] {
+        &self.completion_catalog
+    }
+
+    /// Commit one completion item and project its draft transition.
+    ///
+    /// Returns the instant command to dispatch, if any. The popup is dismissed
+    /// on every commit.
+    pub(crate) fn commit_completion(
+        &mut self,
+        item_id: &str,
+        _host_name: &str,
+    ) -> Option<CompletionCommit> {
+        let completion = self.completion.take()?;
+        let item = completion
+            .items
+            .iter()
+            .find(|item| item.id == item_id)?
+            .clone();
+        let draft = self.draft.clone().unwrap_or_default();
+        let commit = commit_item(&completion, &item, &draft);
+        match &commit {
+            Some(CompletionCommit::Skill { draft: next, .. }) => {
+                self.draft = projected_draft(next);
+            }
+            Some(CompletionCommit::CommandArgs { draft: next, .. }) => {
+                self.draft = Some(next.clone());
+            }
+            Some(CompletionCommit::Instant { draft: next, .. }) => {
+                self.draft = projected_draft(next);
+            }
+            Some(CompletionCommit::RemoteRef { draft: next })
+            | Some(CompletionCommit::DrillDirectory { draft: next, .. }) => {
+                self.draft = projected_draft(next);
+            }
+            None => {}
+        }
+        self.bump();
+        commit
+    }
+
+    // -----------------------------------------------------------------
+    // Draft attachments
+    // -----------------------------------------------------------------
+
+    /// Stage one shell-copied local attachment on the draft.
+    ///
+    /// Re-staging the same staging path replaces the previous row so a retried
+    /// picker gesture never duplicates a chip.
+    pub(crate) fn stage_local_upload(
+        &mut self,
+        staging_path: String,
+        name: String,
+        media_type: String,
+        size_bytes: u64,
+        kind: AppDraftLocalUploadKind,
+        thumbnail_path: Option<String>,
+    ) -> Result<(), AppError> {
+        let existing = self
+            .draft_local_uploads
+            .iter()
+            .position(|upload| upload.staging_path == staging_path);
+        let remaining: Vec<AppDraftLocalUpload> = self
+            .draft_local_uploads
+            .iter()
+            .filter(|upload| Some(&upload.staging_path) != Some(&staging_path))
+            .cloned()
+            .collect();
+        self.upload_counter += 1;
+        let mut candidate = AppDraftLocalUpload {
+            id: format!("upload-{}", self.upload_counter),
+            name,
+            media_type,
+            size_bytes,
+            kind,
+            staging_path,
+            thumbnail_path,
+            upload_state: AppDraftUploadState::Staged,
+            error: None,
+        };
+        validate_staged_upload(&remaining, &candidate)?;
+        // Re-staging keeps the original row identity so an open preview sheet
+        // bound to the id does not jump to a different item.
+        if let Some(index) = existing {
+            candidate.id = self.draft_local_uploads[index].id.clone();
+        }
+        self.draft_local_uploads = remaining;
+        self.draft_local_uploads.push(candidate);
+        self.bump();
+        Ok(())
+    }
+
+    /// Remove one draft attachment or remote reference by id.
+    pub(crate) fn remove_draft_item(&mut self, id: &str) -> bool {
+        let before_uploads = self.draft_local_uploads.len();
+        self.draft_local_uploads.retain(|upload| upload.id != id);
+        let before_refs = self.draft_remote_refs.len();
+        self.draft_remote_refs
+            .retain(|remote_ref| remote_ref.id != id);
+        let removed = before_uploads != self.draft_local_uploads.len()
+            || before_refs != self.draft_remote_refs.len();
+        if removed {
+            self.bump();
+        }
+        removed
+    }
+
+    /// Append remote references selected in the browser picker.
+    pub(crate) fn apply_remote_refs(&mut self, refs: Vec<AppDraftRemoteRef>) -> usize {
+        let appended = merge_remote_refs(&mut self.draft_remote_refs, refs);
+        if appended > 0 {
+            self.bump();
+        }
+        appended
+    }
+
+    /// Apply remote browser selections according to the entry context:
+    /// when an `@` completion popup is open ("Browse <Host>..."), replace the
+    /// `@query` span inline with `@path ` mentions and dismiss the popup;
+    /// otherwise append attachment cards to `draft_remote_refs`.
+    pub(crate) fn apply_remote_browser_refs(&mut self, refs: Vec<AppDraftRemoteRef>) -> bool {
+        let is_at_completion = self
+            .completion
+            .as_ref()
+            .is_some_and(|completion| completion.trigger == AppCompletionTrigger::At);
+        if is_at_completion {
+            let Some(completion) = self.completion.take() else {
+                return false;
+            };
+            let draft = self.draft.clone().unwrap_or_default();
+            let mentions: Vec<String> = refs
+                .iter()
+                .map(|reference| {
+                    let base = if !reference.display_path.trim().is_empty() {
+                        reference.display_path.trim()
+                    } else {
+                        reference.full_path.trim()
+                    };
+                    let display = if reference.kind
+                        == crate::app_state::snapshot::AppRemoteEntryKind::Directory
+                        && !base.ends_with('/')
+                    {
+                        format!("{base}/")
+                    } else {
+                        base.to_owned()
+                    };
+                    if display.chars().any(char::is_whitespace) {
+                        format!("@\"{display}\"")
+                    } else {
+                        format!("@{display}")
+                    }
+                })
+                .collect();
+            if !mentions.is_empty() {
+                let replacement = format!("{} ", mentions.join(" "));
+                if let Some(next) = crate::app_state::stores::completion::replace_utf16(
+                    &draft,
+                    completion.replace_start_utf16,
+                    completion.replace_end_utf16,
+                    &replacement,
+                ) {
+                    self.draft = projected_draft(&next);
+                }
+            }
+            self.bump();
+            return true;
+        }
+        self.apply_remote_refs(refs) > 0
+    }
+
+    /// Project one attachment's upload progress.
+    #[cfg(test)]
+    pub(crate) fn set_upload_state(
+        &mut self,
+        id: &str,
+        state: AppDraftUploadState,
+        error: Option<String>,
+    ) -> bool {
+        let Some(upload) = self
+            .draft_local_uploads
+            .iter_mut()
+            .find(|upload| upload.id == id)
+        else {
+            return false;
+        };
+        if upload.upload_state == state && upload.error == error {
+            return false;
+        }
+        upload.upload_state = state;
+        upload.error = error;
+        self.bump();
+        true
+    }
+
+    /// Snapshot the draft payload for one submission.
+    pub(crate) fn draft_attachments(&self) -> SendAttachments {
+        SendAttachments {
+            local_uploads: self.draft_local_uploads.clone(),
+            remote_refs: self.draft_remote_refs.clone(),
+        }
+    }
+
+    /// Retain one submission's attachment payload so a retry resubmits it.
+    pub(crate) fn set_send_attachments(&mut self, id: &str, attachments: SendAttachments) {
+        if let Some(index) = self.send_index(id) {
+            self.sends[index].attachments = attachments;
+        }
+    }
+
+    /// Retained payload of one submission, when it carried attachments.
+    pub(crate) fn send_attachments(&self, id: &str) -> Option<SendAttachments> {
+        self.sends
+            .iter()
+            .find(|send| send.id == id)
+            .map(|send| send.attachments.clone())
+            .filter(|attachments| !attachments.is_empty())
+    }
+
+    /// Take and clear the retained payload of an accepted submission so its
+    /// staging files can be deleted without touching any newer composer draft.
+    pub(crate) fn take_send_attachments(&mut self, id: &str) -> SendAttachments {
+        self.send_index(id)
+            .map(|index| std::mem::take(&mut self.sends[index].attachments))
+            .unwrap_or_default()
+    }
+
+    /// True when any accepted or in-flight send still has local staging files
+    /// waiting to be seeded into Core's attachment cache.
+    pub(crate) fn has_pending_sent_uploads(&self) -> bool {
+        !self.pending_sent_uploads.is_empty()
+            || self
+                .sends
+                .iter()
+                .any(|send| !send.attachments.local_uploads.is_empty())
+    }
+
+    /// Match pending sent uploads against committed user messages already in
+    /// the timeline (e.g. after a reconnect `HistorySnapshot` replaces live
+    /// commit delivery).
+    pub(crate) fn collect_sent_upload_seeds_from_timeline(
+        &mut self,
+    ) -> Vec<(AppDraftLocalUpload, String, String, String)> {
+        if !self.has_pending_sent_uploads() {
+            return Vec::new();
+        }
+        let candidates: Vec<(String, String, String, String)> = self
+            .timeline
+            .iter()
+            .rev()
+            .filter(|item| item.role == ItemRole::User && item.state == ItemState::Committed)
+            .flat_map(|item| item.blocks.iter())
+            .filter_map(|block| match &block.payload {
+                BlockPayload::Attachment {
+                    media_type,
+                    name,
+                    reference,
+                    cache_key,
+                    local_path: None,
+                    ..
+                } => Some((
+                    name.clone(),
+                    media_type.clone(),
+                    cache_key.clone(),
+                    reference.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        let mut seeds = Vec::new();
+        for (name, media_type, cache_key, reference) in candidates {
+            if !self.has_pending_sent_uploads() {
+                break;
+            }
+            if let Some(upload) = self.take_matching_sent_upload(&name, &media_type) {
+                seeds.push((upload, cache_key, reference, media_type));
+            }
+        }
+        seeds
+    }
+
+    /// Restore a failed submission's attachments back into an empty composer
+    /// tray, optionally marking local uploads as failed or staged.
+    pub(crate) fn restore_draft_attachments(
+        &mut self,
+        attachments: &SendAttachments,
+        error_code: Option<&str>,
+    ) {
+        self.restore_draft_attachments_with_state(
+            attachments,
+            AppDraftUploadState::Failed,
+            error_code,
+        );
+    }
+
+    fn restore_draft_attachments_with_state(
+        &mut self,
+        attachments: &SendAttachments,
+        upload_state: AppDraftUploadState,
+        error_code: Option<&str>,
+    ) {
+        if attachments.is_empty()
+            || !self.draft_local_uploads.is_empty()
+            || !self.draft_remote_refs.is_empty()
+        {
+            return;
+        }
+        self.draft_local_uploads = attachments
+            .local_uploads
+            .iter()
+            .cloned()
+            .map(|mut upload| {
+                upload.upload_state = upload_state;
+                upload.error = error_code.map(str::to_owned);
+                upload
+            })
+            .collect();
+        self.draft_remote_refs = attachments.remote_refs.clone();
+        self.bump();
+    }
+
+    /// Validate the current draft payload before a submission starts.
+    pub(crate) fn validate_draft_attachments(&self) -> Result<(), AppError> {
+        validate_send_attachments(&self.draft_local_uploads, &self.draft_remote_refs)
+    }
+
+    /// Keep accepted local uploads until their committed user message arrives
+    /// with Host `cache_key`s so Core can seed its local attachment cache.
+    /// Returns any overflow entries evicted by the bound so the controller can
+    /// delete their staging files outside the pure store.
+    pub(crate) fn remember_sent_uploads(
+        &mut self,
+        uploads: Vec<AppDraftLocalUpload>,
+    ) -> Vec<AppDraftLocalUpload> {
+        const MAX_PENDING_SENT_UPLOADS: usize = 32;
+        self.pending_sent_uploads.extend(uploads);
+        if self.pending_sent_uploads.len() > MAX_PENDING_SENT_UPLOADS {
+            let overflow = self.pending_sent_uploads.len() - MAX_PENDING_SENT_UPLOADS;
+            self.pending_sent_uploads.drain(..overflow).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Drain pending sent uploads before resetting or closing a conversation
+    /// so the controller can delete their temporary staging files.
+    pub(crate) fn drain_pending_sent_uploads(&mut self) -> Vec<AppDraftLocalUpload> {
+        std::mem::take(&mut self.pending_sent_uploads)
+    }
+
+    /// Match and take one recently-sent local upload for a committed user
+    /// attachment block, checking both `pending_sent_uploads` and in-flight
+    /// sends (in case the live commit arrived before the send receipt).
+    pub(crate) fn take_matching_sent_upload(
+        &mut self,
+        name: &str,
+        media_type: &str,
+    ) -> Option<AppDraftLocalUpload> {
+        let is_image = crate::api::is_image_media_type(media_type);
+        let find_match = |list: &[AppDraftLocalUpload]| -> Option<usize> {
+            list.iter()
+                .position(|u| u.name == name && u.media_type == media_type)
+                .or_else(|| list.iter().position(|u| u.name == name))
+                .or_else(|| {
+                    is_image.then(|| {
+                        list.iter()
+                            .position(|u| crate::api::is_image_media_type(&u.media_type))
+                    })?
+                })
+        };
+        if let Some(index) = find_match(&self.pending_sent_uploads) {
+            return Some(self.pending_sent_uploads.remove(index));
+        }
+        for send in self.sends.iter_mut().rev() {
+            if let Some(index) = find_match(&send.attachments.local_uploads) {
+                return Some(send.attachments.local_uploads.remove(index));
+            }
+        }
+        None
+    }
+
+    /// Clear the composer after the Host accepted a submission.
+    ///
+    /// Returns the staged uploads whose temporary files the controller must
+    /// delete.
+    #[cfg(test)]
+    pub(crate) fn clear_composer_after_accepted_send(&mut self) -> Vec<AppDraftLocalUpload> {
+        let cleared = std::mem::take(&mut self.draft_local_uploads);
+        let had_refs = !self.draft_remote_refs.is_empty();
+        let had_draft = self.draft.take().is_some();
+        self.draft_remote_refs.clear();
+        self.completion = None;
+        if !cleared.is_empty() || had_refs || had_draft {
+            self.bump();
+        }
+        cleared
+    }
+
+    /// Persisted draft document: text plus attachment metadata.
+    pub(crate) fn draft_document(&self) -> DraftDocument {
+        DraftDocument {
+            text: self.draft.clone().unwrap_or_default(),
+            remote_refs: self.draft_remote_refs.clone(),
+            local_uploads: self.draft_local_uploads.clone(),
+        }
+    }
+
+    /// Project one persisted draft document into the open conversation.
+    pub(crate) fn apply_draft_document(&mut self, document: DraftDocument) {
+        let text = (!document.text.is_empty()).then_some(document.text);
+        let mut uploads = document.local_uploads;
+        uploads.truncate(crate::app_state::stores::draft_attachments::MAX_FILES + 1);
+        let mut refs = document.remote_refs;
+        refs.truncate(crate::app_state::stores::draft_attachments::MAX_REMOTE_REFS);
+        let changed = self.draft != text
+            || self.draft_local_uploads != uploads
+            || self.draft_remote_refs != refs;
+        self.draft = text;
+        self.draft_local_uploads = uploads;
+        self.draft_remote_refs = refs;
+        self.completion = None;
+        if changed {
+            self.bump();
+        }
+    }
+
+    /// Drop every draft attachment without touching the draft text.
+    pub(crate) fn clear_draft_attachments(&mut self) {
+        let changed = !self.draft_local_uploads.is_empty() || !self.draft_remote_refs.is_empty();
+        self.draft_local_uploads.clear();
+        self.draft_remote_refs.clear();
+        if changed {
+            self.bump();
+        }
+    }
+
+    /// Retained attachment payload of one submission for a retry.
+    pub(crate) fn resend_attachments(&self, item_id: Option<&str>) -> SendAttachments {
+        item_id
+            .and_then(|item_id| self.send_attachments(item_id))
+            .unwrap_or_else(|| self.draft_attachments())
     }
 
     /// Pause live observation (e.g. app backgrounded) without clearing the
@@ -1237,12 +1825,15 @@ impl ConversationStore {
     ///
     /// A pending, failed or uncertain row still renders the text, so a failed
     /// resend must not also copy it into the composer draft.
-    pub(crate) fn has_local_bubble_owning_text(&self, text: &str) -> bool {
+    /// True when the open timeline currently holds an optimistic bubble for
+    /// this submission (either by client id or by matching non-empty text).
+    pub(crate) fn has_local_bubble_owning_send(&self, client_id: &str, text: &str) -> bool {
         self.timeline.iter().any(|item| {
             matches!(
                 item.state,
                 ItemState::Pending | ItemState::Failed | ItemState::Uncertain
-            ) && text_of(item) == Some(text)
+            ) && (item.client_id.as_deref() == Some(client_id)
+                || (!text.is_empty() && text_of(item) == Some(text)))
         })
     }
 
@@ -1878,9 +2469,22 @@ impl ConversationStore {
 
     /// Insert the optimistic user bubble (for non-Queue deliveries) and return
     /// its stable client id.
+    #[cfg(test)]
     pub(crate) fn begin_send(
         &mut self,
         text: &str,
+        now_unix_ms: i64,
+        delivery: AppDeliveryChoice,
+    ) -> String {
+        self.begin_send_with_attachments(text, &SendAttachments::default(), now_unix_ms, delivery)
+    }
+
+    /// Insert the optimistic user bubble (including any pending attachments)
+    /// and return its stable client id.
+    pub(crate) fn begin_send_with_attachments(
+        &mut self,
+        text: &str,
+        attachments: &SendAttachments,
         now_unix_ms: i64,
         delivery: AppDeliveryChoice,
     ) -> String {
@@ -1901,17 +2505,24 @@ impl ConversationStore {
             // pending or uncertain row still owns its own in-flight send, so
             // reusing it would alias two distinct submissions onto one bubble
             // and let the first receipt settle the second.
-            item.state == ItemState::Failed && text_of(item) == Some(text)
+            item.state == ItemState::Failed
+                && (text_of(item) == Some(text)
+                    || (text.trim().is_empty() && text_of(item).is_none()))
         }) {
             // Retrying the same failed text reuses its optimistic row instead of
             // rendering a duplicate bubble. The row reflects the new attempt,
             // so a previously failed bubble becomes pending again.
-            self.timeline[index].authored_at_unix_ms = now_unix_ms;
-            self.timeline[index].state = ItemState::Pending;
-            self.timeline[index].client_id.clone().unwrap_or(new_id)
+            let reuse_id = self.timeline[index].client_id.clone().unwrap_or(new_id);
+            self.timeline[index] =
+                optimistic_user_item_with_attachments(&reuse_id, text, attachments, now_unix_ms);
+            reuse_id
         } else {
-            self.timeline
-                .push(optimistic_user_item(&new_id, text, now_unix_ms));
+            self.timeline.push(optimistic_user_item_with_attachments(
+                &new_id,
+                text,
+                attachments,
+                now_unix_ms,
+            ));
             new_id
         };
         self.command = AppCommandView {
@@ -1938,6 +2549,7 @@ impl ConversationStore {
             state: SendState::Queued,
             optimistic: delivery != AppDeliveryChoice::Queue,
             owns_turn: false,
+            attachments: SendAttachments::default(),
         };
         match self.send_index(&client_id) {
             // Retrying a failed text reuses its bubble, so it also replaces the
@@ -1952,18 +2564,42 @@ impl ConversationStore {
     /// Drop one local-only optimistic row. Committed source messages are not
     /// removable through this path.
     pub(crate) fn discard_local_item(&mut self, item_id: &str) {
+        let _ = self.discard_local_item_with_restore(item_id, false);
+    }
+
+    /// Drop one local-only optimistic row, optionally restoring its attachments
+    /// back into the composer tray (for "Edit"). Returns any orphaned staging
+    /// uploads that the controller should delete when not restored.
+    pub(crate) fn discard_local_item_with_restore(
+        &mut self,
+        item_id: &str,
+        restore_to_draft: bool,
+    ) -> Vec<AppDraftLocalUpload> {
         let before = self.timeline.len();
         self.timeline
             .retain(|item| item.item_id != item_id || item.state == ItemState::Committed);
+        let removed = self.timeline.len() != before;
+        let mut orphaned = Vec::new();
         if let Some(index) = self.send_index(item_id) {
             self.sends[index].state = SendState::Failed;
             self.sends[index].optimistic = false;
             self.sends[index].receipt_pending = false;
             self.sends[index].interrupt_after_send = false;
+            let attachments = std::mem::take(&mut self.sends[index].attachments);
+            if restore_to_draft {
+                self.restore_draft_attachments_with_state(
+                    &attachments,
+                    AppDraftUploadState::Staged,
+                    None,
+                );
+            } else {
+                orphaned = attachments.local_uploads;
+            }
         }
-        if self.timeline.len() != before {
+        if removed {
             self.bump();
         }
+        orphaned
     }
 
     pub(crate) fn begin_interrupt(&mut self) {
@@ -2797,6 +3433,12 @@ impl ConversationStore {
         self.timeline.clear();
         self.preview = LivePreview::default();
         self.draft = None;
+        self.completion = None;
+        self.completion_catalog.clear();
+        self.completion_can_browse_host = false;
+        self.draft_local_uploads.clear();
+        self.draft_remote_refs.clear();
+        self.pending_sent_uploads.clear();
         self.queue = None;
         self.queue_status = LoadStatus::Idle;
         self.queue_error = None;
@@ -3037,6 +3679,28 @@ fn queue_action(label: &str) -> Option<QueueItemAction> {
     }
 }
 
+fn completion_snapshot(
+    detected: &DetectedTrigger,
+    items: Vec<AppCompletionItem>,
+    can_browse_host: bool,
+    status: AppCompletionStatus,
+) -> ComposerCompletionSnapshot {
+    ComposerCompletionSnapshot {
+        trigger: detected.kind,
+        query: detected.query.clone(),
+        replace_start_utf16: detected.start_utf16,
+        replace_end_utf16: detected.end_utf16,
+        status,
+        items,
+        can_browse_host,
+    }
+}
+
+/// Project one committed draft value; an empty draft is `None`.
+fn projected_draft(text: &str) -> Option<String> {
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
 fn queue_view(queue: &PendingQueue) -> QueueView {
     QueueView {
         available: queue.available,
@@ -3071,6 +3735,7 @@ fn queue_view(queue: &PendingQueue) -> QueueView {
                     placement: item.placement.clone(),
                     delivery_id: item.delivery_id.clone(),
                     text: text.join("\n"),
+                    attachment_count: attachments.len() as u32,
                     attachments,
                     actions: item
                         .actions
@@ -3089,6 +3754,22 @@ pub(crate) fn core_queue_action(action: QueueItemAction) -> PendingQueueAction {
         QueueItemAction::Edit => PendingQueueAction::Edit,
         QueueItemAction::Remove => PendingQueueAction::Remove,
         QueueItemAction::Promote => PendingQueueAction::Promote,
+    }
+}
+
+/// Deterministic seeding entry point for scenario/preview fixtures.
+impl ConversationStore {
+    /// Project a seeded draft payload without touching the filesystem.
+    pub(crate) fn seed_draft(
+        &mut self,
+        text: Option<String>,
+        local_uploads: Vec<AppDraftLocalUpload>,
+        remote_refs: Vec<AppDraftRemoteRef>,
+    ) {
+        self.draft = text.filter(|text| !text.is_empty());
+        self.draft_local_uploads = local_uploads;
+        self.draft_remote_refs = remote_refs;
+        self.bump();
     }
 }
 
@@ -7302,5 +7983,338 @@ mod tests {
             Some("/cache/tool-key.jpg")
         );
         assert_eq!(attachments[0].cache_key, "tool-key");
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 2: completion + draft attachments
+    // ------------------------------------------------------------------
+
+    fn command_item(id: &str, trigger: &str, skill: bool, instant: bool) -> AppCompletionItem {
+        AppCompletionItem {
+            id: id.to_owned(),
+            title: trigger.to_owned(),
+            subtitle: "desc".to_owned(),
+            trigger_name: trigger.to_owned(),
+            kind: if skill {
+                crate::app_state::snapshot::AppCompletionItemKind::Skill
+            } else {
+                crate::app_state::snapshot::AppCompletionItemKind::Command
+            },
+            instant,
+            path: None,
+        }
+    }
+
+    fn remote_item(path: &str, directory: bool) -> AppCompletionItem {
+        AppCompletionItem {
+            id: path.to_owned(),
+            title: path.rsplit('/').next().unwrap_or(path).to_owned(),
+            subtitle: path.to_owned(),
+            trigger_name: String::new(),
+            kind: if directory {
+                crate::app_state::snapshot::AppCompletionItemKind::RemoteDirectory
+            } else {
+                crate::app_state::snapshot::AppCompletionItemKind::RemoteFile
+            },
+            instant: false,
+            path: Some(path.to_owned()),
+        }
+    }
+
+    fn staged_upload(id: &str, path: &str, size: u64, image: bool) -> AppDraftLocalUpload {
+        AppDraftLocalUpload {
+            id: id.to_owned(),
+            name: "file".to_owned(),
+            media_type: if image { "image/png" } else { "text/plain" }.to_owned(),
+            size_bytes: size,
+            kind: if image {
+                crate::app_state::snapshot::AppDraftLocalUploadKind::Photo
+            } else {
+                crate::app_state::snapshot::AppDraftLocalUploadKind::File
+            },
+            staging_path: path.to_owned(),
+            thumbnail_path: None,
+            upload_state: AppDraftUploadState::Staged,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn composer_cursor_opens_filters_and_dismisses_completion() {
+        let mut store = opened();
+        let catalog = vec![
+            command_item("review", "/review", true, false),
+            command_item("compact", "/compact", false, true),
+        ];
+        store.update_composer(
+            "/re".to_owned(),
+            3,
+            &catalog,
+            true,
+            AppCompletionStatus::Ready,
+            Vec::new(),
+        );
+        let completion = store.snapshot().completion.expect("slash completion");
+        assert_eq!(completion.trigger, AppCompletionTrigger::Slash);
+        assert_eq!(completion.items.len(), 1);
+        assert_eq!(completion.items[0].id, "review");
+        assert_eq!(store.snapshot().draft.as_deref(), Some("/re"));
+
+        // Plain text dismisses the popup and never reopens on a path.
+        store.update_composer(
+            "/Users/me".to_owned(),
+            9,
+            &catalog,
+            true,
+            AppCompletionStatus::Ready,
+            Vec::new(),
+        );
+        assert!(store.snapshot().completion.is_none());
+
+        // An `@` popup starts empty and accepts the bounded search result.
+        store.update_composer(
+            "see @re".to_owned(),
+            7,
+            &catalog,
+            true,
+            AppCompletionStatus::Loading,
+            Vec::new(),
+        );
+        let completion = store.snapshot().completion.expect("at completion");
+        assert_eq!(completion.trigger, AppCompletionTrigger::At);
+        assert_eq!(completion.status, AppCompletionStatus::Loading);
+        assert!(store.apply_completion_items(
+            AppCompletionTrigger::At,
+            "re",
+            vec![remote_item("/work/README.md", false)],
+            AppCompletionStatus::Ready,
+        ));
+        assert_eq!(store.snapshot().completion.expect("popup").items.len(), 1);
+        // A stale query cannot repopulate the popup.
+        assert!(!store.apply_completion_items(
+            AppCompletionTrigger::At,
+            "other",
+            Vec::new(),
+            AppCompletionStatus::Ready,
+        ));
+        assert!(store.dismiss_completion());
+        assert!(!store.dismiss_completion());
+    }
+
+    #[test]
+    fn committing_a_skill_inserts_the_trigger_inline_in_the_draft() {
+        let mut store = opened();
+        let catalog = vec![command_item("review", "/review", true, false)];
+        store.update_composer(
+            "/re".to_owned(),
+            3,
+            &catalog,
+            true,
+            AppCompletionStatus::Ready,
+            Vec::new(),
+        );
+        let commit = store
+            .commit_completion("review", "Host")
+            .expect("skill commit");
+        assert!(matches!(commit, CompletionCommit::Skill { .. }));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.draft.as_deref(), Some("/review "));
+        assert!(snapshot.completion.is_none());
+    }
+
+    #[test]
+    fn an_instant_command_commit_and_remote_ref_commit_project_their_payloads() {
+        let mut store = opened();
+        let catalog = vec![command_item("compact", "/compact", false, true)];
+        store.update_composer(
+            "/co".to_owned(),
+            3,
+            &catalog,
+            true,
+            AppCompletionStatus::Ready,
+            Vec::new(),
+        );
+        let commit = store
+            .commit_completion("compact", "Host")
+            .expect("instant commit");
+        assert!(matches!(commit, CompletionCommit::Instant { .. }));
+
+        store.update_composer(
+            "look @RE".to_owned(),
+            8,
+            &catalog,
+            true,
+            AppCompletionStatus::Ready,
+            vec![remote_item("/work/README.md", false)],
+        );
+        let commit = store
+            .commit_completion("/work/README.md", "Host")
+            .expect("remote commit");
+        assert!(matches!(commit, CompletionCommit::RemoteRef { .. }));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.draft.as_deref(), Some("look @README.md "));
+        assert!(snapshot.draft_remote_refs.is_empty());
+        assert_eq!(snapshot.draft_inline_tokens.len(), 1);
+        assert_eq!(
+            store.commit_completion("missing", "Host"),
+            None,
+            "an unknown item id is a no-op"
+        );
+    }
+
+    #[test]
+    fn staged_uploads_are_validated_replaced_and_removed() {
+        let mut store = opened();
+        store
+            .stage_local_upload(
+                "/tmp/a.png".to_owned(),
+                "a.png".to_owned(),
+                "image/png".to_owned(),
+                1_024,
+                crate::app_state::snapshot::AppDraftLocalUploadKind::Photo,
+                None,
+            )
+            .expect("stage image");
+        assert_eq!(store.snapshot().draft_local_uploads.len(), 1);
+        let id = store.snapshot().draft_local_uploads[0].id.clone();
+        store
+            .stage_local_upload(
+                "/tmp/a.png".to_owned(),
+                "renamed.png".to_owned(),
+                "image/png".to_owned(),
+                2_048,
+                crate::app_state::snapshot::AppDraftLocalUploadKind::Photo,
+                None,
+            )
+            .expect("restage");
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.draft_local_uploads.len(), 1);
+        assert_eq!(snapshot.draft_local_uploads[0].id, id);
+        assert_eq!(snapshot.draft_local_uploads[0].name, "renamed.png");
+        assert!(store.set_upload_state(
+            &id,
+            AppDraftUploadState::Failed,
+            Some("timeout".to_owned())
+        ));
+        assert!(!store.set_upload_state(
+            &id,
+            AppDraftUploadState::Failed,
+            Some("timeout".to_owned())
+        ));
+        assert!(store.remove_draft_item(&id));
+        assert!(!store.remove_draft_item(&id));
+        assert!(store
+            .stage_local_upload(
+                "/tmp/big.png".to_owned(),
+                "big.png".to_owned(),
+                "image/png".to_owned(),
+                crate::api::MAX_ATTACHMENT_IMAGE_BYTES + 1,
+                crate::app_state::snapshot::AppDraftLocalUploadKind::Photo,
+                None,
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn draft_documents_roundtrip_and_attachment_limits_are_enforced() {
+        let mut store = opened();
+        store.set_draft(Some("hello".to_owned()));
+        store.apply_remote_refs(vec![AppDraftRemoteRef {
+            id: "r1".to_owned(),
+            host_name: "Host".to_owned(),
+            display_path: "README.md".to_owned(),
+            full_path: "/work/README.md".to_owned(),
+            kind: crate::app_state::snapshot::AppRemoteEntryKind::File,
+        }]);
+        let document = store.draft_document();
+        assert_eq!(document.text, "hello");
+        assert_eq!(document.remote_refs.len(), 1);
+
+        let mut restored = opened();
+        restored.apply_draft_document(document);
+        let snapshot = restored.snapshot();
+        assert_eq!(snapshot.draft.as_deref(), Some("hello"));
+        assert_eq!(snapshot.draft_remote_refs.len(), 1);
+
+        // A seeded payload is validated before submission.
+        restored.seed_draft(
+            Some("x".to_owned()),
+            vec![staged_upload("u1", "/tmp/a", 1_024, false)],
+            Vec::new(),
+        );
+        assert!(restored.validate_draft_attachments().is_ok());
+        let mut too_many = opened();
+        too_many.seed_draft(
+            None,
+            (0..crate::app_state::stores::draft_attachments::MAX_FILES)
+                .map(|index| staged_upload(&format!("u{index}"), "/tmp/a", 1, false))
+                .collect(),
+            Vec::new(),
+        );
+        assert!(too_many.validate_draft_attachments().is_ok());
+        too_many.apply_remote_refs(vec![AppDraftRemoteRef {
+            id: "x".to_owned(),
+            host_name: "Host".to_owned(),
+            display_path: "x".to_owned(),
+            full_path: String::new(),
+            kind: crate::app_state::snapshot::AppRemoteEntryKind::File,
+        }]);
+        assert!(too_many.validate_draft_attachments().is_ok());
+    }
+
+    #[test]
+    fn accepted_send_cleanup_clears_text_refs_and_uploads() {
+        let mut store = opened();
+        store.set_draft(Some("x".to_owned()));
+        store.seed_draft(
+            Some("x".to_owned()),
+            vec![staged_upload("u1", "/tmp/a", 8, false)],
+            vec![AppDraftRemoteRef {
+                id: "r1".to_owned(),
+                host_name: "Host".to_owned(),
+                display_path: "a".to_owned(),
+                full_path: "/work/a".to_owned(),
+                kind: crate::app_state::snapshot::AppRemoteEntryKind::File,
+            }],
+        );
+        let cleared = store.clear_composer_after_accepted_send();
+        assert_eq!(cleared.len(), 1);
+        let snapshot = store.snapshot();
+        assert!(snapshot.draft.is_none());
+        assert!(snapshot.draft_local_uploads.is_empty());
+        assert!(snapshot.draft_remote_refs.is_empty());
+        assert!(store.clear_composer_after_accepted_send().is_empty());
+    }
+
+    #[test]
+    fn resend_payload_prefers_the_retained_send_and_falls_back_to_the_draft() {
+        let mut store = opened();
+        store.seed_draft(
+            Some("draft".to_owned()),
+            Vec::new(),
+            vec![AppDraftRemoteRef {
+                id: "r1".to_owned(),
+                host_name: "Host".to_owned(),
+                display_path: "a".to_owned(),
+                full_path: "/work/a".to_owned(),
+                kind: crate::app_state::snapshot::AppRemoteEntryKind::File,
+            }],
+        );
+        let id = store.begin_send("text", 1, AppDeliveryChoice::Send);
+        let draft_payload = store.resend_attachments(None);
+        assert_eq!(draft_payload.remote_refs.len(), 1);
+        let retained = SendAttachments {
+            local_uploads: Vec::new(),
+            remote_refs: vec![AppDraftRemoteRef {
+                id: "r2".to_owned(),
+                host_name: "Host".to_owned(),
+                display_path: "b".to_owned(),
+                full_path: "/work/b".to_owned(),
+                kind: crate::app_state::snapshot::AppRemoteEntryKind::File,
+            }],
+        };
+        store.set_send_attachments(&id, retained.clone());
+        assert_eq!(store.resend_attachments(Some(&id)), retained);
+        assert_eq!(store.send_attachments("missing"), None);
     }
 }

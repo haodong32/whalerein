@@ -49,6 +49,10 @@ final class ComposerUITextView: UITextView {
     var onSubmit: (() -> Void)?
     /// Hardware-keyboard `Esc` handler supplied by the SwiftUI wrapper.
     var onEscape: (() -> Void)?
+    /// Image-only clipboard paste handler supplied by the SwiftUI wrapper.
+    var onPasteImage: ((UIImage) -> Void)?
+    /// Reports `(text, UTF-16 cursor offset)` after edits and caret moves.
+    var onSelectionChange: ((String, Int) -> Void)?
 
     /// Hardware-keyboard shortcuts. `canPerformAction(_:withSender:)` disables
     /// both while `markedTextRange != nil` so UIKit yields Return and Escape to
@@ -71,10 +75,42 @@ final class ComposerUITextView: UITextView {
     }
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(paste(_:)),
+           Self.shouldInterceptImagePaste(
+               hasImages: UIPasteboard.general.hasImages,
+               hasStrings: UIPasteboard.general.hasStrings,
+               hasHandler: onPasteImage != nil
+           ) {
+            return true
+        }
         if let decision = shortcutActionAvailability(for: action, isComposing: isComposingText) {
             return decision
         }
         return super.canPerformAction(action, withSender: sender)
+    }
+
+    /// A clipboard holding only an image is staged as an attachment instead of
+    /// being inserted as text. `hasImages`/`hasStrings` are non-reading probes,
+    /// so deciding whether to show the Paste item never raises iOS's paste
+    /// banner; only the explicit paste action reads the image.
+    static func shouldInterceptImagePaste(
+        hasImages: Bool,
+        hasStrings: Bool,
+        hasHandler: Bool
+    ) -> Bool {
+        hasHandler && hasImages && !hasStrings
+    }
+
+    override func paste(_ sender: Any?) {
+        if Self.shouldInterceptImagePaste(
+            hasImages: UIPasteboard.general.hasImages,
+            hasStrings: UIPasteboard.general.hasStrings,
+            hasHandler: onPasteImage != nil
+        ), let onPasteImage, let image = UIPasteboard.general.image {
+            onPasteImage(image)
+            return
+        }
+        super.paste(sender)
     }
 
     /// Returns whether a composer shortcut selector is currently enabled, or
@@ -213,6 +249,45 @@ final class ComposerUITextView: UITextView {
         if !shouldScroll, contentOffset != .zero {
             contentOffset = .zero
         }
+    }
+
+    private var appliedHighlightText: String?
+    private var appliedHighlightRanges: [NSRange] = []
+
+    /// Applies Core-projected inline command/skill highlights (`tintColor` +
+    /// semibold) without disrupting caret placement or default typing styles.
+    func applyHighlightedRanges(_ ranges: [NSRange]) {
+        guard markedTextRange == nil else { return }
+        let current = text ?? ""
+        guard current != appliedHighlightText || ranges != appliedHighlightRanges else { return }
+        appliedHighlightText = current
+        appliedHighlightRanges = ranges
+
+        let baseFont = UIFont.preferredFont(forTextStyle: .body)
+        let baseAttributes: [NSAttributedString.Key: Any] = [
+            .font: baseFont,
+            .foregroundColor: UIColor.label
+        ]
+        guard !current.isEmpty else {
+            typingAttributes = baseAttributes
+            return
+        }
+
+        let attributed = NSMutableAttributedString(string: current, attributes: baseAttributes)
+        if !ranges.isEmpty {
+            let tokenAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: baseFont.pointSize, weight: .semibold),
+                .foregroundColor: tintColor ?? UIColor.tintColor
+            ]
+            for range in ranges where range.location >= 0 && range.location + range.length <= attributed.length {
+                attributed.addAttributes(tokenAttrs, range: range)
+            }
+        }
+
+        let savedSelection = selectedRange
+        attributedText = attributed
+        selectedRange = savedSelection
+        typingAttributes = baseAttributes
     }
 
     private func updateAccessibilityHint() {

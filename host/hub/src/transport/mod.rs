@@ -14,5 +14,6 @@ pub(crate) mod dispatcher;
 #[cfg(all(feature = "benchmark-trace", target_os = "linux"))]
 mod preview_trace;
 pub mod router;
+pub mod staging;
 pub mod standalone;
 pub mod ws;

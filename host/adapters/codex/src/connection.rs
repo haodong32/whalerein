@@ -1618,6 +1618,54 @@ impl crate::AgentConnection for CodexConnection {
                             json!({"threadId": session.0, "input": input}),
                         )
                     }
+                    TurnInput::Content {
+                        text,
+                        images,
+                        files,
+                        remote_refs,
+                        mode,
+                    } => {
+                        // The pinned 0.130.0 `UserInput` union has no file-bytes
+                        // or generic path-reference part. The Hub staged-file
+                        // and remote-ref parts are forwarded only through a
+                        // native shape this adapter can prove; there is none,
+                        // so the whole submission is a definite rejection
+                        // instead of a silent drop.
+                        if !files.is_empty() {
+                            return Ok(rejected(
+                                RejectCode::Unsupported,
+                                "Codex App Server has no native staged-file input; the submission was not sent",
+                            ));
+                        }
+                        if !remote_refs.is_empty() {
+                            return Ok(rejected(
+                                RejectCode::Unsupported,
+                                "Codex App Server has no native remote-path input; the submission was not sent",
+                            ));
+                        }
+                        if *mode == whalerein_hub::DeliveryMode::Steer {
+                            return Ok(rejected(
+                                RejectCode::Unsupported,
+                                "steering requires a native turn target",
+                            ));
+                        }
+                        use base64::Engine as _;
+                        let mut input = vec![serde_json::json!({"type": "text", "text": text})];
+                        for image in images {
+                            input.push(serde_json::json!({
+                                "type": "image",
+                                "url": format!(
+                                    "data:{};base64,{}",
+                                    image.media_type,
+                                    base64::engine::general_purpose::STANDARD.encode(&image.data)
+                                ),
+                            }));
+                        }
+                        (
+                            method::TURN_START,
+                            json!({"threadId": session.0, "input": input}),
+                        )
+                    }
                     TurnInput::Steer { turn, text } => (
                         method::TURN_STEER,
                         json!({
@@ -4395,6 +4443,114 @@ mod tests {
             "an active turn must reject the send as Busy: {outcome:?}"
         );
         assert!(frames.try_recv().is_err(), "a busy send must not dispatch");
+    }
+
+    #[tokio::test]
+    async fn content_send_maps_images_and_rejects_unproven_parts() {
+        use whalerein_hub::{DeliveryMode, InputImage, RemotePathKind, RemotePathRef, StagedFile};
+
+        let (sender, mut frames) = mpsc::unbounded_channel();
+        let (inbound, receiver) = mpsc::unbounded_channel();
+        let connection = test_connection(
+            Box::new(CollectingWriter { sender }),
+            Box::new(ChannelReader { receiver }),
+        );
+        let dispatched = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = std::sync::Arc::clone(&dispatched);
+        let responder = tokio::spawn(async move {
+            while let Some(frame) = frames.recv().await {
+                let method = frame["method"].as_str().unwrap_or_default().to_string();
+                let response = if method == method::THREAD_RESUME {
+                    json!({"id": frame["id"], "result": {"thread": {"id": "thread"}}})
+                } else if method == method::TURN_START {
+                    captured.lock().unwrap().push(frame.clone());
+                    json!({"id": frame["id"], "result": {"turn": {"id": "turn-1"}}})
+                } else {
+                    json!({"id": frame["id"], "result": {}})
+                };
+                if inbound.send(response).is_err() {
+                    break;
+                }
+            }
+        });
+        let text_and_image = NativeCommand::Send {
+            request_id: "content-1".into(),
+            session: NativeSessionId("thread".into()),
+            input: TurnInput::Content {
+                text: "look".into(),
+                images: vec![InputImage {
+                    media_type: "image/png".into(),
+                    name: "shot.png".into(),
+                    data: b"abc".to_vec(),
+                }],
+                files: Vec::new(),
+                remote_refs: Vec::new(),
+                mode: DeliveryMode::EnqueueAfterRun,
+            },
+        };
+        let outcome = connection.execute(text_and_image).await.unwrap();
+        assert!(outcome.is_confirmed(), "content send: {outcome:?}");
+        let frames = dispatched.lock().unwrap().clone();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            frames[0]["params"]["input"],
+            json!([
+                {"type": "text", "text": "look"},
+                {"type": "image", "url": "data:image/png;base64,YWJj"}
+            ])
+        );
+        responder.abort();
+
+        // A staged file or a remote path has no proven native shape: the whole
+        // submission is a definite rejection and nothing is dispatched.
+        for (files, remote_refs) in [
+            (
+                vec![StagedFile {
+                    path: "/tmp/staging/report.pdf".into(),
+                    media_type: "application/pdf".into(),
+                    name: "report.pdf".into(),
+                }],
+                Vec::new(),
+            ),
+            (
+                Vec::new(),
+                vec![RemotePathRef {
+                    path: "/tmp/src/main.rs".into(),
+                    kind: RemotePathKind::File,
+                }],
+            ),
+        ] {
+            let (sender, mut frames) = mpsc::unbounded_channel();
+            let connection = test_connection(
+                Box::new(CollectingWriter { sender }),
+                Box::new(PendingReader),
+            );
+            let send = NativeCommand::Send {
+                request_id: "content-2".into(),
+                session: NativeSessionId("thread".into()),
+                input: TurnInput::Content {
+                    text: "summarize".into(),
+                    images: Vec::new(),
+                    files,
+                    remote_refs,
+                    mode: DeliveryMode::EnqueueAfterRun,
+                },
+            };
+            assert!(
+                matches!(
+                    connection.execute(send).await.unwrap(),
+                    ExecutionOutcome::Rejected {
+                        code: RejectCode::Unsupported,
+                        ..
+                    }
+                ),
+                "an unproven content part must be a definite rejection"
+            );
+            assert!(
+                frames.try_recv().is_err(),
+                "a rejected content part must not dispatch"
+            );
+        }
     }
 
     #[tokio::test]

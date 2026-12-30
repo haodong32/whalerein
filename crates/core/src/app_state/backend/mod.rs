@@ -15,6 +15,12 @@ use crate::api::{
     QuestionAnswer, QuestionBatchInfo, SendReply, SessionCapabilities, SessionEvent, SessionKey,
     SessionList, SessionListRequest, SessionModel, SessionSummary, SourceInstance,
 };
+// Remote filesystem and composer catalog types are Core domain values owned by
+// the API layer; re-export them so the projection layer imports one place.
+pub use crate::api::{
+    ComposerCommandInfo, ComposerCommandKind, DirectoryPage, RemoteDirEntry, RemoteFsCapabilities,
+    WorkspaceSearchPage,
+};
 use tokio::sync::mpsc;
 
 use crate::conversation::ConversationMessage;
@@ -22,9 +28,10 @@ use crate::history::HistoryPage;
 
 use crate::app_state::error::AppError;
 use crate::app_state::snapshot::{
-    CloudAccountProfile, CloudAccountSessionInfo, CloudAuthAttemptInfo, CloudClientDeviceInfo,
-    CloudConnectOutcome, CloudDirectoryHostEntry, CloudSnapshot, LastSessionRef, PushEnvironment,
-    PushPlatform, PushPreferences, PushSnapshot, RecoverySignal, SessionRef,
+    AppDraftLocalUpload, AppDraftRemoteRef, CloudAccountProfile, CloudAccountSessionInfo,
+    CloudAuthAttemptInfo, CloudClientDeviceInfo, CloudConnectOutcome, CloudDirectoryHostEntry,
+    CloudSnapshot, LastSessionRef, PushEnvironment, PushPlatform, PushPreferences, PushSnapshot,
+    RecoverySignal, SessionRef,
 };
 
 mod live;
@@ -233,6 +240,43 @@ pub struct CachedAttachment {
     pub last_accessed_unix_ms: i64,
 }
 
+/// Attachment payload retained for one submission.
+///
+/// Core owns the selected staging files and remote references so a retry or a
+/// queued send re-submits the exact same payload without re-picking.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SendAttachments {
+    pub local_uploads: Vec<AppDraftLocalUpload>,
+    pub remote_refs: Vec<AppDraftRemoteRef>,
+}
+
+impl SendAttachments {
+    pub fn is_empty(&self) -> bool {
+        self.local_uploads.is_empty() && self.remote_refs.is_empty()
+    }
+}
+
+/// Persisted composer draft: text plus attachment metadata.
+///
+/// The document is stored as two encrypted draft rows (text and a metadata
+/// sidecar) so auxiliary text-only draft readers keep returning the composer
+/// text unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DraftDocument {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub remote_refs: Vec<AppDraftRemoteRef>,
+    #[serde(default)]
+    pub local_uploads: Vec<AppDraftLocalUpload>,
+}
+
+impl DraftDocument {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.remote_refs.is_empty() && self.local_uploads.is_empty()
+    }
+}
+
 /// One journaled operation the shell can list and recover.
 ///
 /// `kind` is one of `send`, `control` or `pairing`; `status` is the shared
@@ -356,6 +400,66 @@ pub trait CoreBackend: Send + Sync + 'static {
         &self,
         key: &SessionKey,
     ) -> BoxFuture<'_, CoreResult<Option<SessionCapabilities>>>;
+
+    /// Optional remote filesystem and composer-command capabilities advertised
+    /// by the Agent that owns `host_id`.
+    ///
+    /// The default `Unsupported` keeps read-only and scenario backends
+    /// source-compatible: the picker then projects the fallback path.
+    fn remote_fs_capabilities(
+        &self,
+        _host_id: &str,
+    ) -> BoxFuture<'_, CoreResult<RemoteFsCapabilities>> {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+
+    /// List one remote Host directory.
+    ///
+    /// Core always asks for every entry (hidden included, no Host-side filter)
+    /// and filters locally so toggling a filter costs no round trip.
+    fn list_directory(
+        &self,
+        _host_id: &str,
+        _path: &str,
+        _include_hidden: bool,
+        _limit: u32,
+        _cursor: Option<&str>,
+    ) -> BoxFuture<'_, CoreResult<DirectoryPage>> {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+
+    /// Search one workspace for files matching a bounded query.
+    fn search_workspace_files(
+        &self,
+        _host_id: &str,
+        _root_path: &str,
+        _query: &str,
+        _limit: u32,
+    ) -> BoxFuture<'_, CoreResult<WorkspaceSearchPage>> {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+
+    /// Create one directory below `parent_path` and return its canonical path.
+    fn create_directory(
+        &self,
+        _host_id: &str,
+        _parent_path: &str,
+        _name: &str,
+    ) -> BoxFuture<'_, CoreResult<String>> {
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
+
+    /// Read the owning Agent's `/` command and skill catalog.
+    ///
+    /// The default empty catalog keeps read-only and scenario backends
+    /// source-compatible.
+    fn composer_commands(
+        &self,
+        _key: &SessionKey,
+    ) -> BoxFuture<'_, CoreResult<Vec<ComposerCommandInfo>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     fn load_model_catalog(&self, key: &SessionKey) -> BoxFuture<'_, CoreResult<ModelCatalog>>;
 
     fn cached_model_catalog(
@@ -527,6 +631,25 @@ pub trait CoreBackend: Send + Sync + 'static {
     ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
         self.send_message(key, text, delivery)
     }
+    /// Submit one message together with the draft attachments Core retained.
+    ///
+    /// The default keeps read-only and scenario backends source-compatible: a
+    /// message without attachments takes the plain send path, while an
+    /// attachment payload the backend cannot carry is rejected instead of
+    /// being silently dropped.
+    fn send_message_with_attachments(
+        &self,
+        operation_id: &str,
+        key: &SessionKey,
+        text: &str,
+        delivery: DeliveryMode,
+        attachments: &SendAttachments,
+    ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+        if attachments.is_empty() {
+            return self.send_message_with_operation_id(operation_id, key, text, delivery);
+        }
+        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+    }
     /// Re-read one command receipt after an uncertain send. The default keeps
     /// read-only and test backends source-compatible.
     fn refresh_command(
@@ -600,6 +723,37 @@ pub trait CoreBackend: Send + Sync + 'static {
     /// Clear one composer draft.
     fn clear_draft(&self, _key: &SessionKey) -> BoxFuture<'_, CoreResult<()>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// Read the persisted composer draft including attachment metadata.
+    ///
+    /// The default keeps read-only, scenario and fake backends
+    /// source-compatible: only the text is persisted by those backends.
+    fn load_draft_document(
+        &self,
+        key: &SessionKey,
+    ) -> BoxFuture<'_, CoreResult<Option<DraftDocument>>> {
+        let key = key.clone();
+        Box::pin(async move {
+            Ok(self.load_draft(&key).await?.map(|text| DraftDocument {
+                text,
+                ..DraftDocument::default()
+            }))
+        })
+    }
+
+    /// Persist the composer draft including attachment metadata.
+    ///
+    /// The default keeps read-only, scenario and fake backends
+    /// source-compatible by persisting the text only.
+    fn save_draft_document(
+        &self,
+        key: &SessionKey,
+        document: &DraftDocument,
+    ) -> BoxFuture<'_, CoreResult<()>> {
+        let key = key.clone();
+        let text = document.text.clone();
+        Box::pin(async move { self.save_draft(&key, &text).await })
     }
 
     /// Read the remembered create-sheet choice for one Host from the local

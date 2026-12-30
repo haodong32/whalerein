@@ -1,6 +1,14 @@
 //! Drafts, session list, conversation observation, history, send, queue, approvals and questions.
 
 use super::*;
+use crate::app_state::backend::{DraftDocument, RemoteDirEntry, SendAttachments};
+use crate::app_state::snapshot::{
+    AppCompletionItem, AppCompletionItemKind, AppCompletionStatus, AppCompletionTrigger,
+    AppDraftLocalUploadKind, AppDraftUploadState,
+};
+use crate::app_state::stores::completion::{
+    completion_status, detect_trigger, is_confirmed_offline, CompletionCommit,
+};
 use crate::app_state::stores::conversation::command_status;
 use crate::app_state::stores::op_fence::OpToken;
 
@@ -21,6 +29,8 @@ enum SendProofOutcome {
         status: AppCommandStatus,
         claimed: bool,
         generation: u64,
+        /// Staged uploads whose composer rows an accepted send cleared.
+        cleared_uploads: Vec<crate::app_state::snapshot::AppDraftLocalUpload>,
     },
     /// The submitting conversation is not the open one; only a carried
     /// deferred stop was claimed for its captured session.
@@ -50,17 +60,18 @@ pub(super) fn command_handle_failure(handle: &CommandHandle) -> Option<AppError>
 impl AppController {
     pub(super) async fn load_draft(&self, session: &SessionRef) -> AppResult<()> {
         let generation = self.result_generation_for(session);
-        let text = self
+        let document = self
             .shared
             .backend
-            .load_draft(&session.key())
+            .load_draft_document(&session.key())
             .await
             .map_err(AppError::from)?;
+        let document = document.map(reconcile_staged_uploads).unwrap_or_default();
         self.shared.update(|state| {
             if generation
                 .is_some_and(|generation| state.conversation.is_current(generation, session))
             {
-                state.conversation.set_draft(text);
+                state.conversation.apply_draft_document(document);
             }
         });
         Ok(())
@@ -71,11 +82,6 @@ impl AppController {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
         let generation = self.result_generation_for(session);
-        self.shared
-            .backend
-            .save_draft(&session.key(), text)
-            .await
-            .map_err(AppError::from)?;
         self.shared.update(|state| {
             if generation
                 .is_some_and(|generation| state.conversation.is_current(generation, session))
@@ -83,24 +89,60 @@ impl AppController {
                 state.conversation.set_draft(Some(text.to_owned()));
             }
         });
+        // The document carries the draft text plus the attachment metadata, so
+        // one write keeps the persisted composer consistent.
+        self.persist_draft_document(session).await;
         Ok(())
     }
 
     pub(super) async fn clear_draft(&self, session: &SessionRef) -> AppResult<()> {
         let generation = self.result_generation_for(session);
-        self.shared
-            .backend
-            .clear_draft(&session.key())
-            .await
-            .map_err(AppError::from)?;
-        self.shared.update(|state| {
+        let has_attachments = self.shared.mutate_mut(|state| {
             if generation
                 .is_some_and(|generation| state.conversation.is_current(generation, session))
             {
                 state.conversation.clear_draft();
+                !state.conversation.draft_attachments().is_empty()
+            } else {
+                false
             }
         });
+        if has_attachments {
+            self.persist_draft_document(session).await;
+        } else {
+            self.shared
+                .backend
+                .clear_draft(&session.key())
+                .await
+                .map_err(AppError::from)?;
+        }
         Ok(())
+    }
+
+    /// Persist the current draft document for one session.
+    ///
+    /// Best effort: a failed draft write never fails the user action that
+    /// produced it, exactly like the text-only draft path.
+    pub(super) async fn persist_draft_document(&self, session: &SessionRef) {
+        let generation = self.result_generation_for(session);
+        let document = {
+            let state = self.shared.state.lock().expect("app state");
+            if generation
+                .is_some_and(|generation| state.conversation.is_current(generation, session))
+            {
+                Some(state.conversation.draft_document())
+            } else {
+                None
+            }
+        };
+        let Some(document) = document else {
+            return;
+        };
+        let _ = self
+            .shared
+            .backend
+            .save_draft_document(&session.key(), &document)
+            .await;
     }
 
     /// Read one persisted draft without projecting it into the open
@@ -111,6 +153,232 @@ impl AppController {
             .load_draft(&session.key())
             .await
             .map_err(AppError::from)
+    }
+
+    // -----------------------------------------------------------------
+    // Unified `/` and `@` completion
+    // -----------------------------------------------------------------
+
+    /// Project the composer text/caret and open or refresh `/`/`@` completion.
+    ///
+    /// A `@` trigger issues one bounded workspace search in the same dispatch so
+    /// the popup is never left loading without an owner. Only a confirmed
+    /// offline Host/Agent projects `HostOffline`; the transient `Syncing` window
+    /// keeps the popup available.
+    pub(super) async fn update_composer_cursor(
+        &self,
+        text: String,
+        cursor_utf16: u32,
+    ) -> AppResult<()> {
+        let (session, generation) = self.session_scope()?;
+        let host_id = session.host_id.clone();
+        let (presentation, catalog, workspace_root) = {
+            let state = self.shared.state.lock().expect("app state");
+            let row = state
+                .session_list
+                .visible_row(&session.host_id, &session.session_id)
+                .map(|row| row.cwd.clone())
+                .filter(|cwd| !cwd.is_empty());
+            (
+                state.conversation.snapshot().connection_presentation,
+                state.conversation.completion_catalog().to_vec(),
+                row,
+            )
+        };
+        let can_browse = self
+            .shared
+            .backend
+            .remote_fs_capabilities(&host_id)
+            .await
+            .map(|capabilities| capabilities.browse)
+            .unwrap_or(false);
+        let detected = detect_trigger(&text, cursor_utf16);
+        let offline = is_confirmed_offline(&presentation);
+        let searching = !offline
+            && can_browse
+            && detected
+                .as_ref()
+                .is_some_and(|trigger| trigger.kind == AppCompletionTrigger::At);
+        let status = completion_status(&presentation, searching);
+        let applied = self
+            .shared
+            .update_conversation(generation, &session, |conv| {
+                conv.update_composer(
+                    text.clone(),
+                    cursor_utf16,
+                    &catalog,
+                    can_browse,
+                    status,
+                    Vec::new(),
+                );
+            });
+        if !applied {
+            return Err(AppError::new(ErrorCode::NotOpen));
+        }
+        if !searching {
+            return Ok(());
+        }
+        let Some(detected) = detected else {
+            return Ok(());
+        };
+        let root = workspace_root.unwrap_or_default();
+        let (status, items) = match self
+            .shared
+            .backend
+            .search_workspace_files(&host_id, &root, &detected.query, 50)
+            .await
+        {
+            Ok(page) => (
+                AppCompletionStatus::Ready,
+                page.entries.iter().map(completion_item).collect(),
+            ),
+            Err(error) => {
+                let code = AppError::from(error).code;
+                let status = if matches!(code, ErrorCode::HostOffline | ErrorCode::Unavailable) {
+                    AppCompletionStatus::HostOffline
+                } else {
+                    AppCompletionStatus::Ready
+                };
+                (status, Vec::new())
+            }
+        };
+        self.shared
+            .update_conversation(generation, &session, |conv| {
+                conv.apply_completion_items(
+                    AppCompletionTrigger::At,
+                    &detected.query,
+                    items,
+                    status,
+                );
+            });
+        Ok(())
+    }
+
+    /// Commit one completion row and run the instant command when applicable.
+    pub(super) async fn apply_composer_completion(&self, item_id: &str) -> AppResult<()> {
+        let (session, generation) = self.session_scope()?;
+        let host_name = self.host_display_name(&session.host_id);
+        let (commit, snapshots) = self.shared.mutate(|state| {
+            state
+                .conversation
+                .is_current(generation, &session)
+                .then(|| state.conversation.commit_completion(item_id, &host_name))
+                .flatten()
+        });
+        self.shared.publish(snapshots, Vec::new());
+        let Some(commit) = commit else {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        };
+        if let CompletionCommit::DrillDirectory {
+            draft,
+            cursor_utf16,
+        } = commit
+        {
+            return self.update_composer_cursor(draft, cursor_utf16).await;
+        }
+        if matches!(commit, CompletionCommit::RemoteRef { .. }) {
+            self.persist_draft_document(&session).await;
+        }
+        if let CompletionCommit::Instant { trigger, .. } = commit {
+            let (capabilities, running) = self.capabilities();
+            let preference = self.default_running_delivery();
+            let projection = CapabilityProjection::from_session(capabilities.as_ref());
+            let choices = projection.delivery_choices(running);
+            let delivery = if running {
+                effective_running_delivery(preference, &choices)
+            } else {
+                effective_idle_delivery(&choices)
+            };
+            self.submit_message(&session, generation, &trigger, delivery, None)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Load the owning Agent's `/` command and skill catalog.
+    pub(super) async fn load_composer_commands(&self, session: &SessionRef) -> AppResult<()> {
+        let generation = self.result_generation_for(session);
+        let commands = self
+            .shared
+            .backend
+            .composer_commands(&session.key())
+            .await
+            .unwrap_or_default();
+        let items: Vec<AppCompletionItem> = commands
+            .iter()
+            .map(|command| AppCompletionItem {
+                id: command.id.clone(),
+                title: command.trigger_name.clone(),
+                subtitle: command.description.clone(),
+                trigger_name: command.trigger_name.clone(),
+                kind: match command.kind {
+                    crate::app_state::backend::ComposerCommandKind::Command => {
+                        AppCompletionItemKind::Command
+                    }
+                    crate::app_state::backend::ComposerCommandKind::Skill => {
+                        AppCompletionItemKind::Skill
+                    }
+                },
+                instant: command.instant,
+                path: None,
+            })
+            .collect();
+        self.shared.update(|state| {
+            if generation
+                .is_some_and(|generation| state.conversation.is_current(generation, session))
+            {
+                state.conversation.set_completion_catalog(items);
+            }
+        });
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------
+    // Draft attachments
+    // -----------------------------------------------------------------
+
+    /// Stage one shell-copied local attachment on the composer draft.
+    pub(super) async fn stage_local_upload(
+        &self,
+        staging_path: String,
+        name: String,
+        media_type: String,
+        size_bytes: u64,
+        kind: AppDraftLocalUploadKind,
+    ) -> AppResult<()> {
+        let (session, generation) = self.session_scope()?;
+        let (result, snapshots) = self.shared.mutate(|state| {
+            if !state.conversation.is_current(generation, &session) {
+                return Err(AppError::new(ErrorCode::NotOpen));
+            }
+            state.conversation.stage_local_upload(
+                staging_path.clone(),
+                name.clone(),
+                media_type.clone(),
+                size_bytes,
+                kind,
+                None,
+            )
+        });
+        self.shared.publish(snapshots, Vec::new());
+        result?;
+        self.persist_draft_document(&session).await;
+        Ok(())
+    }
+
+    /// Remove one draft attachment or remote reference.
+    pub(super) async fn remove_draft_item(&self, id: &str) -> AppResult<()> {
+        let (session, generation) = self.session_scope()?;
+        let (removed, snapshots) = self.shared.mutate(|state| {
+            state.conversation.is_current(generation, &session)
+                && state.conversation.remove_draft_item(id)
+        });
+        self.shared.publish(snapshots, Vec::new());
+        if !removed {
+            return Err(AppError::new(ErrorCode::NotFound));
+        }
+        self.persist_draft_document(&session).await;
+        Ok(())
     }
 
     pub(super) async fn load_sessions(&self, host_id: &str) -> AppResult<()> {
@@ -253,13 +521,15 @@ impl AppController {
         self.restore_cached_attachments();
         self.shared.stop_observation();
         self.cancel_wait();
-        let generation = self.shared.mutate_mut(|state| {
+        let (generation, dropped_uploads) = self.shared.mutate_mut(|state| {
+            let dropped = state.conversation.drain_pending_sent_uploads();
             state.conversation.open(session);
             state
                 .session_management
                 .set_scope(&session.host_id, Some(&session.session_id));
-            state.conversation.generation()
+            (state.conversation.generation(), dropped)
         });
+        delete_staged_uploads(&dropped_uploads);
         // A carried stop already proved by a live commit (before the switch or
         // while another conversation was current) can dispatch as soon as its
         // submitting conversation reopens, without waiting for the baseline or
@@ -868,7 +1138,15 @@ impl AppController {
         delivery: AppDeliveryChoice,
     ) -> AppResult<()> {
         let (session, generation) = self.session_scope()?;
-        if text.trim().is_empty() {
+        let has_attachments = !self
+            .shared
+            .state
+            .lock()
+            .expect("app state")
+            .conversation
+            .draft_attachments()
+            .is_empty();
+        if text.trim().is_empty() && !has_attachments {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
         let (capabilities, running) = self.capabilities();
@@ -882,7 +1160,15 @@ impl AppController {
     /// running, otherwise the idle policy.
     pub(super) async fn resend_message(&self, text: &str, item_id: Option<&str>) -> AppResult<()> {
         let (session, generation) = self.session_scope()?;
-        if text.trim().is_empty() {
+        let has_attachments = !self
+            .shared
+            .state
+            .lock()
+            .expect("app state")
+            .conversation
+            .resend_attachments(item_id)
+            .is_empty();
+        if text.trim().is_empty() && !has_attachments {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
         let (capabilities, running) = self.capabilities();
@@ -937,24 +1223,49 @@ impl AppController {
             .is_none_or(|caps| caps.pending_queue_read);
         let now = self.shared.clock.now_unix_ms();
         let operation_id = crate::api::Core::new_command_id();
-        let Some(client_id) = self.shared.mutate_mut(|state| {
-            if !state.conversation.is_current(generation, session) {
-                return None;
-            }
-            state.conversation.set_delivery(delivery);
-            if explicit_send {
-                // The text being sent is the composer draft. A resend's text
-                // comes from a failed row instead and must never clear a draft
-                // the user is still editing.
-                state.conversation.clear_draft();
-            }
-            let client_id = state.conversation.begin_send(text, now, delivery);
-            state
-                .conversation
-                .set_send_operation_id(&client_id, operation_id.clone());
-            Some(client_id)
-        }) else {
-            return Err(AppError::new(ErrorCode::NotOpen));
+        let resend_item = resend.as_ref().and_then(|resend| resend.item_id.clone());
+        let submitted = self
+            .shared
+            .mutate_mut(|state| -> AppResult<(String, SendAttachments)> {
+                if !state.conversation.is_current(generation, session) {
+                    return Err(AppError::new(ErrorCode::NotOpen));
+                }
+                state.conversation.set_delivery(delivery);
+                let attachments = if explicit_send {
+                    state.conversation.validate_draft_attachments()?;
+                    state.conversation.draft_attachments()
+                } else {
+                    state
+                        .conversation
+                        .resend_attachments(resend_item.as_deref())
+                };
+                if explicit_send {
+                    // The text and attachments being sent belong to the
+                    // composer draft. Clear both immediately so the message and
+                    // its attachments move into the conversation stream
+                    // together, without deleting staging files until the Host
+                    // accepts the submission. A resend comes from a failed row
+                    // and must never clear a draft the user is still editing.
+                    state.conversation.clear_draft();
+                    state.conversation.clear_draft_attachments();
+                }
+                let client_id = state.conversation.begin_send_with_attachments(
+                    text,
+                    &attachments,
+                    now,
+                    delivery,
+                );
+                state
+                    .conversation
+                    .set_send_operation_id(&client_id, operation_id.clone());
+                state
+                    .conversation
+                    .set_send_attachments(&client_id, attachments.clone());
+                Ok((client_id, attachments))
+            });
+        let (client_id, attachments) = match submitted {
+            Ok(submitted) => submitted,
+            Err(error) => return Err(error),
         };
         if explicit_send {
             let _ = self.shared.backend.clear_draft(&session.key()).await;
@@ -962,11 +1273,12 @@ impl AppController {
         match self
             .shared
             .backend
-            .send_message_with_operation_id(
+            .send_message_with_attachments(
                 &operation_id,
                 &session.key(),
                 text,
                 delivery.core_mode(),
+                &attachments,
             )
             .await
         {
@@ -992,6 +1304,17 @@ impl AppController {
                         && state.conversation.accepts_send_receipt(&client_id)
                     {
                         state.conversation.apply_send_receipt(&client_id, &handle);
+                        if !accepted
+                            && explicit_send
+                            && !state
+                                .conversation
+                                .has_local_bubble_owning_send(&client_id, text)
+                        {
+                            state.conversation.restore_draft_attachments(
+                                &attachments,
+                                Some(ErrorCode::HostRejected.as_str()),
+                            );
+                        }
                         if let Some(item_id) = discard_after_accept {
                             let status = state.conversation.command_status();
                             if matches!(
@@ -1009,12 +1332,31 @@ impl AppController {
                         // The accepted receipt is the proof; claim the deferred
                         // stop in the same transition as the receipt application.
                         let claimed = state.conversation.claim_deferred_interrupt();
+                        // An accepted send hands its local staging files over
+                        // so Core can seed the attachment cache once the Host
+                        // echoes the committed user message with its cache key;
+                        // in cacheless environments (CLI/tests) delete them now.
+                        let has_cache_dir = self.shared.backend.attachment_cache_dir().is_some();
+                        let cleared_uploads = if accepted {
+                            let uploads = state
+                                .conversation
+                                .take_send_attachments(&client_id)
+                                .local_uploads;
+                            if has_cache_dir {
+                                state.conversation.remember_sent_uploads(uploads)
+                            } else {
+                                uploads
+                            }
+                        } else {
+                            Vec::new()
+                        };
                         let conv = state.conversation.snapshot();
                         super::sync_session_list_from_conversation(state, session, &conv);
                         return Some(SendProofOutcome::Applied {
                             status,
                             claimed,
                             generation: state.conversation.generation(),
+                            cleared_uploads,
                         });
                     }
                     // The user switched conversations while this send was in
@@ -1049,7 +1391,9 @@ impl AppController {
                         status,
                         claimed,
                         generation: current_generation,
+                        cleared_uploads,
                     }) => {
+                        delete_staged_uploads(&cleared_uploads);
                         // The deferred dispatch keeps the captured target; clone
                         // the session before moving it into the settled delta.
                         self.shared.publish(
@@ -1200,12 +1544,19 @@ impl AppController {
                     // navigating away), without overwriting an existing draft.
                     let wants_draft = (explicit_send && quota_retry_at.is_some())
                         || !same_session
-                        || !state.conversation.has_local_bubble_owning_text(text);
+                        || !state
+                            .conversation
+                            .has_local_bubble_owning_send(&client_id, text);
                     if !wants_draft {
                         return None;
                     }
                     if same_session && state.conversation.draft_is_empty() {
                         state.conversation.set_draft(Some(text.to_owned()));
+                    }
+                    if same_session {
+                        state
+                            .conversation
+                            .restore_draft_attachments(&attachments, Some(error.code.as_str()));
                     }
                     let draft = if in_flight {
                         // A user draft typed while the submission was in flight
@@ -2058,5 +2409,178 @@ async fn start_observation_shared(
             });
             Err(error)
         }
+    }
+}
+
+/// Convert one Host search entry into a completion row.
+fn completion_item(entry: &RemoteDirEntry) -> AppCompletionItem {
+    AppCompletionItem {
+        id: entry.full_path.clone(),
+        title: entry.name.clone(),
+        subtitle: if entry.relative_path.is_empty() {
+            entry.full_path.clone()
+        } else {
+            entry.relative_path.clone()
+        },
+        trigger_name: String::new(),
+        kind: match entry.kind {
+            crate::api::RemoteEntryKind::Directory => AppCompletionItemKind::RemoteDirectory,
+            crate::api::RemoteEntryKind::File | crate::api::RemoteEntryKind::Image => {
+                AppCompletionItemKind::RemoteFile
+            }
+        },
+        instant: false,
+        path: Some(entry.full_path.clone()),
+    }
+}
+
+/// Drop persisted upload metadata whose staging file the OS reclaimed.
+///
+/// A staging path that no longer exists is silently dropped: the shell never
+/// deletes an active draft, but the OS may reclaim a file after a crash, and a
+/// chip referencing missing bytes must not survive the reload.
+fn reconcile_staged_uploads(document: DraftDocument) -> DraftDocument {
+    let local_uploads = document
+        .local_uploads
+        .into_iter()
+        .filter(|upload| std::path::Path::new(&upload.staging_path).is_file())
+        .map(|upload| crate::app_state::snapshot::AppDraftLocalUpload {
+            upload_state: AppDraftUploadState::Staged,
+            error: None,
+            ..upload
+        })
+        .collect();
+    DraftDocument {
+        local_uploads,
+        ..document
+    }
+}
+
+/// Remove the temporary staging files of an accepted send.
+///
+/// Best effort: the shell owns the staging directory, and a file it already
+/// deleted (or the OS reclaimed) is not an error for the accepted submission.
+pub(super) fn delete_staged_uploads(uploads: &[crate::app_state::snapshot::AppDraftLocalUpload]) {
+    for upload in uploads {
+        if !upload.staging_path.trim().is_empty() {
+            let _ = std::fs::remove_file(&upload.staging_path);
+        }
+        if let Some(thumbnail) = &upload.thumbnail_path {
+            let _ = std::fs::remove_file(thumbnail);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_state::snapshot::{
+        AppDraftLocalUploadKind, AppDraftRemoteRef, AppRemoteBrowserEntry, AppRemoteEntryKind,
+    };
+
+    fn upload(
+        staging_path: &str,
+        thumbnail: Option<&str>,
+    ) -> crate::app_state::snapshot::AppDraftLocalUpload {
+        crate::app_state::snapshot::AppDraftLocalUpload {
+            id: "u1".to_owned(),
+            name: "a.log".to_owned(),
+            media_type: "text/plain".to_owned(),
+            size_bytes: 4,
+            kind: AppDraftLocalUploadKind::File,
+            staging_path: staging_path.to_owned(),
+            thumbnail_path: thumbnail.map(str::to_owned),
+            upload_state: AppDraftUploadState::Uploaded,
+            error: Some("stale".to_owned()),
+        }
+    }
+
+    #[test]
+    fn reconciliation_drops_missing_staging_files_and_resets_the_rest() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let present = directory.path().join("present.log");
+        std::fs::write(&present, b"data").expect("write");
+        let document = DraftDocument {
+            text: "hello".to_owned(),
+            remote_refs: vec![AppDraftRemoteRef {
+                id: "r1".to_owned(),
+                host_name: "Host".to_owned(),
+                display_path: "README.md".to_owned(),
+                full_path: "/work/README.md".to_owned(),
+                kind: AppRemoteEntryKind::File,
+            }],
+            local_uploads: vec![
+                upload(&present.to_string_lossy(), None),
+                upload("/definitely/missing/staging/file", None),
+            ],
+        };
+        let reconciled = reconcile_staged_uploads(document);
+        assert_eq!(reconciled.text, "hello");
+        assert_eq!(reconciled.remote_refs.len(), 1);
+        assert_eq!(reconciled.local_uploads.len(), 1);
+        assert_eq!(
+            reconciled.local_uploads[0].upload_state,
+            AppDraftUploadState::Staged
+        );
+        assert!(reconciled.local_uploads[0].error.is_none());
+    }
+
+    #[test]
+    fn accepted_send_cleanup_removes_staging_and_thumbnail_files() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let staging = directory.path().join("staging.log");
+        let thumbnail = directory.path().join("thumb.png");
+        std::fs::write(&staging, b"data").expect("write");
+        std::fs::write(&thumbnail, b"thumb").expect("write");
+        let cleared = vec![upload(
+            &staging.to_string_lossy(),
+            Some(&thumbnail.to_string_lossy()),
+        )];
+        delete_staged_uploads(&cleared);
+        assert!(!staging.exists());
+        assert!(!thumbnail.exists());
+        // Missing paths are a best-effort no-op.
+        delete_staged_uploads(&cleared);
+    }
+
+    #[test]
+    fn host_search_entries_project_completion_rows() {
+        let file = crate::api::RemoteDirEntry {
+            name: "README.md".to_owned(),
+            full_path: "/work/README.md".to_owned(),
+            relative_path: "README.md".to_owned(),
+            kind: crate::api::RemoteEntryKind::File,
+            is_hidden: false,
+            size_bytes: 12,
+        };
+        let item = completion_item(&file);
+        assert_eq!(item.id, "/work/README.md");
+        assert_eq!(item.title, "README.md");
+        assert_eq!(item.subtitle, "README.md");
+        assert_eq!(item.kind, AppCompletionItemKind::RemoteFile);
+        assert_eq!(item.path.as_deref(), Some("/work/README.md"));
+        assert!(!item.instant);
+
+        let directory = crate::api::RemoteDirEntry {
+            kind: crate::api::RemoteEntryKind::Directory,
+            relative_path: String::new(),
+            full_path: "/work/src".to_owned(),
+            name: "src".to_owned(),
+            is_hidden: false,
+            size_bytes: 0,
+        };
+        let item = completion_item(&directory);
+        assert_eq!(item.kind, AppCompletionItemKind::RemoteDirectory);
+        assert_eq!(item.subtitle, "/work/src");
+
+        let browser_entry = AppRemoteBrowserEntry {
+            name: "src".to_owned(),
+            full_path: "/work/src".to_owned(),
+            relative_path: "src".to_owned(),
+            kind: AppRemoteEntryKind::Directory,
+            is_hidden: false,
+            size_bytes: 0,
+        };
+        assert_eq!(browser_entry.kind, AppRemoteEntryKind::Directory);
     }
 }

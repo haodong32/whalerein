@@ -128,6 +128,20 @@
         "number": 7
       }
     ],
+    "ComposerCommandKind": [
+      {
+        "name": "COMPOSER_COMMAND_KIND_UNSPECIFIED",
+        "number": 0
+      },
+      {
+        "name": "COMPOSER_COMMAND_KIND_COMMAND",
+        "number": 1
+      },
+      {
+        "name": "COMPOSER_COMMAND_KIND_SKILL",
+        "number": 2
+      }
+    ],
     "DeliveryMode": [
       {
         "name": "DELIVERY_MODE_UNSPECIFIED",
@@ -686,6 +700,38 @@
       {
         "name": "RELAY_EPOCH_V6",
         "number": 6
+      }
+    ],
+    "RemoteDirectoryFilter": [
+      {
+        "name": "REMOTE_DIRECTORY_FILTER_ALL",
+        "number": 0
+      },
+      {
+        "name": "REMOTE_DIRECTORY_FILTER_IMAGES",
+        "number": 1
+      },
+      {
+        "name": "REMOTE_DIRECTORY_FILTER_DIRECTORIES",
+        "number": 2
+      }
+    ],
+    "RemoteEntryKind": [
+      {
+        "name": "REMOTE_ENTRY_KIND_UNSPECIFIED",
+        "number": 0
+      },
+      {
+        "name": "REMOTE_ENTRY_KIND_DIRECTORY",
+        "number": 1
+      },
+      {
+        "name": "REMOTE_ENTRY_KIND_FILE",
+        "number": 2
+      },
+      {
+        "name": "REMOTE_ENTRY_KIND_IMAGE",
+        "number": 3
       }
     ],
     "RequestKind": [
@@ -1739,6 +1785,58 @@
         }
       ]
     },
+    "ComposerCommandCatalog": {
+      "fields": [
+        {
+          "json_name": "entries",
+          "name": "entries",
+          "number": 1,
+          "repeated": true,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.ComposerCommandEntry"
+        }
+      ]
+    },
+    "ComposerCommandEntry": {
+      "fields": [
+        {
+          "json_name": "id",
+          "name": "id",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "triggerName",
+          "name": "trigger_name",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "description",
+          "name": "description",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "kind",
+          "name": "kind",
+          "number": 4,
+          "repeated": false,
+          "type": "TYPE_ENUM",
+          "type_name": "whalerein.v1.ComposerCommandKind"
+        },
+        {
+          "json_name": "instant",
+          "name": "instant",
+          "number": 5,
+          "repeated": false,
+          "type": "TYPE_BOOL"
+        }
+      ]
+    },
     "ContentBlock": {
       "fields": [
         {
@@ -1836,6 +1934,35 @@
         }
       ]
     },
+    "CreateDirectory": {
+      "fields": [
+        {
+          "json_name": "parentPath",
+          "name": "parent_path",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "name",
+          "name": "name",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        }
+      ]
+    },
+    "CreateDirectoryResult": {
+      "fields": [
+        {
+          "json_name": "canonicalPath",
+          "name": "canonical_path",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        }
+      ]
+    },
     "CreateSession": {
       "fields": [
         {
@@ -1874,6 +2001,62 @@
           "json_name": "agentId",
           "name": "agent_id",
           "number": 5,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        }
+      ]
+    },
+    "DirectoryListing": {
+      "fields": [
+        {
+          "json_name": "canonicalPath",
+          "name": "canonical_path",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "homePath",
+          "name": "home_path",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "parentPath",
+          "name": "parent_path",
+          "number": 3,
+          "optional": true,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "entries",
+          "name": "entries",
+          "number": 4,
+          "repeated": true,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.RemoteFsEntry"
+        },
+        {
+          "json_name": "totalCount",
+          "name": "total_count",
+          "number": 5,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "truncated",
+          "name": "truncated",
+          "number": 6,
+          "repeated": false,
+          "type": "TYPE_BOOL"
+        },
+        {
+          "json_name": "nextCursor",
+          "name": "next_cursor",
+          "number": 7,
+          "optional": true,
           "repeated": false,
           "type": "TYPE_STRING"
         }
@@ -2198,6 +2381,31 @@
         }
       ]
     },
+    "FileInput": {
+      "fields": [
+        {
+          "json_name": "mediaType",
+          "name": "media_type",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "name",
+          "name": "name",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "data",
+          "name": "data",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_BYTES"
+        }
+      ]
+    },
     "ForkSession": {
       "fields": [
         {
@@ -2503,6 +2711,34 @@
           "json_name": "sessionFork",
           "name": "session_fork",
           "number": 300,
+          "repeated": false,
+          "type": "TYPE_BOOL"
+        },
+        {
+          "json_name": "remoteFsBrowse",
+          "name": "remote_fs_browse",
+          "number": 380,
+          "repeated": false,
+          "type": "TYPE_BOOL"
+        },
+        {
+          "json_name": "remoteFsMkdir",
+          "name": "remote_fs_mkdir",
+          "number": 382,
+          "repeated": false,
+          "type": "TYPE_BOOL"
+        },
+        {
+          "json_name": "composerCommands",
+          "name": "composer_commands",
+          "number": 400,
+          "repeated": false,
+          "type": "TYPE_BOOL"
+        },
+        {
+          "json_name": "fileAttachments",
+          "name": "file_attachments",
+          "number": 420,
           "repeated": false,
           "type": "TYPE_BOOL"
         }
@@ -3805,6 +4041,65 @@
           "json_name": "sessionId",
           "name": "session_id",
           "number": 1,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        }
+      ]
+    },
+    "ListComposerCommands": {
+      "fields": [
+        {
+          "json_name": "agentId",
+          "name": "agent_id",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "sessionId",
+          "name": "session_id",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        }
+      ]
+    },
+    "ListDirectory": {
+      "fields": [
+        {
+          "json_name": "path",
+          "name": "path",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "includeHidden",
+          "name": "include_hidden",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_BOOL"
+        },
+        {
+          "json_name": "filter",
+          "name": "filter",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_ENUM",
+          "type_name": "whalerein.v1.RemoteDirectoryFilter"
+        },
+        {
+          "json_name": "limit",
+          "name": "limit",
+          "number": 4,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "cursor",
+          "name": "cursor",
+          "number": 5,
+          "optional": true,
           "repeated": false,
           "type": "TYPE_STRING"
         }
@@ -6312,6 +6607,72 @@
         }
       ]
     },
+    "RemoteFileRef": {
+      "fields": [
+        {
+          "json_name": "path",
+          "name": "path",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "kind",
+          "name": "kind",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_ENUM",
+          "type_name": "whalerein.v1.RemoteEntryKind"
+        }
+      ]
+    },
+    "RemoteFsEntry": {
+      "fields": [
+        {
+          "json_name": "name",
+          "name": "name",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "fullPath",
+          "name": "full_path",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "relativePath",
+          "name": "relative_path",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "kind",
+          "name": "kind",
+          "number": 4,
+          "repeated": false,
+          "type": "TYPE_ENUM",
+          "type_name": "whalerein.v1.RemoteEntryKind"
+        },
+        {
+          "json_name": "isHidden",
+          "name": "is_hidden",
+          "number": 5,
+          "repeated": false,
+          "type": "TYPE_BOOL"
+        },
+        {
+          "json_name": "sizeBytes",
+          "name": "size_bytes",
+          "number": 6,
+          "repeated": false,
+          "type": "TYPE_UINT64"
+        }
+      ]
+    },
     "RequestPayload": {
       "fields": [
         {
@@ -6610,6 +6971,42 @@
           "repeated": false,
           "type": "TYPE_MESSAGE",
           "type_name": "whalerein.v1.GetRuntimeSnapshot"
+        },
+        {
+          "json_name": "listDirectory",
+          "name": "list_directory",
+          "number": 380,
+          "oneof": "payload",
+          "repeated": false,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.ListDirectory"
+        },
+        {
+          "json_name": "searchWorkspaceFiles",
+          "name": "search_workspace_files",
+          "number": 381,
+          "oneof": "payload",
+          "repeated": false,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.SearchWorkspaceFiles"
+        },
+        {
+          "json_name": "createDirectory",
+          "name": "create_directory",
+          "number": 382,
+          "oneof": "payload",
+          "repeated": false,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.CreateDirectory"
+        },
+        {
+          "json_name": "listComposerCommands",
+          "name": "list_composer_commands",
+          "number": 400,
+          "oneof": "payload",
+          "repeated": false,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.ListComposerCommands"
         }
       ]
     },
@@ -7129,6 +7526,42 @@
           "repeated": false,
           "type": "TYPE_MESSAGE",
           "type_name": "whalerein.v1.RuntimeSnapshotView"
+        },
+        {
+          "json_name": "directoryListing",
+          "name": "directory_listing",
+          "number": 380,
+          "oneof": "payload",
+          "repeated": false,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.DirectoryListing"
+        },
+        {
+          "json_name": "workspaceSearchResult",
+          "name": "workspace_search_result",
+          "number": 381,
+          "oneof": "payload",
+          "repeated": false,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.WorkspaceSearchResult"
+        },
+        {
+          "json_name": "createDirectoryResult",
+          "name": "create_directory_result",
+          "number": 382,
+          "oneof": "payload",
+          "repeated": false,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.CreateDirectoryResult"
+        },
+        {
+          "json_name": "composerCommandCatalog",
+          "name": "composer_command_catalog",
+          "number": 400,
+          "oneof": "payload",
+          "repeated": false,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.ComposerCommandCatalog"
         }
       ]
     },
@@ -7411,6 +7844,38 @@
         }
       ]
     },
+    "SearchWorkspaceFiles": {
+      "fields": [
+        {
+          "json_name": "rootPath",
+          "name": "root_path",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "query",
+          "name": "query",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "limit",
+          "name": "limit",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "includeHidden",
+          "name": "include_hidden",
+          "number": 4,
+          "repeated": false,
+          "type": "TYPE_BOOL"
+        }
+      ]
+    },
     "SelectSessionModel": {
       "fields": [
         {
@@ -7568,6 +8033,30 @@
           "repeated": true,
           "type": "TYPE_MESSAGE",
           "type_name": "whalerein.v1.ImageInput"
+        },
+        {
+          "json_name": "remoteRefs",
+          "name": "remote_refs",
+          "number": 5,
+          "repeated": true,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.RemoteFileRef"
+        },
+        {
+          "json_name": "uploadedFiles",
+          "name": "uploaded_files",
+          "number": 6,
+          "repeated": true,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.UploadedFileRef"
+        },
+        {
+          "json_name": "inlineFiles",
+          "name": "inline_files",
+          "number": 7,
+          "repeated": true,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.FileInput"
         }
       ]
     },
@@ -8612,6 +9101,32 @@
         }
       ]
     },
+    "UploadedFileRef": {
+      "fields": [
+        {
+          "json_name": "object",
+          "name": "object",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.AttachmentObject"
+        },
+        {
+          "json_name": "mediaType",
+          "name": "media_type",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "name",
+          "name": "name",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        }
+      ]
+    },
     "VersionCheck": {
       "fields": [
         {
@@ -8780,6 +9295,32 @@
           "repeated": false,
           "type": "TYPE_MESSAGE",
           "type_name": "whalerein.v1.ObservationInterests"
+        }
+      ]
+    },
+    "WorkspaceSearchResult": {
+      "fields": [
+        {
+          "json_name": "canonicalRoot",
+          "name": "canonical_root",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "entries",
+          "name": "entries",
+          "number": 2,
+          "repeated": true,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.RemoteFsEntry"
+        },
+        {
+          "json_name": "truncated",
+          "name": "truncated",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_BOOL"
         }
       ]
     },

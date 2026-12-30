@@ -169,6 +169,54 @@ struct ImagePipelineTests {
 
         #expect(decoded == nil)
     }
+
+    // MARK: - Upload encoding
+
+    @Test func uploadEncodingFitsTheByteBound() throws {
+        let image = try Fixture.noisyImage(width: 1_200, height: 900)
+        let bound = 300 * 1024
+
+        let data = try #require(ImagePipeline.uploadJPEGData(for: image, maxBytes: bound))
+
+        #expect(data.count <= bound)
+        #expect(data.prefix(2) == Data([0xFF, 0xD8]), "upload payload must be a JPEG")
+        let encoded = try #require(UIImage(data: data))
+        #expect(max(encoded.size.width, encoded.size.height) <= 1_200)
+    }
+
+    @Test func uploadEncodingKeepsASmallImageWithinTheBound() throws {
+        let image = Fixture.plainImage(width: 320, height: 240)
+        let bound = 4 * 1024 * 1024
+
+        let data = try #require(ImagePipeline.uploadJPEGData(for: image, maxBytes: bound))
+
+        #expect(data.count <= bound)
+        #expect(data.prefix(2) == Data([0xFF, 0xD8]))
+    }
+
+    @Test func uploadEncodingReturnsNilWhenTheBoundIsImpossible() throws {
+        let image = try Fixture.noisyImage(width: 1_024, height: 768)
+
+        #expect(ImagePipeline.uploadJPEGData(for: image, maxBytes: 64) == nil)
+    }
+
+    @Test func uploadEncodingReencodesPickedEncodedData() throws {
+        let source = try Fixture(width: 1_600, height: 1_200).data
+        let bound = 250 * 1024
+
+        let data = try #require(
+            ImagePipeline.uploadJPEGData(forEncodedData: source, maxBytes: bound)
+        )
+
+        #expect(data.count <= bound)
+        #expect(data.prefix(2) == Data([0xFF, 0xD8]))
+    }
+
+    @Test func uploadEncodingRejectsUndecodableData() {
+        let bogus = Data("not an image".utf8)
+
+        #expect(ImagePipeline.uploadJPEGData(forEncodedData: bogus, maxBytes: 4 * 1024 * 1024) == nil)
+    }
 }
 
 private struct Fixture {
@@ -181,18 +229,58 @@ private struct Fixture {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         url = directory.appendingPathComponent("fixture.jpg")
 
+        let image = Self.plainImage(width: width, height: height)
+        let data = try #require(image.jpegData(compressionQuality: 0.8))
+        try data.write(to: url)
+    }
+
+    var data: Data {
+        (try? Data(contentsOf: url)) ?? Data()
+    }
+
+    static func plainImage(width: Int, height: Int) -> UIImage {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         let renderer = UIGraphicsImageRenderer(
             size: CGSize(width: width, height: height),
             format: format
         )
-        let image = renderer.image { context in
+        return renderer.image { context in
             UIColor.systemBlue.setFill()
             context.fill(CGRect(x: 0, y: 0, width: width, height: height))
         }
-        let data = try #require(image.jpegData(compressionQuality: 0.8))
-        try data.write(to: url)
+    }
+
+    /// Deterministic per-pixel noise: JPEG cannot compress it below the byte
+    /// bound, so the encoder really has to downscale.
+    static func noisyImage(width: Int, height: Int) throws -> UIImage {
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        var state: UInt64 = 0x9E37_79B9_7F4A_7C15
+        for index in pixels.indices {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            pixels[index] = UInt8(truncatingIfNeeded: state >> 33)
+        }
+        let provider = try #require(
+            CGDataProvider(data: Data(pixels) as CFData)
+        )
+        let image = try #require(
+            CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(
+                    rawValue: CGImageAlphaInfo.premultipliedLast.rawValue
+                ),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+            )
+        )
+        return UIImage(cgImage: image)
     }
 
     func remove() {

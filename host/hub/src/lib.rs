@@ -22,6 +22,7 @@ pub mod lock;
 pub mod observe;
 pub mod question;
 pub mod registry;
+pub mod remote_fs;
 pub mod router;
 pub mod runtime;
 mod state_acl;

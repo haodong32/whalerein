@@ -8,10 +8,11 @@ use crate::conversation::{
     AttemptOutcome, AttemptRef, ConversationMessage, MessageRole, ViewUpdate,
 };
 
+use crate::app_state::backend::SendAttachments;
 use crate::app_state::policy::{committed_block_payload, normalize_tool_summary, tool_state};
 use crate::app_state::snapshot::{
-    BlockPayload, ItemRole, ItemState, LivePreview, PreviewBlock, PreviewKind, TimelineBlock,
-    TimelineItem, ToolRunState, ToolView,
+    AppRemoteEntryKind, BlockPayload, ItemRole, ItemState, LivePreview, PreviewBlock, PreviewKind,
+    TimelineBlock, TimelineItem, ToolRunState, ToolView,
 };
 
 /// Map one committed Core message into the display timeline item.
@@ -54,22 +55,88 @@ pub(crate) fn item_from_message(
 }
 
 /// Build the optimistic user item shown before the Host confirms it.
+#[cfg(test)]
 pub(crate) fn optimistic_user_item(
     client_id: &str,
     text: &str,
     authored_at_unix_ms: i64,
 ) -> TimelineItem {
-    TimelineItem {
-        item_id: client_id.to_owned(),
-        role: ItemRole::User,
-        state: ItemState::Pending,
-        blocks: vec![TimelineBlock {
+    optimistic_user_item_with_attachments(
+        client_id,
+        text,
+        &SendAttachments::default(),
+        authored_at_unix_ms,
+    )
+}
+
+/// Build the optimistic user item carrying its in-flight attachments before the
+/// Host confirms it.
+pub(crate) fn optimistic_user_item_with_attachments(
+    client_id: &str,
+    text: &str,
+    attachments: &SendAttachments,
+    authored_at_unix_ms: i64,
+) -> TimelineItem {
+    let mut blocks =
+        Vec::with_capacity(attachments.local_uploads.len() + attachments.remote_refs.len() + 1);
+    for upload in &attachments.local_uploads {
+        blocks.push(TimelineBlock {
+            block_id: format!("{client_id}:upload:{}", upload.id),
+            streaming: false,
+            payload: BlockPayload::Attachment {
+                media_type: upload.media_type.clone(),
+                name: upload.name.clone(),
+                size: upload.size_bytes,
+                available: false,
+                reference: String::new(),
+                cache_key: String::new(),
+                width: 0,
+                height: 0,
+                local_path: Some(
+                    upload
+                        .thumbnail_path
+                        .clone()
+                        .unwrap_or_else(|| upload.staging_path.clone()),
+                ),
+            },
+        });
+    }
+    for remote in &attachments.remote_refs {
+        let media_type = match remote.kind {
+            AppRemoteEntryKind::Directory => "inode/directory",
+            AppRemoteEntryKind::Image => "image/*",
+            AppRemoteEntryKind::File => "application/octet-stream",
+        };
+        blocks.push(TimelineBlock {
+            block_id: format!("{client_id}:remote:{}", remote.id),
+            streaming: false,
+            payload: BlockPayload::Attachment {
+                media_type: media_type.to_owned(),
+                name: remote.display_path.clone(),
+                size: 0,
+                available: false,
+                reference: String::new(),
+                cache_key: String::new(),
+                width: 0,
+                height: 0,
+                local_path: None,
+            },
+        });
+    }
+    if !text.trim().is_empty() || blocks.is_empty() {
+        blocks.push(TimelineBlock {
             block_id: format!("{client_id}:text"),
             streaming: false,
             payload: BlockPayload::Text {
                 text: text.to_owned(),
             },
-        }],
+        });
+    }
+    TimelineItem {
+        item_id: client_id.to_owned(),
+        role: ItemRole::User,
+        state: ItemState::Pending,
+        blocks,
         authored_at_unix_ms,
         attempt_id: None,
         client_id: Some(client_id.to_owned()),
@@ -536,12 +603,24 @@ pub(crate) fn reconcile_optimistic(
             .iter()
             .position(|item| is_optimistic(item) && item.client_id.as_deref() == Some(delivery_id))
     });
-    let position = by_id.or_else(|| {
-        text_of(&committed).and_then(|text| {
-            items.iter().position(|item| {
-                is_optimistic(item) && item.role == ItemRole::User && text_of(item) == Some(text)
-            })
-        })
+    let committed_has_attachments = committed
+        .blocks
+        .iter()
+        .any(|block| matches!(block.payload, BlockPayload::Attachment { .. }));
+    let position = by_id.or_else(|| match text_of(&committed) {
+        Some(text) => items.iter().position(|item| {
+            is_optimistic(item) && item.role == ItemRole::User && text_of(item) == Some(text)
+        }),
+        None if committed_has_attachments => items.iter().position(|item| {
+            is_optimistic(item)
+                && item.role == ItemRole::User
+                && text_of(item).is_none()
+                && item
+                    .blocks
+                    .iter()
+                    .any(|block| matches!(block.payload, BlockPayload::Attachment { .. }))
+        }),
+        None => None,
     })?;
     let client_id = items[position].client_id.clone();
     let mut replacement = committed;

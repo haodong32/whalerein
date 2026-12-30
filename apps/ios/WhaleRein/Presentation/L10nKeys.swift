@@ -118,6 +118,28 @@ extension L10nKey {
     static func unreadCountKey(for count: Int) -> L10nKey {
         count == 1 ? .conversationUnreadCount : .conversationUnreadCountPlural
     }
+
+    /// One exhaustive staging failure → copy mapping. Presentation never builds
+    /// its own staging error text; a new failure case fails this switch instead
+    /// of rendering a stale message.
+    static func composerAttachmentFailureKey(
+        for failure: ComposerAttachmentFailure
+    ) -> L10nKey {
+        switch failure {
+        case .fileTooLarge:
+            return .composerAttachmentErrorFileTooLarge
+        case .unreadableFile:
+            return .composerAttachmentErrorUnreadableFile
+        case .imageEncodingFailed:
+            return .composerAttachmentErrorImageEncodingFailed
+        case .stagingFailed:
+            return .composerAttachmentErrorStagingFailed
+        case .cameraUnavailable:
+            return .composerAttachmentErrorCameraUnavailable
+        case .cameraDenied:
+            return .composerAttachmentErrorCameraDenied
+        }
+    }
 }
 
 extension ErrorCode {

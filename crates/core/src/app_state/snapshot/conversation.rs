@@ -2,7 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{AppDeliveryChoice, LoadStatus, SessionConnectionPresentation, SessionRef};
+use super::{
+    AppDeliveryChoice, AppDraftInlineToken, AppDraftLocalUpload, AppDraftRemoteRef,
+    ComposerCompletionSnapshot, LoadStatus, SessionConnectionPresentation, SessionRef,
+};
 use crate::app_state::error::AppError;
 
 // ---------------------------------------------------------------------------
@@ -298,6 +301,9 @@ pub struct QueueItemView {
     pub delivery_id: Option<String>,
     pub text: String,
     pub attachments: Vec<AttachmentSummary>,
+    /// Number of attachments carried into the queue, for the queue badge.
+    #[serde(default)]
+    pub attachment_count: u32,
     pub actions: Vec<QueueItemAction>,
 }
 
@@ -668,6 +674,18 @@ pub struct ConversationSnapshot {
     pub preview: LivePreview,
     /// Persisted composer draft for the open session.
     pub draft: Option<String>,
+    /// Unified `/` and `@` completion popup, when one is open.
+    #[serde(default)]
+    pub completion: Option<ComposerCompletionSnapshot>,
+    /// Staged local attachments of the composer draft.
+    #[serde(default)]
+    pub draft_local_uploads: Vec<AppDraftLocalUpload>,
+    /// Remote Host references of the composer draft.
+    #[serde(default)]
+    pub draft_remote_refs: Vec<AppDraftRemoteRef>,
+    /// Recognized inline `/command` or `/skill` tokens inside `draft`.
+    #[serde(default)]
+    pub draft_inline_tokens: Vec<AppDraftInlineToken>,
     pub composer: ComposerCapabilities,
     pub delivery: DeliverySelection,
     pub queue: Option<QueueView>,

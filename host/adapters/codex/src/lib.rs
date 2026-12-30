@@ -753,8 +753,8 @@ pub fn json_request_id(value: i64) -> JsonId {
 mod tests {
     use super::*;
     use crate::types::OperationKind::{
-        AnswerQuestion, Approve, Fork, Interrupt, QueueEdit, QueueList, QueuePromote, QueueRemove,
-        Send, SetModel,
+        AnswerQuestion, Approve, Fork, Interrupt, ListComposerCommands, QueueEdit, QueueList,
+        QueuePromote, QueueRemove, Send, SetModel,
     };
 
     fn local_config(home: &Path, binary: &Path) -> CodexAdapterConfig {
@@ -789,6 +789,9 @@ mod tests {
         for absent in [QueueList, QueueEdit, QueueRemove, QueuePromote] {
             assert!(!capabilities.contains(&absent));
         }
+        // The pinned App Server protocol exposes no slash-command or skill
+        // catalog, so no composer catalog is advertised or emulated.
+        assert!(!capabilities.contains(&ListComposerCommands));
         for present in [Send, Interrupt, Fork, SetModel, Approve, AnswerQuestion] {
             assert!(capabilities.contains(&present));
         }

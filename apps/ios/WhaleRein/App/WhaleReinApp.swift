@@ -91,6 +91,7 @@ struct WhaleReinApp: App {
 
     private func bootstrap() async {
         guard runtime == nil else { return }
+        sweepAbandonedUploadStaging()
         let generation = bootstrapGeneration
         let task = bootstrapTask ?? Task { await AppRuntime.bootstrap() }
         bootstrapTask = task
@@ -255,6 +256,21 @@ struct WhaleReinApp: App {
         await deliverPendingURLs(to: startedRuntime)
     }
     #endif
+    /// Launch-time housekeeping for local-upload staging.
+    ///
+    /// Removes staging files no draft has referenced for a week. Core reconciles
+    /// a persisted draft against the disk on load, so a swept file only drops its
+    /// chip; it can never turn a send into a corrupt payload.
+    private func sweepAbandonedUploadStaging() {
+        Task.detached(priority: .utility) {
+            let staging = LocalUploadStaging.shared
+            try? staging.prepare()
+            staging.sweepOrphans(
+                referencedPaths: [],
+                olderThan: LocalUploadStaging.orphanRetention
+            )
+        }
+    }
 }
 
 private struct DynamicTypeOverride: ViewModifier {

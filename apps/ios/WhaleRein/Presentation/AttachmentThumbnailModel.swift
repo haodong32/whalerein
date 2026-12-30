@@ -29,6 +29,8 @@ final class AttachmentThumbnailModel {
     private(set) var name: String
     private(set) var size: UInt64
     private(set) var available: Bool
+    /// Core-hydrated local copy path for an already-cached attachment.
+    private(set) var localPath: String?
 
     private let bridge: AppStateBridge?
     private let fileManager: FileManager
@@ -58,6 +60,7 @@ final class AttachmentThumbnailModel {
         available: Bool,
         attachmentRef: String,
         cacheKey: String = "",
+        localPath: String? = nil,
         fileManager: FileManager = .default
     ) {
         self.bridge = bridge
@@ -69,6 +72,7 @@ final class AttachmentThumbnailModel {
         self.available = available
         self.attachmentRef = attachmentRef
         self.cacheKey = cacheKey
+        self.localPath = localPath
         self.fileManager = fileManager
         self.session = SessionRef(hostId: hostId, sessionId: sessionId)
     }
@@ -81,13 +85,15 @@ final class AttachmentThumbnailModel {
         mediaType: String,
         name: String,
         size: UInt64,
-        available: Bool
+        available: Bool,
+        localPath: String? = nil
     ) {
         self.attachmentRef = attachmentRef
         self.mediaType = mediaType
         self.name = name
         self.size = size
         self.available = available
+        self.localPath = localPath
     }
 
     // MARK: - Transfer projection
@@ -107,10 +113,14 @@ final class AttachmentThumbnailModel {
     /// The verified local path reported by Core, whether or not the file still
     /// exists on disk.
     var verifiedURL: URL? {
-        guard let transfer, transfer.state == .completed, transfer.verified,
-              let path = transfer.localPath, !path.isEmpty
-        else { return nil }
-        return URL(fileURLWithPath: path)
+        if let transfer, transfer.state == .completed, transfer.verified,
+           let path = transfer.localPath, !path.isEmpty {
+            return URL(fileURLWithPath: path)
+        }
+        if let localPath, !localPath.isEmpty {
+            return URL(fileURLWithPath: localPath)
+        }
+        return nil
     }
 
     /// The verified path identity used to refresh `localFileExists` off the

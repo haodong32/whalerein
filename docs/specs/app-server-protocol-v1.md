@@ -446,6 +446,12 @@ Rules:
   `bulk.exec` method with `-32602`. A client knows which methods are
   bulk-eligible from its product configuration, not from the wire.
 - A staged reply larger than the quota is `-32015 response_too_large`.
+- `session.send` stays bulk-eligible because one submission can carry inline
+  image bytes. The additive `staged_file` and `remote_ref` parts of section
+  8.13 are metadata-only: they name a Host-side path and never carry file
+  bytes, so large local files travel through the Host staging directory
+  instead of a bulk transfer. `commands.list` results are small and are never
+  bulk-eligible.
 
 ### 4.6 Ping
 
@@ -596,6 +602,8 @@ trusted.
 | `question.answer_admission` | `question.answer` accepts `admission_receipt`. |
 | `question.list_stamp` | `question.list` returns a collection stamp. |
 | `question.content` | `question.content` chunked detail is available. |
+| `session.send.staged_file` | `session.send` accepts `staged_file` content parts. |
+| `session.send.remote_ref` | `session.send` accepts `remote_ref` content parts. |
 
 - Coarse group tokens (for example `session`, `model`, `queue`, `question`,
   `attachment`, `approval`) carry no meaning in this RFC.
@@ -603,6 +611,12 @@ trusted.
   methods (DSH emits `session`, `model`, `question`, `attachment` and
   `approval` when applicable). They MAY be present and clients MUST ignore
   them; the method-name list is authoritative.
+- The two `session.send.*` part tokens gate the additive content parts of
+  section 8.13, which are not part of the baseline `session.send` contract.
+  A product that accepts a part type advertises the matching token; a product
+  that does not MUST reject a submission carrying that part with `-32602`
+  (section 8.13) and MUST NOT drop it. A client MUST NOT send a gated part to a
+  product that did not advertise the token.
 
 ## 6. Errors
 
@@ -1115,6 +1129,9 @@ is asynchronous and unconfirmed.
 {"type":"text","text":"hello"}
 {"type":"image","data":"<base64>","mediaType":"image/png","name":"shot.png"}
 {"type":"file","receiptId":"<source upload receipt>"}
+{"type":"staged_file","path":"<absolute Host staging path>","mediaType":"application/pdf","name":"report.pdf"}
+{"type":"remote_ref","path":"<canonical Host path>","kind":"file"}
+{"type":"remote_ref","path":"<canonical Host path>","kind":"directory"}
 ```
 
 - At least one non-text part, or at least one non-blank text part, is required;
@@ -1123,6 +1140,18 @@ is asynchronous and unconfirmed.
   `-32602` rather than silently dropping the part.
 - `receiptId` is a product-issued upload identity; a product documents how to
   obtain it. The Hub never inspects upload contents.
+- `staged_file` names one file the Host already received (decrypted Relay
+  upload or inline local file) and wrote to its session-scoped staging
+  directory. `path` is absolute and Host-owned; the bytes never travel over
+  this protocol. `mediaType` and `name` are the Hub's presentation metadata.
+  Advertised by `session.send.staged_file`.
+- `remote_ref` names one path on the Host that the Agent may read directly; it
+  carries no bytes. `path` is canonical and absolute, and `kind` is `file` or
+  `directory`. Advertised by `session.send.remote_ref`.
+- `staged_file` and `remote_ref` are additive and gated by their capability
+  tokens (section 5.5). A product that does not advertise the token MUST reject
+  the submission with `-32602`; it MUST NOT drop the part, silently substitute
+  text, or read Host paths it was not asked to read.
 
 ### 8.14 Enumerations
 
@@ -1190,6 +1219,7 @@ A client that meets an unknown enum value MUST treat it as the corresponding
 | `model.select` | models | optional (`model.select`) | F |
 | `queue.read` | queue | optional (`queue.read`) | B |
 | `queue.update` | queue | optional (`queue.update`) | F, B |
+| `commands.list` | completions | optional (`commands.list`) | — |
 | `question.list` | questions | optional (`question.list`) | — |
 | `question.content` | questions | optional (`question.content`) | — |
 | `question.answer` | questions | optional (`question.answer`) | F |
@@ -1415,6 +1445,8 @@ Result: `{"outcome":"accepted"|"unknown", "message_id"?}`.
 - `-32010` is returned when the fence does not match the live process
   (section 7.1); `-32602` when `mode` is not `queue`/`steer`, `request_id` is
   empty, or `client_request_id` is empty or longer than 128 UTF-8 bytes.
+- A `staged_file` or `remote_ref` part whose capability token the product did
+  not advertise is `-32602` (section 8.13); the product never drops it.
 
 #### `session.cancel`
 
@@ -1554,6 +1586,44 @@ Exactly one result shape:
     `queued` item (`-32005`), and an unknown `item_id` is `-32002`.
   - `unknown` means a native promotion may have partially applied; the client
     refreshes and does not retry blindly.
+
+#### Composer catalog (`commands.list`)
+
+Optional capability. The product advertises the literal method name
+`commands.list` when it can prove a composer `/` catalog; a product without one
+does not advertise it (calling it anyway is `-32001 unsupported_capability`).
+
+Params: `{"session_id"?}` — the session whose composition selects the catalog.
+The session is optional on the wire because a product may expose an
+instance-wide catalog; a product whose catalog is composition-scoped (the
+normal case) requires it and rejects an absent `session_id` with `-32602`.
+
+Result:
+
+```json
+{"entries":[
+  {"id":"<source-owned identity>","triggerName":"compact","description":"<one line>","kind":"command","instant":true},
+  {"id":"<source-owned identity>","triggerName":"bug-patrol","description":"<one line>","kind":"skill","instant":false}
+]}
+```
+
+- `entries` are the real entries the product's own composer would offer for
+  that composition. A product MUST NOT fabricate, translate or guess entries,
+  and MUST return an empty array (not an error) when the catalog is provably
+  empty.
+- `id` is a stable, source-owned identity, unique within one result. It is what
+  a client echoes when it later resolves a selection; it is not a trigger name.
+  `triggerName` is the token a user types after `/`, without the slash.
+- `kind` is `command` or `skill`. `instant:true` marks a zero-argument command
+  that the product runs immediately when selected; every other entry is
+  inserted into the composer for further input.
+- An entry the product cannot read now (unknown session, unresolvable agent
+  composition) is a definite error: `-32002` for an unknown session and
+  `-32012` when the catalog cannot be read without changing state. A catalog
+  that is merely empty is a successful empty result.
+- The catalog is display metadata; the RFC does not require the product to
+  execute a `command` entry through `session.send`. A product that documents
+  such routing (DSH does) applies it to the line a client submits.
 
 #### Questions
 
@@ -1840,6 +1910,10 @@ receives the terminal `approval.changed`, regardless of who won.
   as success).
 - New `features` keys and new capability tokens.
 - New enum member values where a client has an `unspecified`/unknown fallback.
+- New capability-gated `session.send` content parts (version 1 added
+  `staged_file` and `remote_ref` in section 8.13). The part-type tokens in
+  section 5.5 are what make the addition safe for existing products: an old
+  product does not advertise them and rejects such a submission with `-32602`.
 
 ### 13.3 Breaking (requires a new `protocol_version`)
 

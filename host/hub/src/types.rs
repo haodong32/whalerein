@@ -199,6 +199,8 @@ pub enum OperationKind {
     AttachmentOpen,
     AttachmentPull,
     AttachmentClose,
+    /// The Source exposes a composer `/` command and skill catalog.
+    ListComposerCommands,
     Unknown(String),
 }
 
@@ -235,6 +237,7 @@ impl OperationKind {
             | Self::ListModels
             | Self::QueueList
             | Self::AttachmentPull
+            | Self::ListComposerCommands
             | Self::Unknown(_) => false,
         }
     }
@@ -257,7 +260,7 @@ impl OperationKind {
             | Self::QueueEdit
             | Self::QueueRemove
             | Self::QueuePromote => Some(Right::Command),
-            Self::ListModels | Self::QueueList => Some(Right::Read),
+            Self::ListModels | Self::QueueList | Self::ListComposerCommands => Some(Right::Read),
             Self::Approve | Self::AnswerQuestion => Some(Right::Approve),
             Self::AttachmentOpen | Self::AttachmentPull | Self::AttachmentClose => {
                 Some(Right::Attach)
@@ -291,6 +294,7 @@ impl OperationKind {
             Self::AttachmentOpen => "attachment_open",
             Self::AttachmentPull => "attachment_pull",
             Self::AttachmentClose => "attachment_close",
+            Self::ListComposerCommands => "list_composer_commands",
             Self::Unknown(value) => value.as_str(),
         }
     }
@@ -731,6 +735,62 @@ pub enum TurnInput {
         turn: NativeTurnId,
         text: String,
     },
+    /// One fully resolved prompt: text, inline images, Host-staged local files
+    /// and Host-side path references. This is the shape the current
+    /// `SendMessage` path produces; the older variants stay for deterministic
+    /// scenario and synthetic backends.
+    Content {
+        text: String,
+        images: Vec<InputImage>,
+        files: Vec<StagedFile>,
+        remote_refs: Vec<RemotePathRef>,
+        mode: DeliveryMode,
+    },
+}
+
+/// Kind of one Host-side path reference carried by a prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RemotePathKind {
+    File,
+    Directory,
+}
+
+/// One canonical Host path the Agent may read directly. The bytes never travel
+/// through the relay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemotePathRef {
+    pub path: String,
+    pub kind: RemotePathKind,
+}
+
+/// One local file the Host decrypted or received inline and staged for the
+/// Agent. `path` is an absolute Host path inside the session staging
+/// directory; it is deleted on session close and on the startup sweep.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedFile {
+    pub path: String,
+    pub media_type: String,
+    pub name: String,
+}
+
+/// Kind of one composer slash completion entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ComposerCommandKind {
+    Command,
+    Skill,
+}
+
+/// One slash command or skill a Source exposes for `/` completion.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposerCommand {
+    /// Stable Source-owned identity of this command or skill.
+    pub id: String,
+    /// Trigger token without the leading slash.
+    pub trigger_name: String,
+    pub description: String,
+    pub kind: ComposerCommandKind,
+    /// A zero-argument command that runs immediately when selected.
+    pub instant: bool,
 }
 
 /// Source-specific command after the Host resolved the public session and the
@@ -1305,6 +1365,10 @@ mod tests {
             (OperationKind::AttachmentOpen, "attachment_open"),
             (OperationKind::AttachmentPull, "attachment_pull"),
             (OperationKind::AttachmentClose, "attachment_close"),
+            (
+                OperationKind::ListComposerCommands,
+                "list_composer_commands",
+            ),
         ];
         for (kind, code) in expected {
             assert_eq!(kind.wire_code(), code);
@@ -1349,6 +1413,7 @@ mod tests {
             OperationKind::ListModels,
             OperationKind::QueueList,
             OperationKind::AttachmentPull,
+            OperationKind::ListComposerCommands,
             OperationKind::Unknown("future_operation".into()),
         ];
         for kind in durable {

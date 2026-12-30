@@ -44,7 +44,7 @@
 		</dict>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>WhaleRein uses the camera to scan the pairing QR code shown in WhaleRein Hub on your computer.</string>
+	<string>WhaleRein uses the camera to scan the pairing QR code shown in WhaleRein Hub on your computer and, during a conversation, to attach a photo you take.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>WhaleRein saves images you choose to your photo library.</string>
 	<key>NSLocalNetworkUsageDescription</key>

@@ -1044,6 +1044,129 @@ impl CoreBackend for ScenarioBackend {
         Box::pin(async move { Ok(value) })
     }
 
+    fn remote_fs_capabilities(
+        &self,
+        _host_id: &str,
+    ) -> BoxFuture<'_, CoreResult<RemoteFsCapabilities>> {
+        let capabilities = self
+            .scenario
+            .remote_fs
+            .as_ref()
+            .map(|remote| remote.capabilities)
+            .unwrap_or_default();
+        Box::pin(async move { Ok(capabilities) })
+    }
+
+    fn list_directory(
+        &self,
+        _host_id: &str,
+        path: &str,
+        _include_hidden: bool,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> BoxFuture<'_, CoreResult<DirectoryPage>> {
+        let Some(remote) = self.scenario.remote_fs.clone() else {
+            return Box::pin(async { Err(CoreError::Unsupported) });
+        };
+        if remote.offline {
+            return Box::pin(async { Err(CoreError::HostOffline) });
+        }
+        if remote.permission_denied.iter().any(|denied| denied == path) {
+            return Box::pin(async { Err(CoreError::Unauthorized) });
+        }
+        let offset = match cursor.map(str::trim).filter(|raw| !raw.is_empty()) {
+            None => 0usize,
+            Some(raw) => match raw
+                .strip_prefix("offset:")
+                .and_then(|n| n.parse::<usize>().ok())
+            {
+                Some(n) => n,
+                None => {
+                    return Box::pin(async {
+                        Err(CoreError::InvalidInput("invalid cursor".into()))
+                    })
+                }
+            },
+        };
+        let page = remote.directories.get(path).cloned().map(|mut page| {
+            if offset > 0 || (limit > 0 && page.entries.len() > limit as usize) {
+                let total = page.entries.len();
+                let limit_usize = limit as usize;
+                let slice: Vec<_> = page
+                    .entries
+                    .into_iter()
+                    .skip(offset)
+                    .take(limit_usize)
+                    .collect();
+                let next_offset = offset.saturating_add(slice.len());
+                page.entries = slice;
+                page.next_cursor = (next_offset < total).then(|| format!("offset:{next_offset}"));
+                page.truncated = page.truncated || next_offset < total;
+            }
+            page
+        });
+        let path = path.to_owned();
+        Box::pin(async move {
+            page.ok_or_else(|| CoreError::NotFound(format!("no seeded directory {path}")))
+        })
+    }
+
+    fn search_workspace_files(
+        &self,
+        _host_id: &str,
+        root_path: &str,
+        query: &str,
+        _limit: u32,
+    ) -> BoxFuture<'_, CoreResult<WorkspaceSearchPage>> {
+        let Some(remote) = self.scenario.remote_fs.clone() else {
+            return Box::pin(async { Err(CoreError::Unsupported) });
+        };
+        if remote.offline {
+            return Box::pin(async { Err(CoreError::HostOffline) });
+        }
+        let mut page = remote.searches.get(query).cloned().unwrap_or_default();
+        if page.canonical_root.is_empty() {
+            page.canonical_root = root_path.to_owned();
+        }
+        Box::pin(async move { Ok(page) })
+    }
+
+    fn create_directory(
+        &self,
+        _host_id: &str,
+        parent_path: &str,
+        name: &str,
+    ) -> BoxFuture<'_, CoreResult<String>> {
+        let Some(remote) = self.scenario.remote_fs.as_ref() else {
+            return Box::pin(async { Err(CoreError::Unsupported) });
+        };
+        if remote.offline {
+            return Box::pin(async { Err(CoreError::HostOffline) });
+        }
+        if remote
+            .permission_denied
+            .iter()
+            .any(|denied| denied == parent_path)
+        {
+            return Box::pin(async { Err(CoreError::Unauthorized) });
+        }
+        let parent = parent_path.trim_end_matches('/');
+        let created = if parent.is_empty() {
+            format!("/{name}")
+        } else {
+            format!("{parent}/{name}")
+        };
+        Box::pin(async move { Ok(created) })
+    }
+
+    fn composer_commands(
+        &self,
+        _key: &SessionKey,
+    ) -> BoxFuture<'_, CoreResult<Vec<ComposerCommandInfo>>> {
+        let commands = self.scenario.composer_commands.clone();
+        Box::pin(async move { Ok(commands) })
+    }
+
     fn load_model_catalog(&self, _key: &SessionKey) -> BoxFuture<'_, CoreResult<ModelCatalog>> {
         let catalog = self.scenario.catalog.clone();
         Box::pin(async move { Ok(catalog) })
@@ -1791,6 +1914,17 @@ impl CoreBackend for ScenarioBackend {
             handle.request_id = "req-refresh".to_owned();
             Ok(Some(handle))
         })
+    }
+
+    fn send_message_with_attachments(
+        &self,
+        _operation_id: &str,
+        key: &SessionKey,
+        text: &str,
+        delivery: DeliveryMode,
+        _attachments: &SendAttachments,
+    ) -> BoxFuture<'_, CoreResult<CommandHandle>> {
+        self.send_message(key, text, delivery)
     }
 
     fn load_queue(&self, _key: &SessionKey) -> BoxFuture<'_, CoreResult<PendingQueue>> {

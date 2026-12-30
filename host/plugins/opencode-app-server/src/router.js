@@ -147,6 +147,10 @@ export function createWorkspaceRouter() {
     providerList: () => defaultWorkspace().client.providerList(),
     agentList: () => defaultWorkspace().client.agentList(),
     agentListFor: cwd => workspaceForCreate(cwd).client.agentList(),
+    commandList: () => defaultWorkspace().client.commandList(),
+    commandListForSession: async sessionId => (await workspaceForSession(sessionId)).client.commandList(),
+    skillList: () => defaultWorkspace().client.skillList(),
+    skillListForSession: async sessionId => (await workspaceForSession(sessionId)).client.skillList(),
   }
 
   return {

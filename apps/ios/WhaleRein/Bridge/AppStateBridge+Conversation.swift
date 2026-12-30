@@ -334,7 +334,8 @@ extension AppStateBridge {
     /// rejection never loses what the user typed.
     func send(delivery: AppDeliveryChoice) async {
         let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        let hasAttachments = !composerDraftItems.isEmpty
+        guard !text.isEmpty || hasAttachments else { return }
         let hostId = openHostId
         let sessionId = openSessionId
         let sendingKey = Self.conversationScopeKey(hostId: hostId, sessionId: sessionId)
@@ -402,7 +403,7 @@ extension AppStateBridge {
         }
     }
 
-    func discardLocalItem(_ itemId: String) async {
+    func discardLocalItem(_ itemId: String, restoreToDraft: Bool = false) async {
         conversationActionError = nil
         let hostId = openHostId
         let sessionId = openSessionId
@@ -410,7 +411,10 @@ extension AppStateBridge {
         do {
             let resolved = try conversationTarget(hostId: hostId, sessionId: sessionId)
             target = resolved
-            try await dispatch(.discardLocalItem(itemId: itemId), in: resolved)
+            try await dispatch(
+                .discardLocalItem(itemId: itemId, restoreToDraft: restoreToDraft),
+                in: resolved
+            )
         } catch {
             guard shouldSurfaceActionError(
                 hostId: hostId,
@@ -431,7 +435,8 @@ extension AppStateBridge {
     /// in-flight guard so a double tap cannot submit twice.
     func resend(itemId: String? = nil, text: String) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        let item = itemId.flatMap { $0.isEmpty ? nil : $0 }
+        guard !trimmed.isEmpty || item != nil else { return }
         let hostId = openHostId
         let sessionId = openSessionId
         let sendingKey = Self.conversationScopeKey(hostId: hostId, sessionId: sessionId)
@@ -443,7 +448,6 @@ extension AppStateBridge {
         do {
             let resolved = try conversationTarget(hostId: hostId, sessionId: sessionId)
             target = resolved
-            let item = itemId.flatMap { $0.isEmpty ? nil : $0 }
             try await dispatch(.resendMessage(text: trimmed, itemId: item), in: resolved)
             guard isCurrentScopedTarget(resolved) else { return }
         } catch {

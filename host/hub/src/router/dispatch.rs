@@ -570,6 +570,16 @@ impl Hub {
                             .session_by_public(authority, preferred.as_str())?
                             .ok_or(HubError::SessionNotFound)?,
                     ),
+                    // A composer catalog may be scoped to one session of the
+                    // named Agent. The alias is resolved before dispatch so an
+                    // adapter never receives an arbitrary native id.
+                    OperationPayload::ListComposerCommands {
+                        session: Some(public),
+                    } => Some(
+                        self.store
+                            .session_by_public(authority, public.as_str())?
+                            .ok_or(HubError::SessionNotFound)?,
+                    ),
                     _ => None,
                 };
                 (instance, session)
@@ -617,9 +627,23 @@ impl Hub {
                 });
             }
         }
+        // A session-scoped composer catalog must name a session owned by the
+        // exact Agent the caller selected.
+        if matches!(
+            &operation.payload,
+            OperationPayload::ListComposerCommands { .. }
+        ) {
+            if let Some(session) = &session {
+                if session.agent_id != instance.public_id {
+                    return Err(HubError::ScopeDenied);
+                }
+            }
+        }
         if matches!(
             operation.kind,
-            OperationKind::CreateSession | OperationKind::ListModels
+            OperationKind::CreateSession
+                | OperationKind::ListModels
+                | OperationKind::ListComposerCommands
         ) && matches!(
             instance.availability,
             Availability::Offline | Availability::IdentityUnstable
@@ -643,6 +667,9 @@ impl Hub {
             kind,
             OperationKind::ListInstances | OperationKind::ListSessions | OperationKind::ListModels
         ) || (*kind == OperationKind::CreateSession && resolved.session.is_none())
+            // The composer catalog is instance-wide unless the caller scoped it
+            // to a session; a scoped request still runs the checks below.
+            || (*kind == OperationKind::ListComposerCommands && resolved.session.is_none())
         {
             return Ok(());
         }
@@ -1541,6 +1568,24 @@ impl Hub {
                 Ok(Ok(catalog)) => NativeCallOutcome::Value(
                     ReceiptState::Confirmed,
                     serde_json::to_value(catalog).unwrap_or(serde_json::Value::Null),
+                ),
+                Ok(Err(error)) => NativeCallOutcome::from_error(error),
+            };
+        }
+        if matches!(&operation.kind, OperationKind::ListComposerCommands) {
+            // A source that cannot prove a catalog answers `Unsupported`; that
+            // maps to a typed `unsupported_capability` reply instead of an
+            // empty (fabricated) catalog.
+            let native = resolved
+                .session
+                .as_ref()
+                .map(|session| NativeSessionId(session.native_id.clone()));
+            let call = attached.connection.composer_commands(native.as_ref());
+            return match tokio::time::timeout(deadline, call).await {
+                Err(_) => NativeCallOutcome::Unknown("deadline exceeded".into()),
+                Ok(Ok(commands)) => NativeCallOutcome::Value(
+                    ReceiptState::Confirmed,
+                    serde_json::to_value(commands).unwrap_or(serde_json::Value::Null),
                 ),
                 Ok(Err(error)) => NativeCallOutcome::from_error(error),
             };

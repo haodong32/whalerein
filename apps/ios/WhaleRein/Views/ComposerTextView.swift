@@ -20,11 +20,20 @@ struct ComposerTextView: UIViewRepresentable {
     var minHeight: CGFloat = Self.defaultMinHeight
     var maxLines: Int = Self.defaultMaxLines
     var textInsets: UIEdgeInsets = Self.defaultInsets
+    /// Core-projected UTF-16 ranges of recognized inline `/command` or `/skill`
+    /// tokens to highlight in tint color + semibold.
+    var highlightedRanges: [NSRange] = []
     var accessibilityIdentifier: String = "composer.input"
     /// Hardware-keyboard `⌘+Return` handler. Ignored while an IME is composing.
     var onSubmit: (() -> Void)? = nil
     /// Hardware-keyboard `Esc` handler. Only ends editing, never cancels a turn.
     var onEscape: (() -> Void)? = nil
+    /// Image-only clipboard paste handler. The shell stages the image; the text
+    /// view never inserts bitmap data into the draft itself.
+    var onPasteImage: ((UIImage) -> Void)? = nil
+    /// Reports `(text, UTF-16 cursor offset)` after every edit and caret move so
+    /// Core can own `/` and `@` trigger detection.
+    var onSelectionChange: ((String, Int) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -35,10 +44,13 @@ struct ComposerTextView: UIViewRepresentable {
         context.coordinator.textView = textView
         textView.delegate = context.coordinator
         textView.text = text
+        textView.applyHighlightedRanges(highlightedRanges)
         textView.placeholder = placeholder
         textView.accessibilityIdentifier = accessibilityIdentifier
         textView.onSubmit = onSubmit
         textView.onEscape = onEscape
+        textView.onPasteImage = onPasteImage
+        textView.onSelectionChange = onSelectionChange
         textView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         textView.setContentHuggingPriority(.defaultLow, for: .horizontal)
         return textView
@@ -49,6 +61,8 @@ struct ComposerTextView: UIViewRepresentable {
 
         uiView.onSubmit = onSubmit
         uiView.onEscape = onEscape
+        uiView.onPasteImage = onPasteImage
+        uiView.onSelectionChange = onSelectionChange
 
         if uiView.textContainerInset != textInsets {
             uiView.textContainerInset = textInsets
@@ -60,10 +74,13 @@ struct ComposerTextView: UIViewRepresentable {
             uiView.accessibilityIdentifier = accessibilityIdentifier
         }
         // Never overwrite text while IME composition (e.g. Pinyin) is active.
-        if uiView.markedTextRange == nil, uiView.text != text {
-            uiView.text = text
-            uiView.updatePlaceholderVisibility()
-            uiView.invalidateIntrinsicContentSize()
+        if uiView.markedTextRange == nil {
+            if uiView.text != text {
+                uiView.text = text
+                uiView.updatePlaceholderVisibility()
+                uiView.invalidateIntrinsicContentSize()
+            }
+            uiView.applyHighlightedRanges(highlightedRanges)
         }
 
         syncFocus(uiView)
@@ -136,6 +153,16 @@ struct ComposerTextView: UIViewRepresentable {
                 parent.text = updated
             }
             textView.invalidateIntrinsicContentSize()
+            reportSelection(textView)
+        }
+
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            reportSelection(textView)
+        }
+
+        private func reportSelection(_ textView: UITextView) {
+            guard let onSelectionChange = parent.onSelectionChange else { return }
+            onSelectionChange(textView.text ?? "", textView.selectedRange.location)
         }
     }
 }

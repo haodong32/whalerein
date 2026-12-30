@@ -7,8 +7,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::app_state::snapshot::{
-    AppDeliveryChoice, AppExportOutcome, AppMessageReference, PushEnvironment, PushPlatform,
-    PushPreferences, QuestionAnswerInput, QueueItemAction, SessionCreateRequest, SessionRef,
+    AppDeliveryChoice, AppDraftLocalUploadKind, AppExportOutcome, AppMessageReference,
+    AppRemoteBrowserAnchor, AppRemoteBrowserFilter, AppRemoteBrowserMode, PushEnvironment,
+    PushPlatform, PushPreferences, QuestionAnswerInput, QueueItemAction, SessionCreateRequest,
+    SessionRef,
 };
 
 /// Network budget Core applies to automatic attachment downloads.
@@ -44,6 +46,46 @@ impl NetworkTier {
     pub(crate) fn allows_automatic_download(self, size: u64) -> bool {
         size > 0 && size <= self.automatic_download_limit()
     }
+}
+
+/// User intent targeting the remote Host filesystem browser.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum RemoteBrowserAction {
+    /// Open the remote Host filesystem picker.
+    Open {
+        host_id: String,
+        mode: AppRemoteBrowserMode,
+        #[serde(default)]
+        initial_path: Option<String>,
+        #[serde(default)]
+        workspace_path: Option<String>,
+        #[serde(default)]
+        initial_selected_paths: Vec<String>,
+    },
+    /// Read one directory in the open remote browser.
+    Navigate { path: String },
+    /// Switch the browser to one anchor root.
+    SelectAnchor { anchor: AppRemoteBrowserAnchor },
+    /// Search the workspace (or the current directory) from the browser.
+    Search { query: String },
+    /// Change the local entry filter.
+    SetFilter { filter: AppRemoteBrowserFilter },
+    /// Toggle one path in the cross-directory selection.
+    ToggleSelect { path: String },
+    /// Clear the whole browser selection.
+    ClearSelection,
+    /// Create one directory below the current path.
+    CreateFolder { name: String },
+    /// Apply the picker selection to the composer draft and close the browser.
+    ApplySelection,
+    /// Reload the current directory or search from page one.
+    Refresh,
+    /// Fetch the next page of entries for the current directory.
+    LoadMore,
+    /// Close the remote browser.
+    Close,
 }
 
 /// One cross-platform user intent.
@@ -235,6 +277,30 @@ pub enum AppAction {
     SaveDraft { session: SessionRef, text: String },
     /// Clear the persisted composer draft for one session.
     ClearDraft { session: SessionRef },
+
+    /// Dispatch one remote Host filesystem browser intent.
+    RemoteBrowser { action: RemoteBrowserAction },
+
+    /// Project the composer text and caret so Core can open `/` or `@`.
+    UpdateComposerCursor { text: String, cursor_utf16: u32 },
+    /// Commit one completion row.
+    ApplyComposerCompletion { item_id: String },
+    /// Dismiss the completion popup.
+    DismissComposerCompletion,
+    /// Load the owning Agent's `/` command and skill catalog.
+    LoadComposerCommands { session: SessionRef },
+
+    /// Stage one shell-copied local attachment on the composer draft.
+    StageLocalUpload {
+        staging_path: String,
+        name: String,
+        media_type: String,
+        size_bytes: u64,
+        kind: AppDraftLocalUploadKind,
+    },
+    /// Remove one draft attachment or remote reference.
+    RemoveDraftItem { id: String },
+
     /// Send text through the composer.
     SendMessage {
         text: String,
@@ -256,8 +322,14 @@ pub enum AppAction {
     /// Re-read the current command receipt after an uncertain send.
     RefreshCommand,
     /// Remove one failed or interrupted optimistic message from Core's
-    /// projection. Committed source messages are never affected.
-    DiscardLocalItem { item_id: String },
+    /// projection. Committed source messages are never affected. When
+    /// `restore_to_draft` is true (e.g. "Edit"), any attachments carried by
+    /// that failed send are restored back into the composer tray.
+    DiscardLocalItem {
+        item_id: String,
+        #[serde(default)]
+        restore_to_draft: bool,
+    },
     /// Recover an ambiguous send by its original operation identity.
     RecoverSend,
     /// Retry only the exact reply-content read for a settled send.

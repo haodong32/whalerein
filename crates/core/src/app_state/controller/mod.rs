@@ -232,13 +232,14 @@ impl Drop for Shared {
     }
 }
 
-const SCOPES: [StoreScope; 6] = [
+const SCOPES: [StoreScope; 7] = [
     StoreScope::Shell,
     StoreScope::SessionList,
     StoreScope::Conversation,
     StoreScope::SessionManagement,
     StoreScope::Attachments,
     StoreScope::Diagnostics,
+    StoreScope::RemoteBrowser,
 ];
 
 impl Shared {
@@ -441,72 +442,115 @@ impl Shared {
         // Only fence and start a queue refresh when there is a runtime that can
         // complete it; otherwise the queue would stay Loading forever.
         let runtime = tokio::runtime::Handle::try_current().ok();
-        let ((deltas, queue_token, seen_to_persist, claimed_deferred_interrupt), snapshots) = self
-            .mutate(|state| {
-                if !state.conversation.is_current(generation, &session) {
-                    // A committed user message for a switched-away conversation
-                    // is not applied to the UI, but it still proves an in-flight
-                    // send whose deferred stop was carried. Record that
-                    // session-scoped proof so reopening the conversation
-                    // dispatches the stop instead of discarding it.
-                    if let Some((delivery_id, text)) = live_user_commit {
-                        state.conversation.mark_carried_live_commit_for_session(
-                            &session,
-                            Some(generation),
-                            delivery_id,
-                            text,
-                        );
-                    } else if let Some(messages) = history_messages {
-                        state
-                            .conversation
-                            .reconcile_carried_stops_with_messages(&session, messages);
-                    }
-                    return (Vec::new(), None, None, false);
-                }
-                let was_running = state.conversation.running();
-                let had_queued_items = state
-                    .conversation
-                    .snapshot()
-                    .queue
-                    .is_some_and(|queue| !queue.items.is_empty());
-                let deltas = state.conversation.apply_event(&event);
-                let conv = state.conversation.snapshot();
-                let now_running = conv.running;
-                sync_session_list_from_conversation(state, &session, &conv);
-                let seen_to_persist = committed_message_at.filter(|&ts| ts > 0);
-                if let Some(seen_at) = seen_to_persist {
+        let (
+            (deltas, queue_token, seen_to_persist, claimed_deferred_interrupt, sent_upload_seeds),
+            snapshots,
+        ) = self.mutate(|state| {
+            if !state.conversation.is_current(generation, &session) {
+                // A committed user message for a switched-away conversation
+                // is not applied to the UI, but it still proves an in-flight
+                // send whose deferred stop was carried. Record that
+                // session-scoped proof so reopening the conversation
+                // dispatches the stop instead of discarding it.
+                if let Some((delivery_id, text)) = live_user_commit {
+                    state.conversation.mark_carried_live_commit_for_session(
+                        &session,
+                        Some(generation),
+                        delivery_id,
+                        text,
+                    );
+                } else if let Some(messages) = history_messages {
                     state
-                        .session_list
-                        .mark_seen(&session.host_id, &session.session_id, seen_at);
+                        .conversation
+                        .reconcile_carried_stops_with_messages(&session, messages);
                 }
-                let can_read_queue = state
-                    .conversation
-                    .capabilities()
-                    .is_none_or(|caps| caps.pending_queue_read);
-                let refresh_queue = can_read_queue
-                    && ((now_running && !was_running)
-                        || (had_queued_items && (!now_running || is_committed_message)));
-                let queue_token =
-                    (refresh_queue && runtime.is_some()).then(|| state.conversation.begin_queue());
-                // A live commit can be the proof that arms a deferred stop;
-                // only claim it when there is a runtime to dispatch the RPC,
-                // otherwise `interrupting` would stay stuck true forever.
-                // A reopened conversation has no transient send row, so a live
-                // commit that proves a carried stop dispatches it here instead
-                // of waiting for a command lane that may never settle.
-                let claimed_deferred_interrupt = runtime.is_some()
-                    && (state.conversation.claim_deferred_interrupt()
-                        || state
-                            .conversation
-                            .claim_live_committed_carried_stop_for_current());
-                (
-                    deltas,
-                    queue_token,
-                    seen_to_persist,
-                    claimed_deferred_interrupt,
-                )
-            });
+                return (Vec::new(), None, None, false, Vec::new());
+            }
+            let was_running = state.conversation.running();
+            let had_queued_items = state
+                .conversation
+                .snapshot()
+                .queue
+                .is_some_and(|queue| !queue.items.is_empty());
+            let deltas = state.conversation.apply_event(&event);
+            let mut sent_upload_seeds = Vec::new();
+            if self.backend.attachment_cache_dir().is_some()
+                && state.conversation.has_pending_sent_uploads()
+            {
+                for delta in &deltas {
+                    if let LiveDelta::MessageCommitted { item, .. } = delta {
+                        if item.role == crate::app_state::snapshot::ItemRole::User {
+                            for block in &item.blocks {
+                                if let crate::app_state::snapshot::BlockPayload::Attachment {
+                                    media_type,
+                                    name,
+                                    reference,
+                                    cache_key,
+                                    ..
+                                } = &block.payload
+                                {
+                                    if let Some(upload) = state
+                                        .conversation
+                                        .take_matching_sent_upload(name, media_type)
+                                    {
+                                        sent_upload_seeds.push((
+                                            upload,
+                                            cache_key.clone(),
+                                            reference.clone(),
+                                            media_type.clone(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if history_messages.is_some() && state.conversation.has_pending_sent_uploads() {
+                    sent_upload_seeds
+                        .extend(state.conversation.collect_sent_upload_seeds_from_timeline());
+                }
+            }
+            let conv = state.conversation.snapshot();
+            let now_running = conv.running;
+            sync_session_list_from_conversation(state, &session, &conv);
+            let seen_to_persist = committed_message_at.filter(|&ts| ts > 0);
+            if let Some(seen_at) = seen_to_persist {
+                state
+                    .session_list
+                    .mark_seen(&session.host_id, &session.session_id, seen_at);
+            }
+            let can_read_queue = state
+                .conversation
+                .capabilities()
+                .is_none_or(|caps| caps.pending_queue_read);
+            let refresh_queue = can_read_queue
+                && ((now_running && !was_running)
+                    || (had_queued_items && (!now_running || is_committed_message)));
+            let queue_token =
+                (refresh_queue && runtime.is_some()).then(|| state.conversation.begin_queue());
+            // A live commit can be the proof that arms a deferred stop;
+            // only claim it when there is a runtime to dispatch the RPC,
+            // otherwise `interrupting` would stay stuck true forever.
+            // A reopened conversation has no transient send row, so a live
+            // commit that proves a carried stop dispatches it here instead
+            // of waiting for a command lane that may never settle.
+            let claimed_deferred_interrupt = runtime.is_some()
+                && (state.conversation.claim_deferred_interrupt()
+                    || state
+                        .conversation
+                        .claim_live_committed_carried_stop_for_current());
+            (
+                deltas,
+                queue_token,
+                seen_to_persist,
+                claimed_deferred_interrupt,
+                sent_upload_seeds,
+            )
+        });
         self.publish(snapshots, deltas);
+        if !sent_upload_seeds.is_empty() {
+            self.seed_sent_uploads_into_attachment_cache(&session, sent_upload_seeds);
+        }
         if let Some(seen_at) = seen_to_persist {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let shared = Arc::clone(self);
@@ -1356,11 +1400,13 @@ impl AppController {
             AppAction::ReconnectConversation => self.reconnect_conversation().await,
             AppAction::CloseConversation => {
                 self.shared.stop_observation();
-                let (session, snapshots) = self.shared.mutate(|state| {
+                let ((session, dropped_uploads), snapshots) = self.shared.mutate(|state| {
                     let session = state.conversation.session().cloned();
+                    let dropped = state.conversation.drain_pending_sent_uploads();
                     state.close_conversation();
-                    session
+                    (session, dropped)
                 });
+                conversation::delete_staged_uploads(&dropped_uploads);
                 let deltas = session
                     .map(|session| vec![LiveDelta::PreviewCleared { session }])
                     .unwrap_or_default();
@@ -1376,19 +1422,108 @@ impl AppController {
             AppAction::LoadDraft { session } => self.load_draft(&session).await,
             AppAction::SaveDraft { session, text } => self.save_draft(&session, &text).await,
             AppAction::ClearDraft { session } => self.clear_draft(&session).await,
+            AppAction::RemoteBrowser { action } => match action {
+                crate::app_state::action::RemoteBrowserAction::Open {
+                    host_id,
+                    mode,
+                    initial_path,
+                    workspace_path,
+                    initial_selected_paths,
+                } => {
+                    self.open_remote_browser(
+                        &host_id,
+                        mode,
+                        initial_path,
+                        workspace_path,
+                        initial_selected_paths,
+                    )
+                    .await
+                }
+                crate::app_state::action::RemoteBrowserAction::Navigate { path } => {
+                    self.remote_browser_navigate(&path).await
+                }
+                crate::app_state::action::RemoteBrowserAction::SelectAnchor { anchor } => {
+                    self.remote_browser_select_anchor(anchor).await
+                }
+                crate::app_state::action::RemoteBrowserAction::Search { query } => {
+                    self.remote_browser_search(&query).await
+                }
+                crate::app_state::action::RemoteBrowserAction::SetFilter { filter } => {
+                    self.remote_browser_set_filter(filter)
+                }
+                crate::app_state::action::RemoteBrowserAction::ToggleSelect { path } => {
+                    self.remote_browser_toggle_select(&path)
+                }
+                crate::app_state::action::RemoteBrowserAction::ClearSelection => {
+                    self.remote_browser_clear_selection()
+                }
+                crate::app_state::action::RemoteBrowserAction::CreateFolder { name } => {
+                    self.remote_browser_create_folder(&name).await
+                }
+                crate::app_state::action::RemoteBrowserAction::ApplySelection => {
+                    self.remote_browser_apply_selection()
+                }
+                crate::app_state::action::RemoteBrowserAction::Refresh => {
+                    self.remote_browser_refresh().await
+                }
+                crate::app_state::action::RemoteBrowserAction::LoadMore => {
+                    self.remote_browser_load_more().await
+                }
+                crate::app_state::action::RemoteBrowserAction::Close => self.close_remote_browser(),
+            },
+            AppAction::UpdateComposerCursor { text, cursor_utf16 } => {
+                self.update_composer_cursor(text, cursor_utf16).await
+            }
+            AppAction::ApplyComposerCompletion { item_id } => {
+                self.apply_composer_completion(&item_id).await
+            }
+            AppAction::DismissComposerCompletion => {
+                let (session, generation) = self.session_scope()?;
+                self.shared
+                    .update_conversation(generation, &session, |conv| {
+                        conv.dismiss_completion();
+                    });
+                Ok(())
+            }
+            AppAction::LoadComposerCommands { session } => {
+                self.load_composer_commands(&session).await
+            }
+            AppAction::StageLocalUpload {
+                staging_path,
+                name,
+                media_type,
+                size_bytes,
+                kind,
+            } => {
+                self.stage_local_upload(staging_path, name, media_type, size_bytes, kind)
+                    .await
+            }
+            AppAction::RemoveDraftItem { id } => self.remove_draft_item(&id).await,
             AppAction::SendMessage { text, delivery } => self.send_message(&text, delivery).await,
             AppAction::ResendMessage { text, item_id } => {
                 self.resend_message(&text, item_id.as_deref()).await
             }
             AppAction::Interrupt => self.interrupt().await,
             AppAction::RefreshCommand => self.refresh_command().await,
-            AppAction::DiscardLocalItem { item_id } => {
+            AppAction::DiscardLocalItem {
+                item_id,
+                restore_to_draft,
+            } => {
                 let (session, generation) = self.session_scope()?;
-                self.shared.update(|state| {
+                let orphaned = self.shared.mutate_mut(|state| {
                     if state.conversation.is_current(generation, &session) {
-                        state.conversation.discard_local_item(&item_id);
+                        state
+                            .conversation
+                            .discard_local_item_with_restore(&item_id, restore_to_draft)
+                    } else {
+                        Vec::new()
                     }
                 });
+                if restore_to_draft {
+                    self.persist_draft_document(&session).await;
+                } else {
+                    conversation::delete_staged_uploads(&orphaned);
+                }
                 Ok(())
             }
             AppAction::RecoverSend => self.recover_send().await,
@@ -1786,6 +1921,7 @@ fn wait_phase(result: crate::api::CoreResult<WaitObservation>) -> WaitPhase {
 
 mod attachments_and_diagnostics;
 mod conversation;
+mod remote_browser;
 mod session_management;
 mod shell;
 

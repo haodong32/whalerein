@@ -1871,6 +1871,45 @@ validates a safe local name, stages data under its own temporary file and only
 publishes the final name after a successful save. A failed save preserves
 existing data and removes only the download's temporary data.
 
+### Remote filesystem reads and composer completion
+
+`ListDirectory` (380), `SearchWorkspaceFiles` (381) and `CreateDirectory` (382)
+are additive encrypted query payloads served directly by the Host. They carry no
+durable command receipt: a caller observes an effect through a later
+`ListDirectory` read. `ListComposerCommands` (400) resolves the `/` command and
+skill catalog of one checked Agent and requires `agent_id`. All four are
+advertised through `HostCapabilities` (`remote_fs_browse`, `remote_fs_mkdir`,
+`composer_commands`); a client MUST NOT call a family the Host did not
+advertise. An unreadable path is a typed failure (`forbidden`,
+`not_found`), never an empty success.
+
+The Host echoes the display-safe canonical `home_path` and `parent_path` and
+classifies entries as directory, file or image. Entry ordering (directories
+first, then files, each case-insensitively sorted), the hidden-entry rule, the
+truncated `total_count` and stateless pagination (`ListDirectory.cursor` /
+`DirectoryListing.next_cursor`) are Host-owned; a client renders them verbatim. A
+recursive workspace search prunes dependency and build directories, never
+follows a symlinked directory, and is bounded by result count and visited-entry
+budget. The Host never logs a filename, directory path or search query.
+
+### Composer attachments on `SendMessage`
+
+`SendMessage` carries three additive attachment families beside the existing
+bounded `images`:
+
+| Field | Meaning |
+|---|---|
+| `remote_refs` | Host-side path references. The Host re-resolves and verifies each canonical path before forwarding it; a vanished path is `not_found`. |
+| `uploaded_files` | Encrypted client-uploaded files. The client seals the plaintext with a fresh symmetric key and nonce, publishes the ciphertext to Access and submits the `AttachmentObject`. The Host downloads by reference, verifies the ciphertext digest, decrypts, then verifies `plaintext_sha256` and `plaintext_bytes` before staging. |
+| `inline_files` | Bounded inline plaintext files for deployments without a relay object store. |
+
+The Host stages uploaded and inline files under a session-scoped directory,
+forwards them to the Agent, and removes them on session close and on startup
+sweep. A referenced file is never served from a client-declared size or digest;
+the staged bytes are the authority. A missing Access relay object store is
+`unsupported_capability`; exceeding a Host bound is `payload_too_large`. These
+fields are advertised by `HostCapabilities.file_attachments`.
+
 ### Contract surface snapshot
 
 `proto/v1/compat/surface.json` pins the public contract surface: HTTP routes,

@@ -7,9 +7,16 @@ import WhaleReinMobile
 struct SessionCreateDirectorySectionView: View {
     let workspaces: [WorkspaceSummaryView]
     let directory: SessionCreateDirectoryChoice
+    let bridge: AppStateBridge?
+    let hostId: String
+    let hostName: String
+    /// A remote Host browser needs a live Host; otherwise the row keeps the
+    /// plain custom-path sheet fallback.
+    let isHostOnline: Bool
     let onSelectRecent: (String) -> Void
     let onSelectAgentDefault: () -> Void
     let onOpenCustomPath: () -> Void
+    let onApplyRemoteDirectory: (String) -> Void
 
     var body: some View {
         Section {
@@ -36,35 +43,72 @@ struct SessionCreateDirectorySectionView: View {
         }
     }
 
+    /// Remote Host browsing when a live Host and bridge are available; the plain
+    /// custom-path sheet otherwise. Both paths write the same directory choice.
+    @ViewBuilder
     private var customPathRow: some View {
-        Button {
-            onOpenCustomPath()
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: "folder.badge.plus")
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(L10nKey.sessionsCreateCustomPathTitle.key)
-                        .foregroundStyle(.primary)
-                    if case let .custom(path) = directory {
-                        Text(verbatim: path)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                }
-                Spacer(minLength: 8)
-                if case .custom = directory {
-                    Image(systemName: "checkmark")
-                        .foregroundStyle(.tint)
+        if let bridge, isHostOnline {
+            NavigationLink {
+                SessionCreateRemoteBrowserView(
+                    bridge: bridge,
+                    hostId: hostId,
+                    initialPath: initialBrowserPath,
+                    onApply: onApplyRemoteDirectory
+                )
+            } label: {
+                customPathLabel(browsing: true)
+            }
+            .accessibilityIdentifier("create.customPath")
+        } else {
+            Button {
+                onOpenCustomPath()
+            } label: {
+                customPathLabel(browsing: false)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("create.customPath")
+        }
+    }
+
+    private func customPathLabel(browsing: Bool) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: browsing ? "laptopcomputer" : "folder.badge.plus")
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(browsing
+                    ? browseTitle
+                    : L10nKey.sessionsCreateCustomPathTitle.string)
+                    .foregroundStyle(.primary)
+                if case let .custom(path) = directory {
+                    Text(verbatim: path)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
             }
-            .contentShape(Rectangle())
+            Spacer(minLength: 8)
+            if case .custom = directory {
+                Image(systemName: "checkmark")
+                    .foregroundStyle(.tint)
+            }
         }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("create.customPath")
+        .contentShape(Rectangle())
+    }
+
+    private var browseTitle: String {
+        String(format: L10nKey.sessionsCreateBrowseFolders.string, hostName)
+    }
+
+    private var initialBrowserPath: String? {
+        switch directory {
+        case let .custom(path), let .recent(path):
+            let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        case .agentDefault:
+            return nil
+        }
     }
 
     private func directoryRow(

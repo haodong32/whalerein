@@ -721,6 +721,10 @@ pub(super) fn request_payload_name(payload: &RequestPayload) -> &'static str {
         Some(request_payload::Payload::CancelQuestionAnswer(_)) => "cancel_question_answer",
         Some(request_payload::Payload::ForkSession(_)) => "fork_session",
         Some(request_payload::Payload::OpenAttachment(_)) => "open_attachment",
+        Some(request_payload::Payload::ListDirectory(_)) => "list_directory",
+        Some(request_payload::Payload::SearchWorkspaceFiles(_)) => "search_workspace_files",
+        Some(request_payload::Payload::CreateDirectory(_)) => "create_directory",
+        Some(request_payload::Payload::ListComposerCommands(_)) => "list_composer_commands",
         None => "unspecified",
     }
 }
@@ -729,3 +733,41 @@ pub(super) fn request_payload_name(payload: &RequestPayload) -> &'static str {
 /// is 1 MiB; the envelope (channel, correlation, protobuf tags) is reserved out
 /// of it so an accepted inline body always encodes into one publishable frame.
 const MAX_INLINE_RESULT_BYTES: usize = (1 << 20) - 8 * 1024;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase_two_payload_names_are_stable() {
+        use request_payload::Payload;
+        let cases = [
+            (
+                Payload::ListDirectory(whalerein_proto::ListDirectory::default()),
+                "list_directory",
+            ),
+            (
+                Payload::SearchWorkspaceFiles(whalerein_proto::SearchWorkspaceFiles::default()),
+                "search_workspace_files",
+            ),
+            (
+                Payload::CreateDirectory(whalerein_proto::CreateDirectory::default()),
+                "create_directory",
+            ),
+            (
+                Payload::ListComposerCommands(whalerein_proto::ListComposerCommands::default()),
+                "list_composer_commands",
+            ),
+        ];
+        for (payload, expected) in cases {
+            let request = RequestPayload {
+                payload: Some(payload),
+            };
+            assert_eq!(request_payload_name(&request), expected);
+        }
+        assert_eq!(
+            request_payload_name(&RequestPayload::default()),
+            "unspecified"
+        );
+    }
+}

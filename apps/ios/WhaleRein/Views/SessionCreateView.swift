@@ -118,9 +118,17 @@ struct SessionCreateView: View {
                 SessionCreateDirectorySectionView(
                     workspaces: recentWorkspaces,
                     directory: directory,
+                    bridge: bridge,
+                    hostId: hostId,
+                    hostName: bridge?.host(hostId)?.displayName ?? hostId,
+                    isHostOnline: bridge?.host(hostId)?.online == true,
                     onSelectRecent: { directory = .recent($0) },
                     onSelectAgentDefault: { directory = .agentDefault },
-                    onOpenCustomPath: openCustomPath
+                    onOpenCustomPath: openCustomPath,
+                    onApplyRemoteDirectory: { path in
+                        directory = .custom(path)
+                        showsPathRequired = false
+                    }
                 )
             }
             .navigationTitle(L10nKey.sessionsCreateTitle.key)

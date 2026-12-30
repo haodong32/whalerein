@@ -102,6 +102,10 @@ fn a_store_snapshot_reports_its_revision_and_scope() {
             timeline: Vec::new(),
             preview: LivePreview::default(),
             draft: None,
+            completion: None,
+            draft_local_uploads: Vec::new(),
+            draft_remote_refs: Vec::new(),
+            draft_inline_tokens: Vec::new(),
             composer: ComposerCapabilities::default(),
             delivery: DeliverySelection::default(),
             queue: None,
@@ -138,6 +142,7 @@ fn a_store_snapshot_reports_its_revision_and_scope() {
             export_path: None,
             exported_bytes: None,
         },
+        remote_browser: RemoteBrowserSnapshot::default(),
     });
     assert_eq!(all.revision(), 0);
     assert_eq!(all.scope(), StoreScope::All);

@@ -8,6 +8,7 @@ struct DeveloperToolsView: View {
     var onExitFixture: ((Bool) async -> Void)? = nil
     @State private var showsGallery = false
     @State private var showsMarkdownShowcase = false
+    @State private var showsPickerShowcase = false
     @State private var showsDiagnostics = false
     @State private var confirmsReset = false
     @State private var resetFailed = false
@@ -46,6 +47,12 @@ struct DeveloperToolsView: View {
                         Label("StreamMarkdown Showcase", systemImage: "doc.richtext")
                     }
                     .accessibilityIdentifier("developer.markdownShowcase")
+                    Button {
+                        showsPickerShowcase = true
+                    } label: {
+                        Label("Picker UI Showcase", systemImage: "paperclip")
+                    }
+                    .accessibilityIdentifier("developer.pickerShowcase")
                     #endif
                     Button {
                         showsDiagnostics = true
@@ -91,6 +98,9 @@ struct DeveloperToolsView: View {
             }
             .sheet(isPresented: $showsMarkdownShowcase) {
                 StreamMarkdownShowcaseView()
+            }
+            .sheet(isPresented: $showsPickerShowcase) {
+                PickerUIShowcaseView()
             }
             .confirmationDialog(Text(DeveloperText.resetFixtureConfirm), isPresented: $confirmsReset) {
                 Button(DeveloperText.resetFixture, role: .destructive) {

@@ -59,6 +59,8 @@ export function createFakeOpenCode({
   ],
   defaultModel = { id: 'fake-model', providerID: 'fake' },
   agents = [{ id: 'build', name: 'Build', mode: 'primary' }, { id: 'plan', name: 'Plan', mode: 'primary' }],
+  commands = [],
+  skills = [],
 } = {}) {
   const state = {
     directory,
@@ -68,6 +70,8 @@ export function createFakeOpenCode({
     providers,
     defaultModel,
     agents,
+    commands,
+    skills,
     sessions: new Map(),
     messages: new Map(),
     permissions: new Map(),
@@ -223,6 +227,18 @@ export function createFakeOpenCode({
       async list() {
         fail('agent.list')
         return { location: { directory }, data: state.agents }
+      },
+    },
+    command: {
+      async list() {
+        fail('command.list')
+        return { location: { directory }, data: state.commands }
+      },
+    },
+    skill: {
+      async list() {
+        fail('skill.list')
+        return { location: { directory }, data: state.skills }
       },
     },
     event: {

@@ -9,6 +9,9 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { readFile, stat } from 'node:fs/promises'
+import { basename, isAbsolute } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 import {
   createActivityBook, createWatchBook, fingerprint, rpcError, ERROR, requiredString, seqCursor, sessionIdOf,
@@ -16,7 +19,7 @@ import {
 
 import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT, SOURCE_PROJECTION } from './constants.js'
 import { buildHistoryPage } from './history.js'
-import { isSessionRunning, normalizeMessage, normalizeSessionSummary } from './normalize.js'
+import { displayText, isSessionRunning, normalizeMessage, normalizeSessionSummary } from './normalize.js'
 
 const MAX_WATCHES = 64
 const MAX_REQUEST_ID_BYTES = 128
@@ -49,28 +52,76 @@ function requestIdOf(value) {
   return value
 }
 
-function promptText(params) {
-  if (params.attachments !== undefined) {
-    if (!Array.isArray(params.attachments)) throw rpcError(ERROR.INVALID_PARAMS, 'invalid message content')
-    if (params.attachments.length > 0) throw rpcError(ERROR.INVALID_PARAMS, 'unsupported content part')
-  }
-  const content = params.content
-  if (typeof content === 'string') {
-    if (content.trim().length === 0) throw rpcError(ERROR.INVALID_PARAMS, 'empty message content')
-    return content
-  }
-  if (!Array.isArray(content) || content.length === 0) throw rpcError(ERROR.INVALID_PARAMS, 'invalid message content')
+async function buildPromptInput(params) {
+  const parts = typeof params.content === 'string'
+    ? (params.content.length > 0 ? [{ type: 'text', text: params.content }] : [])
+    : params.content
+  if (!Array.isArray(parts)) throw rpcError(ERROR.INVALID_PARAMS, 'invalid message content')
+  const attachments = params.attachments === undefined ? [] : params.attachments
+  if (!Array.isArray(attachments)) throw rpcError(ERROR.INVALID_PARAMS, 'invalid message content')
+  const content = [...parts, ...attachments]
+  if (content.length === 0) throw rpcError(ERROR.INVALID_PARAMS, 'empty message content')
   const texts = []
-  let hasText = false
+  const files = []
+  let hasContent = false
   for (const item of content) {
-    if (!item || item.type !== 'text' || typeof item.text !== 'string') {
-      throw rpcError(ERROR.INVALID_PARAMS, 'unsupported content part')
+    if (!item || typeof item !== 'object') throw rpcError(ERROR.INVALID_PARAMS, 'unsupported content part')
+    if (item.type === 'text' && typeof item.text === 'string') {
+      texts.push(item.text)
+      if (item.text.trim().length > 0) hasContent = true
+      continue
     }
-    texts.push(item.text)
-    if (item.text.trim().length > 0) hasText = true
+    if (item.type === 'image' && typeof item.data === 'string' && typeof item.mediaType === 'string') {
+      const mime = item.mediaType.trim() || 'image/png'
+      const name = typeof item.name === 'string' && item.name.trim().length > 0 ? item.name.trim() : 'image'
+      files.push({
+        uri: `data:${mime};base64,${item.data}`,
+        source: { type: 'inline' },
+        name,
+      })
+      hasContent = true
+      continue
+    }
+    if (item.type === 'staged_file' && typeof item.path === 'string') {
+      if (!isAbsolute(item.path)) throw rpcError(ERROR.INVALID_PARAMS, 'invalid staged file path')
+      const info = await stat(item.path).catch(() => null)
+      if (info === null || !info.isFile()) throw rpcError(ERROR.INVALID_PARAMS, 'invalid staged file path')
+      const bytes = await readFile(item.path)
+      const mime = typeof item.mediaType === 'string' && item.mediaType.trim().length > 0
+        ? item.mediaType.trim()
+        : 'application/octet-stream'
+      const name = typeof item.name === 'string' && item.name.trim().length > 0
+        ? item.name.trim()
+        : basename(item.path)
+      files.push({
+        uri: `data:${mime};base64,${bytes.toString('base64')}`,
+        source: { type: 'inline' },
+        name,
+      })
+      hasContent = true
+      continue
+    }
+    if (item.type === 'remote_ref' && typeof item.path === 'string') {
+      if (!isAbsolute(item.path) || /[\u0000-\u001f\u007f-\u009f"]/u.test(item.path)) {
+        throw rpcError(ERROR.INVALID_PARAMS, 'invalid remote reference path')
+      }
+      if (item.kind !== 'file' && item.kind !== 'directory') {
+        throw rpcError(ERROR.INVALID_PARAMS, 'invalid remote reference kind')
+      }
+      if (item.kind === 'directory') {
+        const display = `${item.path}/`
+        texts.push(/\s/u.test(display) ? `@"${display}"` : `@${display}`)
+      } else {
+        const uri = pathToFileURL(item.path).href
+        files.push({ uri, source: { type: 'uri', uri }, name: basename(item.path) })
+      }
+      hasContent = true
+      continue
+    }
+    throw rpcError(ERROR.INVALID_PARAMS, 'unsupported content part')
   }
-  if (!hasText) throw rpcError(ERROR.INVALID_PARAMS, 'empty message content')
-  return texts.join('\n')
+  if (!hasContent) throw rpcError(ERROR.INVALID_PARAMS, 'empty message content')
+  return { text: texts.join('\n'), files }
 }
 
 function decodeListCursor(value) {
@@ -440,7 +491,7 @@ export function createSessions({ client, directory, live, approvals, models, que
 
   async function send(params = {}) {
     const sessionId = sessionIdOf(params)
-    const text = promptText(params)
+    const { text, files } = await buildPromptInput(params)
     const mode = params.mode ?? 'queue'
     if (mode !== 'queue' && mode !== 'steer') throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
     const requestedId = requestIdOf(params.client_request_id) ?? requestIdOf(params.request_id)
@@ -453,7 +504,11 @@ export function createSessions({ client, directory, live, approvals, models, que
       const current = running ? await currentTurnId(sessionId) : undefined
       if (!running || current !== params.expected_turn) throw rpcError(ERROR.GUARD_MISMATCH, 'guard_mismatch')
     }
-    const body = { text, ...(mode === 'steer' ? { delivery: 'steer' } : {}) }
+    const body = {
+      text,
+      ...(files.length > 0 ? { files } : {}),
+      ...(mode === 'steer' ? { delivery: 'steer' } : {}),
+    }
     if (requestedId && OPENCODE_MESSAGE_ID.test(requestedId)) body.id = requestedId
     const res = await client.sessionPrompt(sessionId, body)
     const nativeId = stringOf(res?.id)
@@ -464,6 +519,47 @@ export function createSessions({ client, directory, live, approvals, models, que
     }
     const messageId = nativeId ?? requestedId ?? `msg_${randomUUID().replace(/-/g, '')}`
     return { outcome: 'accepted', message_id: messageId }
+  }
+
+  async function listCommands(params = {}) {
+    const sessionId = params.session_id === undefined ? undefined : sessionIdOf(params)
+    if (sessionId !== undefined) await client.sessionGet(sessionId)
+    const [rawCommands, rawSkills] = await Promise.all([
+      sessionId ? client.commandListForSession(sessionId) : client.commandList(),
+      sessionId ? client.skillListForSession(sessionId) : client.skillList(),
+    ])
+    const entries = []
+    const seen = new Set()
+    for (const skill of rawSkills) {
+      const name = (stringOf(skill?.name) ?? '').trim().replace(/^\/+/, '')
+      if (!name) continue
+      const key = `skill:${name.toLowerCase()}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      entries.push({
+        id: `skill:${stringOf(skill.id) ?? name}`,
+        triggerName: name,
+        description: displayText(skill.description, 200),
+        kind: 'skill',
+        instant: false,
+      })
+    }
+    for (const cmd of rawCommands) {
+      const name = (stringOf(cmd?.name) ?? '').trim().replace(/^\/+/, '')
+      if (!name) continue
+      const key = `command:${name.toLowerCase()}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      entries.push({
+        id: `command:${name}`,
+        triggerName: name,
+        description: displayText(cmd.description, 200),
+        kind: 'command',
+        instant: false,
+      })
+    }
+    entries.sort((a, b) => a.triggerName.localeCompare(b.triggerName) || a.id.localeCompare(b.id))
+    return { entries }
   }
 
   async function cancel(params = {}) {
@@ -719,6 +815,7 @@ export function createSessions({ client, directory, live, approvals, models, que
     'session.send': send,
     'session.cancel': cancel,
     'session.message_reply': messageReply,
+    'commands.list': listCommands,
   }
 
   return { methods, handleEvent, broadcastActivity, notifyQuestionsChanged, close, forget }

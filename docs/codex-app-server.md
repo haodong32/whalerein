@@ -184,6 +184,35 @@ Consequences that callers must know:
   collab prompt/model/thread ids. These are prompt plumbing or payloads with no
   bounded Host representation, not rendering gaps.
 
+## Send content and composer catalog
+
+`turn/start.input` is a `UserInput` array. The adapter maps the baseline Hub
+content to it and fails closed on anything the pinned schema does not prove:
+
+- text becomes `{"type":"text","text":...}`;
+- an inline image becomes `{"type":"image","url":"data:<mediaType>;base64,..."}`
+  (the existing encoding);
+- a Hub `staged_file` part has no native counterpart in the `UserInput` union
+  (there is no file-bytes or upload-receipt variant), so the whole submission is
+  a definite `Rejected(Unsupported)` before any frame is written — the part is
+  never dropped;
+- a Hub `remote_ref` part is likewise rejected with `Rejected(Unsupported)`.
+  The schema's `localImage`/`mention`/`skill` variants exist for client-composed
+  user messages, but nothing in the App Server protocol documents them as a
+  generic Host-path reference for `turn/start`; the adapter does not synthesize
+  them, so a path is never silently converted into different semantics;
+- `TurnInput::Content` with `mode: steer` is rejected like the older
+  `TurnInput::Deliver` steer shape (there is no native turn target on this
+  path).
+
+The pinned App Server protocol exposes no slash-command or skill catalog
+(`thread/*`, `turn/*` and `model/list` are the only namespaces the adapter
+uses), and the `UserInput::Skill` variant references one already-selected
+skill, not a catalog. The adapter therefore does not advertise
+`ListComposerCommands` and its `composer_commands()` returns `Unsupported`, so
+the Hub advertises `HostCapabilities.composer_commands = false` instead of
+fabricating entries.
+
 ## Read/write layering and live streaming
 
 - Reading inventory and history never resumes a thread. `list_sessions` uses
@@ -305,6 +334,15 @@ cargo test -p whalerein-hub-codex
 
 ## Known gaps and follow-ups
 
+- **No file or path content (open).** The verified protocol has no
+  `turn/start` part that carries file bytes, an upload receipt, or a generic
+  Host-path reference, so Hub `staged_file`/`remote_ref` sends are definite
+  `Unsupported` rejections. A future Codex release that documents such a part
+  must be added here and in `protocol::UserInput` before the adapter forwards
+  it.
+- **No composer catalog (open).** The App Server exposes no list of slash
+  commands or skills, so `ListComposerCommands` stays unadvertised and
+  `composer_commands()` returns `Unsupported` rather than an emulated catalog.
 - **Item types (CODEX-R1, resolved).** Every `ThreadItem` variant of the pinned
   0.130.0 schema is now mapped or deliberately unprojected; see
   [Item mapping](#item-mapping). `hookPrompt` stays parsed but

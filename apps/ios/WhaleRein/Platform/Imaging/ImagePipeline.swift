@@ -252,6 +252,79 @@ final class ImagePipeline: @unchecked Sendable {
         lock.withLock { inFlight.count }
     }
 
+    // MARK: - Upload encoding
+
+    /// Longest edge of the smallest bitmap the upload encoder will produce. A
+    /// picked image that cannot fit the byte bound even at this size is refused
+    /// rather than silently degraded into an unreadable thumbnail.
+    static let minUploadPixelEdge = 96
+
+    /// JPEG qualities tried at each downscale step, best first. The encoder
+    /// stops at the first result that fits the byte bound.
+    static let uploadQualitySteps: [CGFloat] = [0.9, 0.8, 0.7, 0.6, 0.5]
+
+    /// Re-encodes a picked image as an upload-ready JPEG bounded by `maxBytes`.
+    ///
+    /// Photos, camera captures and clipboard images arrive at full resolution,
+    /// but the wire bound applies to the encoded payload. Staging therefore asks
+    /// the image pipeline (the only image-IO owner) to downscale and re-encode
+    /// until the JPEG fits. Returns `nil` when even the smallest useful render
+    /// stays over the bound.
+    static func uploadJPEGData(for image: UIImage, maxBytes: Int) -> Data? {
+        guard maxBytes > 0, let sourceEdge = pixelEdge(of: image), sourceEdge > 0 else {
+            return nil
+        }
+        var edge = sourceEdge
+        while edge >= minUploadPixelEdge {
+            let candidate = resized(image, longestEdge: edge)
+            for quality in uploadQualitySteps {
+                guard let data = candidate.jpegData(compressionQuality: quality) else { continue }
+                if data.count <= maxBytes { return data }
+            }
+            edge = Int((Double(edge) * 0.72).rounded(.down))
+        }
+        return nil
+    }
+
+    /// Re-encodes an originally encoded image file (for example a HEIC photo
+    /// library item) through the same bounded JPEG encoder.
+    static func uploadJPEGData(forEncodedData data: Data, maxBytes: Int) -> Data? {
+        guard let image = UIImage(data: data) else { return nil }
+        return uploadJPEGData(for: image, maxBytes: maxBytes)
+    }
+
+    private static func pixelEdge(of image: UIImage) -> Int? {
+        if let cgImage = image.cgImage {
+            return max(cgImage.width, cgImage.height)
+        }
+        let width = Int((image.size.width * image.scale).rounded())
+        let height = Int((image.size.height * image.scale).rounded())
+        return max(width, height)
+    }
+
+    /// Draws the image into a scale-1 renderer so the encoded pixel size matches
+    /// `longestEdge` regardless of the source scale or EXIF orientation.
+    private static func resized(_ image: UIImage, longestEdge: Int) -> UIImage {
+        guard let sourceEdge = pixelEdge(of: image), sourceEdge > longestEdge else {
+            return image
+        }
+        let ratio = CGFloat(longestEdge) / CGFloat(sourceEdge)
+        let sourceWidth = image.cgImage.map { CGFloat($0.width) }
+            ?? (image.size.width * image.scale)
+        let sourceHeight = image.cgImage.map { CGFloat($0.height) }
+            ?? (image.size.height * image.scale)
+        let target = CGSize(
+            width: max(1, (sourceWidth * ratio).rounded()),
+            height: max(1, (sourceHeight * ratio).rounded())
+        )
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = false
+        return UIGraphicsImageRenderer(size: target, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+    }
+
     /// Test-only probe for the bitmap cached under this key. `NSCache` does not
     /// expose membership, and the fence tests must prove a key is absent.
     func cachedImageForTesting(

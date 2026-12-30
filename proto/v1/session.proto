@@ -52,6 +52,17 @@ message RequestPayload {
     // Canonical Host runtime diagnostics. The response carries the exact
     // display-safe RuntimeSnapshot document that `/debug/state` serves.
     GetRuntimeSnapshot get_runtime_snapshot = 360;
+    // Bounded remote filesystem reads over the authenticated query lane. The
+    // Host authorizes the paired device grant and never follows a symlinked
+    // directory while searching.
+    ListDirectory list_directory = 380;
+    SearchWorkspaceFiles search_workspace_files = 381;
+    // One directory creation in a Host path. It carries no durable receipt:
+    // the caller observes the effect through a later ListDirectory read.
+    CreateDirectory create_directory = 382;
+    // Composer `/` completion catalog for one Agent instance. The Host
+    // advertises support with HostCapabilities.composer_commands.
+    ListComposerCommands list_composer_commands = 400;
   }
   // Retired attachment Pull/Close payloads. Tags and names stay reserved so an
   // old writer cannot silently repurpose them.
@@ -91,6 +102,10 @@ message ResponsePayload {
     OpenAttachmentResult open_attachment_result = 320;
     SourceCatalog source_catalog = 340;
     RuntimeSnapshotView runtime_snapshot = 360;
+    DirectoryListing directory_listing = 380;
+    WorkspaceSearchResult workspace_search_result = 381;
+    CreateDirectoryResult create_directory_result = 382;
+    ComposerCommandCatalog composer_command_catalog = 400;
   }
   // Domain failure. HostResult.status carries the online status copy.
   ErrorCode error_code = 8;
@@ -103,7 +118,20 @@ message ResponsePayload {
 
 // Model selection values are owned by the source, never cached as authority.
 message GetHostCapabilities { string agent_id = 1; }
-message HostCapabilities { bool model_catalog = 200; bool model_read = 201; bool session_create = 240; bool session_fork = 300; }
+message HostCapabilities {
+  bool model_catalog = 200;
+  bool model_read = 201;
+  bool session_create = 240;
+  bool session_fork = 300;
+  // Remote filesystem browsing and directory creation for path pickers.
+  bool remote_fs_browse = 380;
+  bool remote_fs_mkdir = 382;
+  // The Host serves ListComposerCommands for at least one checked Agent.
+  bool composer_commands = 400;
+  // The Host accepts file attachments on SendMessage (uploaded_files and
+  // inline_files) and forwards staged local files to the Agent.
+  bool file_attachments = 420;
+}
 message ListModels {
   // The stable Agent id from the Host catalog is required.
   string agent_id = 1;
@@ -321,12 +349,145 @@ message SendMessage {
   DeliveryMode delivery_mode = 3;
   // Bounded inline images for one prompt. Bytes never enter history.
   repeated ImageInput images = 4;
+  // Host-side file or directory references. The Host resolves each canonical
+  // path and forwards the reference without transferring bytes.
+  repeated RemoteFileRef remote_refs = 5;
+  // Encrypted relay objects uploaded by the client before submission. The
+  // Host downloads, decrypts, verifies and stages them for the Agent.
+  repeated UploadedFileRef uploaded_files = 6;
+  // Bounded inline local files for deployments without a relay object store.
+  repeated FileInput inline_files = 7;
 }
 
 message ImageInput {
   string media_type = 1;
   string name = 2;
   bytes data = 3;
+}
+
+// One display-safe local file carried inline. The Host enforces its own bound
+// and rejects an oversized part with payload_too_large.
+message FileInput {
+  string media_type = 1;
+  string name = 2;
+  bytes data = 3;
+}
+
+// One encrypted client-uploaded file. The client seals the plaintext with a
+// fresh symmetric key and nonce and publishes the ciphertext to Access before
+// submitting SendMessage. `plaintext_sha256` and `plaintext_bytes` bind the
+// decrypted content so a Host never forwards a truncated or substituted file.
+message UploadedFileRef {
+  AttachmentObject object = 1;
+  string media_type = 2;
+  string name = 3;
+}
+
+enum RemoteEntryKind {
+  REMOTE_ENTRY_KIND_UNSPECIFIED = 0;
+  REMOTE_ENTRY_KIND_DIRECTORY = 1;
+  REMOTE_ENTRY_KIND_FILE = 2;
+  REMOTE_ENTRY_KIND_IMAGE = 3;
+}
+
+// Zero-byte reference to one Host path. The Host re-resolves and verifies the
+// path before forwarding it to the Agent.
+message RemoteFileRef {
+  string path = 1;
+  RemoteEntryKind kind = 2;
+}
+
+enum RemoteDirectoryFilter {
+  REMOTE_DIRECTORY_FILTER_ALL = 0;
+  REMOTE_DIRECTORY_FILTER_IMAGES = 1;
+  REMOTE_DIRECTORY_FILTER_DIRECTORIES = 2;
+}
+
+message RemoteFsEntry {
+  string name = 1;
+  string full_path = 2;
+  // Path relative to the requested root or workspace when the Host can
+  // express it; empty otherwise.
+  string relative_path = 3;
+  RemoteEntryKind kind = 4;
+  bool is_hidden = 5;
+  uint64 size_bytes = 6;
+}
+
+message ListDirectory {
+  // Empty string or "~" resolves to the Host user's home directory.
+  string path = 1;
+  bool include_hidden = 2;
+  RemoteDirectoryFilter filter = 3;
+  // Bounded by the Host (default 200, max 500).
+  uint32 limit = 4;
+  // Opaque pagination cursor returned as DirectoryListing.next_cursor.
+  // Absent starts from the first entry.
+  optional string cursor = 5;
+}
+
+message DirectoryListing {
+  string canonical_path = 1;
+  string home_path = 2;
+  optional string parent_path = 3;
+  repeated RemoteFsEntry entries = 4;
+  uint32 total_count = 5;
+  bool truncated = 6;
+  // Opaque continuation cursor for the next page. Absent when no more entries
+  // follow in this listing.
+  optional string next_cursor = 7;
+}
+
+message SearchWorkspaceFiles {
+  string root_path = 1;
+  string query = 2;
+  // Bounded by the Host (default 20, max 50).
+  uint32 limit = 3;
+  bool include_hidden = 4;
+}
+
+message WorkspaceSearchResult {
+  string canonical_root = 1;
+  repeated RemoteFsEntry entries = 2;
+  bool truncated = 3;
+}
+
+message CreateDirectory {
+  string parent_path = 1;
+  // One path segment: it must not contain a separator, a trailing dot segment
+  // or a NUL byte.
+  string name = 2;
+}
+
+message CreateDirectoryResult {
+  string canonical_path = 1;
+}
+
+enum ComposerCommandKind {
+  COMPOSER_COMMAND_KIND_UNSPECIFIED = 0;
+  COMPOSER_COMMAND_KIND_COMMAND = 1;
+  COMPOSER_COMMAND_KIND_SKILL = 2;
+}
+
+message ComposerCommandEntry {
+  // Stable Source-owned identity of this command or skill.
+  string id = 1;
+  // The trigger token without the leading slash, for example "review".
+  string trigger_name = 2;
+  string description = 3;
+  ComposerCommandKind kind = 4;
+  // True for a zero-argument command that runs immediately on selection.
+  bool instant = 5;
+}
+
+message ListComposerCommands {
+  // The stable Agent id from the Host catalog is required.
+  string agent_id = 1;
+  string session_id = 2;
+}
+
+message ComposerCommandCatalog {
+  repeated ComposerCommandEntry entries = 1;
 }
 
 message Interrupt {
