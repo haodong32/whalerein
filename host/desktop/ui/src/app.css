@@ -159,12 +159,16 @@ body {
   font-size: 12px;
 }
 
-.group-detail,
-.agent-detail {
-  margin: 6px 0 0;
+.group-detail {
+  margin: 6px 6px 0;
+}
+
+.group-heading + .group-detail {
+  margin: 0 6px 8px;
 }
 
 .agent-detail {
+  margin: 6px 0 0;
   padding-block-end: 9px;
 }
 
