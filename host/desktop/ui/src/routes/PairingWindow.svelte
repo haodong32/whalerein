@@ -370,18 +370,26 @@
 <main class="hub-window hub-window--pairing" aria-labelledby="window-title" data-phase={phase}>
   <h1 id="window-title" class="sr-only" tabindex="-1">Pair a device</h1>
 
-  {#if legacy}
-    <div class="pairing-legacy" transition:fade={{ duration: 140 }}>
-      <Notice tone="warning" title="Older relay configuration" live>
-        <p>{LEGACY_RELAY_HINT}</p>
-        <Button size="sm" variant="secondary" onclick={openAdvanced}>Open Advanced settings</Button>
-      </Notice>
-    </div>
-  {/if}
-
   <div class="pairing-stage">
-    {#key phase}
-      {#if phase === 'loading'}
+    {#key legacy && !pairing ? 'legacy' : phase}
+      {#if legacy && !pairing}
+        <section
+          class="pairing-panel pairing-panel--notice"
+          aria-live="polite"
+          in:fade={{ duration: 160 }}
+          out:fade={{ duration: 100 }}
+        >
+          <Notice tone="warning" title="Older relay configuration" live>
+            <p>{LEGACY_RELAY_HINT}</p>
+          </Notice>
+          <div class="pairing-actions">
+            <Button onclick={openAdvanced}>Open Advanced settings</Button>
+            <Button variant="secondary" disabled={closingNow} onclick={closeAndCancel}>
+              Close
+            </Button>
+          </div>
+        </section>
+      {:else if phase === 'loading'}
         <section
           class="pairing-panel"
           aria-live="polite"
@@ -454,12 +462,9 @@
           {#if phase === 'error' && !pairing}
             <Notice tone="danger" title="Standalone pairing couldn't start" live>
               <p>{errorText}</p>
-              {#if !legacy}
-                <p class="pairing-remediation">
-                  Connect this Hub to a self-hosted server in Settings, then create a new
-                  invitation.
-                </p>
-              {/if}
+              <p class="pairing-remediation">
+                Connect this Hub to a self-hosted server in Settings, then create a new invitation.
+              </p>
             </Notice>
           {:else if phase === 'error'}
             <Notice tone="danger" title="Pairing stopped" live>
@@ -494,14 +499,6 @@
     position: relative;
     padding: 18px 24px 20px;
     overflow: hidden;
-  }
-  .pairing-legacy {
-    flex: none;
-    margin-block-end: 12px;
-  }
-  .pairing-legacy :global(p) {
-    margin: 0;
-    overflow-wrap: anywhere;
   }
   .pairing-stage {
     position: relative;

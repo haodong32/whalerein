@@ -271,7 +271,9 @@
 <Dialog
   bind:open
   title="Connect a self-hosted server"
-  description="Paste the one-time enrollment code printed by whalerein-access enroll-host on your server."
+  description={succeeded
+    ? undefined
+    : 'Paste the one-time enrollment code printed by whalerein-access enroll-host on your server.'}
   closeLabel="Close"
 >
   {#if succeeded}

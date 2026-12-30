@@ -2038,7 +2038,8 @@ test('A deprecated host:port relay prompts re-enrollment in Settings, Advanced a
 
   const pairing = await windowTest(t, { route: '/pairing', scenario: 'standalone-legacy' });
   await expect(pairing.getByText('Older relay configuration', { exact: true })).toBeVisible();
-  await expect(pairing.getByText(/old relay address/)).toBeVisible();
+  await expect(pairing.getByText(/older relay address/)).toBeVisible();
+  await expect(pairing.getByRole('button', { name: 'Try again' })).toHaveCount(0);
   await button(pairing, 'Open Advanced settings').click();
   await waitForCall(pairing, 'open_advanced_window', null);
 });
