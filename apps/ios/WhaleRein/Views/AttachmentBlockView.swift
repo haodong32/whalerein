@@ -19,6 +19,7 @@ struct AttachmentBlockView: View {
     let attachmentRef: String
     /// Stable Host content key; empty for an old Host that predates it.
     let cacheKey: String
+    let localPath: String?
     let hostId: String
     let sessionId: String
     let embeddedInBubble: Bool
@@ -31,6 +32,7 @@ struct AttachmentBlockView: View {
         available: Bool,
         attachmentRef: String,
         cacheKey: String = "",
+        localPath: String? = nil,
         hostId: String,
         sessionId: String,
         embeddedInBubble: Bool = false
@@ -42,6 +44,7 @@ struct AttachmentBlockView: View {
         self.available = available
         self.attachmentRef = attachmentRef
         self.cacheKey = cacheKey
+        self.localPath = localPath
         self.hostId = hostId
         self.sessionId = sessionId
         self.embeddedInBubble = embeddedInBubble
@@ -58,13 +61,15 @@ struct AttachmentBlockView: View {
                 size: size,
                 available: available,
                 attachmentRef: attachmentRef,
-                cacheKey: cacheKey
+                cacheKey: cacheKey,
+                localPath: localPath
             ),
             attachmentRef: attachmentRef,
             mediaType: mediaType,
             name: name,
             size: size,
             available: available,
+            localPath: localPath,
             embeddedInBubble: embeddedInBubble
         )
         .id(cardIdentity)
@@ -90,6 +95,7 @@ private struct AttachmentBlockCard: View {
     let name: String
     let size: UInt64
     let available: Bool
+    let localPath: String?
     let embeddedInBubble: Bool
 
     init(
@@ -99,6 +105,7 @@ private struct AttachmentBlockCard: View {
         name: String,
         size: UInt64,
         available: Bool,
+        localPath: String?,
         embeddedInBubble: Bool
     ) {
         _model = State(initialValue: model)
@@ -107,11 +114,12 @@ private struct AttachmentBlockCard: View {
         self.name = name
         self.size = size
         self.available = available
+        self.localPath = localPath
         self.embeddedInBubble = embeddedInBubble
     }
 
     private var occurrenceSignature: String {
-        "\(attachmentRef)|\(mediaType)|\(name)|\(size)|\(available)"
+        "\(attachmentRef)|\(mediaType)|\(name)|\(size)|\(available)|\(localPath ?? "")"
     }
 
     var body: some View {
@@ -192,7 +200,8 @@ private struct AttachmentBlockCard: View {
                 mediaType: mediaType,
                 name: name,
                 size: size,
-                available: available
+                available: available,
+                localPath: localPath
             )
         }
         .accessibilityElement(children: .contain)

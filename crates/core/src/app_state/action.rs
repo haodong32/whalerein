@@ -322,8 +322,14 @@ pub enum AppAction {
     /// Re-read the current command receipt after an uncertain send.
     RefreshCommand,
     /// Remove one failed or interrupted optimistic message from Core's
-    /// projection. Committed source messages are never affected.
-    DiscardLocalItem { item_id: String },
+    /// projection. Committed source messages are never affected. When
+    /// `restore_to_draft` is true (e.g. "Edit"), any attachments carried by
+    /// that failed send are restored back into the composer tray.
+    DiscardLocalItem {
+        item_id: String,
+        #[serde(default)]
+        restore_to_draft: bool,
+    },
     /// Recover an ambiguous send by its original operation identity.
     RecoverSend,
     /// Retry only the exact reply-content read for a settled send.

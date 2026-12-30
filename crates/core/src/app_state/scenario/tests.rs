@@ -1079,14 +1079,122 @@ mod picker_scenario_tests {
             .await
             .expect("dispatch");
         let snapshot = conversation(&controller);
-        assert!(!snapshot.draft_local_uploads.is_empty(), "payload retained");
-        assert!(snapshot
-            .draft_local_uploads
+        assert!(
+            snapshot.draft_local_uploads.is_empty(),
+            "composer clears attachments immediately when the optimistic bubble owns the send"
+        );
+        assert!(snapshot.draft_remote_refs.is_empty());
+        let failed_bubble = snapshot
+            .timeline
             .iter()
-            .all(|upload| upload.upload_state == AppDraftUploadState::Failed));
+            .rev()
+            .find(|item| item.role == crate::app_state::snapshot::ItemRole::User)
+            .expect("optimistic user bubble");
+        assert_eq!(
+            failed_bubble.state,
+            crate::app_state::snapshot::ItemState::Failed
+        );
+        let attachment_names: Vec<&str> = failed_bubble
+            .blocks
+            .iter()
+            .filter_map(|block| match &block.payload {
+                crate::app_state::snapshot::BlockPayload::Attachment { name, .. } => {
+                    Some(name.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            attachment_names,
+            vec!["photo.png", "server.log", "README.md"]
+        );
         assert_eq!(
             snapshot.command.status,
             crate::app_state::snapshot::AppCommandStatus::Rejected
         );
+    }
+
+    #[tokio::test]
+    async fn clearing_draft_text_preserves_selected_attachments() {
+        let controller =
+            AppController::for_scenario("picker.draft-mixed-attachments").expect("controller");
+        let session = conversation(&controller).session.expect("session");
+        controller
+            .dispatch(AppAction::ClearDraft { session })
+            .await
+            .expect("clear draft");
+        let snapshot = conversation(&controller);
+        assert!(snapshot.draft.is_none());
+        assert_eq!(snapshot.draft_local_uploads.len(), 2);
+        assert_eq!(snapshot.draft_remote_refs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn attachment_only_message_can_be_sent_without_text() {
+        let controller =
+            AppController::for_scenario("picker.draft-mixed-attachments").expect("controller");
+        controller
+            .dispatch(AppAction::SendMessage {
+                text: String::new(),
+                delivery: crate::app_state::snapshot::AppDeliveryChoice::Send,
+            })
+            .await
+            .expect("attachment-only send succeeds");
+        let snapshot = conversation(&controller);
+        assert!(snapshot.draft_local_uploads.is_empty());
+        assert!(snapshot.draft_remote_refs.is_empty());
+        assert_eq!(
+            snapshot.command.status,
+            crate::app_state::snapshot::AppCommandStatus::Settled
+        );
+    }
+
+    #[tokio::test]
+    async fn editing_a_failed_send_restores_its_attachments_to_the_composer() {
+        let scenario = scenario_by_id("picker.draft-mixed-attachments").expect("scenario");
+        let behavior = ScenarioBehavior {
+            send_rejected: true,
+            ..ScenarioBehavior::default()
+        };
+        let backend = Arc::new(ScenarioBackend::new_with_behavior(
+            scenario.clone(),
+            behavior,
+        ));
+        backend.set_self(Arc::downgrade(&backend));
+        let controller = AppController::with_parts(
+            backend,
+            Arc::new(FixedClock::new(scenario.now_unix_ms)),
+            Some(scenario.id.to_owned()),
+        );
+        controller.seed(&scenario);
+        controller
+            .dispatch(AppAction::SendMessage {
+                text: "Please check".to_owned(),
+                delivery: crate::app_state::snapshot::AppDeliveryChoice::Send,
+            })
+            .await
+            .expect("send");
+        let failed_id = conversation(&controller)
+            .timeline
+            .iter()
+            .rev()
+            .find(|item| item.state == crate::app_state::snapshot::ItemState::Failed)
+            .expect("failed bubble")
+            .item_id
+            .clone();
+        controller
+            .dispatch(AppAction::DiscardLocalItem {
+                item_id: failed_id,
+                restore_to_draft: true,
+            })
+            .await
+            .expect("discard with restore");
+        let snapshot = conversation(&controller);
+        assert_eq!(snapshot.draft_local_uploads.len(), 2);
+        assert_eq!(snapshot.draft_remote_refs.len(), 1);
+        assert!(snapshot
+            .draft_local_uploads
+            .iter()
+            .all(|upload| upload.upload_state == AppDraftUploadState::Staged));
     }
 }

@@ -97,19 +97,25 @@ impl AppController {
 
     pub(super) async fn clear_draft(&self, session: &SessionRef) -> AppResult<()> {
         let generation = self.result_generation_for(session);
-        self.shared
-            .backend
-            .clear_draft(&session.key())
-            .await
-            .map_err(AppError::from)?;
-        self.shared.update(|state| {
+        let has_attachments = self.shared.mutate_mut(|state| {
             if generation
                 .is_some_and(|generation| state.conversation.is_current(generation, session))
             {
                 state.conversation.clear_draft();
-                state.conversation.clear_draft_attachments();
+                !state.conversation.draft_attachments().is_empty()
+            } else {
+                false
             }
         });
+        if has_attachments {
+            self.persist_draft_document(session).await;
+        } else {
+            self.shared
+                .backend
+                .clear_draft(&session.key())
+                .await
+                .map_err(AppError::from)?;
+        }
         Ok(())
     }
 
@@ -515,13 +521,15 @@ impl AppController {
         self.restore_cached_attachments();
         self.shared.stop_observation();
         self.cancel_wait();
-        let generation = self.shared.mutate_mut(|state| {
+        let (generation, dropped_uploads) = self.shared.mutate_mut(|state| {
+            let dropped = state.conversation.drain_pending_sent_uploads();
             state.conversation.open(session);
             state
                 .session_management
                 .set_scope(&session.host_id, Some(&session.session_id));
-            state.conversation.generation()
+            (state.conversation.generation(), dropped)
         });
+        delete_staged_uploads(&dropped_uploads);
         // A carried stop already proved by a live commit (before the switch or
         // while another conversation was current) can dispatch as soon as its
         // submitting conversation reopens, without waiting for the baseline or
@@ -1130,7 +1138,15 @@ impl AppController {
         delivery: AppDeliveryChoice,
     ) -> AppResult<()> {
         let (session, generation) = self.session_scope()?;
-        if text.trim().is_empty() {
+        let has_attachments = !self
+            .shared
+            .state
+            .lock()
+            .expect("app state")
+            .conversation
+            .draft_attachments()
+            .is_empty();
+        if text.trim().is_empty() && !has_attachments {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
         let (capabilities, running) = self.capabilities();
@@ -1144,7 +1160,15 @@ impl AppController {
     /// running, otherwise the idle policy.
     pub(super) async fn resend_message(&self, text: &str, item_id: Option<&str>) -> AppResult<()> {
         let (session, generation) = self.session_scope()?;
-        if text.trim().is_empty() {
+        let has_attachments = !self
+            .shared
+            .state
+            .lock()
+            .expect("app state")
+            .conversation
+            .resend_attachments(item_id)
+            .is_empty();
+        if text.trim().is_empty() && !has_attachments {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
         let (capabilities, running) = self.capabilities();
@@ -1216,27 +1240,27 @@ impl AppController {
                         .resend_attachments(resend_item.as_deref())
                 };
                 if explicit_send {
-                    // The text being sent is the composer draft. A resend's text
-                    // comes from a failed row instead and must never clear a draft
-                    // the user is still editing.
+                    // The text and attachments being sent belong to the
+                    // composer draft. Clear both immediately so the message and
+                    // its attachments move into the conversation stream
+                    // together, without deleting staging files until the Host
+                    // accepts the submission. A resend comes from a failed row
+                    // and must never clear a draft the user is still editing.
                     state.conversation.clear_draft();
+                    state.conversation.clear_draft_attachments();
                 }
-                let client_id = state.conversation.begin_send(text, now, delivery);
+                let client_id = state.conversation.begin_send_with_attachments(
+                    text,
+                    &attachments,
+                    now,
+                    delivery,
+                );
                 state
                     .conversation
                     .set_send_operation_id(&client_id, operation_id.clone());
                 state
                     .conversation
                     .set_send_attachments(&client_id, attachments.clone());
-                // Project the seal/upload phase while the submission is in flight;
-                // a failure below turns every still-pending item into `Failed`.
-                for upload in &attachments.local_uploads {
-                    state.conversation.set_upload_state(
-                        &upload.id,
-                        AppDraftUploadState::Uploading,
-                        None,
-                    );
-                }
                 Ok((client_id, attachments))
             });
         let (client_id, attachments) = match submitted {
@@ -1280,14 +1304,16 @@ impl AppController {
                         && state.conversation.accepts_send_receipt(&client_id)
                     {
                         state.conversation.apply_send_receipt(&client_id, &handle);
-                        if !accepted {
-                            for upload in &attachments.local_uploads {
-                                state.conversation.set_upload_state(
-                                    &upload.id,
-                                    AppDraftUploadState::Failed,
-                                    Some(ErrorCode::HostRejected.as_str().to_owned()),
-                                );
-                            }
+                        if !accepted
+                            && explicit_send
+                            && !state
+                                .conversation
+                                .has_local_bubble_owning_send(&client_id, text)
+                        {
+                            state.conversation.restore_draft_attachments(
+                                &attachments,
+                                Some(ErrorCode::HostRejected.as_str()),
+                            );
                         }
                         if let Some(item_id) = discard_after_accept {
                             let status = state.conversation.command_status();
@@ -1306,10 +1332,21 @@ impl AppController {
                         // The accepted receipt is the proof; claim the deferred
                         // stop in the same transition as the receipt application.
                         let claimed = state.conversation.claim_deferred_interrupt();
-                        // An accepted send consumes the composer draft payload
-                        // and its temporary staging files.
+                        // An accepted send hands its local staging files over
+                        // so Core can seed the attachment cache once the Host
+                        // echoes the committed user message with its cache key;
+                        // in cacheless environments (CLI/tests) delete them now.
+                        let has_cache_dir = self.shared.backend.attachment_cache_dir().is_some();
                         let cleared_uploads = if accepted {
-                            state.conversation.clear_composer_after_accepted_send()
+                            let uploads = state
+                                .conversation
+                                .take_send_attachments(&client_id)
+                                .local_uploads;
+                            if has_cache_dir {
+                                state.conversation.remember_sent_uploads(uploads)
+                            } else {
+                                uploads
+                            }
                         } else {
                             Vec::new()
                         };
@@ -1484,13 +1521,6 @@ impl AppController {
                     // conversation and its optimistic send; settle that send
                     // against the same open session. A close/reopen resets
                     // `sends`, so a stale receipt cannot settle the new opening.
-                    for upload in &attachments.local_uploads {
-                        state.conversation.set_upload_state(
-                            &upload.id,
-                            AppDraftUploadState::Failed,
-                            Some(error.code.as_str().to_owned()),
-                        );
-                    }
                     let same_session = state.conversation.session() == Some(session);
                     let in_flight =
                         same_session && state.conversation.has_in_flight_send(&client_id);
@@ -1514,12 +1544,19 @@ impl AppController {
                     // navigating away), without overwriting an existing draft.
                     let wants_draft = (explicit_send && quota_retry_at.is_some())
                         || !same_session
-                        || !state.conversation.has_local_bubble_owning_text(text);
+                        || !state
+                            .conversation
+                            .has_local_bubble_owning_send(&client_id, text);
                     if !wants_draft {
                         return None;
                     }
                     if same_session && state.conversation.draft_is_empty() {
                         state.conversation.set_draft(Some(text.to_owned()));
+                    }
+                    if same_session {
+                        state
+                            .conversation
+                            .restore_draft_attachments(&attachments, Some(error.code.as_str()));
                     }
                     let draft = if in_flight {
                         // A user draft typed while the submission was in flight
@@ -2423,7 +2460,7 @@ fn reconcile_staged_uploads(document: DraftDocument) -> DraftDocument {
 ///
 /// Best effort: the shell owns the staging directory, and a file it already
 /// deleted (or the OS reclaimed) is not an error for the accepted submission.
-fn delete_staged_uploads(uploads: &[crate::app_state::snapshot::AppDraftLocalUpload]) {
+pub(super) fn delete_staged_uploads(uploads: &[crate::app_state::snapshot::AppDraftLocalUpload]) {
     for upload in uploads {
         if !upload.staging_path.trim().is_empty() {
             let _ = std::fs::remove_file(&upload.staging_path);

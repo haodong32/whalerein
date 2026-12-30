@@ -832,3 +832,96 @@ impl AppController {
         }
     }
 }
+
+impl super::Shared {
+    /// Seed freshly sent local uploads directly into Core's persistent
+    /// attachment cache once the Host commits the user message with its
+    /// stable `cache_key`, so the sender never re-downloads their own files.
+    pub(super) fn seed_sent_uploads_into_attachment_cache(
+        &self,
+        session: &SessionRef,
+        seeds: Vec<(
+            crate::app_state::snapshot::AppDraftLocalUpload,
+            String,
+            String,
+            String,
+        )>,
+    ) {
+        let Some(cache_dir) = self.backend.attachment_cache_dir() else {
+            return;
+        };
+        let mut remembered = Vec::new();
+        let mut to_delete = Vec::new();
+        for (upload, cache_key, reference, media_type) in seeds {
+            let stable_key = crate::app_state::stores::attachments::stable_attachment_key(
+                &cache_key, &reference,
+            );
+            if stable_key.is_empty() {
+                to_delete.push(upload);
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&upload.staging_path) else {
+                continue;
+            };
+            let ext = crate::attachments::attachment_extension(&media_type);
+            let file_name = crate::api::attachment_cache_file_name(&stable_key, ext);
+            let dest = cache_dir.join(&file_name);
+            if !dest.is_file() {
+                let tmp = cache_dir.join(format!(".{file_name}.tmp.{}", std::process::id()));
+                if std::fs::write(&tmp, &bytes).is_err() || std::fs::rename(&tmp, &dest).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                    to_delete.push(upload);
+                    continue;
+                }
+            }
+            let sha256 = hex::encode(crate::util::sha256(&bytes));
+            let local_path = dest.to_string_lossy().into_owned();
+            let record = crate::app_state::backend::CachedAttachment {
+                session: session.key(),
+                cache_key: stable_key.clone(),
+                ext: ext.to_owned(),
+                media_type: media_type.clone(),
+                bytes: bytes.len() as u64,
+                sha256: sha256.clone(),
+                local_path: local_path.clone(),
+                last_accessed_unix_ms: crate::util::now_unix_ms(),
+            };
+            let _ = self.backend.record_cached_attachment(&record);
+            to_delete.push(upload);
+            remembered.push((
+                stable_key,
+                reference,
+                local_path,
+                ext.to_owned(),
+                media_type,
+                bytes.len() as u64,
+                sha256,
+            ));
+        }
+        super::conversation::delete_staged_uploads(&to_delete);
+        if remembered.is_empty() {
+            return;
+        }
+        let (_, snapshots) = self.mutate(|state| {
+            for (stable_key, reference, local_path, ext, media_type, bytes, sha256) in remembered {
+                state.attachments.remember_cached(
+                    session,
+                    &stable_key,
+                    crate::app_state::stores::attachments::CachedAttachmentCopy {
+                        local_path,
+                        ext,
+                        media_type,
+                        bytes,
+                        sha256,
+                    },
+                );
+                if !reference.is_empty() {
+                    state
+                        .attachments
+                        .remember_ref(session, &stable_key, &reference);
+                }
+            }
+        });
+        self.publish(snapshots, Vec::new());
+    }
+}
