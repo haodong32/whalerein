@@ -1306,6 +1306,60 @@ impl ConversationStore {
         appended
     }
 
+    /// Apply remote browser selections according to the entry context:
+    /// when an `@` completion popup is open ("Browse <Host>..."), replace the
+    /// `@query` span inline with `@path ` mentions and dismiss the popup;
+    /// otherwise append attachment cards to `draft_remote_refs`.
+    pub(crate) fn apply_remote_browser_refs(&mut self, refs: Vec<AppDraftRemoteRef>) -> bool {
+        let is_at_completion = self
+            .completion
+            .as_ref()
+            .is_some_and(|completion| completion.trigger == AppCompletionTrigger::At);
+        if is_at_completion {
+            let Some(completion) = self.completion.take() else {
+                return false;
+            };
+            let draft = self.draft.clone().unwrap_or_default();
+            let mentions: Vec<String> = refs
+                .iter()
+                .map(|reference| {
+                    let base = if !reference.display_path.trim().is_empty() {
+                        reference.display_path.trim()
+                    } else {
+                        reference.full_path.trim()
+                    };
+                    let display = if reference.kind
+                        == crate::app_state::snapshot::AppRemoteEntryKind::Directory
+                        && !base.ends_with('/')
+                    {
+                        format!("{base}/")
+                    } else {
+                        base.to_owned()
+                    };
+                    if display.chars().any(char::is_whitespace) {
+                        format!("@\"{display}\"")
+                    } else {
+                        format!("@{display}")
+                    }
+                })
+                .collect();
+            if !mentions.is_empty() {
+                let replacement = format!("{} ", mentions.join(" "));
+                if let Some(next) = crate::app_state::stores::completion::replace_utf16(
+                    &draft,
+                    completion.replace_start_utf16,
+                    completion.replace_end_utf16,
+                    &replacement,
+                ) {
+                    self.draft = projected_draft(&next);
+                }
+            }
+            self.bump();
+            return true;
+        }
+        self.apply_remote_refs(refs) > 0
+    }
+
     /// Project one attachment's upload progress.
     pub(crate) fn set_upload_state(
         &mut self,

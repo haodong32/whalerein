@@ -366,7 +366,7 @@ impl AppController {
             let (session, generation) = self.session_scope()?;
             self.shared
                 .update_conversation(generation, &session, |conv| {
-                    conv.apply_remote_refs(refs);
+                    conv.apply_remote_browser_refs(refs);
                 });
         }
         Ok(())
