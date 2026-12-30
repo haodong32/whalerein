@@ -27,11 +27,6 @@ struct ConversationView: View {
     @State private var visiblePresentation: SessionConnectionPresentation?
     @State private var syncingGracePending = false
 
-    /// Brief grace before surfacing "Syncing" when dropping straight from a
-    /// healthy state (e.g. short background return over a retained WebSocket),
-    /// so sub-400ms syncs do not flash the subtitle.
-    static let syncingSubtitleGrace: Duration = .milliseconds(400)
-
     private var conversation: ConversationSnapshot? {
         guard let current = bridge.conversation,
               current.session?.hostId == hostId,
@@ -87,9 +82,12 @@ struct ConversationView: View {
                     visiblePresentation = nil
                     return
                 }
-                if Self.shouldDeferSyncingSubtitle(from: visiblePresentation, to: incoming) {
+                if ConversationSubtitlePresentation.shouldDeferSyncing(
+                    from: visiblePresentation,
+                    to: incoming
+                ) {
                     syncingGracePending = true
-                    _ = try? await Task.sleep(for: Self.syncingSubtitleGrace)
+                    _ = try? await Task.sleep(for: ConversationSubtitlePresentation.syncingGrace)
                     guard !Task.isCancelled else { return }
                     syncingGracePending = false
                     visiblePresentation = incoming
@@ -120,73 +118,25 @@ struct ConversationView: View {
 
     // MARK: - Passive connection readout
 
-    static func shouldDeferSyncingSubtitle(
-        from current: SessionConnectionPresentation?,
-        to next: SessionConnectionPresentation
-    ) -> Bool {
-        guard case .syncing = next else { return false }
-        switch current {
-        case .healthy, .degraded:
-            return true
-        default:
-            return false
-        }
-    }
-
-    static func resolvedSteadySubtitle(agentName: String?, hostDisplayName: String?) -> String? {
-        if let name = agentName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
-            return name
-        }
-        if let host = hostDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty {
-            return host
-        }
-        return nil
-    }
-
     private var subtitle: String? {
+        let host = bridge.shell?.hosts.first(where: { $0.hostId == hostId })
         guard let conversation else {
-            // Before the page's own snapshot exists there is no conversation
-            // business state to project, so the transport readout comes from the
-            // typed Host connection in the shell projection. This is presentation
-            // for a page that is still opening, not a re-derived decision.
-            let host = bridge.shell?.hosts.first(where: { $0.hostId == hostId })
             if host?.connection == .connected {
-                return Self.resolvedSteadySubtitle(agentName: nil, hostDisplayName: host?.displayName)
+                return ConversationSubtitlePresentation.steadySubtitle(
+                    agentName: nil,
+                    hostDisplayName: host?.displayName
+                )
             }
             return L10nKey.conversationConnecting.string
         }
         let displayed = syncingGracePending
             ? (visiblePresentation ?? conversation.connectionPresentation)
             : conversation.connectionPresentation
-        let hostDisplayName = bridge.shell?.hosts.first(where: { $0.hostId == hostId })?.displayName
-        switch displayed {
-        case .healthy, .degraded:
-            // Keep a steady two-line header on both single-Agent and multi-Agent
-            // Hosts so transient Syncing/Reconnecting states swap subtitle text
-            // in place without vertically shifting the navigation title.
-            return Self.resolvedSteadySubtitle(
-                agentName: conversation.agentName,
-                hostDisplayName: hostDisplayName
-            )
-        case .syncing:
-            return L10n.conversationConnectionSyncing.string
-        case .connecting:
-            return L10nKey.conversationConnectionConnecting.string
-        case .reconnecting:
-            return L10nKey.conversationConnectionReconnecting.string
-        case .hostOffline:
-            return L10nKey.conversationOfflineHost.string
-        case .agentOffline(let name):
-            if let name, !name.isEmpty {
-                return "\(name) \(L10nKey.sessionsAgentOffline.string)"
-            }
-            return L10nKey.conversationOfflineAgent.string
-        case .terminal(let code):
-            if code == "session_deleted" {
-                return L10nKey.conversationConnectionTerminal.string
-            }
-            return L10nKey.hostConnectionErrorKey(for: code).string
-        }
+        return ConversationSubtitlePresentation.text(
+            presentation: displayed,
+            agentName: conversation.agentName,
+            hostDisplayName: host?.displayName
+        )
     }
 
 

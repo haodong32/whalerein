@@ -217,39 +217,39 @@ final class ConversationScopedStateTests: XCTestCase {
 
     func testSyncingSubtitleGraceDefersOnlyFromHealthy() {
         XCTAssertTrue(
-            ConversationView.shouldDeferSyncingSubtitle(
+            ConversationSubtitlePresentation.shouldDeferSyncing(
                 from: .healthy(agentCount: nil),
                 to: .syncing
             )
         )
         XCTAssertTrue(
-            ConversationView.shouldDeferSyncingSubtitle(
+            ConversationSubtitlePresentation.shouldDeferSyncing(
                 from: .degraded(agentCount: nil),
                 to: .syncing
             )
         )
         XCTAssertFalse(
-            ConversationView.shouldDeferSyncingSubtitle(
+            ConversationSubtitlePresentation.shouldDeferSyncing(
                 from: nil,
                 to: .syncing
             ),
             "initial opening in Syncing must surface immediately"
         )
         XCTAssertFalse(
-            ConversationView.shouldDeferSyncingSubtitle(
+            ConversationSubtitlePresentation.shouldDeferSyncing(
                 from: .reconnecting,
                 to: .syncing
             ),
             "progressing from Reconnecting into Syncing must surface immediately"
         )
         XCTAssertFalse(
-            ConversationView.shouldDeferSyncingSubtitle(
+            ConversationSubtitlePresentation.shouldDeferSyncing(
                 from: .connecting,
                 to: .syncing
             )
         )
         XCTAssertFalse(
-            ConversationView.shouldDeferSyncingSubtitle(
+            ConversationSubtitlePresentation.shouldDeferSyncing(
                 from: .syncing,
                 to: .healthy(agentCount: nil)
             )
@@ -258,28 +258,28 @@ final class ConversationScopedStateTests: XCTestCase {
 
     func testSteadySubtitlePrefersAgentNameAndFallsBackToHostName() {
         XCTAssertEqual(
-            ConversationView.resolvedSteadySubtitle(
+            ConversationSubtitlePresentation.steadySubtitle(
                 agentName: "  Claude Code ",
                 hostDisplayName: "Mac Studio"
             ),
             "Claude Code"
         )
         XCTAssertEqual(
-            ConversationView.resolvedSteadySubtitle(
+            ConversationSubtitlePresentation.steadySubtitle(
                 agentName: "   ",
                 hostDisplayName: "Mac Studio"
             ),
             "Mac Studio"
         )
         XCTAssertEqual(
-            ConversationView.resolvedSteadySubtitle(
+            ConversationSubtitlePresentation.steadySubtitle(
                 agentName: nil,
                 hostDisplayName: "Mac Studio"
             ),
             "Mac Studio"
         )
         XCTAssertNil(
-            ConversationView.resolvedSteadySubtitle(agentName: nil, hostDisplayName: "  ")
+            ConversationSubtitlePresentation.steadySubtitle(agentName: nil, hostDisplayName: "  ")
         )
     }
 
