@@ -57,7 +57,10 @@ func (s *Service) Write(ctx context.Context, ref Ref, body io.Reader) error {
 		}
 		return ErrNotReady
 	}
-	s.discardStaged(object.ObjectID)
+	// Each attempt stages into its own temp path. The previously staged body
+	// stays intact and Finish-readable until this attempt's body is fully
+	// written and validated, so a retry that aborts mid-body keeps the
+	// reservation's earlier verified body instead of destroying it.
 	tempPath, err := s.newStagedPath(object.ObjectID)
 	if err != nil {
 		return err
@@ -95,7 +98,12 @@ func (s *Service) Write(ctx context.Context, ref Ref, body io.Reader) error {
 		_ = os.Remove(tempPath)
 		return ErrDigestMismatch
 	}
-	s.setStaged(object.ObjectID, tempPath)
+	// Swap the staged entry only after validation. The superseded body (from a
+	// prior attempt) is removed only now, so concurrent duplicate PUTs leave
+	// exactly one managed ciphertext copy per reservation.
+	if previous := s.setStaged(object.ObjectID, tempPath); previous != "" && previous != tempPath {
+		_ = os.Remove(previous)
+	}
 	return nil
 }
 

@@ -656,3 +656,45 @@ func TestOpenReaderStopsAtExpiryAndCancellation(t *testing.T) {
 		t.Fatalf("cancelled read err = %v", err)
 	}
 }
+
+// gatedReader blocks on its first Read until released, so a test can hold two
+// upload attempts in flight before either stages its body.
+type gatedReader struct {
+	entered chan struct{}
+	release chan struct{}
+	body    []byte
+	started bool
+}
+
+func (r *gatedReader) Read(p []byte) (int, error) {
+	if !r.started {
+		r.started = true
+		close(r.entered)
+		<-r.release
+	}
+	if len(r.body) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.body)
+	r.body = r.body[n:]
+	return n, nil
+}
+
+// A retry that aborts mid-body must not destroy the digest-verified body the
+// successful attempt already staged: the relay keeps the reservation across a
+// retry, so Finish must still publish that body.
+func TestUploadRetryPreservesStagedBody(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0).UTC()
+	body := []byte("sealed-ciphertext")
+	db := &fakeStore{t: t}
+	service := newTestService(t, db, testConfig(t.TempDir()), now)
+	object := stagedObject(t, service, db, body, now)
+	ref := Ref{ObjectID: object.ObjectID, HostID: object.HostID}
+
+	if err := service.Write(context.Background(), ref, failingReader{err: errors.New("connection reset")}); err == nil {
+		t.Fatal("mid-body retry succeeded")
+	}
+	if _, err := service.Finish(context.Background(), ref); err != nil {
+		t.Fatalf("finish after failed retry: %v", err)
+	}
+}

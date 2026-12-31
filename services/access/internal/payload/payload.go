@@ -619,10 +619,16 @@ func (s *Service) stagedPath(objectID string) (string, bool) {
 	return path, ok
 }
 
-func (s *Service) setStaged(objectID, path string) {
+// setStaged installs a fully validated staged body and returns the path of the
+// body it superseded, if any. The caller removes that superseded file: the swap
+// is atomic with respect to stagedPath/Finish, so no attempt can observe a map
+// entry pointing at a deleted file.
+func (s *Service) setStaged(objectID, path string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	previous := s.staged[objectID]
 	s.staged[objectID] = path
+	return previous
 }
 
 func (s *Service) clearStaged(objectID string) {
