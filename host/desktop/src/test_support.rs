@@ -23,6 +23,35 @@ pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
     ENV.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// First-line metadata marker of the bundled OpenCode plugin fixture.
+///
+/// The marker must carry the compiled bundle version, the same value the
+/// adapter compares against when it classifies an installed file. A hard-coded
+/// version drifts from `host/plugins/opencode-app-server/package.json` and
+/// makes a freshly installed fixture look stale to the install-state checks.
+pub(crate) fn opencode_plugin_source() -> String {
+    format!(
+        "// whalerein-plugin version={} protocol=1 \
+         projection=whalerein/app-server/v1 product=opencode\n",
+        (whalerein_hub_opencode::OPENCODE_SPEC.bundle_version)()
+    )
+}
+
+#[test]
+fn opencode_plugin_fixture_carries_the_compiled_bundle_version() {
+    let source = opencode_plugin_source();
+    let compiled = (whalerein_hub_opencode::OPENCODE_SPEC.bundle_version)();
+    assert_eq!(
+        whalerein_hub_app_server::installer::parse_version_marker(
+            &source,
+            whalerein_hub_opencode::spec::OPENCODE_VERSION_MARKER,
+        )
+        .as_deref(),
+        Some(compiled),
+        "the OpenCode fixture marker must carry the compiled bundle version",
+    );
+}
+
 /// Serialize tests that touch the shared OS keychain entry.
 ///
 /// macOS serializes keychain access per process in practice, but concurrent
