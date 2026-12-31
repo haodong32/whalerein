@@ -1,15 +1,19 @@
 // Pre-send preview for one composer draft attachment.
 //
-// A local phone upload shows its staged bytes (inline image or the native
+// A local phone upload shows its staged bytes (inline image or native
 // QuickLook viewer) plus name and size. A remote reference is a Host path with
 // no local bytes, so it shows path metadata only.
 
+import QuickLook
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ComposerDraftPreviewSheet: View {
     let item: ComposerDraftItem
 
     @Environment(\.dismiss) private var dismiss
+    @State private var resolvedLocalURL: URL?
+    @State private var quickLookURL: URL?
 
     var body: some View {
         NavigationStack {
@@ -22,22 +26,20 @@ struct ComposerDraftPreviewSheet: View {
                     }
                 }
         }
+        .quickLookPreview($quickLookURL)
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .accessibilityIdentifier("composer.preview.sheet")
+        .task(id: item.id) {
+            resolvedLocalURL = await resolveLocalFileURL(for: item)
+        }
     }
 
     @ViewBuilder
     private var content: some View {
         switch item {
-        case let .localUpload(_, name, sizeText, kind, thumbnailPath, stagingPath):
-            localUpload(
-                name: name,
-                sizeText: sizeText,
-                kind: kind,
-                thumbnailPath: thumbnailPath,
-                stagingPath: stagingPath
-            )
+        case let .localUpload(_, name, sizeText, kind, _, _):
+            localUpload(name: name, sizeText: sizeText, kind: kind)
         case let .remoteRef(_, hostName, displayPath, fullPath, kind):
             remoteReference(
                 hostName: hostName,
@@ -51,17 +53,11 @@ struct ComposerDraftPreviewSheet: View {
     private func localUpload(
         name: String,
         sizeText: String,
-        kind: ComposerLocalUploadKind,
-        thumbnailPath: String?,
-        stagingPath: String?
+        kind: ComposerLocalUploadKind
     ) -> some View {
-        let fileURL = [stagingPath, thumbnailPath]
-            .compactMap { $0 }
-            .map { URL(fileURLWithPath: $0) }
-            .first { FileManager.default.fileExists(atPath: $0.path) }
-
+        let isImage = kind != .file || isImageFileName(name)
         return Form {
-            if let fileURL, kind != .file {
+            if let fileURL = resolvedLocalURL, isImage {
                 Section {
                     LocalUploadPreviewImage(url: fileURL)
                         .listRowInsets(EdgeInsets())
@@ -79,9 +75,14 @@ struct ComposerDraftPreviewSheet: View {
             } header: {
                 Text(L10nKey.composerPreviewLocalTitle.key)
             }
-            if let fileURL, kind == .file {
+            if let fileURL = resolvedLocalURL, !isImage {
                 Section {
-                    QuickLookSection(url: fileURL)
+                    Button {
+                        quickLookURL = fileURL
+                    } label: {
+                        Label(L10nKey.composerPreviewTitle.string, systemImage: "doc.text.magnifyingglass")
+                    }
+                    .accessibilityIdentifier("composer.preview.quickLook")
                 }
             }
         }
@@ -118,20 +119,23 @@ struct ComposerDraftPreviewSheet: View {
             }
         }
     }
-}
 
-/// Inline QuickLook viewer for a local staged document.
-private struct QuickLookSection: View {
-    let url: URL
+    private func isImageFileName(_ name: String) -> Bool {
+        let ext = (name as NSString).pathExtension
+        guard !ext.isEmpty, let type = UTType(filenameExtension: ext) else { return false }
+        return type.conforms(to: .image) && !type.conforms(to: .svg)
+    }
 
-    var body: some View {
-        #if canImport(QuickLook)
-        QuickLookPreview(urls: [url])
-            .frame(minHeight: 360)
-            .accessibilityIdentifier("composer.preview.quickLook")
-        #else
-        Text(verbatim: url.lastPathComponent)
-            .font(.footnote)
-        #endif
+    private func resolveLocalFileURL(for item: ComposerDraftItem) async -> URL? {
+        guard case let .localUpload(_, _, _, _, thumbnailPath, stagingPath) = item else {
+            return nil
+        }
+        let candidates = [stagingPath, thumbnailPath].compactMap { $0 }
+        guard !candidates.isEmpty else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            candidates
+                .map { URL(fileURLWithPath: $0) }
+                .first { FileManager.default.fileExists(atPath: $0.path) }
+        }.value
     }
 }

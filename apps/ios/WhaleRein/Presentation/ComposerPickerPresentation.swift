@@ -22,6 +22,8 @@ struct RemoteBrowserPresentation: Equatable {
     let canCreateFolder: Bool
     var hasMore: Bool = false
     var isLoadingMore: Bool = false
+    var isRefreshing: Bool = false
+    var loadMoreErrorKey: L10nKey? = nil
 
     var isSingleDirectory: Bool { mode == .singleDirectory }
 

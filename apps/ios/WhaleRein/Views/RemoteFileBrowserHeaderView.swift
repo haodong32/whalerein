@@ -1,9 +1,14 @@
 // Header controls for RemoteFileBrowserView: location segmented control,
-// directory-scoped search bar, optional manual path / new-folder entry,
-// generous-target breadcrumbs with edge fade mask, cross-directory selected
-// pills strip, and filter/options pills.
+// directory-scoped search bar with keyboard dismissal, optional manual path /
+// new-folder entry, breadcrumbs, and cross-directory selected pills strip.
 
 import SwiftUI
+
+enum RemoteBrowserFocusField: Hashable {
+    case search
+    case manualPath
+    case newFolder
+}
 
 struct RemoteFileBrowserHeaderView: View {
     let hostName: String
@@ -11,15 +16,19 @@ struct RemoteFileBrowserHeaderView: View {
     let currentLeafName: String
     let breadcrumbs: [RemoteBrowserBreadcrumb]
     let selectedAnchor: RemoteBrowserAnchor
+    let isRefreshing: Bool
     @Binding var searchText: String
     @Binding var filter: RemoteBrowserFilter
+    @Binding var showHiddenFiles: Bool
     @Binding var selectedPaths: Set<String>
     @Binding var showsManualPath: Bool
     @Binding var manualPathDraft: String
     @Binding var showsNewFolder: Bool
     @Binding var newFolderDraft: String
+    var focusedField: FocusState<RemoteBrowserFocusField?>.Binding
     let onSelectAnchor: (RemoteBrowserAnchor) -> Void
     let onNavigatePath: (String) -> Void
+    let onSubmitManualPath: (String) -> Void
     let onCreateFolder: ((String) -> Void)?
 
     private var sortedSelectedPaths: [String] {
@@ -31,7 +40,10 @@ struct RemoteFileBrowserHeaderView: View {
             if mode == .multiSelectReference {
                 Picker("Location", selection: Binding(
                     get: { selectedAnchor },
-                    set: { onSelectAnchor($0) }
+                    set: { anchor in
+                        focusedField.wrappedValue = nil
+                        onSelectAnchor(anchor)
+                    }
                 )) {
                     ForEach(RemoteBrowserAnchor.allCases, id: \.self) { anchor in
                         Text(anchor.title).tag(anchor)
@@ -41,34 +53,55 @@ struct RemoteFileBrowserHeaderView: View {
             }
 
             HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    TextField(
+                        String(
+                            format: mode == .singleDirectory
+                                ? L10nKey.remoteBrowserSearchFolders.string
+                                : L10nKey.remoteBrowserSearchIn.string,
+                            selectedAnchor == .recent
+                                ? RemoteBrowserAnchor.recent.title
+                                : currentLeafName
+                        ),
+                        text: $searchText
+                    )
+                    .focused(focusedField, equals: .search)
+                    .submitLabel(.search)
+                    .onSubmit { focusedField.wrappedValue = nil }
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                TextField(
-                    String(
-                        format: mode == .singleDirectory
-                            ? L10nKey.remoteBrowserSearchFolders.string
-                            : L10nKey.remoteBrowserSearchIn.string,
-                        currentLeafName
-                    ),
-                    text: $searchText
-                )
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .font(.subheadline)
-                if !searchText.isEmpty {
-                    Button {
-                        searchText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
+                    if isRefreshing && !searchText.isEmpty {
+                        ProgressView()
+                            .controlSize(.mini)
                     }
-                    .buttonStyle(.plain)
+                    if !searchText.isEmpty {
+                        Button {
+                            searchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                if focusedField.wrappedValue == .search {
+                    Button(L10n.commonCancel.key) {
+                        focusedField.wrappedValue = nil
+                        if !searchText.isEmpty { searchText = "" }
+                    }
+                    .font(.subheadline)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .animation(.snappy(duration: 0.18), value: focusedField.wrappedValue == .search)
 
             if showsManualPath {
                 HStack(spacing: 8) {
@@ -76,6 +109,9 @@ struct RemoteFileBrowserHeaderView: View {
                         L10nKey.remoteBrowserManualPathPlaceholder.key,
                         text: $manualPathDraft
                     )
+                        .focused(focusedField, equals: .manualPath)
+                        .submitLabel(.go)
+                        .onSubmit { submitManualPath() }
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .font(.footnote.monospaced())
@@ -83,11 +119,7 @@ struct RemoteFileBrowserHeaderView: View {
                         .padding(.vertical, 8)
                         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     Button(L10nKey.remoteBrowserGo.key) {
-                        let trimmed = manualPathDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !trimmed.isEmpty {
-                            onNavigatePath(trimmed)
-                            showsManualPath = false
-                        }
+                        submitManualPath()
                     }
                     .glassButtonStyle(prominent: true, controlSize: .small)
                 }
@@ -99,6 +131,9 @@ struct RemoteFileBrowserHeaderView: View {
                         L10nKey.remoteBrowserNewFolderPlaceholder.key,
                         text: $newFolderDraft
                     )
+                        .focused(focusedField, equals: .newFolder)
+                        .submitLabel(.done)
+                        .onSubmit { submitNewFolder(onCreateFolder) }
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .font(.subheadline)
@@ -106,88 +141,25 @@ struct RemoteFileBrowserHeaderView: View {
                         .padding(.vertical, 8)
                         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     Button(L10nKey.remoteBrowserCreate.key) {
-                        let trimmed = newFolderDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !trimmed.isEmpty {
-                            onCreateFolder(trimmed)
-                            newFolderDraft = ""
-                            showsNewFolder = false
-                        }
+                        submitNewFolder(onCreateFolder)
                     }
                     .glassButtonStyle(prominent: true, controlSize: .small)
                 }
             }
 
-            HStack(spacing: 8) {
-                ViewThatFits(in: .horizontal) {
-                    breadcrumbRow
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        breadcrumbRow
-                            .padding(.leading, 12)
-                    }
-                    .defaultScrollAnchor(.trailing)
-                    .mask(
-                        LinearGradient(
-                            stops: [
-                                .init(color: .clear, location: 0),
-                                .init(color: .black, location: 0.08),
-                                .init(color: .black, location: 1),
-                            ],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
-                    )
-                }
-
-                HStack(spacing: 6) {
-                    if mode == .multiSelectReference {
-                        Button {
-                            filter = filter.next
-                        } label: {
-                            Text(filter.title)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 5)
-                                .background(Color(.secondarySystemGroupedBackground), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    Menu {
-                        Button {
-                            manualPathDraft = breadcrumbs.last?.fullPath ?? "/"
-                            withAnimation(.snappy(duration: 0.2)) {
-                                showsManualPath.toggle()
-                            }
-                        } label: {
-                            Label(
-                                L10nKey.remoteBrowserMenuGoToPath.string,
-                                systemImage: "arrow.right.doc.on.clipboard"
-                            )
-                        }
-                        if onCreateFolder != nil {
-                            Button {
-                                withAnimation(.snappy(duration: 0.2)) {
-                                    showsNewFolder.toggle()
-                                }
-                            } label: {
-                                Label(
-                                    L10nKey.remoteBrowserMenuNewFolder.string,
-                                    systemImage: "folder.badge.plus"
-                                )
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 28, height: 24)
-                            .background(Color(.secondarySystemGroupedBackground), in: Capsule())
-                    }
-                    .accessibilityLabel(L10nKey.remoteBrowserMenuPathOptions.string)
-                }
-            }
+            RemoteFileBrowserBreadcrumbsView(
+                mode: mode,
+                breadcrumbs: breadcrumbs,
+                selectedAnchor: selectedAnchor,
+                filter: $filter,
+                showHiddenFiles: $showHiddenFiles,
+                showsManualPath: $showsManualPath,
+                manualPathDraft: $manualPathDraft,
+                showsNewFolder: $showsNewFolder,
+                onNavigatePath: onNavigatePath,
+                onCreateFolder: onCreateFolder,
+                onDismissKeyboard: { focusedField.wrappedValue = nil }
+            )
 
             if mode == .multiSelectReference, !sortedSelectedPaths.isEmpty {
                 selectedStrip
@@ -198,50 +170,21 @@ struct RemoteFileBrowserHeaderView: View {
         .padding(.bottom, 8)
     }
 
-    /// Core includes the filesystem root as its own breadcrumb (`/` or `C:\\`).
-    /// The root is rendered once as the leading icon target, so the row skips it
-    /// instead of printing a duplicate separator.
-    private var visibleBreadcrumbs: [RemoteBrowserBreadcrumb] {
-        let visible = breadcrumbs.filter { !$0.name.isEmpty && $0.name != "/" }
-        if visible.isEmpty {
-            return breadcrumbs.map {
-                RemoteBrowserBreadcrumb(name: "/", fullPath: $0.fullPath)
-            }
-        }
-        return visible
+    private func submitManualPath() {
+        let trimmed = manualPathDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        focusedField.wrappedValue = nil
+        onSubmitManualPath(trimmed)
+        showsManualPath = false
     }
 
-    private var breadcrumbRow: some View {
-        HStack(spacing: 4) {
-            Image(systemName: "laptopcomputer")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            ForEach(Array(visibleBreadcrumbs.enumerated()), id: \.element.fullPath) { index, component in
-                if index > 0 {
-                    Text(verbatim: separator)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.tertiary)
-                }
-                Button {
-                    onNavigatePath(component.fullPath)
-                } label: {
-                    Text(verbatim: component.name)
-                        .font(.caption.monospaced().weight(index == visibleBreadcrumbs.count - 1 ? .semibold : .regular))
-                        .foregroundStyle(index == visibleBreadcrumbs.count - 1 ? .primary : .secondary)
-                        .fixedSize()
-                        .padding(.vertical, 6)
-                        .padding(.horizontal, 2)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-        }
-    }
-
-    /// `/` for POSIX Hosts, `\` for Windows Hosts. Derived from Core's trail so
-    /// the shell never guesses a separator from the current directory name.
-    private var separator: String {
-        RemoteBrowserPath.displaySeparator(for: breadcrumbs)
+    private func submitNewFolder(_ onCreateFolder: (String) -> Void) {
+        let trimmed = newFolderDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        focusedField.wrappedValue = nil
+        onCreateFolder(trimmed)
+        newFolderDraft = ""
+        showsNewFolder = false
     }
 
     private var selectedStrip: some View {

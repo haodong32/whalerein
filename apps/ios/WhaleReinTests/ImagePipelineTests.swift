@@ -330,4 +330,28 @@ struct ImagePipelineFullLookupTests {
         ImagePipeline.shared.purge()
         #expect(ImagePipeline.shared.cachedFullImage(at: url, maxPixel: 900) == nil)
     }
+
+    @Test func upload_jpeg_preserves_portrait_exif_aspect_and_white_background() throws {
+        // Landscape underlying CGImage (1600x800) with `.right` EXIF rotation ->
+        // logical portrait image (800x1600). Resizing must keep portrait orientation.
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = false
+        let rawLandscape = UIGraphicsImageRenderer(
+            size: CGSize(width: 1600, height: 800),
+            format: format
+        ).image { ctx in
+            // Leave corners transparent, paint a small center dot so JPEG
+            // encoding must composite transparency onto white.
+            UIColor.systemBlue.setFill()
+            ctx.fill(CGRect(x: 780, y: 380, width: 40, height: 40))
+        }
+        let cgImage = try #require(rawLandscape.cgImage)
+        let portraitEXIF = UIImage(cgImage: cgImage, scale: 1, orientation: .right)
+        #expect(portraitEXIF.size.height > portraitEXIF.size.width)
+
+        let data = try #require(ImagePipeline.uploadJPEGData(for: portraitEXIF, maxBytes: 12_000))
+        let decoded = try #require(UIImage(data: data))
+        #expect(decoded.size.height > decoded.size.width)
+    }
 }

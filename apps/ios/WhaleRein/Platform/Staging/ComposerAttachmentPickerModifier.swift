@@ -10,13 +10,14 @@ import UniformTypeIdentifiers
 
 struct ComposerAttachmentPickerModifier: ViewModifier {
     @Bindable var intake: ComposerAttachmentIntake
+    var maxPhotoSelectionCount: Int = 5
 
     func body(content: Content) -> some View {
         content
             .photosPicker(
                 isPresented: $intake.isShowingPhotos,
                 selection: $intake.selectedPhotos,
-                maxSelectionCount: 5,
+                maxSelectionCount: max(1, maxPhotoSelectionCount),
                 matching: .images
             )
             .onChange(of: intake.selectedPhotos) { _, items in
@@ -65,7 +66,13 @@ struct ComposerAttachmentPickerModifier: ViewModifier {
 
 extension View {
     /// Attaches the Photos, Files and Camera pickers for one composer intake.
-    func composerAttachmentPickers(_ intake: ComposerAttachmentIntake) -> some View {
-        modifier(ComposerAttachmentPickerModifier(intake: intake))
+    func composerAttachmentPickers(
+        _ intake: ComposerAttachmentIntake,
+        maxPhotoSelectionCount: Int = 5
+    ) -> some View {
+        modifier(ComposerAttachmentPickerModifier(
+            intake: intake,
+            maxPhotoSelectionCount: maxPhotoSelectionCount
+        ))
     }
 }

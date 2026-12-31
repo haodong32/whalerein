@@ -180,6 +180,9 @@ final class AppStateBridge {
     /// the user is editing rather than the lagging Core snapshot.
     var conversationRoute: SessionRef?
     var draftText: String = ""
+    /// One-shot UTF-16 caret position set when Core rewrites `draftText`
+    /// (completion commit or folder drill-down), consumed by `ComposerTextView`.
+    var pendingDraftCursorUTF16: Int? = nil
     var expandedBlockIds: Set<String> = []
     /// Sessions with an in-flight send. Keyed by session identity so one
     /// session's slow submit never disables another session's composer.

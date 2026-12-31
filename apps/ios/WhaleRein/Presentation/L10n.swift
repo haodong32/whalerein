@@ -696,6 +696,8 @@ enum L10nKey: String, CaseIterable, Sendable {
     case remoteBrowserCreate = "remoteBrowser.create"
     case remoteBrowserMenuGoToPath = "remoteBrowser.menu.goToPath"
     case remoteBrowserMenuNewFolder = "remoteBrowser.menu.newFolder"
+    case remoteBrowserMenuShowHidden = "remoteBrowser.menu.showHidden"
+    case remoteBrowserMenuHideHidden = "remoteBrowser.menu.hideHidden"
     case remoteBrowserMenuPathOptions = "remoteBrowser.menu.pathOptions"
     case remoteBrowserAnchorWorkspace = "remoteBrowser.anchor.workspace"
     case remoteBrowserAnchorHome = "remoteBrowser.anchor.home"

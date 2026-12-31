@@ -1,26 +1,28 @@
 // Apple Files-inspired remote Host file and directory browser.
-// Confirmation lives in the native top-right toolbar slot; supports loading,
-// large-directory truncation notices, and offline/permission-denied fallbacks.
+// Confirmation lives in the native top-right toolbar slot; supports in-place
+// pull-to-refresh, interactive keyboard dismissal, hidden-file toggling,
+// large-directory pagination, and offline/permission-denied fallbacks.
 
 import SwiftUI
 
 struct RemoteFileBrowserView: View {
     let hostName: String
     let mode: RemoteBrowserMode
-    /// Core-projected breadcrumb trail for the current directory. The shell never
-    /// splits `currentPath` itself, so Windows drive letters and backslashes are
-    /// presented exactly as the Host canonicalized them.
     let breadcrumbs: [RemoteBrowserBreadcrumb]
     let selectedAnchor: RemoteBrowserAnchor
     var loadState: RemoteBrowserLoadState = .loaded()
     let entries: [RemoteBrowserEntry]
     var hasMore: Bool = false
     var isLoadingMore: Bool = false
+    var isRefreshing: Bool = false
+    var loadMoreErrorKey: L10nKey? = nil
+    var allowEmptyConfirm: Bool = false
     @Binding var searchText: String
     @Binding var filter: RemoteBrowserFilter
     @Binding var selectedPaths: Set<String>
     let onSelectAnchor: (RemoteBrowserAnchor) -> Void
     let onNavigatePath: (String) -> Void
+    var onApplyOfflinePath: ((String) -> Void)? = nil
     let onCreateFolder: ((String) -> Void)?
     var onRefresh: (() async -> Void)? = nil
     var onLoadMore: (() -> Void)? = nil
@@ -31,6 +33,8 @@ struct RemoteFileBrowserView: View {
     @State private var manualPathDraft = ""
     @State private var showsNewFolder = false
     @State private var newFolderDraft = ""
+    @State private var showHiddenFiles = false
+    @FocusState private var focusedField: RemoteBrowserFocusField?
 
     private var currentLeafName: String {
         breadcrumbs.last?.name ?? "/"
@@ -40,21 +44,43 @@ struct RemoteFileBrowserView: View {
         breadcrumbs.dropLast().last?.fullPath
     }
 
+    private var isOfflineOrFailed: Bool {
+        switch loadState {
+        case .offline, .failed: return true
+        default: return false
+        }
+    }
+
+    private var displayedEntries: [RemoteBrowserEntry] {
+        let wantsDotfiles = showHiddenFiles
+            || selectedAnchor == .recent
+            || searchText.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(".")
+        if wantsDotfiles { return entries }
+        return entries.filter { !$0.isHidden }
+    }
+
     private var confirmTitle: String {
         switch mode {
         case .singleDirectory:
             return L10nKey.remoteBrowserConfirmSelect.string
         case .multiSelectReference:
             let count = selectedPaths.count
-            guard count > 0 else { return L10nKey.remoteBrowserConfirmAdd.string }
-            return String(format: L10nKey.remoteBrowserConfirmAddCount.string, count)
+            if count > 0 {
+                return String(format: L10nKey.remoteBrowserConfirmAddCount.string, count)
+            }
+            return allowEmptyConfirm
+                ? L10n.commonDone.string
+                : L10nKey.remoteBrowserConfirmAdd.string
         }
     }
 
     private var canConfirm: Bool {
         switch mode {
-        case .singleDirectory: true
-        case .multiSelectReference: !selectedPaths.isEmpty
+        case .singleDirectory:
+            guard case .loaded = loadState else { return false }
+            return !breadcrumbs.isEmpty
+        case .multiSelectReference:
+            return !selectedPaths.isEmpty || allowEmptyConfirm
         }
     }
 
@@ -66,15 +92,25 @@ struct RemoteFileBrowserView: View {
                 currentLeafName: currentLeafName,
                 breadcrumbs: breadcrumbs,
                 selectedAnchor: selectedAnchor,
+                isRefreshing: isRefreshing,
                 searchText: $searchText,
                 filter: $filter,
+                showHiddenFiles: $showHiddenFiles,
                 selectedPaths: $selectedPaths,
                 showsManualPath: $showsManualPath,
                 manualPathDraft: $manualPathDraft,
                 showsNewFolder: $showsNewFolder,
                 newFolderDraft: $newFolderDraft,
+                focusedField: $focusedField,
                 onSelectAnchor: onSelectAnchor,
                 onNavigatePath: onNavigatePath,
+                onSubmitManualPath: { path in
+                    if isOfflineOrFailed, let onApplyOfflinePath {
+                        onApplyOfflinePath(path)
+                    } else {
+                        onNavigatePath(path)
+                    }
+                },
                 onCreateFolder: onCreateFolder
             )
             contentArea
@@ -85,14 +121,20 @@ struct RemoteFileBrowserView: View {
         .toolbar {
             if let onCancel {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(L10n.commonCancel.key, action: onCancel)
+                    Button(L10n.commonCancel.key) {
+                        focusedField = nil
+                        onCancel()
+                    }
                 }
             }
             ToolbarItem(placement: .confirmationAction) {
-                Button(confirmTitle, action: onConfirm)
-                    .fontWeight(.semibold)
-                    .disabled(!canConfirm)
-                    .accessibilityIdentifier("remoteBrowser.confirm")
+                Button(confirmTitle) {
+                    focusedField = nil
+                    onConfirm()
+                }
+                .fontWeight(.semibold)
+                .disabled(!canConfirm)
+                .accessibilityIdentifier("remoteBrowser.confirm")
             }
         }
     }
@@ -111,6 +153,8 @@ struct RemoteFileBrowserView: View {
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .onTapGesture { focusedField = nil }
 
         case let .offline(message):
             unavailableState(
@@ -137,14 +181,35 @@ struct RemoteFileBrowserView: View {
             } actions: {
                 if let parentPath {
                     Button(L10nKey.remoteBrowserGoToParent.key) {
+                        focusedField = nil
                         onNavigatePath(parentPath)
                     }
                     .glassButtonStyle(prominent: false, controlSize: .regular)
                 }
             }
+            .contentShape(Rectangle())
+            .onTapGesture { focusedField = nil }
 
         case let .loaded(truncatedTotal):
-            entryList(truncatedTotal: truncatedTotal)
+            RemoteFileBrowserListView(
+                hostName: hostName,
+                mode: mode,
+                selectedAnchor: selectedAnchor,
+                entries: displayedEntries,
+                totalEntryCount: entries.count,
+                truncatedTotal: truncatedTotal,
+                hasMore: hasMore,
+                isLoadingMore: isLoadingMore,
+                loadMoreErrorKey: loadMoreErrorKey,
+                searchText: searchText,
+                filter: filter,
+                selectedPaths: selectedPaths,
+                onToggleSelection: toggleSelection,
+                onNavigatePath: onNavigatePath,
+                onRefresh: onRefresh,
+                onLoadMore: onLoadMore,
+                onDismissKeyboard: { focusedField = nil }
+            )
         }
     }
 
@@ -160,103 +225,25 @@ struct RemoteFileBrowserView: View {
         } actions: {
             if let onRefresh {
                 Button(L10n.commonRetry.key) {
+                    focusedField = nil
                     Task { await onRefresh() }
                 }
                 .glassButtonStyle(prominent: true, controlSize: .regular)
                 .accessibilityIdentifier("remoteBrowser.retry")
             }
-            Button(L10nKey.remoteBrowserOfflineEnterPath.key) {
-                manualPathDraft = breadcrumbs.last?.fullPath ?? "/"
-                withAnimation(.snappy(duration: 0.2)) {
-                    showsManualPath = true
-                }
-            }
-            .glassButtonStyle(prominent: false, controlSize: .regular)
-        }
-    }
-
-    @ViewBuilder
-    private var loadMoreButton: some View {
-        if hasMore, let onLoadMore {
-            Button(action: onLoadMore) {
-                if isLoadingMore {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Text(L10nKey.remoteBrowserLoadMore.key)
-                        .font(.footnote.weight(.medium))
-                }
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(isLoadingMore)
-            .accessibilityIdentifier("remoteBrowser.loadMore")
-        }
-    }
-
-    private func entryList(truncatedTotal: Int?) -> some View {
-        ScrollView {
-            if entries.isEmpty {
-                VStack(spacing: 12) {
-                    ContentUnavailableView(
-                        L10nKey.remoteBrowserEmptyTitle.string,
-                        systemImage: "folder",
-                        description: Text(mode == .singleDirectory
-                            ? L10nKey.remoteBrowserEmptySingle.string
-                            : L10nKey.remoteBrowserEmptyMulti.string)
-                    )
-                    loadMoreButton
-                }
-                .padding(.top, 40)
-            } else {
-                VStack(spacing: 10) {
-                    LazyVStack(spacing: 0) {
-                        ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
-                            entryRow(entry)
-                            if index < entries.count - 1 {
-                                Divider()
-                                    .padding(.leading, mode == .multiSelectReference ? 86 : 48)
-                            }
-                        }
+            if mode == .singleDirectory || onApplyOfflinePath != nil {
+                Button(L10nKey.remoteBrowserOfflineEnterPath.key) {
+                    manualPathDraft = breadcrumbs.last?.fullPath ?? "/"
+                    withAnimation(.snappy(duration: 0.2)) {
+                        showsManualPath = true
                     }
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-
-                    loadMoreButton
-
-                    if let truncatedTotal {
-                        HStack(spacing: 6) {
-                            Image(systemName: "info.circle")
-                                .font(.caption)
-                            Text(verbatim: String(
-                                format: L10nKey.remoteBrowserTruncated.string,
-                                entries.count,
-                                truncatedTotal
-                            ))
-                                .font(.caption)
-                        }
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                    }
+                    focusedField = .manualPath
                 }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 24)
+                .glassButtonStyle(prominent: false, controlSize: .regular)
             }
         }
-        .refreshable {
-            await onRefresh?()
-        }
-    }
-
-    @ViewBuilder
-    private func entryRow(_ entry: RemoteBrowserEntry) -> some View {
-        RemoteFileBrowserEntryRow(
-            entry: entry,
-            mode: mode,
-            isSelected: selectedPaths.contains(entry.fullPath),
-            showsRelativePath: mode == .multiSelectReference
-                && !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-            onToggleSelection: { toggleSelection(entry.fullPath) },
-            onNavigate: { onNavigatePath(entry.fullPath) }
-        )
+        .contentShape(Rectangle())
+        .onTapGesture { focusedField = nil }
     }
 
     private func toggleSelection(_ path: String) {
