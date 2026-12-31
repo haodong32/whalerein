@@ -18,6 +18,8 @@ struct ComposerDraftPreviewSheet: View {
     var body: some View {
         NavigationStack {
             content
+                .scrollContentBackground(.hidden)
+                .background(Color(.systemGroupedBackground))
                 .navigationTitle(L10nKey.composerPreviewTitle.key)
                 .inlineNavigationTitle()
                 .toolbar {
@@ -29,6 +31,7 @@ struct ComposerDraftPreviewSheet: View {
         .quickLookPreview($quickLookURL)
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        .presentationBackground(Color(.systemGroupedBackground))
         .accessibilityIdentifier("composer.preview.sheet")
         .task(id: item.id) {
             resolvedLocalURL = await resolveLocalFileURL(for: item)
@@ -56,7 +59,7 @@ struct ComposerDraftPreviewSheet: View {
         kind: ComposerLocalUploadKind
     ) -> some View {
         let isImage = kind != .file || isImageFileName(name)
-        return Form {
+        return List {
             if let fileURL = resolvedLocalURL, isImage {
                 Section {
                     LocalUploadPreviewImage(url: fileURL)
@@ -89,6 +92,7 @@ struct ComposerDraftPreviewSheet: View {
                 }
             }
         }
+        .listStyle(.insetGrouped)
     }
 
     private func remoteReference(
@@ -97,7 +101,7 @@ struct ComposerDraftPreviewSheet: View {
         fullPath: String,
         kind: RemoteEntryKind
     ) -> some View {
-        Form {
+        List {
             Section {
                 LabeledContent(L10nKey.composerPreviewHost.key) {
                     Text(verbatim: hostName)
@@ -121,6 +125,7 @@ struct ComposerDraftPreviewSheet: View {
                     .textSelection(.enabled)
             }
         }
+        .listStyle(.insetGrouped)
     }
 
     private func isImageFileName(_ name: String) -> Bool {

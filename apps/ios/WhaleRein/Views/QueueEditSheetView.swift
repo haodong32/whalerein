@@ -6,6 +6,7 @@ struct QueueEditSheet: View {
     @Binding var text: String
     var isSaving: Bool = false
     var errorKey: L10nKey? = nil
+    var autoFocus: Bool = true
     let onCancel: () -> Void
     let onSave: (String) -> Void
     @FocusState private var isFocused: Bool
@@ -16,7 +17,7 @@ struct QueueEditSheet: View {
 
     var body: some View {
         NavigationStack {
-            Form {
+            List {
                 if let errorKey {
                     Section {
                         Label(errorKey.key, systemImage: "exclamationmark.triangle.fill")
@@ -24,11 +25,16 @@ struct QueueEditSheet: View {
                             .foregroundStyle(.red)
                     }
                 }
-                TextField(L10n.conversationDraftPlaceholder.key, text: $text, axis: .vertical)
-                    .lineLimit(3...8)
-                    .focused($isFocused)
-                    .disabled(isSaving)
+                Section {
+                    TextField(L10n.conversationDraftPlaceholder.key, text: $text, axis: .vertical)
+                        .lineLimit(3...8)
+                        .focused($isFocused)
+                        .disabled(isSaving)
+                }
             }
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle(L10nKey.queueEdit.key)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -48,7 +54,10 @@ struct QueueEditSheet: View {
                     }
                 }
             }
-            .onAppear { isFocused = true }
+            .onAppear {
+                if autoFocus { isFocused = true }
+            }
         }
+        .presentationBackground(Color(.systemGroupedBackground))
     }
 }

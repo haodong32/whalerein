@@ -10,6 +10,7 @@ struct RootSessionPaneView: View {
     let runtime: AppRuntime
     var app: AppRuntime { runtime }
 
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var selectedSessionId: String?
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @AppStorage(MarkdownPreferences.wrapCodeLinesKey) private var wrapCodeLines = false
@@ -93,33 +94,38 @@ struct RootSessionPaneView: View {
     private var conversationToolbar: some ToolbarContent {
         if let attention = nextAttentionSession {
             ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    actions.openAttentionSession(attention)
-                } label: {
-                    // Labelled capsule when the navigation bar has room; the
-                    // bell badge alone in compact width. `ViewThatFits` decides
-                    // from the proposed width, so a long conversation title can
-                    // never truncate the label or push the item into overflow.
-                    ViewThatFits(in: .horizontal) {
+                if horizontalSizeClass == .regular {
+                    Button {
+                        actions.openAttentionSession(attention)
+                    } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "bell.badge.fill")
                             Text(L10n.conversationAttentionNeedsReview.key)
                                 .lineLimit(1)
                                 .fixedSize()
                         }
-                        Image(systemName: "bell.badge.fill")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color.orange.opacity(0.15), in: Capsule())
+                        .contentShape(Capsule())
                     }
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.orange)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(Color.orange.opacity(0.15), in: Capsule())
-                    .contentShape(Capsule())
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text(L10n.conversationAttentionNeedsReview.key))
+                    .accessibilityHint(Text(verbatim: attention.title))
+                    .accessibilityIdentifier("conversation.nextReview")
+                } else {
+                    Button {
+                        actions.openAttentionSession(attention)
+                    } label: {
+                        Image(systemName: "bell.badge.fill")
+                            .foregroundStyle(.orange)
+                    }
+                    .accessibilityLabel(Text(L10n.conversationAttentionNeedsReview.key))
+                    .accessibilityHint(Text(verbatim: attention.title))
+                    .accessibilityIdentifier("conversation.nextReview")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Text(L10n.conversationAttentionNeedsReview.key))
-                .accessibilityHint(Text(verbatim: attention.title))
-                .accessibilityIdentifier("conversation.nextReview")
             }
         }
         if let hostId = actions.createTargetHostId, app.bridge?.canCreateSession(hostId: hostId) == true {
