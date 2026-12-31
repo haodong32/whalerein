@@ -26,9 +26,6 @@ struct RootSessionPaneView: View {
                     bridge: bridge,
                     cloud: app.cloudSignIn,
                     selectedId: $selectedSessionId,
-                    currentSession: app.conversation.map {
-                        SessionContext(hostId: $0.hostId, sessionId: $0.sessionId)
-                    },
                     onRefresh: { await actions.refreshSwitcher() },
                     onSelectHost: { await actions.selectHost($0) },
                     onSelect: { actions.open($0) },

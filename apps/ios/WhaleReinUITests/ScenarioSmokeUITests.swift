@@ -48,6 +48,69 @@ final class ScenarioSmokeUITests: XCTestCase {
         )
     }
 
+    func testSessionListWorkspaceFilteringAndOpenConversation() {
+        launchScenario("sessions.multi-workspace")
+        let alphaPill = element("sessions.workspace./work/alpha")
+        let betaPill = element("sessions.workspace./work/beta")
+        let allPill = element("sessions.workspace.all")
+        let rowAlpha = element("session.row.session-a")
+        let rowBeta = element("session.row.session-c")
+
+        XCTAssertTrue(alphaPill.waitForExistence(timeout: 15), "Expected alpha workspace pill")
+        XCTAssertTrue(betaPill.exists, "Expected beta workspace pill")
+        XCTAssertTrue(rowAlpha.waitForExistence(timeout: 5), "Expected Alpha task row")
+        XCTAssertTrue(rowBeta.exists, "Expected Beta port row")
+
+        // Filter to alpha: Beta row hides, but Beta pill must stay in the rail (no shrinking).
+        alphaPill.tap()
+        XCTAssertTrue(
+            rowBeta.waitForNonExistence(timeout: 5),
+            "Expected Beta row to be filtered out when alpha workspace is selected"
+        )
+        XCTAssertTrue(betaPill.exists, "Expected beta workspace pill to remain visible while filtered")
+        XCTAssertTrue(rowAlpha.exists, "Expected Alpha task row to remain visible")
+
+        // Open Alpha conversation from the chevron-free row.
+        rowAlpha.tap()
+        XCTAssertTrue(
+            element("composer.input").waitForExistence(timeout: 10),
+            "Expected tapping session row to open conversation composer"
+        )
+
+        // Navigate back to the session list and clear the workspace filter by
+        // toggling the selected pill off.
+        let backButton = app.navigationBars.buttons.element(boundBy: 0)
+        XCTAssertTrue(backButton.waitForExistence(timeout: 5), "Expected navigation back button")
+        backButton.tap()
+        XCTAssertTrue(allPill.waitForExistence(timeout: 10), "Expected workspace rail after returning")
+        XCTAssertTrue(betaPill.exists, "Expected beta workspace pill after returning from conversation")
+
+        alphaPill.tap()
+        XCTAssertTrue(
+            rowBeta.waitForExistence(timeout: 5),
+            "Expected Beta port row to return after toggling alpha workspace off"
+        )
+
+        // Open the overflow menu -> Projects sheet -> close cleanly.
+        let moreMenu = element("sessions.moreMenu")
+        XCTAssertTrue(moreMenu.waitForExistence(timeout: 5), "Expected overflow menu")
+        moreMenu.tap()
+        let projectsAction = app.descendants(matching: .any).matching(
+            NSPredicate(
+                format: "identifier == %@ OR label == %@ OR label == %@",
+                "sessions.moreMenu.projects",
+                "Projects",
+                "项目"
+            )
+        ).firstMatch
+        XCTAssertTrue(projectsAction.waitForExistence(timeout: 5), "Expected Projects item in overflow menu")
+        projectsAction.tap()
+        let closeProjects = element("projectsSheet.close")
+        XCTAssertTrue(closeProjects.waitForExistence(timeout: 5), "Expected Projects sheet close button")
+        closeProjects.tap()
+        XCTAssertTrue(closeProjects.waitForNonExistence(timeout: 5), "Expected Projects sheet to dismiss")
+    }
+
     func testModelPickerScenarioLaunchesIntoConversation() {
         launchScenario("management.model-picker")
         XCTAssertTrue(

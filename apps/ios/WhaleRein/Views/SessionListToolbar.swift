@@ -1,4 +1,5 @@
-// Host switcher menu and trailing toolbar items for the session list.
+// Host switcher title pill, Multi-Agent selector, overflow actions, Settings
+// entry, and context-aware bottom compose bar for the session list.
 //
 // The toolbar receives the screen's Host/Cloud projections and actions; it
 // owns no state of its own.
@@ -6,27 +7,102 @@
 import SwiftUI
 import WhaleReinMobile
 
-/// Navigation-bar controls for the session list: the Host switcher menu, the
-/// Settings entry and the bottom-bar compose button.
+/// Navigation-bar controls for the session list: the leading clickable Host
+/// switcher pill (with optional Multi-Agent dropdown), trailing overflow +
+/// Settings, and the bottom-bar search + context-aware compose button.
 struct SessionListToolbar: ToolbarContent {
     let bridge: AppStateBridge
     let cloud: CloudSignInModel?
     let host: HostRow?
+    let hostsPresentation: SessionListHostsPresentation
+    let hostPresentation: SessionConnectionPresentation
     let cloudSwitcher: CloudHostSwitcherPresentation
+    let selectedWorkspace: WorkspaceSummaryView?
+    let canCreate: Bool
+    let showsArchivedControl: Bool
     let onSelectHost: (String) async -> Void
+    let onSelectAgent: (SessionAgentChipView) -> Void
+    let onOpenDirectory: () -> Void
+    let onToggleArchived: () -> Void
+    let onRefresh: () -> Void
     let onAddHost: (() -> Void)?
     let onSettings: () -> Void
-    let onCreate: (HostRow) -> Void
+    let onCreate: (HostRow, WorkspaceSummaryView?) -> Void
+
+    @ScaledMetric(relativeTo: .headline) private var maxHostTitleWidth: CGFloat = 180
+    @ScaledMetric(relativeTo: .caption) private var maxComposeWorkspaceWidth: CGFloat = 72
+
+    private var hasHiddenAgentAttention: Bool {
+        bridge.agentFilter != nil && bridge.sessionAgentChips.contains(where: \.needsAttention)
+    }
 
     var body: some ToolbarContent {
-        ToolbarItemGroup(placement: .topBarTrailing) {
-            Menu {
-                hostSwitcherMenuContent
-            } label: {
-                Image(systemName: "desktopcomputer")
+        if host != nil || hasHostSwitcherChoices {
+            ToolbarItem(placement: .topBarLeading) {
+                hostSwitcherPill
             }
-            .accessibilityLabel(Text(L10n.hostsTitle.key))
-            .accessibilityIdentifier("sessions.hostMenu")
+        }
+
+        ToolbarItemGroup(placement: .topBarTrailing) {
+            if host != nil {
+                Menu {
+                    if bridge.isMultiAgent, !bridge.sessionAgentChips.isEmpty {
+                        Section {
+                            ForEach(bridge.sessionAgentChips, id: \.id) { chip in
+                                Button {
+                                    onSelectAgent(chip)
+                                } label: {
+                                    Text(verbatim: chip.title ?? L10nKey.sessionsFilterAll.string)
+                                    if chip.isSelected {
+                                        Image(systemName: "checkmark")
+                                    } else if chip.needsAttention {
+                                        Image(systemName: "exclamationmark.circle.fill")
+                                    }
+                                }
+                                .accessibilityIdentifier("sessions.agentChip.\(chip.id)")
+                            }
+                        }
+                    }
+                    Section {
+                        if !bridge.sessionWorkspaces.isEmpty {
+                            Button(action: onOpenDirectory) {
+                                Label(L10n.sessionsModeProjects.key, systemImage: "folder")
+                            }
+                            .accessibilityIdentifier("sessions.moreMenu.projects")
+                        }
+                        if showsArchivedControl {
+                            Button(action: onToggleArchived) {
+                                Label(
+                                    bridge.showsArchived
+                                        ? L10nKey.sessionsHideArchived.key
+                                        : L10nKey.sessionsShowArchived.key,
+                                    systemImage: "archivebox"
+                                )
+                            }
+                            .accessibilityIdentifier("sessions.archivedToggle")
+                        }
+                        Button(action: onRefresh) {
+                            Label(L10n.cloudRefresh.key, systemImage: "arrow.clockwise")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .overlay(alignment: .topTrailing) {
+                            if hasHiddenAgentAttention {
+                                Circle()
+                                    .fill(Color.orange)
+                                    .frame(width: 6, height: 6)
+                                    .offset(x: 3, y: -3)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                }
+                .accessibilityLabel(Text(L10n.sessionsMoreOptions.key))
+                .accessibilityValue(
+                    hasHiddenAgentAttention ? Text(L10nKey.sessionsNeedsConfirmation.key) : Text("")
+                )
+                .accessibilityIdentifier("sessions.moreMenu")
+            }
 
             Button(action: onSettings) {
                 Image(systemName: "gearshape")
@@ -36,7 +112,9 @@ struct SessionListToolbar: ToolbarContent {
         }
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            DefaultToolbarItem(kind: .search, placement: .bottomBar)
+            if hostsPresentation == .content {
+                DefaultToolbarItem(kind: .search, placement: .bottomBar)
+            }
             if let host {
                 ToolbarSpacer(.flexible, placement: .bottomBar)
                 ToolbarItem(placement: .bottomBar) {
@@ -61,6 +139,54 @@ struct SessionListToolbar: ToolbarContent {
             }
         }
         #endif
+    }
+
+    private var hasHostSwitcherChoices: Bool {
+        !bridge.hosts.isEmpty || !cloudSwitcher.eligibleHosts.isEmpty || onAddHost != nil
+    }
+
+    private var hostTitleText: String {
+        host.map { SessionListPresentation.cleanHostName($0.displayName) } ?? L10n.hostsTitle.string
+    }
+
+    @ViewBuilder
+    private var hostSwitcherPill: some View {
+        if hasHostSwitcherChoices {
+            Menu {
+                hostSwitcherMenuContent
+            } label: {
+                HStack(spacing: 6) {
+                    if host != nil {
+                        ConnectionStatusIndicator(presentation: hostPresentation, style: .iconOnly)
+                    }
+                    Text(verbatim: hostTitleText)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: maxHostTitleWidth, alignment: .leading)
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .modifier(LegacyHostPillBackgroundModifier())
+                .contentShape(Capsule())
+            }
+            .accessibilityLabel(Text(verbatim: hostTitleText))
+            .accessibilityValue(host != nil ? Text(verbatim: hostPresentation.accessibilityLabelText) : Text(""))
+            .accessibilityIdentifier("sessions.hostMenu")
+        } else {
+            Text(verbatim: hostTitleText)
+                .font(.headline)
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 6)
+                .accessibilityIdentifier("sessions.hostMenu")
+        }
     }
 
     @ViewBuilder
@@ -109,19 +235,38 @@ struct SessionListToolbar: ToolbarContent {
 
     private func composeButton(for host: HostRow) -> some View {
         Button {
-            onCreate(host)
+            onCreate(host, selectedWorkspace)
         } label: {
-            Image(systemName: "square.and.pencil")
+            HStack(spacing: 5) {
+                Image(systemName: "square.and.pencil")
+                if let workspace = selectedWorkspace {
+                    Text(verbatim: workspace.name)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(canCreate ? Color.accentColor : Color.secondary)
+                        .lineLimit(1)
+                        .frame(maxWidth: maxComposeWorkspaceWidth, alignment: .leading)
+                }
+            }
+            .opacity(canCreate ? 1 : 0.4)
         }
-        .disabled(!hostIsOnline(host) || !bridge.canCreateSession(hostId: host.hostId))
+        .disabled(!canCreate)
         // `⌘+N` is the standard "new item" shortcut on iPad and Mac Catalyst.
         .keyboardShortcut("n", modifiers: .command)
         .accessibilityLabel(Text(L10n.sessionsCreateTitle.key))
+        .accessibilityValue(selectedWorkspace.map { Text(verbatim: $0.name) } ?? Text(""))
         .accessibilityIdentifier("sessions.create")
     }
+}
 
-    private func hostIsOnline(_ host: HostRow) -> Bool {
-        bridge.hostStatus(for: host.hostId, fallbackOnline: host.online).isOnline
+/// Applies a capsule fill on pre-iOS 26 bars; iOS 26 wraps toolbar items in a
+/// native Liquid Glass capsule automatically.
+private struct LegacyHostPillBackgroundModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content
+        } else {
+            content.background(Color(.secondarySystemGroupedBackground), in: Capsule())
+        }
     }
 }
 

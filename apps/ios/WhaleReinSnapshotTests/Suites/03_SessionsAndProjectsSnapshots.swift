@@ -1,5 +1,5 @@
-// Golden snapshots for bucket `03-sessions`: the session list, the project
-// drill-down, the create/details sheets, rows/badges and mutation receipts.
+// Golden snapshots for bucket `03-sessions`: the session list, the projects
+// directory sheet, the create/details sheets, rows/badges and mutation receipts.
 //
 // Every screen is the production view. Core projections (SessionListSnapshot,
 // ShellSnapshot) are staged at a higher revision through `AppStateBridge.apply`
@@ -38,8 +38,12 @@ final class SessionsListSnapshots: XCTestCase {
         let bridge = try await SessionBucketFixtures.scenarioBridge()
         SessionBucketFixtures.applySessionList(
             bridge,
-            displayState: .loading,
-            rows: []
+            displayState: .content,
+            rows: SessionBucketFixtures.contentRows,
+            workspaces: SessionBucketFixtures.contentWorkspaces,
+            agents: SessionBucketFixtures.contentAgents,
+            archivedCount: 1,
+            connectionPresentation: .syncing
         )
         assertSnapshotView(
             screen(bridge),
@@ -176,6 +180,7 @@ final class SessionsListSnapshots: XCTestCase {
         SessionBucketFixtures.applySessionList(
             bridge,
             displayState: .empty,
+            workspaces: SessionBucketFixtures.contentWorkspaces,
             agents: SessionBucketFixtures.contentAgents,
             emptyReason: .filtered,
             agentFilter: "agent-1"
@@ -242,197 +247,93 @@ final class SessionsListSnapshots: XCTestCase {
             settle: .async(seconds: 0.25)
         )
     }
-}
 
-// MARK: - Project drill-down
+    private func manyWorkspacesList() -> [WorkspaceSummaryView] {
+        let base = SessionBucketFixtures.updateBaseUnixMs
+        return [
+            SessionBucketFixtures.workspace(cwd: "/work/alpha", name: "alpha", sessionCount: 4, activeCount: 1, latestUpdatedAtUnixMs: base),
+            SessionBucketFixtures.workspace(cwd: "/Volumes/dev/workspace/whalerein", name: "whalerein", sessionCount: 8, activeCount: 0, latestUpdatedAtUnixMs: base - 60_000),
+            SessionBucketFixtures.workspace(cwd: "/work/beta", name: "beta", sessionCount: 3, activeCount: 0, latestUpdatedAtUnixMs: base - 120_000),
+            SessionBucketFixtures.workspace(cwd: "/work/infra-ops", name: "infra-ops", sessionCount: 2, activeCount: 0, latestUpdatedAtUnixMs: base - 180_000),
+            SessionBucketFixtures.workspace(cwd: "/Volumes/dev/worktrees/ios-sim-pool", name: "ios-sim-pool", sessionCount: 2, activeCount: 0, latestUpdatedAtUnixMs: base - 240_000),
+            SessionBucketFixtures.workspace(cwd: "/work/services/billing-api", name: "billing-api", sessionCount: 3, activeCount: 0, latestUpdatedAtUnixMs: base - 300_000),
+            SessionBucketFixtures.workspace(cwd: "/work/design-system", name: "design-system", sessionCount: 2, activeCount: 0, latestUpdatedAtUnixMs: base - 360_000),
+            SessionBucketFixtures.workspace(cwd: "/work/relay-edge", name: "relay-edge", sessionCount: 1, activeCount: 0, latestUpdatedAtUnixMs: base - 420_000),
+            SessionBucketFixtures.workspace(cwd: "/work/docs-site", name: "docs-site", sessionCount: 1, activeCount: 0, latestUpdatedAtUnixMs: base - 480_000),
+            SessionBucketFixtures.workspace(cwd: "/work/mobile-sdk", name: "mobile-sdk", sessionCount: 2, activeCount: 0, latestUpdatedAtUnixMs: base - 540_000),
+            SessionBucketFixtures.workspace(cwd: "/work/cli-tools", name: "cli-tools", sessionCount: 1, activeCount: 0, latestUpdatedAtUnixMs: base - 600_000),
+            SessionBucketFixtures.workspace(cwd: "/work/ml-eval", name: "ml-eval", sessionCount: 1, activeCount: 0, latestUpdatedAtUnixMs: base - 660_000),
+        ]
+    }
 
-@MainActor
-final class SessionsProjectDrilldownSnapshots: XCTestCase {
-    private func contentBridge() async throws -> AppStateBridge {
+    func test_sessionContentManyWorkspaces() async throws {
         let bridge = try await SessionBucketFixtures.scenarioBridge()
-        let project = SessionBucketFixtures.workspace(cwd: "/work/alpha", name: "alpha")
+        SessionBucketFixtures.applySessionList(
+            bridge,
+            displayState: .content,
+            rows: SessionBucketFixtures.contentRows,
+            workspaces: manyWorkspacesList(),
+            agents: SessionBucketFixtures.contentAgents,
+            archivedCount: 1
+        )
+        assertSnapshotView(
+            screen(bridge),
+            bucket: .sessions,
+            kind: .screen,
+            component: "session-list",
+            state: "many-workspaces"
+        )
+    }
+
+    func test_sessionContentWorkspaceFiltered() async throws {
+        let bridge = try await SessionBucketFixtures.scenarioBridge()
+        SessionBucketFixtures.applySessionList(
+            bridge,
+            displayState: .content,
+            rows: [SessionBucketFixtures.contentRows[0]],
+            workspaces: SessionBucketFixtures.contentWorkspaces,
+            agents: SessionBucketFixtures.contentAgents,
+            archivedCount: 1,
+            cwdFilter: "/work/alpha"
+        )
+        assertSnapshotView(
+            screen(bridge),
+            bucket: .sessions,
+            kind: .screen,
+            component: "session-list",
+            state: "workspace-filtered"
+        )
+    }
+
+    func test_sessionContentColdWorkspaceSelected() async throws {
+        let bridge = try await SessionBucketFixtures.scenarioBridge()
         SessionBucketFixtures.applySessionList(
             bridge,
             displayState: .content,
             rows: [
                 SessionBucketFixtures.sessionRow(
-                    sessionId: "session-alpha",
-                    title: "Refactor the session list",
-                    status: .running,
-                    running: true
-                ),
-                SessionBucketFixtures.sessionRow(
-                    sessionId: "session-gamma",
-                    title: "Audit the fork flow",
-                    updatedOffset: 3_600_000
+                    sessionId: "session-ml",
+                    title: "Evaluate reward model calibration",
+                    cwd: "/work/ml-eval",
+                    workspaceName: "ml-eval"
                 ),
             ],
-            workspaces: [project],
+            workspaces: manyWorkspacesList(),
             agents: SessionBucketFixtures.contentAgents,
-            archivedCount: 1,
-            cwdFilter: project.cwd
-        )
-        return bridge
-    }
-
-    private var project: WorkspaceSummaryView {
-        SessionBucketFixtures.workspace(cwd: "/work/alpha", name: "alpha")
-    }
-
-    private func screen(_ bridge: AppStateBridge) -> some View {
-        SessionBucketFixtures.projectSessionsScreen(
-            bridge,
-            project: project,
-            agentName: "DSH"
-        )
-    }
-
-    func test_content() async throws {
-        let bridge = try await contentBridge()
-        assertSnapshotView(
-            screen(bridge),
-            bucket: .sessions,
-            kind: .screen,
-            component: "project-sessions",
-            state: "content"
-        )
-    }
-
-    func test_loading() async throws {
-        let bridge = try await SessionBucketFixtures.scenarioBridge()
-        SessionBucketFixtures.applySessionList(
-            bridge,
-            displayState: .loading,
-            cwdFilter: project.cwd
+            cwdFilter: "/work/ml-eval"
         )
         assertSnapshotView(
             screen(bridge),
             bucket: .sessions,
             kind: .screen,
-            component: "project-sessions",
-            state: "loading"
+            component: "session-list",
+            state: "cold-workspace"
         )
     }
 
-    func test_failed() async throws {
+    func test_projectsDirectorySheet() async throws {
         let bridge = try await SessionBucketFixtures.scenarioBridge()
-        SessionBucketFixtures.applySessionList(
-            bridge,
-            displayState: .failed,
-            error: AppError(code: .hostOffline, retryable: true),
-            cwdFilter: project.cwd
-        )
-        assertSnapshotView(
-            screen(bridge),
-            bucket: .sessions,
-            kind: .screen,
-            component: "project-sessions",
-            state: "failed"
-        )
-    }
-
-    func test_stale() async throws {
-        let bridge = try await SessionBucketFixtures.scenarioBridge()
-        // Core's list belongs to another Host while this fixed-Host drill-down
-        // is on screen. An empty `hostId` keeps `activate()` from dispatching a
-        // re-scope, so only the stale overlay is rendered.
-        SessionBucketFixtures.applySessionList(
-            bridge,
-            hostId: SessionBucketFixtures.otherHostId,
-            displayState: .content,
-            emptyReason: nil,
-            cwdFilter: project.cwd
-        )
-        assertSnapshotView(
-            SessionBucketFixtures.projectSessionsScreen(
-                bridge,
-                hostId: "",
-                project: project,
-                agentName: "DSH"
-            ),
-            bucket: .sessions,
-            kind: .screen,
-            component: "project-sessions",
-            state: "stale"
-        )
-    }
-
-    func test_projectEmpty() async throws {
-        let bridge = try await SessionBucketFixtures.scenarioBridge()
-        SessionBucketFixtures.applySessionList(
-            bridge,
-            displayState: .empty,
-            cwdFilter: project.cwd
-        )
-        assertSnapshotView(
-            screen(bridge),
-            bucket: .sessions,
-            kind: .screen,
-            component: "project-sessions",
-            state: "project-empty"
-        )
-    }
-
-    func test_filteredEmpty() async throws {
-        let bridge = try await SessionBucketFixtures.scenarioBridge()
-        SessionBucketFixtures.applySessionList(
-            bridge,
-            displayState: .empty,
-            emptyReason: .filtered,
-            cwdFilter: project.cwd
-        )
-        assertSnapshotView(
-            screen(bridge),
-            bucket: .sessions,
-            kind: .screen,
-            component: "project-sessions",
-            state: "filtered-empty"
-        )
-    }
-
-    func test_archivedOnly() async throws {
-        let bridge = try await SessionBucketFixtures.scenarioBridge()
-        SessionBucketFixtures.applySessionList(
-            bridge,
-            displayState: .empty,
-            emptyReason: .archivedOnly,
-            archivedCount: 2,
-            cwdFilter: project.cwd
-        )
-        assertSnapshotView(
-            screen(bridge),
-            bucket: .sessions,
-            kind: .screen,
-            component: "project-sessions",
-            state: "archived-only"
-        )
-    }
-
-    func test_noEnabledAgents() async throws {
-        let bridge = try await SessionBucketFixtures.scenarioBridge()
-        SessionBucketFixtures.applySessionList(
-            bridge,
-            displayState: .empty,
-            emptyReason: .noEnabledAgents,
-            cwdFilter: project.cwd
-        )
-        assertSnapshotView(
-            screen(bridge),
-            bucket: .sessions,
-            kind: .screen,
-            component: "project-sessions",
-            state: "no-enabled-agents"
-        )
-    }
-}
-
-// MARK: - Root list, Projects mode
-
-@MainActor
-final class SessionsProjectsModeSnapshots: XCTestCase {
-    func test_projectsContent() async throws {
-        let bridge = try await SessionBucketFixtures.scenarioBridge()
-        let workspaces = SessionBucketFixtures.contentWorkspaces
+        let workspaces = manyWorkspacesList()
         SessionBucketFixtures.applySessionList(
             bridge,
             displayState: .content,
@@ -441,52 +342,99 @@ final class SessionsProjectsModeSnapshots: XCTestCase {
             agents: SessionBucketFixtures.contentAgents,
             archivedCount: 1
         )
-        let sections = [
-            SessionProjectSectionView(id: "projects.all", agent: nil, projects: workspaces)
-        ]
-        assertSnapshotView(
-            SessionBucketFixtures.projectSectionsScreen(bridge, sections: sections),
+        let sheet = SessionProjectsSheetView(
+            workspaces: workspaces,
+            selectedCwd: "/work/alpha",
+            pinnedCwds: ["/Volumes/dev/workspace/whalerein"],
+            canCreate: true,
+            onSelectCwd: { _ in },
+            onTogglePin: { _ in },
+            onCreateInWorkspace: { _ in }
+        )
+        assertSnapshotSheet(
+            background: screen(bridge),
+            sheet: sheet,
+            detent: .large,
             bucket: .sessions,
-            kind: .screen,
-            component: "session-list-projects",
+            component: "session-projects-sheet",
             state: "content"
         )
     }
 
-    func test_sessionsWithoutProjects() async throws {
+    func test_projectsDirectorySheetDark() async throws {
         let bridge = try await SessionBucketFixtures.scenarioBridge()
-        // Sessions exist on the Host but none carries a working directory, so
-        // Core projects no project rows.
+        let workspaces = manyWorkspacesList()
+        SessionBucketFixtures.applySessionList(
+            bridge,
+            displayState: .content,
+            rows: SessionBucketFixtures.contentRows,
+            workspaces: workspaces,
+            agents: SessionBucketFixtures.contentAgents,
+            archivedCount: 1
+        )
+        let sheet = SessionProjectsSheetView(
+            workspaces: workspaces,
+            selectedCwd: "/work/alpha",
+            pinnedCwds: ["/Volumes/dev/workspace/whalerein"],
+            canCreate: true,
+            onSelectCwd: { _ in },
+            onTogglePin: { _ in },
+            onCreateInWorkspace: { _ in }
+        )
+        assertSnapshotSheet(
+            background: screen(bridge),
+            sheet: sheet,
+            detent: .large,
+            bucket: .sessions,
+            component: "session-projects-sheet",
+            state: "content",
+            variant: .dark
+        )
+    }
+
+    func test_sessionContentNeedsConfirmation() async throws {
+        let bridge = try await SessionBucketFixtures.scenarioBridge()
         SessionBucketFixtures.applySessionList(
             bridge,
             displayState: .content,
             rows: [
                 SessionBucketFixtures.sessionRow(
-                    sessionId: "session-no-cwd",
-                    title: "Scratch session",
-                    cwd: "",
-                    workspaceName: nil
-                )
-            ]
+                    sessionId: "session-approval",
+                    title: "Fix OAuth token refresh race",
+                    status: .needsConfirmation
+                ),
+                SessionBucketFixtures.sessionRow(
+                    sessionId: "session-running",
+                    title: "Refactor the session list",
+                    status: .running,
+                    running: true
+                ),
+                SessionBucketFixtures.sessionRow(
+                    sessionId: "session-unread",
+                    title: "Port the settings screen",
+                    cwd: "/work/beta",
+                    workspaceName: "beta",
+                    status: .unread,
+                    updatedOffset: 1_800_000
+                ),
+                SessionBucketFixtures.sessionRow(
+                    sessionId: "session-idle",
+                    title: "Audit the fork flow",
+                    cwd: "/work/beta",
+                    workspaceName: "beta",
+                    updatedOffset: 3_600_000
+                ),
+            ],
+            workspaces: SessionBucketFixtures.contentWorkspaces,
+            agents: SessionBucketFixtures.contentAgents,
+            archivedCount: 1
         )
         assertSnapshotView(
-            SessionBucketFixtures.projectSectionsScreen(bridge, sections: []),
+            screen(bridge),
             bucket: .sessions,
             kind: .screen,
-            component: "session-list-projects",
-            state: "sessions-without-projects"
-        )
-    }
-
-    func test_noSessions() async throws {
-        let bridge = try await SessionBucketFixtures.scenarioBridge()
-        SessionBucketFixtures.applySessionList(bridge, displayState: .content)
-        assertSnapshotView(
-            SessionBucketFixtures.projectSectionsScreen(bridge, sections: []),
-            bucket: .sessions,
-            kind: .screen,
-            component: "session-list-projects",
-            state: "no-sessions"
+            component: "session-list",
+            state: "needs-confirmation"
         )
     }
 }
@@ -802,6 +750,17 @@ final class SessionsStatusBadgeSnapshots: XCTestCase {
         )
     }
 
+    func test_runningWithQueued() {
+        assertSnapshotView(
+            SessionBucketFixtures.badgeSurface(.running, queuedPrompts: 2),
+            bucket: .sessions,
+            kind: .component,
+            component: "session-status-badge",
+            state: "running-queued",
+            canvas: Self.canvas
+        )
+    }
+
     func test_queued() {
         assertSnapshotView(
             SessionBucketFixtures.badgeSurface(.queued),
@@ -809,56 +768,6 @@ final class SessionsStatusBadgeSnapshots: XCTestCase {
             kind: .component,
             component: "session-status-badge",
             state: "queued",
-            canvas: Self.canvas
-        )
-    }
-
-    func test_unread() {
-        assertSnapshotView(
-            SessionBucketFixtures.badgeSurface(.unread),
-            bucket: .sessions,
-            kind: .component,
-            component: "session-status-badge",
-            state: "unread",
-            canvas: Self.canvas
-        )
-    }
-}
-
-// MARK: - Project rows
-
-@MainActor
-final class SessionsProjectRowSnapshots: XCTestCase {
-    private static let canvas = CGSize(width: 393, height: 96)
-
-    func test_content() {
-        let project = SessionBucketFixtures.workspace(
-            cwd: "/Users/haodong/workspace/worktrees/whalerein-golden-snapshots",
-            name: "whalerein-golden-snapshots"
-        )
-        assertSnapshotView(
-            SessionBucketFixtures.projectRowSurface(project),
-            bucket: .sessions,
-            kind: .component,
-            component: "session-project-row",
-            state: "content",
-            canvas: Self.canvas
-        )
-    }
-
-    func test_active() {
-        let project = SessionBucketFixtures.workspace(
-            cwd: "/work/alpha",
-            name: "alpha",
-            sessionCount: 3,
-            activeCount: 1
-        )
-        assertSnapshotView(
-            SessionBucketFixtures.projectRowSurface(project),
-            bucket: .sessions,
-            kind: .component,
-            component: "session-project-row",
-            state: "active",
             canvas: Self.canvas
         )
     }

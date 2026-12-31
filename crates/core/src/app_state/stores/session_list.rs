@@ -43,6 +43,10 @@ pub(crate) struct SessionListStore {
     inventory: HashMap<String, SessionRow>,
     seen_at: HashMap<String, i64>,
     workspaces: Vec<WorkspaceSummaryView>,
+    /// Authoritative Host-level workspace catalog independent of `cwd_filter`
+    /// and `query`, so scoping to one project or searching never shrinks the
+    /// workspace rail or projects directory before the next unfiltered page.
+    host_workspaces: Vec<WorkspaceSummaryView>,
     agents: Vec<SessionListAgentSummary>,
     agent_filter: Option<String>,
     cwd_filter: Option<String>,
@@ -95,10 +99,12 @@ impl SessionListStore {
         sort_session_rows(&mut rows);
         let mut agents = self.agents.clone();
         for agent in &mut agents {
-            agent.needs_confirmation_count = rows
-                .iter()
+            agent.needs_confirmation_count = self
+                .inventory
+                .values()
                 .filter(|row| {
-                    row.instance_id == agent.agent_id
+                    (!row.archived || self.shows_archived)
+                        && row.instance_id == agent.agent_id
                         && row.status == SessionStatus::NeedsConfirmation
                 })
                 .count() as u32;
@@ -377,6 +383,7 @@ impl SessionListStore {
             self.cursor = None;
             self.has_more = false;
             self.workspaces.clear();
+            self.host_workspaces.clear();
             self.agents.clear();
             self.archived_count = 0;
             self.create_preference = None;
@@ -490,6 +497,13 @@ impl SessionListStore {
         }
         self.absorb_seen(persisted_seen);
         let host_baseline = self.seen_at.values().copied().max().unwrap_or(0);
+        // Capture filter state BEFORE `reconcile_agent_filter()` can clear a
+        // newly-disabled agent filter: this page was fetched under the prior
+        // filter and must not overwrite the full Host workspace catalog.
+        let page_was_unfiltered = self.agent_filter.is_none()
+            && self.cwd_filter.is_none()
+            && self.query.trim().is_empty();
+        let page_had_query = !self.query.trim().is_empty();
         if !agents.is_empty() {
             self.agents = agents.to_vec();
             self.reconcile_agent_filter();
@@ -538,7 +552,7 @@ impl SessionListStore {
         );
         let window = self.rows.clone();
         self.remember_rows(&window);
-        self.workspaces = list
+        let incoming_workspaces: Vec<WorkspaceSummaryView> = list
             .workspaces
             .iter()
             .map(|workspace| WorkspaceSummaryView {
@@ -550,6 +564,21 @@ impl SessionListStore {
                 latest_updated_at_unix_ms: workspace.latest_updated_at_unix_ms,
             })
             .collect();
+        if page_was_unfiltered {
+            self.host_workspaces = incoming_workspaces.clone();
+            self.workspaces = incoming_workspaces;
+        } else {
+            // Search responses report query-hit counts, not full workspace
+            // totals; never overwrite `host_workspaces` counts from a query.
+            if !page_had_query {
+                self.merge_new_host_workspaces(&incoming_workspaces);
+            }
+            self.workspaces = if self.host_workspaces.is_empty() {
+                incoming_workspaces
+            } else {
+                self.filtered_host_workspaces()
+            };
+        }
         self.archived_count = list.archived_count;
         self.cursor = list.next_cursor.clone();
         self.has_more = self.cursor.is_some();
@@ -585,6 +614,7 @@ impl SessionListStore {
         self.inventory.clear();
         self.seen_at.clear();
         self.workspaces.clear();
+        self.host_workspaces.clear();
         self.agents.clear();
         self.agent_filter = None;
         self.cwd_filter = None;
@@ -770,6 +800,7 @@ impl SessionListStore {
         self.reconcile_agent_filter();
         self.rows.clear();
         self.workspaces.clear();
+        self.host_workspaces.clear();
         self.archived_count = 0;
         self.cursor = None;
         self.has_more = false;
@@ -865,6 +896,15 @@ impl SessionListStore {
             return false;
         }
         self.agent_filter = agent_id;
+        // Drop a workspace filter that does not belong to the newly selected
+        // Agent so the list never lands in an invisible empty scope.
+        if let Some(cwd) = self.cwd_filter.as_deref() {
+            if !self.host_workspaces.is_empty()
+                && !self.filtered_host_workspaces().iter().any(|w| w.cwd == cwd)
+            {
+                self.cwd_filter = None;
+            }
+        }
         self.reset_page();
         self.recompute_local_summaries();
         self.bump();
@@ -1028,8 +1068,45 @@ impl SessionListStore {
         }
     }
 
+    /// Merge scoped non-query workspace summaries into `host_workspaces`,
+    /// updating existing `(cwd, instance_id)` totals in place and re-sorting
+    /// deterministically by recency, instance id, and cwd.
+    fn merge_new_host_workspaces(&mut self, incoming: &[WorkspaceSummaryView]) {
+        for workspace in incoming {
+            if let Some(existing) = self.host_workspaces.iter_mut().find(|current| {
+                current.cwd == workspace.cwd && current.instance_id == workspace.instance_id
+            }) {
+                *existing = workspace.clone();
+            } else {
+                self.host_workspaces.push(workspace.clone());
+            }
+        }
+        self.host_workspaces.sort_by(|left, right| {
+            right
+                .latest_updated_at_unix_ms
+                .cmp(&left.latest_updated_at_unix_ms)
+                .then_with(|| left.instance_id.cmp(&right.instance_id))
+                .then_with(|| left.cwd.cmp(&right.cwd))
+        });
+    }
+
+    fn filtered_host_workspaces(&self) -> Vec<WorkspaceSummaryView> {
+        self.host_workspaces
+            .iter()
+            .filter(|workspace| {
+                self.agent_filter
+                    .as_deref()
+                    .is_none_or(|agent| workspace.instance_id == agent)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Local counts for the cache-first paint: the Host projection is not
     /// loaded yet, so summarize the same pre-archive filtered rows locally.
+    /// When an authoritative Host workspace catalog is already loaded, keep it
+    /// intact across `cwd_filter` and `query` transitions so the workspace rail
+    /// never shrinks and pops back.
     fn recompute_local_summaries(&mut self) {
         let pre_archive: Vec<SessionRow> = self
             .rows
@@ -1044,7 +1121,11 @@ impl SessionListStore {
             .cloned()
             .collect();
         self.archived_count = pre_archive.iter().filter(|row| row.archived).count() as u32;
-        self.workspaces = project_workspace_summaries(&pre_archive);
+        if self.host_workspaces.is_empty() {
+            self.workspaces = project_workspace_summaries(&pre_archive);
+        } else {
+            self.workspaces = self.filtered_host_workspaces();
+        }
     }
 }
 
@@ -2608,5 +2689,322 @@ mod tests {
             .find(|row| row.session_id == "desktop-new")
             .expect("desktop-new");
         assert_eq!(after.status, SessionStatus::Idle);
+    }
+
+    #[test]
+    fn cwd_filter_and_query_preserve_host_workspaces_without_shrinking() {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host-1");
+        let mut initial = list(
+            vec![summary("s1", "/work/alpha", 30, false)],
+            "remote",
+            true,
+        );
+        initial.workspaces = vec![
+            workspace("/work/alpha", "agent-a"),
+            workspace("/work/beta", "agent-a"),
+            workspace("/work/gamma", "agent-b"),
+        ];
+        store.apply_page(token, "host-1", &initial, &HashMap::new(), &[], false);
+        assert_eq!(store.snapshot().workspaces.len(), 3);
+
+        // Selecting one workspace keeps the full Host catalog intact before and
+        // after the filtered page lands.
+        assert!(store.set_cwd_filter(Some("/work/alpha")));
+        assert_eq!(store.snapshot().workspaces.len(), 3);
+
+        let token2 = store.begin_load("host-1");
+        let mut scoped = list(
+            vec![summary("s1", "/work/alpha", 40, false)],
+            "remote",
+            true,
+        );
+        scoped.workspaces = vec![workspace("/work/alpha", "agent-a")];
+        store.apply_page(token2, "host-1", &scoped, &HashMap::new(), &[], false);
+        assert_eq!(store.snapshot().workspaces.len(), 3);
+
+        // Clearing the workspace filter must never shrink workspaces while the
+        // unfiltered reload is in flight.
+        assert!(store.set_cwd_filter(None));
+        assert_eq!(store.snapshot().workspaces.len(), 3);
+
+        // Search preserves Host workspaces too, while Agent filter narrows to
+        // that Agent's workspaces.
+        assert!(store.set_query("alpha"));
+        assert_eq!(store.snapshot().workspaces.len(), 3);
+        assert!(store.set_agent_filter(Some("agent-a")));
+        assert_eq!(
+            store
+                .snapshot()
+                .workspaces
+                .iter()
+                .map(|w| w.cwd.as_str())
+                .collect::<Vec<_>>(),
+            ["/work/alpha", "/work/beta"]
+        );
+
+        // Switching Host clears the cached Host workspace catalog.
+        let _ = store.begin_load("host-2");
+        assert!(store.snapshot().workspaces.is_empty());
+    }
+
+    #[test]
+    fn switching_agent_filter_clears_incompatible_cwd_and_query_preserves_counts() {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host-1");
+        let mut initial = list(
+            vec![summary("s1", "/work/alpha", 30, false)],
+            "remote",
+            true,
+        );
+        let mut alpha = workspace("/work/alpha", "agent-a");
+        alpha.session_count = 7;
+        let mut gamma = workspace("/work/gamma", "agent-b");
+        gamma.session_count = 4;
+        initial.workspaces = vec![alpha, gamma];
+        store.apply_page(token, "host-1", &initial, &HashMap::new(), &[], false);
+
+        // Search page with reduced hit counts must not overwrite authoritative
+        // Host workspace session counts.
+        assert!(store.set_query("s1"));
+        let token_q = store.begin_load("host-1");
+        let mut q_page = list(
+            vec![summary("s1", "/work/alpha", 30, false)],
+            "remote",
+            true,
+        );
+        let mut hit = workspace("/work/alpha", "agent-a");
+        hit.session_count = 1;
+        q_page.workspaces = vec![hit];
+        store.apply_page(token_q, "host-1", &q_page, &HashMap::new(), &[], false);
+        assert_eq!(
+            store
+                .snapshot()
+                .workspaces
+                .iter()
+                .find(|w| w.cwd == "/work/alpha")
+                .expect("alpha")
+                .session_count,
+            7
+        );
+
+        // Selecting /work/alpha (agent-a only) then switching Agent filter to
+        // agent-b must clear the now-invisible cwd_filter.
+        assert!(store.set_query(""));
+        assert!(store.set_cwd_filter(Some("/work/alpha")));
+        assert_eq!(store.snapshot().cwd_filter.as_deref(), Some("/work/alpha"));
+        assert!(store.set_agent_filter(Some("agent-b")));
+        assert_eq!(store.snapshot().cwd_filter, None);
+    }
+
+    #[test]
+    fn reconcile_disabled_agent_filter_does_not_overwrite_host_workspaces() {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host-1");
+        let mut initial = list(
+            vec![summary("s1", "/work/alpha", 30, false)],
+            "remote",
+            true,
+        );
+        initial.workspaces = vec![
+            workspace("/work/alpha", "agent-a"),
+            workspace("/work/beta", "agent-b"),
+        ];
+        store.apply_page(
+            token,
+            "host-1",
+            &initial,
+            &HashMap::new(),
+            &[agent("agent-a", "A", true), agent("agent-b", "B", true)],
+            false,
+        );
+
+        // Request was scoped to agent-a, which becomes Disabled in the reply.
+        assert!(store.set_agent_filter(Some("agent-a")));
+        let token2 = store.begin_load("host-1");
+        let mut filtered_reply = list(vec![], "remote", true);
+        filtered_reply.workspaces = vec![workspace("/work/alpha", "agent-a")];
+        let mut disabled_a = agent("agent-a", "A", false);
+        disabled_a.availability = crate::app_state::snapshot::AgentAvailability::Disabled;
+        store.apply_page(
+            token2,
+            "host-1",
+            &filtered_reply,
+            &HashMap::new(),
+            &[disabled_a, agent("agent-b", "B", true)],
+            false,
+        );
+
+        // Reconciling agent-a to None must NOT treat `filtered_reply` as an
+        // unfiltered Host page and wipe /work/beta from host_workspaces.
+        assert_eq!(store.snapshot().agent_filter, None);
+        assert_eq!(store.snapshot().workspaces.len(), 2);
+    }
+
+    #[test]
+    fn hidden_agent_needs_confirmation_count_survives_agent_filter() {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host-1");
+        let mut s_a = summary("s-a", "/work/alpha", 30, false);
+        s_a.instance_id = "agent-a".to_owned();
+        let mut s_b = summary("s-b", "/work/beta", 40, false);
+        s_b.instance_id = "agent-b".to_owned();
+        s_b.needs_confirmation = true;
+        let initial = list(vec![s_a, s_b], "remote", true);
+        store.apply_page(
+            token,
+            "host-1",
+            &initial,
+            &HashMap::new(),
+            &[agent("agent-a", "A", true), agent("agent-b", "B", true)],
+            false,
+        );
+
+        // Filtering to agent-a hides s-b from `rows`, yet agent-b must still
+        // report `needs_confirmation_count == 1` so UI attention cues fire.
+        assert!(store.set_agent_filter(Some("agent-a")));
+        let snap = store.snapshot();
+        assert_eq!(snap.rows.len(), 1);
+        let agent_a = snap
+            .agents
+            .iter()
+            .find(|a| a.agent_id == "agent-a")
+            .expect("agent-a");
+        let agent_b = snap
+            .agents
+            .iter()
+            .find(|a| a.agent_id == "agent-b")
+            .expect("agent-b");
+        assert_eq!(agent_a.needs_confirmation_count, 0);
+        assert_eq!(agent_b.needs_confirmation_count, 1);
+    }
+
+    #[test]
+    fn scoped_page_updates_existing_and_merges_new_host_workspaces_sorted_and_query_never_pollutes()
+    {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host-1");
+        let mut alpha = workspace("/work/alpha", "agent-a");
+        alpha.session_count = 3;
+        alpha.active_count = 0;
+        alpha.latest_updated_at_unix_ms = 100;
+        let mut beta = workspace("/work/beta", "agent-a");
+        beta.session_count = 2;
+        beta.latest_updated_at_unix_ms = 200;
+        let mut initial = list(
+            vec![summary("s1", "/work/alpha", 100, false)],
+            "remote",
+            true,
+        );
+        initial.workspaces = vec![beta, alpha];
+        store.apply_page(token, "host-1", &initial, &HashMap::new(), &[], false);
+
+        // Non-query scoped refresh updates existing workspace counts in place
+        // and merges newly discovered workspaces sorted by recency.
+        assert!(store.set_cwd_filter(Some("/work/alpha")));
+        let token2 = store.begin_load("host-1");
+        let mut alpha_updated = workspace("/work/alpha", "agent-a");
+        alpha_updated.session_count = 4;
+        alpha_updated.active_count = 1;
+        alpha_updated.latest_updated_at_unix_ms = 300;
+        let mut gamma = workspace("/work/gamma", "agent-a");
+        gamma.session_count = 1;
+        gamma.latest_updated_at_unix_ms = 250;
+        let mut scoped = list(
+            vec![summary("s1", "/work/alpha", 300, false)],
+            "remote",
+            true,
+        );
+        scoped.workspaces = vec![alpha_updated, gamma];
+        store.apply_page(token2, "host-1", &scoped, &HashMap::new(), &[], false);
+
+        let workspaces = store.snapshot().workspaces;
+        assert_eq!(
+            workspaces
+                .iter()
+                .map(|w| w.cwd.as_str())
+                .collect::<Vec<_>>(),
+            ["/work/alpha", "/work/gamma", "/work/beta"]
+        );
+        assert_eq!(workspaces[0].session_count, 4);
+        assert_eq!(workspaces[0].active_count, 1);
+
+        // A query-scoped page with a newly seen workspace must NOT pollute
+        // `host_workspaces` with partial hit counts.
+        assert!(store.set_query("delta"));
+        let token3 = store.begin_load("host-1");
+        let mut query_reply = list(vec![], "remote", true);
+        query_reply.workspaces = vec![workspace("/work/delta", "agent-a")];
+        store.apply_page(token3, "host-1", &query_reply, &HashMap::new(), &[], false);
+        assert!(!store
+            .snapshot()
+            .workspaces
+            .iter()
+            .any(|w| w.cwd == "/work/delta"));
+    }
+
+    #[test]
+    fn host_workspaces_lifecycle_shared_cwd_unfiltered_replace_and_clears() {
+        let mut store = SessionListStore::default();
+        let token0 = store.begin_load("host-1");
+        // When host_workspaces is empty, set_agent_filter preserves cwd_filter.
+        assert!(store.set_cwd_filter(Some("/work/shared")));
+        assert!(store.set_agent_filter(Some("agent-a")));
+        assert_eq!(store.snapshot().cwd_filter.as_deref(), Some("/work/shared"));
+
+        // Scoped fallback when host_workspaces is empty uses incoming workspaces.
+        let mut fallback_page = list(vec![], "remote", true);
+        fallback_page.workspaces = vec![workspace("/work/shared", "agent-a")];
+        store.apply_page(
+            token0,
+            "host-1",
+            &fallback_page,
+            &HashMap::new(),
+            &[],
+            false,
+        );
+        assert_eq!(store.snapshot().workspaces.len(), 1);
+
+        // Unfiltered page replaces host_workspaces completely.
+        assert!(store.set_agent_filter(None));
+        assert!(store.set_cwd_filter(None));
+        let token1 = store.begin_load("host-1");
+        let mut full = list(
+            vec![summary("s1", "/work/shared", 50, false)],
+            "remote",
+            true,
+        );
+        full.workspaces = vec![
+            workspace("/work/shared", "agent-a"),
+            workspace("/work/shared", "agent-b"),
+            workspace("/work/only-a", "agent-a"),
+        ];
+        store.apply_page(token1, "host-1", &full, &HashMap::new(), &[], false);
+        assert_eq!(store.snapshot().workspaces.len(), 3);
+
+        // Switching to another Agent that shares the same cwd preserves cwd_filter.
+        assert!(store.set_cwd_filter(Some("/work/shared")));
+        assert!(store.set_agent_filter(Some("agent-b")));
+        assert_eq!(store.snapshot().cwd_filter.as_deref(), Some("/work/shared"));
+        // Clearing agent_filter to None also preserves cwd_filter.
+        assert!(store.set_agent_filter(None));
+        assert_eq!(store.snapshot().cwd_filter.as_deref(), Some("/work/shared"));
+
+        // Toggling shows_archived while cwd_filter is active preserves host_workspaces.
+        assert!(store.set_shows_archived(true));
+        assert_eq!(store.snapshot().workspaces.len(), 3);
+
+        // apply_no_enabled_agents clears host_workspaces.
+        let token2 = store.begin_load("host-1");
+        store.apply_no_enabled_agents(token2, "host-1", &[]);
+        assert!(store.snapshot().workspaces.is_empty());
+
+        // Repopulate and verify reset_identity clears host_workspaces.
+        assert!(store.set_cwd_filter(None));
+        let token3 = store.begin_load("host-1");
+        store.apply_page(token3, "host-1", &full, &HashMap::new(), &[], false);
+        assert_eq!(store.snapshot().workspaces.len(), 3);
+        store.reset_identity();
+        assert!(store.snapshot().workspaces.is_empty());
     }
 }
