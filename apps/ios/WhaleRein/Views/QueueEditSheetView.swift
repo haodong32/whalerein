@@ -17,7 +17,7 @@ struct QueueEditSheet: View {
 
     var body: some View {
         NavigationStack {
-            List {
+            Form {
                 if let errorKey {
                     Section {
                         Label(errorKey.key, systemImage: "exclamationmark.triangle.fill")
@@ -25,16 +25,11 @@ struct QueueEditSheet: View {
                             .foregroundStyle(.red)
                     }
                 }
-                Section {
-                    TextField(L10n.conversationDraftPlaceholder.key, text: $text, axis: .vertical)
-                        .lineLimit(3...8)
-                        .focused($isFocused)
-                        .disabled(isSaving)
-                }
+                TextField(L10n.conversationDraftPlaceholder.key, text: $text, axis: .vertical)
+                    .lineLimit(3...8)
+                    .focused($isFocused)
+                    .disabled(isSaving)
             }
-            .listStyle(.insetGrouped)
-            .scrollContentBackground(.hidden)
-            .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle(L10nKey.queueEdit.key)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -58,6 +53,5 @@ struct QueueEditSheet: View {
                 if autoFocus { isFocused = true }
             }
         }
-        .presentationBackground(Color(.systemGroupedBackground))
     }
 }

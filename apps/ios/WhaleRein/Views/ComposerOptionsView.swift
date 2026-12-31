@@ -89,8 +89,6 @@ struct ComposerOptionsView: View {
                 selectionStatus
             }
             .listStyle(.insetGrouped)
-            .scrollContentBackground(.hidden)
-            .background(Color(.systemGroupedBackground))
             .navigationTitle(Text("composer.sessionOptions"))
             .inlineNavigationTitle()
             .toolbar {
@@ -111,7 +109,6 @@ struct ComposerOptionsView: View {
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
-        .presentationBackground(Color(.systemGroupedBackground))
     }
 
     // MARK: - Reasoning effort (top)
