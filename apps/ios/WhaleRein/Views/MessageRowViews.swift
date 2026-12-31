@@ -31,7 +31,7 @@ struct MessageRowView: View {
             if showsTimeDivider, let label = MessageTimestampFormatter.dividerLabel(unixMs: item.authoredAtUnixMs) {
                 Text(verbatim: label)
                     .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.vertical, 4)
             }
@@ -234,7 +234,7 @@ struct MessageRowView: View {
         }
         .padding(10)
         .background(
-            Color(.systemBackground),
+            Color(.tertiarySystemBackground),
             in: RoundedRectangle(cornerRadius: 12, style: .continuous)
         )
         .overlay {
@@ -490,7 +490,8 @@ struct MessageRowView: View {
 private enum MessageTimestampFormatter {
     private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
-        f.dateFormat = "HH:mm"
+        f.dateStyle = .none
+        f.timeStyle = .short
         return f
     }()
 

@@ -26,26 +26,40 @@ struct ComposerModelOptionsListView: View {
                 }
                 .accessibilityIdentifier("composer.model.loading")
             }
-        } else if let picker, !picker.groups.isEmpty {
-            if picker.showGroups {
-                ForEach(picker.groups, id: \.id) { group in
+        } else if let picker {
+            if !picker.groups.isEmpty {
+                if picker.showGroups {
+                    let lastGroupId = picker.groups.last?.id
+                    ForEach(picker.groups, id: \.id) { group in
+                        Section {
+                            ForEach(group.models, id: \.self) { model in
+                                modelRow(model)
+                            }
+                        } header: {
+                            Text(verbatim: group.name)
+                        } footer: {
+                            if group.id == lastGroupId {
+                                Text(L10nKey.modelDefaultEffectDisclosure.key)
+                            }
+                        }
+                    }
+                } else if let group = picker.groups.first {
                     Section {
                         ForEach(group.models, id: \.self) { model in
                             modelRow(model)
                         }
                     } header: {
-                        Text(verbatim: group.name)
+                        Text(L10nKey.modelTitle.key)
+                    } footer: {
+                        Text(L10nKey.modelDefaultEffectDisclosure.key)
                     }
                 }
-            } else if let group = picker.groups.first {
+            } else if picker.failures.isEmpty {
                 Section {
-                    ForEach(group.models, id: \.self) { model in
-                        modelRow(model)
-                    }
-                } header: {
-                    Text(L10nKey.modelTitle.key)
-                } footer: {
-                    Text(L10nKey.modelDefaultEffectDisclosure.key)
+                    Text(L10nKey.modelUnavailable.key)
+                        .foregroundStyle(.secondary)
+                    Button(L10nKey.modelReload.key) { onReload() }
+                        .accessibilityIdentifier("composer.model.reloadEmpty")
                 }
             }
             if !picker.failures.isEmpty {

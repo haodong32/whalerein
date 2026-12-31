@@ -39,10 +39,13 @@ each OpenCode workspace location over the
   `approval.decide` (live `permission.asked`/`permission.replied` events plus
   on-demand `ctx.permission.list` hydration and single-winner arbitration via
   `@whalerein/app-server-kit`).
+- **Attachments**: `attachment.open`, `attachment.pull`, `attachment.close` for
+  verified local Markdown images promoted from assistant replies via
+  `@whalerein/app-server-kit`.
 - **Bulk transport**: `rpc.bulk` for `session.state`, `session.send`, and
   `session.history`.
 - **Unadvertised** (`unsupported_capability`): `session.fork`, `session.wait`,
-  `session.cancel_wait`, `queue.*`, `question.*`, `attachment.*`.
+  `session.cancel_wait`, `queue.*`, `question.content`, `question.abort_answer`.
 
 ## Verification
 

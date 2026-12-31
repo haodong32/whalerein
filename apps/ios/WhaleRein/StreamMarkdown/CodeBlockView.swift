@@ -179,7 +179,7 @@ struct StreamMarkdownCodeBlockView: View {
                 lineNumberGutter(count: slice.lineCount)
                     .padding(.vertical, 8)
             }
-            ScrollView(.horizontal, showsIndicators: false) {
+            ScrollView(.horizontal, showsIndicators: true) {
                 Text(theme.highlightedCode(slice.content, spans: slice.spans))
                     .textSelection(.enabled)
                     .fixedSize(horizontal: true, vertical: false)

@@ -28,7 +28,7 @@ struct StreamMarkdownTableView: View {
         VStack(alignment: .leading, spacing: 0) {
             ViewThatFits(in: .horizontal) {
                 tableGrid(expandToFill: true)
-                ScrollView(.horizontal, showsIndicators: false) {
+                ScrollView(.horizontal, showsIndicators: true) {
                     tableGrid(expandToFill: false)
                         .fixedSize(horizontal: true, vertical: false)
                 }

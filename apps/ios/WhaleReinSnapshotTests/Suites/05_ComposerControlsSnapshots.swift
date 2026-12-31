@@ -791,6 +791,7 @@ final class Composer05PendingQueueSnapshots: XCTestCase {
             background: background,
             sheet: QueueEditSheet(
                 text: .constant("Add a dark snapshot for the approval card"),
+                autoFocus: false,
                 onCancel: {},
                 onSave: { _ in }
             ),

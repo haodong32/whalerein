@@ -15,7 +15,9 @@ struct InlineImageGalleryView: View {
     let sessionId: String
     var cornerRadius: CGFloat = InlineImageAttachmentModel.cornerRadius
 
+    @Namespace private var zoomNamespace
     @State private var presentation: ImageLightboxPresentation?
+    @State private var activeSourceIndex: Int = 0
     /// References whose ensure Core rejected before a transfer existed.
     @State private var failedReferences: Set<String> = []
 
@@ -55,8 +57,16 @@ struct InlineImageGalleryView: View {
             .fullScreenCover(item: $presentation) { presentation in
                 ImageLightboxView(
                     items: presentation.items,
-                    initialIndex: presentation.index
+                    initialIndex: presentation.index,
+                    usesZoomTransition: true,
+                    onPageChange: { newIndex in
+                        if presentation.items.indices.contains(newIndex),
+                           let source = presentation.items[newIndex].sourceIndex {
+                            activeSourceIndex = source
+                        }
+                    }
                 )
+                .navigationTransition(.zoom(sourceID: activeSourceIndex, in: zoomNamespace))
             }
     }
 
@@ -111,6 +121,7 @@ struct InlineImageGalleryView: View {
                         .allowsHitTesting(false)
                 }
             }
+            .matchedTransitionSource(id: index, in: zoomNamespace)
         }
     }
 
@@ -204,10 +215,12 @@ struct InlineImageGalleryView: View {
                 name: attachment.name,
                 byteSize: attachment.size,
                 pixelWidth: attachment.width > 0 ? Int(attachment.width) : nil,
-                pixelHeight: attachment.height > 0 ? Int(attachment.height) : nil
+                pixelHeight: attachment.height > 0 ? Int(attachment.height) : nil,
+                sourceIndex: min(index, InlineImageGalleryLayout.maximumVisible - 1)
             ))
         }
         guard !items.isEmpty else { return }
+        activeSourceIndex = min(cellIndex, InlineImageGalleryLayout.maximumVisible - 1)
         presentation = ImageLightboxPresentation(items: items, index: requestedIndex)
     }
 }

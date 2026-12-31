@@ -18,6 +18,7 @@ struct ImageLightboxItem: Hashable, Identifiable, Sendable {
     let byteSize: UInt64
     var pixelWidth: Int? = nil
     var pixelHeight: Int? = nil
+    var sourceIndex: Int? = nil
 
     /// Stable identity for `ForEach`/paging; the verified file URL is unique
     /// per occurrence.

@@ -65,6 +65,11 @@ final class ImagePipeline: @unchecked Sendable {
     /// decoded bitmap, so `cachedImage` can answer without stat-ing the file.
     /// Written only when a decode commits a bitmap and cleared by `purge()`.
     private var identityIndex: [String: String] = [:]
+    /// Maps `<path>` to `(maxPixel, cacheKey)` of the largest decoded bitmap
+    /// currently indexed for that file, so opening the full-screen viewer can
+    /// paint the inline bitmap immediately on frame 0 while the full-res
+    /// decode finishes in the background. Cleared atomically by `purge()`.
+    private var largestByPath: [String: (maxPixel: Int, key: String)] = [:]
     private var startedDecodes = 0
     private var joinedDecodes = 0
     private let decodeQueue = DispatchQueue(
@@ -111,6 +116,7 @@ final class ImagePipeline: @unchecked Sendable {
             let tasks = inFlight.values.map(\.task)
             inFlight.removeAll()
             identityIndex.removeAll()
+            largestByPath.removeAll()
             cache.removeAllObjects()
             return tasks
         }
@@ -159,16 +165,24 @@ final class ImagePipeline: @unchecked Sendable {
 
     /// Synchronous, memory-only lookup for a full-screen bitmap.
     ///
-    /// The viewer asks for the bitmap it already decoded inline (or a previous
-    /// visit decoded), so opening the viewer paints the first frame instead of
-    /// flashing a spinner on top of an image the app already holds.
+    /// Checks the exact full-screen budget first, then falls back to the
+    /// largest already-decoded bitmap for the same file (such as the inline
+    /// transcript render), so the zoom transition paints an image on frame 0
+    /// instead of flashing a blank canvas or spinner.
     func cachedFullImage(at url: URL, maxPixel: Int = ImagePipeline.fullImageMaxPixel) -> UIImage? {
         let budget = Self.fullPixelBudget(for: maxPixel)
         guard budget >= 1 else { return nil }
         let identity = Self.identityKey(url: url, maxPixel: budget)
-        let key: String? = lock.withLock { identityIndex[identity] }
-        guard let key else { return nil }
-        return cache.object(forKey: key as NSString)
+        let (exactKey, fallbackKey): (String?, String?) = lock.withLock {
+            (identityIndex[identity], largestByPath[url.path]?.key)
+        }
+        if let exactKey, let exact = cache.object(forKey: exactKey as NSString) {
+            return exact
+        }
+        if let fallbackKey, let fallback = cache.object(forKey: fallbackKey as NSString) {
+            return fallback
+        }
+        return nil
     }
 
     /// Shared decode/cache path used by every async entry point.
@@ -227,6 +241,9 @@ final class ImagePipeline: @unchecked Sendable {
                 guard ticket.isOwner, let decoded else { return true }
                 cache.setObject(decoded, forKey: key as NSString, cost: Self.cost(of: decoded))
                 identityIndex[Self.identityKey(url: url, maxPixel: maxPixel)] = key
+                if largestByPath[url.path].map({ maxPixel >= $0.maxPixel }) ?? true {
+                    largestByPath[url.path] = (maxPixel, key)
+                }
                 return true
             }
             return identityStillCurrent ? decoded : nil

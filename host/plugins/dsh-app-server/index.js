@@ -1,5 +1,10 @@
 import {
-  cleanupDeadEndpoints, createApprovalArbiter, createRequestDedupe, runtimeDirectory, startTransport,
+  cleanupDeadEndpoints,
+  createApprovalArbiter,
+  createRequestDedupe,
+  createWorkspaceImageRegistry,
+  runtimeDirectory,
+  startTransport,
 } from '@whalerein/app-server-kit'
 
 import { createAttachments } from './src/attachments.js'
@@ -67,12 +72,18 @@ export function apply(ctx, config = {}) {
     const identity = await createIdentity(ctx.get('profileContext'))
     if (closed) return
     previewTrace = createPreviewTrace()
+    const workspaceImages = createWorkspaceImageRegistry()
     sessions = createSessions(ctx, {
       pendingQueueEnabled: config.pendingQueueEnabled,
       previewTrace,
       hasPendingApproval: approval ? sessionId => approval.hasPending(sessionId) : () => false,
+      workspaceImages,
     })
-    const attachments = createAttachments(ctx.get('attachments'))
+    const hasSessionHistory = 'session.history' in sessions.methods || 'session.watch' in sessions.methods
+    const attachments = createAttachments(
+      ctx.get('attachments'),
+      { workspaceImages: hasSessionHistory ? workspaceImages : null },
+    )
     const methods = { ...sessions.methods, ...attachments }
     const capabilities = new Set([...sessions.capabilities, ...Object.keys(methods)])
     const features = { ...sessions.features, attachments: 'attachment.open' in attachments }

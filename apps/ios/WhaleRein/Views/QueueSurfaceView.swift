@@ -11,6 +11,7 @@ struct PendingQueueStrip: View {
     @State private var expanded: Bool
     @State private var editingItem: QueueItemView?
     @State private var editingText = ""
+    @State private var savingItemId: String?
 
     init(
         bridge: AppStateBridge,
@@ -24,8 +25,7 @@ struct PendingQueueStrip: View {
 
     private var items: [QueueItemView] { bridge.conversation?.queue?.items ?? [] }
     private var sessionKey: String {
-        guard let session = bridge.conversation?.session else { return "" }
-        return "\(session.hostId)/\(session.sessionId)"
+        bridge.conversation?.session.map { "\($0.hostId)/\($0.sessionId)" } ?? ""
     }
     private var title: String {
         String(format: L10n.conversationQueueTitle.string, Int64(items.count))
@@ -85,28 +85,40 @@ struct PendingQueueStrip: View {
         .onChange(of: sessionKey) { _, _ in
             expanded = false
             editingItem = nil
+            savingItemId = nil
         }
         .onChange(of: items.map(\.itemId)) { _, itemIds in
             if let editing = editingItem, !itemIds.contains(editing.itemId) {
                 editingItem = nil
             }
+            if let savingId = savingItemId, !itemIds.contains(savingId) {
+                savingItemId = nil
+            }
         }
         .sheet(item: $editingItem) { item in
+            let isSaving = savingItemId == item.itemId
             QueueEditSheet(
                 text: $editingText,
-                onCancel: { editingItem = nil },
-                onSave: { trimmed in
+                isSaving: isSaving,
+                errorKey: bridge.conversationActionError,
+                onCancel: {
+                    if savingItemId == item.itemId { savingItemId = nil }
                     editingItem = nil
+                },
+                onSave: { trimmed in
+                    guard savingItemId == nil else { return }
+                    savingItemId = item.itemId
                     Task {
-                        await bridge.performQueueAction(
-                            itemId: item.itemId,
-                            action: .edit,
-                            text: trimmed
-                        )
+                        await bridge.performQueueAction(itemId: item.itemId, action: .edit, text: trimmed)
+                        if savingItemId == item.itemId { savingItemId = nil }
+                        if editingItem?.itemId == item.itemId, bridge.conversationActionError == nil {
+                            editingItem = nil
+                        }
                     }
                 }
             )
-            .presentationDetents([.medium])
+            .interactiveDismissDisabled(isSaving)
+            .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
     }
@@ -242,42 +254,8 @@ struct PendingQueuePill: View {
             }
         }
         .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .layoutPriority(1)
         .accessibilityIdentifier("queue.header")
-    }
-}
-
-struct QueueEditSheet: View {
-    @Binding var text: String
-    let onCancel: () -> Void
-    let onSave: (String) -> Void
-    @FocusState private var isFocused: Bool
-
-    private var trimmed: String {
-        text.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                TextField(L10n.conversationDraftPlaceholder.key, text: $text, axis: .vertical)
-                    .lineLimit(3...8)
-                    .focused($isFocused)
-            }
-            .navigationTitle(L10nKey.queueEdit.key)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(L10n.commonCancel.key, action: onCancel)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(L10nKey.queueSaveEdit.key) {
-                        guard !trimmed.isEmpty else { return }
-                        onSave(trimmed)
-                    }
-                    .disabled(trimmed.isEmpty)
-                }
-            }
-            .onAppear { isFocused = true }
-        }
     }
 }

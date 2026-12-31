@@ -142,7 +142,7 @@ struct ComposerOptionsView: View {
                     }
                 }
             }
-        } else {
+        } else if !(isModelLoading || (picker == nil && management?.catalogError == nil)) {
             Section {
                 Text("composer.reasoningUnavailable")
                     .foregroundStyle(.secondary)

@@ -378,6 +378,15 @@ struct TranscriptScrollAnchor: Equatable {
     }
 }
 
+/// Delta reported by `TranscriptGeometrySampler` when viewport geometry changes.
+struct TranscriptGeometryChange: Equatable {
+    /// Net shift of the visible bottom edge in content coordinates: positive
+    /// when the visible area shrinks from the bottom (keyboard/composer rises),
+    /// negative when it expands (keyboard/composer dismisses). Zero on initial
+    /// `0 -> non-zero` viewport layout.
+    let visibleBottomDelta: CGFloat
+}
+
 /// Detects changes in the three geometry signals the transcript must react to.
 ///
 /// `contentSize.height` is compared against `nil` on the first sample and
@@ -398,15 +407,47 @@ struct TranscriptGeometrySampler: Equatable {
         adjustedTopInset: CGFloat,
         adjustedBottomInset: CGFloat
     ) -> Bool {
+        consumeChange(
+            viewportHeight: viewportHeight,
+            contentHeight: contentHeight,
+            adjustedTopInset: adjustedTopInset,
+            adjustedBottomInset: adjustedBottomInset
+        ) != nil
+    }
+
+    /// Returns the geometry change when any signal changed since the previous
+    /// sample, or `nil` when all four signals are unchanged.
+    mutating func consumeChange(
+        viewportHeight: CGFloat,
+        contentHeight: CGFloat,
+        adjustedTopInset: CGFloat,
+        adjustedBottomInset: CGFloat
+    ) -> TranscriptGeometryChange? {
         let changed = lastViewportHeight != viewportHeight
             || lastContentHeight != contentHeight
             || lastAdjustedTopInset != adjustedTopInset
             || lastAdjustedBottomInset != adjustedBottomInset
+        let visibleBottomDelta: CGFloat
+        if let prevViewport = lastViewportHeight,
+           let prevBottom = lastAdjustedBottomInset,
+           prevViewport > 0,
+           viewportHeight > 0 {
+            visibleBottomDelta = (prevViewport - viewportHeight)
+                + (adjustedBottomInset - prevBottom)
+        } else {
+            visibleBottomDelta = 0
+        }
         lastViewportHeight = viewportHeight
         lastContentHeight = contentHeight
         lastAdjustedTopInset = adjustedTopInset
         lastAdjustedBottomInset = adjustedBottomInset
-        return changed
+        return changed ? TranscriptGeometryChange(visibleBottomDelta: visibleBottomDelta) : nil
+    }
+
+    /// Advances only the recorded bottom inset so an explicit bottom-inset
+    /// transaction does not swallow concurrent viewport or content-size deltas.
+    mutating func syncAdjustedBottomInset(_ adjustedBottomInset: CGFloat) {
+        lastAdjustedBottomInset = adjustedBottomInset
     }
 }
 

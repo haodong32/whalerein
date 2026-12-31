@@ -15,6 +15,9 @@ struct ImageLightboxView: View {
     @State private var model: ImageLightboxModel
     @State private var dragTranslation: CGSize = .zero
     @State private var pinchStartScale: Double?
+    @State private var scrollPage: Int?
+    private let usesZoomTransition: Bool
+    private let onPageChange: ((Int) -> Void)?
 
     /// Debug-only fixed bitmaps so golden snapshots can capture the viewer
     /// chrome with a real image instead of the asynchronous decode spinner.
@@ -26,20 +29,33 @@ struct ImageLightboxView: View {
     /// Golden-snapshot constructor with fixed bitmaps for the pages.
     init(items: [ImageLightboxItem], initialIndex: Int = 0, debugImages: [String: UIImage]) {
         self.debugImages = debugImages
-        _model = State(initialValue: ImageLightboxModel(
+        self.usesZoomTransition = false
+        self.onPageChange = nil
+        let initialModel = ImageLightboxModel(
             items: items,
             initialIndex: initialIndex,
             save: { url in await ImageLightboxPhotoLibrary.save(url) }
-        ))
+        )
+        _model = State(initialValue: initialModel)
+        _scrollPage = State(initialValue: initialModel.index)
     }
     #endif
 
-    init(items: [ImageLightboxItem], initialIndex: Int = 0) {
-        _model = State(initialValue: ImageLightboxModel(
+    init(
+        items: [ImageLightboxItem],
+        initialIndex: Int = 0,
+        usesZoomTransition: Bool = false,
+        onPageChange: ((Int) -> Void)? = nil
+    ) {
+        self.usesZoomTransition = usesZoomTransition
+        self.onPageChange = onPageChange
+        let initialModel = ImageLightboxModel(
             items: items,
             initialIndex: initialIndex,
             save: { url in await ImageLightboxPhotoLibrary.save(url) }
-        ))
+        )
+        _model = State(initialValue: initialModel)
+        _scrollPage = State(initialValue: initialModel.index)
     }
 
     var body: some View {
@@ -49,7 +65,8 @@ struct ImageLightboxView: View {
                 Color.black
                     .opacity(backgroundOpacity)
                     .ignoresSafeArea()
-                pager(pixelBudget: pixelBudget)
+                pager(size: proxy.size, pixelBudget: pixelBudget)
+                    .ignoresSafeArea()
                     .offset(y: dragTranslation.height)
                     .scaleEffect(backgroundScale)
                 chrome
@@ -63,24 +80,54 @@ struct ImageLightboxView: View {
             }
         }
         .statusBarHidden()
-        .preferredColorScheme(.dark)
-        .simultaneousGesture(dismissGesture)
+        // Scope dark appearance to the lightbox subtree instead of
+        // `.preferredColorScheme(.dark)`, which mutates the presenting window's
+        // interface style mid-zoom and flashes the underlying conversation page
+        // black and back to white in Light Mode.
+        .environment(\.colorScheme, .dark)
+        .presentationBackground(.black)
+        .simultaneousGesture(dismissGesture, isEnabled: !usesZoomTransition)
+        .onChange(of: model.index) { _, newIndex in
+            onPageChange?(newIndex)
+        }
     }
 
     // MARK: - Paging
 
-    private func pager(pixelBudget: Int) -> some View {
-        TabView(selection: Binding(
-            get: { model.index },
-            set: { model.select($0) }
-        )) {
-            ForEach(Array(model.items.enumerated()), id: \.offset) { entry in
-                page(item: entry.element, offset: entry.offset, pixelBudget: pixelBudget)
-                    .tag(entry.offset)
+    @ViewBuilder
+    private func pager(size: CGSize, pixelBudget: Int) -> some View {
+        // Render single-image viewers directly and multi-image viewers via
+        // SwiftUI paging `ScrollView` instead of `TabView(.page)`. The latter
+        // wraps `UIPageViewController`, whose lazy child mount leaves frame 0
+        // blank black during the `.navigationTransition(.zoom)` capture.
+        if model.items.count <= 1, let first = model.items.first {
+            page(item: first, offset: 0, pixelBudget: pixelBudget)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView(.horizontal) {
+                HStack(spacing: 0) {
+                    ForEach(Array(model.items.enumerated()), id: \.offset) { entry in
+                        page(item: entry.element, offset: entry.offset, pixelBudget: pixelBudget)
+                            .containerRelativeFrame([.horizontal, .vertical])
+                            .id(entry.offset)
+                    }
+                }
+                .scrollTargetLayout()
+            }
+            .scrollIndicators(.hidden)
+            .scrollTargetBehavior(.paging)
+            .scrollPosition(id: $scrollPage)
+            .onChange(of: scrollPage) { _, newValue in
+                if let newValue, newValue != model.index {
+                    model.select(newValue)
+                }
+            }
+            .onChange(of: model.index) { _, newValue in
+                if scrollPage != newValue {
+                    scrollPage = newValue
+                }
             }
         }
-        .tabViewStyle(.page(indexDisplayMode: .never))
-        .ignoresSafeArea()
     }
 
     private func page(item: ImageLightboxItem, offset: Int, pixelBudget: Int) -> some View {

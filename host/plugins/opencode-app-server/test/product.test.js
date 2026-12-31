@@ -81,6 +81,6 @@ test('declares the method policy: implemented, known, deduped and bulk sets', ()
     live_reasoning: true,
     tool_activity: true,
     conversation_notices: true,
-    attachments: false,
+    attachments: true,
   })
 })

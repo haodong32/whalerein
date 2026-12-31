@@ -85,7 +85,7 @@ struct QuestionCardView: View {
                     Spacer(minLength: 4)
                     if isSubmitting {
                         ProgressView().controlSize(.small)
-                    } else if pager == nil {
+                    } else {
                         Image(systemName: "chevron.right")
                             .font(.footnote.weight(.semibold))
                             .foregroundStyle(.tertiary)
@@ -94,7 +94,6 @@ struct QuestionCardView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(batch.contentUnavailable)
 
             if let pager, !isSubmitting {
                 PendingSlotPagerControls(pager: pager)
@@ -157,10 +156,10 @@ struct QuestionCardView: View {
                     if batch.canCancel {
                         Section {
                             Button(role: .destructive) {
-                                feedback += 1
                                 Task {
                                     await bridge.cancelQuestion(batchId: batch.batchId)
                                     if bridge.conversationActionError == nil {
+                                        feedback += 1
                                         showsSheet = false
                                     }
                                 }
@@ -189,7 +188,6 @@ struct QuestionCardView: View {
                         ProgressView()
                     } else {
                         Button(L10nKey.questionsSubmit.key) {
-                            feedback += 1
                             Task { await submit() }
                         }
                         .disabled(!canSubmit)
@@ -274,6 +272,7 @@ struct QuestionCardView: View {
         let answers = draft.answers(for: batch)
         await bridge.answerQuestions(batchId: batch.batchId, answers: answers)
         if bridge.conversationActionError == nil {
+            feedback += 1
             showsSheet = false
         }
     }

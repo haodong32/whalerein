@@ -34,15 +34,15 @@ struct ComposerInputRowView: View {
     private var hasSubmittableContent: Bool {
         hasText || !bridge.composerDraftItems.isEmpty
     }
-    /// Confirmed offline only: the transient reconnect window is a passive
-    /// readout in the navigation subtitle, not a composer action.
+    private var availabilityPresentation: ConversationAvailabilityPresentation {
+        ConversationAvailabilityPresentation.project(
+            availability: conversation?.availability,
+            agentName: conversation?.agentName,
+            error: conversation?.error
+        )
+    }
     private var isConfirmedOffline: Bool {
-        switch conversation?.availability {
-        case .hostOffline, .agentOffline, .unavailable:
-            return true
-        default:
-            return false
-        }
+        availabilityPresentation.isConfirmedOffline
     }
     private var canAct: Bool {
         guard !bridge.isSending(hostId: hostId, sessionId: sessionId),
@@ -134,7 +134,7 @@ struct ComposerInputRowView: View {
             HStack(alignment: .bottom, spacing: 4) {
                 ComposerAttachAnchorView(
                     hostName: hostName,
-                    isHostOnline: !isConfirmedOffline,
+                    isHostOnline: availabilityPresentation.isHostOnlineForPicker,
                     isCameraAvailable: intake.isCameraAvailable,
                     embedded: true,
                     isExpanded: $attachExpanded

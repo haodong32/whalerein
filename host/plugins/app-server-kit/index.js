@@ -47,6 +47,7 @@ export {
 export { bulkQuota, bulkMethods } from './src/bulk.js'
 
 export { createApprovalArbiter } from './src/arbiter.js'
+export { createAttachments, normalizeMediaType } from './src/attachments.js'
 
 export { createWatchBook, createActivityBook } from './src/watches.js'
 
@@ -76,3 +77,8 @@ export {
   boundedItems,
   asRpcError,
 } from './src/values.js'
+
+export {
+  createWorkspaceImageRegistry,
+  detectRasterMediaType,
+} from './src/markdown-images.js'

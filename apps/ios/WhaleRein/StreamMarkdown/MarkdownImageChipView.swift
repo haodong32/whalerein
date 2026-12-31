@@ -136,7 +136,7 @@ struct MarkdownImageChipRow: View {
             HStack(spacing: 7) {
                 Image(systemName: symbol(for: chip))
                     .font(.caption)
-                    .foregroundStyle(theme.linkColor)
+                    .foregroundStyle(openable == nil ? theme.secondaryLabel : theme.linkColor)
                 Text(verbatim: chip.label)
                     .font(theme.captionFont)
                     .foregroundStyle(openable == nil ? theme.label : theme.linkColor)
