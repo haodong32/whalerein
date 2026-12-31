@@ -816,7 +816,22 @@ pub async fn run(
             router.reset_connection();
         }
         reconnecting = true;
-        let (socket, connected_at) = match connect(&config).await {
+        // A blackholed TCP/TLS/WebSocket handshake can hold `connect` for its
+        // full bound. `run` is documented to run until `shutdown` changes, so
+        // race the handshake against the signal and leave cleanly; dropping the
+        // connect future closes its socket and leaves no task behind.
+        let connected = tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    discard_unsent_alerts_on_shutdown(&router, None, &mut undelivered_alerts);
+                    return Ok(());
+                }
+                continue;
+            }
+            connected = connect(&config) => connected,
+        };
+        let (socket, connected_at) = match connected {
             Some(Ok(socket)) => (socket, std::time::Instant::now()),
             Some(Err(error)) => return Err(error),
             None => {
