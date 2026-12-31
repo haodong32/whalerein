@@ -1,11 +1,14 @@
 import { createHash } from 'node:crypto'
-import { readFileSync, realpathSync, statSync } from 'node:fs'
-import { readFile, realpath, stat } from 'node:fs/promises'
-import { basename, extname, isAbsolute, resolve, sep } from 'node:path'
+import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from 'node:fs'
+import { open as openAsync, realpath } from 'node:fs/promises'
+import { basename, extname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const MAX_DEFAULT_ENTRIES = 256
 const MAX_DEFAULT_IMAGE_BYTES = 20 * 1024 * 1024
+const MAX_IMAGES_PER_MESSAGE = 16
+const OPEN_NOFOLLOW_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)
+const IS_WIN32 = process.platform === 'win32'
 
 const IMAGE_MEDIA_TYPES = new Map([
   ['.png', 'image/png'],
@@ -16,38 +19,139 @@ const IMAGE_MEDIA_TYPES = new Map([
   ['.heic', 'image/heic'],
 ])
 
-const STANDALONE_IMAGE_LINE = /^\s*!\[([^\]]*)\]\(([^)\r\n]+)\)\s*$/
-const FENCE_LINE = /^\s*(?:`{3,}|~{3,})/
+const FENCE_OPEN = /^\s*(`{3,}|~{3,})/
 
-function parseMarkdownImageTarget(rawTarget) {
-  let target = rawTarget.trim()
-  if (target.startsWith('<') && target.endsWith('>')) {
-    target = target.slice(1, -1).trim()
+function parseStandaloneImageLine(line) {
+  const trimmed = line.trim()
+  if (!trimmed.startsWith('![') || !trimmed.endsWith(')')) return null
+  // Find the matching `](` delimiter for alt text.
+  let depth = 0
+  let closeBracket = -1
+  for (let i = 1; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]
+    if (ch === '\\' && i + 1 < trimmed.length) {
+      i += 1
+      continue
+    }
+    if (ch === '[') depth += 1
+    else if (ch === ']') {
+      depth -= 1
+      if (depth === 0) {
+        closeBracket = i
+        break
+      }
+    }
+  }
+  if (closeBracket === -1 || trimmed[closeBracket + 1] !== '(') return null
+  const alt = trimmed.slice(2, closeBracket)
+  const rawDest = trimmed.slice(closeBracket + 2, -1).trim()
+  if (!rawDest) return null
+  return { alt, rawDest }
+}
+
+function parseMarkdownImageTarget(rawDest) {
+  let target = rawDest
+  if (target.startsWith('<')) {
+    const end = target.indexOf('>')
+    if (end === -1) return null
+    target = target.slice(1, end).trim()
   } else {
-    // Strip optional Markdown title: ![alt](/path.png "title")
-    const titleMatch = target.match(/^(\S+)\s+(?:"[^"]*"|'[^']*'|\([^)]*\))$/)
-    if (titleMatch) target = titleMatch[1]
+    // Strip optional Markdown title after whitespace: ![alt](/path.png "title")
+    const titleMatch = target.match(/^(.+?)\s+(?:"[^"]*"|'[^']*'|\([^)]*\))$/)
+    if (titleMatch) target = titleMatch[1].trim()
   }
   if (!target) return null
   if (/^(?:https?|data|mailto):/i.test(target)) return null
   if (/^file:/i.test(target)) {
     try {
-      return fileURLToPath(target)
+      const parsed = new URL(target)
+      // Reject remote UNC hostnames (e.g. file://attacker/share/a.png on Windows).
+      if (parsed.hostname && parsed.hostname.toLowerCase() !== 'localhost') return null
+      return fileURLToPath(parsed)
     } catch {
       return null
+    }
+  }
+  if (target.includes('%')) {
+    try {
+      return decodeURIComponent(target)
+    } catch {
+      return target
     }
   }
   return target
 }
 
 function isContainedPath(realTarget, realRoot) {
-  if (realTarget === realRoot) return false
-  const prefix = realRoot.endsWith(sep) ? realRoot : `${realRoot}${sep}`
-  return realTarget.startsWith(prefix)
+  const lhs = IS_WIN32 ? realTarget.toLowerCase() : realTarget
+  const rhs = IS_WIN32 ? realRoot.toLowerCase() : realRoot
+  if (lhs === rhs) return false
+  const rel = relative(rhs, lhs)
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
 }
 
 function mediaTypeForPath(filePath) {
   return IMAGE_MEDIA_TYPES.get(extname(filePath).toLowerCase()) ?? null
+}
+
+function sanitizeDisplayName(value, fallback) {
+  let cleaned = ''
+  let count = 0
+  for (const ch of (typeof value === 'string' ? value : '')) {
+    const code = ch.codePointAt(0)
+    if (code <= 0x1f || code === 0x7f || ch === '/' || ch === '\\') continue
+    cleaned += ch
+    count += 1
+    if (count >= 128) break
+  }
+  const trimmed = cleaned.trim()
+  return trimmed || fallback
+}
+
+function readBoundedSync(realPath, maxBytes) {
+  const fd = openSync(realPath, OPEN_NOFOLLOW_FLAGS)
+  try {
+    const info = fstatSync(fd)
+    if (!info.isFile() || info.size <= 0 || info.size > maxBytes) return null
+    const buf = Buffer.allocUnsafe(info.size + 1)
+    let total = 0
+    while (total < buf.length) {
+      const n = readSync(fd, buf, total, buf.length - total, total)
+      if (n === 0) break
+      total += n
+    }
+    if (total === 0 || total > maxBytes || total !== info.size) return null
+    return { bytes: buf.subarray(0, total), info }
+  } finally {
+    closeSync(fd)
+  }
+}
+
+async function readBoundedAsync(realPath, maxBytes, signal) {
+  const handle = await openAsync(realPath, OPEN_NOFOLLOW_FLAGS)
+  try {
+    signal?.throwIfAborted?.()
+    const info = await handle.stat()
+    if (!info.isFile() || info.size <= 0 || info.size > maxBytes) return null
+    const buf = Buffer.allocUnsafe(info.size + 1)
+    let total = 0
+    while (total < buf.length) {
+      signal?.throwIfAborted?.()
+      const { bytesRead } = await handle.read(buf, total, buf.length - total, total)
+      if (bytesRead === 0) break
+      total += bytesRead
+    }
+    if (total === 0 || total > maxBytes || total !== info.size) return null
+    return buf.subarray(0, total)
+  } finally {
+    await handle.close()
+  }
+}
+
+function notFoundError() {
+  const error = new Error('attachment unavailable')
+  error.code = 'ENOENT'
+  return error
 }
 
 /**
@@ -62,6 +166,7 @@ function mediaTypeForPath(filePath) {
 export function createWorkspaceImageRegistry({
   maxEntries = MAX_DEFAULT_ENTRIES,
   maxBytes = MAX_DEFAULT_IMAGE_BYTES,
+  maxPerMessage = MAX_IMAGES_PER_MESSAGE,
 } = {}) {
   /** @type {Map<string, { realPath: string, realRoot: string, mediaType: string, bytes: number, name: string }>} */
   const entries = new Map()
@@ -78,62 +183,79 @@ export function createWorkspaceImageRegistry({
     }
   }
 
-  function resolveAndRegister(sessionId, workspaceRoot, rawTarget, altText) {
+  function rememberDigest(realTarget, record) {
+    if (digestCache.has(realTarget)) digestCache.delete(realTarget)
+    digestCache.set(realTarget, record)
+    while (digestCache.size > maxEntries) {
+      const oldest = digestCache.keys().next().value
+      if (oldest === undefined) break
+      digestCache.delete(oldest)
+    }
+  }
+
+  function resolveAndRegister(sessionId, workspaceRoot, rawDest, altText) {
     if (typeof sessionId !== 'string' || !sessionId) return null
     if (typeof workspaceRoot !== 'string' || !workspaceRoot) return null
-    const parsedPath = parseMarkdownImageTarget(rawTarget)
+    const parsedPath = parseMarkdownImageTarget(rawDest)
     if (!parsedPath) return null
 
     let realRoot
     let realTarget
-    let info
     try {
       realRoot = realpathSync(workspaceRoot)
       const candidate = isAbsolute(parsedPath) ? parsedPath : resolve(realRoot, parsedPath)
       realTarget = realpathSync(candidate)
       if (!isContainedPath(realTarget, realRoot)) return null
-      info = statSync(realTarget)
     } catch {
       return null
     }
-    if (!info.isFile() || info.size <= 0 || info.size > maxBytes) return null
     const mediaType = mediaTypeForPath(realTarget)
     if (!mediaType) return null
 
     let attachmentId
-    const cached = digestCache.get(realTarget)
-    if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
-      attachmentId = cached.attachmentId
-    } else {
-      let bytes
+    let size
+    let mtimeMs
+    try {
+      const fd = openSync(realTarget, OPEN_NOFOLLOW_FLAGS)
+      let info
       try {
-        bytes = Buffer.from(
-          // Synchronous read is bounded by `maxBytes` and cached by (path, mtime, size).
-          // Using a dynamic import-free sync read via node:fs keeps promotion pure inside
-          // synchronous history/watch projection.
-          readFileSyncBounded(realTarget),
-        )
+        info = fstatSync(fd)
+      } finally {
+        closeSync(fd)
+      }
+      if (!info.isFile() || info.size <= 0 || info.size > maxBytes) return null
+      size = info.size
+      mtimeMs = info.mtimeMs
+    } catch {
+      return null
+    }
+
+    const cached = digestCache.get(realTarget)
+    if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
+      attachmentId = cached.attachmentId
+      rememberDigest(realTarget, cached)
+    } else {
+      let read
+      try {
+        read = readBoundedSync(realTarget, maxBytes)
       } catch {
         return null
       }
-      if (bytes.length !== info.size) return null
-      attachmentId = `sha256:${createHash('sha256').update(bytes).digest('hex')}`
-      if (digestCache.size >= maxEntries) {
-        const oldest = digestCache.keys().next().value
-        if (oldest !== undefined) digestCache.delete(oldest)
-      }
-      digestCache.set(realTarget, { mtimeMs: info.mtimeMs, size: info.size, attachmentId })
+      if (!read) return null
+      size = read.info.size
+      mtimeMs = read.info.mtimeMs
+      attachmentId = `sha256:${createHash('sha256').update(read.bytes).digest('hex')}`
+      rememberDigest(realTarget, { mtimeMs, size, attachmentId })
     }
 
-    const fallbackName = basename(realTarget)
-    const trimmedAlt = typeof altText === 'string' ? altText.trim() : ''
-    const name = (trimmedAlt || fallbackName).slice(0, 128)
+    const fallbackName = sanitizeDisplayName(basename(realTarget), 'image')
+    const name = sanitizeDisplayName(altText, fallbackName)
     const key = `${sessionId}\0${attachmentId}`
     remember(key, {
       realPath: realTarget,
       realRoot,
       mediaType,
-      bytes: info.size,
+      bytes: size,
       name: fallbackName,
     })
 
@@ -141,23 +263,24 @@ export function createWorkspaceImageRegistry({
       type: 'attachment',
       media_type: mediaType,
       name,
-      size: info.size,
+      size,
       available: true,
       native: {
         attachment_id: attachmentId,
         media_type: mediaType,
-        bytes: info.size,
+        bytes: size,
         name: fallbackName,
       },
     }
   }
 
-  function splitTextBlock(text, sessionId, workspaceRoot) {
+  function splitTextBlock(text, sessionId, workspaceRoot, budget) {
     if (typeof text !== 'string' || !text.includes('![')) return null
     const lines = text.split('\n')
     const blocks = []
     let buffer = []
-    let inFence = false
+    let fenceChar = null
+    let fenceLen = 0
     let promoted = false
 
     const flushBuffer = () => {
@@ -167,20 +290,40 @@ export function createWorkspaceImageRegistry({
     }
 
     for (const line of lines) {
-      if (FENCE_LINE.test(line)) {
-        inFence = !inFence
+      if (fenceChar === null) {
+        const openMatch = line.match(FENCE_OPEN)
+        if (openMatch) {
+          fenceChar = openMatch[1][0]
+          fenceLen = openMatch[1].length
+          buffer.push(line)
+          continue
+        }
+      } else {
+        const closeRe = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`)
+        if (closeRe.test(line)) {
+          fenceChar = null
+          fenceLen = 0
+        }
         buffer.push(line)
         continue
       }
-      if (!inFence) {
-        const match = line.match(STANDALONE_IMAGE_LINE)
-        if (match) {
-          const attachment = resolveAndRegister(sessionId, workspaceRoot, match[2], match[1])
+
+      if (budget.remainingCount > 0) {
+        const parsed = parseStandaloneImageLine(line)
+        if (parsed) {
+          const attachment = resolveAndRegister(sessionId, workspaceRoot, parsed.rawDest, parsed.alt)
           if (attachment) {
-            promoted = true
-            flushBuffer()
-            blocks.push(attachment)
-            continue
+            const addedBytes = Buffer.byteLength(JSON.stringify(attachment)) - Buffer.byteLength(line)
+            if (budget.remainingBytes === null || addedBytes <= budget.remainingBytes) {
+              promoted = true
+              budget.remainingCount -= 1
+              if (budget.remainingBytes !== null && addedBytes > 0) {
+                budget.remainingBytes -= addedBytes
+              }
+              flushBuffer()
+              blocks.push(attachment)
+              continue
+            }
           }
         }
       }
@@ -192,14 +335,15 @@ export function createWorkspaceImageRegistry({
     return blocks
   }
 
-  function promoteMessage(message, sessionId, workspaceRoot) {
+  function promoteMessage(message, sessionId, workspaceRoot, { remainingBytes = null } = {}) {
     if (!message || message.role !== 'assistant' || !workspaceRoot) return message
     if (!Array.isArray(message.blocks) || message.blocks.length === 0) return message
+    const budget = { remainingCount: maxPerMessage, remainingBytes }
     let changed = false
     const nextBlocks = []
     for (const block of message.blocks) {
       if (block?.type === 'text' && typeof block.text === 'string') {
-        const expanded = splitTextBlock(block.text, sessionId, workspaceRoot)
+        const expanded = splitTextBlock(block.text, sessionId, workspaceRoot, budget)
         if (expanded) {
           changed = true
           nextBlocks.push(...expanded)
@@ -216,12 +360,25 @@ export function createWorkspaceImageRegistry({
     return { ...message, text: nextText, blocks: nextBlocks }
   }
 
-  function promoteMessages(messages, sessionId, workspaceRoot) {
+  function promoteMessages(messages, sessionId, workspaceRoot, { maxSerializedBytes = null } = {}) {
     if (!Array.isArray(messages) || messages.length === 0 || !workspaceRoot) return messages
+    let remainingBytes = null
+    if (Number.isSafeInteger(maxSerializedBytes) && maxSerializedBytes > 0) {
+      const currentBytes = Buffer.byteLength(JSON.stringify(messages))
+      // Leave conservative slack for wrapper/envelope overhead.
+      remainingBytes = Math.max(0, maxSerializedBytes - currentBytes)
+    }
     let changed = false
     const next = messages.map(message => {
-      const updated = promoteMessage(message, sessionId, workspaceRoot)
-      if (updated !== message) changed = true
+      const before = remainingBytes === null ? 0 : Buffer.byteLength(JSON.stringify(message))
+      const updated = promoteMessage(message, sessionId, workspaceRoot, { remainingBytes })
+      if (updated !== message) {
+        changed = true
+        if (remainingBytes !== null) {
+          const delta = Buffer.byteLength(JSON.stringify(updated)) - before
+          if (delta > 0) remainingBytes = Math.max(0, remainingBytes - delta)
+        }
+      }
       return updated
     })
     return changed ? next : messages
@@ -229,32 +386,43 @@ export function createWorkspaceImageRegistry({
 
   function lookup(sessionId, attachmentId) {
     if (typeof sessionId !== 'string' || typeof attachmentId !== 'string') return null
-    return entries.get(`${sessionId}\0${attachmentId}`) ?? null
+    const key = `${sessionId}\0${attachmentId}`
+    const record = entries.get(key)
+    if (!record) return null
+    // Refresh LRU recency on access.
+    entries.delete(key)
+    entries.set(key, record)
+    return record
   }
 
   async function readImage(sessionId, attachmentId, signal) {
+    const key = `${sessionId}\0${attachmentId}`
     const record = lookup(sessionId, attachmentId)
     if (!record) return null
-    const currentReal = await realpath(record.realPath)
-    if (!isContainedPath(currentReal, record.realRoot)) {
-      const error = new Error('attachment outside workspace')
-      error.code = 'ENOENT'
-      throw error
+    let data
+    try {
+      const currentReal = await realpath(record.realPath)
+      if (!isContainedPath(currentReal, record.realRoot)) {
+        entries.delete(key)
+        throw notFoundError()
+      }
+      data = await readBoundedAsync(currentReal, maxBytes, signal)
+    } catch (error) {
+      if (signal?.aborted || error?.name === 'AbortError') throw error
+      if (error?.code === 'ENOENT') throw error
+      throw notFoundError()
     }
-    const info = await stat(currentReal)
-    if (!info.isFile() || info.size <= 0 || info.size > maxBytes) {
-      const error = new Error('attachment unavailable')
-      error.code = 'ENOENT'
-      throw error
+    if (!data) {
+      entries.delete(key)
+      throw notFoundError()
     }
-    signal?.throwIfAborted?.()
-    const data = await readFile(currentReal, { signal })
+    const actualId = `sha256:${createHash('sha256').update(data).digest('hex')}`
+    if (actualId !== attachmentId) {
+      entries.delete(key)
+      throw notFoundError()
+    }
     return { data, mediaType: record.mediaType, name: record.name }
   }
 
   return { promoteMessage, promoteMessages, lookup, readImage }
-}
-
-function readFileSyncBounded(filePath) {
-  return readFileSync(filePath)
 }

@@ -98,7 +98,8 @@ export function createAttachments(
     const handle = randomBytes(16).toString('hex')
     const controller = new AbortController()
     const signal = AbortSignal.any([client.signal, controller.signal])
-    const mediaType = normalizeMediaType(ref.mediaType)
+    const workspaceEntry = workspaceImages?.lookup?.(session_id, ref.attachmentId) ?? null
+    const mediaType = workspaceEntry ? normalizeMediaType(workspaceEntry.mediaType) : normalizeMediaType(ref.mediaType)
     const isImage = mediaType.startsWith('image/') || (Number.isFinite(ref.width) && Number.isFinite(ref.height))
     const entry = {
       controller, reserved: 0, total: ref.bytes, offset: 0, remaining: Buffer.alloc(0), ended: false,
@@ -108,7 +109,6 @@ export function createAttachments(
     entry.timer = setTimeout(() => { void close({ handle }, client).catch(() => {}) }, ttlMs).unref()
 
     async function load() {
-      const workspaceEntry = workspaceImages?.lookup?.(session_id, ref.attachmentId) ?? null
       if (workspaceEntry) {
         const size = workspaceEntry.bytes
         if (size > imageBudget - reservedImages) throw rpcError(ERROR.LIMIT_EXCEEDED, 'limit_exceeded')

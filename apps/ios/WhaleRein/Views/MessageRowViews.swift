@@ -234,7 +234,7 @@ struct MessageRowView: View {
         }
         .padding(10)
         .background(
-            Color(.systemBackground),
+            Color(.tertiarySystemBackground),
             in: RoundedRectangle(cornerRadius: 12, style: .continuous)
         )
         .overlay {

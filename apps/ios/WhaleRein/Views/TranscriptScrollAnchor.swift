@@ -443,6 +443,12 @@ struct TranscriptGeometrySampler: Equatable {
         lastAdjustedBottomInset = adjustedBottomInset
         return changed ? TranscriptGeometryChange(visibleBottomDelta: visibleBottomDelta) : nil
     }
+
+    /// Advances only the recorded bottom inset so an explicit bottom-inset
+    /// transaction does not swallow concurrent viewport or content-size deltas.
+    mutating func syncAdjustedBottomInset(_ adjustedBottomInset: CGFloat) {
+        lastAdjustedBottomInset = adjustedBottomInset
+    }
 }
 
 /// The scroll-view surface the anchor needs.

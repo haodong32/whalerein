@@ -75,13 +75,13 @@ struct TranscriptCollectionView: UIViewRepresentable {
         )
         dismissTap.cancelsTouchesInView = false
         dismissTap.delegate = context.coordinator
+        context.coordinator.dismissTapGesture = dismissTap
         collectionView.addGestureRecognizer(dismissTap)
         context.coordinator.configure(collectionView: collectionView)
         return collectionView
     }
 
     func updateUIView(_ collectionView: TranscriptUIKitCollectionView, context: Context) {
-        context.coordinator.applyComposerBottomContentInset(bottomContentInset)
         context.coordinator.update(
             bridge: bridge,
             reasoningVisible: reasoningVisible,
@@ -89,6 +89,7 @@ struct TranscriptCollectionView: UIViewRepresentable {
             hostId: hostId,
             sessionId: sessionId,
             scrollToBottomTrigger: scrollToBottomTrigger,
+            bottomContentInset: bottomContentInset,
             onInitialLayoutReady: onInitialLayoutReady,
             onReuseInComposer: onReuseInComposer,
             onDismissKeyboard: onDismissKeyboard

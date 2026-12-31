@@ -52,6 +52,8 @@ extension TranscriptCollectionView {
         private var wrapCodeLines = false
         private var onReuseInComposer: ((String) -> Void)?
         private var onDismissKeyboard: (() -> Void)?
+        weak var dismissTapGesture: UITapGestureRecognizer?
+        private var pendingDismissKeyboard = false
         private let isNearBottomBinding: Binding<Bool>
         private let hasUnreadBelowBinding: Binding<Bool>
 
@@ -223,6 +225,7 @@ extension TranscriptCollectionView {
             hostId: String,
             sessionId: String,
             scrollToBottomTrigger: Int,
+            bottomContentInset: CGFloat? = nil,
             onInitialLayoutReady: (() -> Void)? = nil,
             onReuseInComposer: ((String) -> Void)? = nil,
             onDismissKeyboard: (() -> Void)? = nil
@@ -246,6 +249,9 @@ extension TranscriptCollectionView {
 
             if sessionChanged {
                 resetSession()
+            }
+            if let bottomContentInset {
+                scroll.applyComposerBottomContentInset(bottomContentInset)
             }
 
             let conversation = bridge.conversation
@@ -426,6 +432,7 @@ extension TranscriptCollectionView {
         /// row's top edge anchored in the viewport so it never jumps away from
         /// the reader's thumb.
         func toggleBlockExpansion(rowId: TranscriptRowID, itemId: String, key: String) {
+            pendingDismissKeyboard = false
             guard let collectionView, let scrollHost, let dataSource,
                   let existing = rowsById[itemId],
                   let indexPath = dataSource.indexPath(for: rowId)
@@ -512,10 +519,18 @@ extension TranscriptCollectionView {
         }
 
         @objc func handleTranscriptBackgroundTap() {
-            onDismissKeyboard?()
+            pendingDismissKeyboard = true
+            RunLoop.main.perform(inModes: [.common]) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.pendingDismissKeyboard else { return }
+                    self.pendingDismissKeyboard = false
+                    self.onDismissKeyboard?()
+                }
+            }
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard gestureRecognizer === dismissTapGesture else { return true }
             var view: UIView? = touch.view
             while let current = view, current !== collectionView {
                 if current is UIControl || current is UITextView {
@@ -530,7 +545,7 @@ extension TranscriptCollectionView {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            true
+            gestureRecognizer === dismissTapGesture
         }
 
         /// Preserves the reader's visible row across rotation or split-view
@@ -543,6 +558,7 @@ extension TranscriptCollectionView {
         /// `<details>`, or live reasoning preview) is toggled by the reader so
         /// self-sizing growth does not yank the viewport back to the bottom.
         func handleInlineLayoutToggle() {
+            pendingDismissKeyboard = false
             scroll.request(.readerToggledExpansion)
         }
 
@@ -556,6 +572,7 @@ extension TranscriptCollectionView {
         }
 
         func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            pendingDismissKeyboard = false
             scroll.revealAfterInitialPin()
             scroll.request(.willBeginDragging)
         }

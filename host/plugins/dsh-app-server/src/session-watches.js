@@ -83,7 +83,9 @@ export function createSessionWatches(
             note.method === 'history.messages' &&
             Array.isArray(note.params?.messages)
           ) {
-            const promoted = workspaceImages.promoteMessages(note.params.messages, sessionId, workspaceRoot)
+            const promoted = workspaceImages.promoteMessages(note.params.messages, sessionId, workspaceRoot, {
+              maxSerializedBytes: PAGE_BUDGET - 2048,
+            })
             if (promoted !== note.params.messages) {
               note = { ...note, params: { ...note.params, messages: promoted } }
             }

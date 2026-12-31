@@ -28,6 +28,7 @@ final class TranscriptScrollCoordinator {
     private(set) var isAnimatingKeyboard = false
     private(set) var isPerformingProgrammaticScroll = false
     private var keyboardFence = TranscriptCompletionFence()
+    private var revealFence = TranscriptCompletionFence()
     private var keyboardObserver: NSObjectProtocol?
     private var jumpAnimator: UIViewPropertyAnimator?
 
@@ -53,7 +54,10 @@ final class TranscriptScrollCoordinator {
 
     /// Drops this session's pending convergence and reveals the surface again.
     func resetForSession() {
-        stopJumpAnimator()
+        stopJumpAnimator(syncToPresentation: false)
+        keyboardFence.invalidate()
+        revealFence.invalidate()
+        isAnimatingKeyboard = false
         convergenceScheduled = false
         needsPostInteractionConverge = false
         awaitingInitialReveal = false
@@ -445,8 +449,12 @@ final class TranscriptScrollCoordinator {
         guard !didNotifyInitialLayoutReady, let callback = onInitialLayoutReady else { return }
         didNotifyInitialLayoutReady = true
         if deferCallback {
-            RunLoop.main.perform(inModes: [.common]) {
-                callback()
+            let token = revealFence.begin()
+            RunLoop.main.perform(inModes: [.common]) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.revealFence.isCurrent(token) else { return }
+                    callback()
+                }
             }
         } else {
             callback()
@@ -480,14 +488,19 @@ final class TranscriptScrollCoordinator {
             endFrameInWindow = payload.endFrame
             referenceBounds = UIScreen.main.bounds
         }
+        collectionView.rememberKeyboardFrame(
+            endFrameInWindow,
+            referenceBounds: referenceBounds
+        )
         let delta = collectionView.pendingKeyboardBottomInsetDelta(
             endFrameInWindow,
             referenceBounds: referenceBounds
         )
         guard abs(delta) > 0.5 else { return }
 
-        let oldOffsetY = scrollHost.contentOffsetY
         guard !scrollHost.isDragging else {
+            keyboardFence.invalidate()
+            isAnimatingKeyboard = false
             _ = collectionView.performWithoutLayoutGeometryNotification {
                 collectionView.updateKeyboardFrame(
                     endFrameInWindow,
@@ -499,6 +512,11 @@ final class TranscriptScrollCoordinator {
             return
         }
 
+        if scrollHost.isDecelerating {
+            withProgrammaticScroll { scrollHost.stopScrolling() }
+        }
+        let oldOffsetY = scrollHost.contentOffsetY
+
         let newBottomOffsetY = max(
             -scrollHost.adjustedTopInset,
             scrollHost.contentHeight - scrollHost.viewportHeight + scrollHost.adjustedBottomInset + delta
@@ -506,6 +524,8 @@ final class TranscriptScrollCoordinator {
         let targetOffsetY: CGFloat
         switch owner.anchor.state {
         case .awaitingInitialLayout:
+            keyboardFence.invalidate()
+            isAnimatingKeyboard = false
             _ = collectionView.performWithoutLayoutGeometryNotification {
                 collectionView.updateKeyboardFrame(
                     endFrameInWindow,
@@ -554,7 +574,9 @@ final class TranscriptScrollCoordinator {
             } completion: { [weak self] _ in
                 guard let self, self.keyboardFence.isCurrent(token) else { return }
                 self.isAnimatingKeyboard = false
-                if self.owner.anchor.state == .pinnedToBottom,
+                if self.owner.anchor.state == .awaitingInitialLayout {
+                    self.request(.layoutGeometryChanged)
+                } else if self.owner.anchor.state == .pinnedToBottom,
                    !scrollHost.isDragging,
                    !scrollHost.isDecelerating,
                    scrollHost.distanceFromBottom > TranscriptScrollAnchor.convergedThreshold {

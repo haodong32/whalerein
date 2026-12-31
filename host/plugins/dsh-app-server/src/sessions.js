@@ -312,7 +312,13 @@ export function createSessions(ctx, {
 
   function rememberSessionCwd(sessionId, cwd) {
     if (typeof sessionId === 'string' && sessionId && typeof cwd === 'string' && cwd) {
+      if (sessionCwds.has(sessionId)) sessionCwds.delete(sessionId)
       sessionCwds.set(sessionId, cwd)
+      while (sessionCwds.size > 512) {
+        const oldest = sessionCwds.keys().next().value
+        if (oldest === undefined) break
+        sessionCwds.delete(oldest)
+      }
     }
   }
 
@@ -330,12 +336,11 @@ export function createSessions(ctx, {
         }
       }
       if (typeof controller?.list === 'function') {
-        const rows = await controller.list(signal)
-        if (Array.isArray(rows)) {
-          for (const row of rows) rememberSessionCwd(String(row?.sessionId ?? ''), row?.cwd)
-          const found = sessionCwds.get(sessionId)
-          if (found) return found
-        }
+        const listed = await controller.list({}, signal)
+        const rows = Array.isArray(listed?.items) ? listed.items : []
+        for (const row of rows) rememberSessionCwd(String(row?.sessionId ?? ''), row?.cwd)
+        const found = sessionCwds.get(sessionId)
+        if (found) return found
       }
     } catch {
       // Best-effort workspace lookup; never fail history or watch reads.
@@ -622,7 +627,11 @@ export function createSessions(ctx, {
       })
       if (workspaceImages) {
         const cwd = await resolveSessionWorkspace(sessionId, client.signal)
-        if (cwd) result.messages = workspaceImages.promoteMessages(result.messages, sessionId, cwd)
+        if (cwd) {
+          result.messages = workspaceImages.promoteMessages(result.messages, sessionId, cwd, {
+            maxSerializedBytes: Math.min(PAGE_BUDGET, maxBytes) - 1024,
+          })
+        }
       }
       assertPageFits(result)
       return result
@@ -722,7 +731,11 @@ export function createSessions(ctx, {
     })
     if (workspaceImages) {
       const cwd = await resolveSessionWorkspace(sessionId, client.signal)
-      if (cwd) page.messages = workspaceImages.promoteMessages(page.messages, sessionId, cwd)
+      if (cwd) {
+        page.messages = workspaceImages.promoteMessages(page.messages, sessionId, cwd, {
+          maxSerializedBytes: Math.min(PAGE_BUDGET, maxBytes) - 1024,
+        })
+      }
     }
     assertPageFits(page)
     return page

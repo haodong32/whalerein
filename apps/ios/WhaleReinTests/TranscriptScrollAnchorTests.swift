@@ -2207,7 +2207,7 @@ struct TranscriptCompletionFenceTests {
         #expect(coordinator.anchor.state == .pinnedToBottom)
     }
 
-    @Test("transcript background tap forwards onDismissKeyboard")
+    @Test("transcript background tap forwards onDismissKeyboard unless cancelled by inline toggle")
     @MainActor
     func transcriptBackgroundTapDismissesKeyboard() throws {
         let bridge = try AppStateBridge.scenario("conversation.idle-ready")
@@ -2222,6 +2222,13 @@ struct TranscriptCompletionFenceTests {
             onDismissKeyboard: { dismissCount += 1 }
         )
         coordinator.handleTranscriptBackgroundTap()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        #expect(dismissCount == 1)
+
+        // An inline toggle in the same touch cycle cancels background dismissal.
+        coordinator.handleTranscriptBackgroundTap()
+        coordinator.handleInlineLayoutToggle()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
         #expect(dismissCount == 1)
     }
 }

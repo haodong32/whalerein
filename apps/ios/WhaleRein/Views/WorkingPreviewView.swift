@@ -32,7 +32,7 @@ struct WorkingPreviewView: View {
     private var showsStatusHeader: Bool {
         if !isActivelyStreaming && live.incomplete { return true }
         if !live.reasoning.isEmpty && live.text.isEmpty { return true }
-        return live.text.isEmpty && live.tools.isEmpty
+        return live.text.isEmpty && runningTool == nil
     }
     private var status: String {
         if !isActivelyStreaming && live.incomplete {

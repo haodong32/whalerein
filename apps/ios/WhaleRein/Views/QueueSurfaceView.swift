@@ -11,7 +11,7 @@ struct PendingQueueStrip: View {
     @State private var expanded: Bool
     @State private var editingItem: QueueItemView?
     @State private var editingText = ""
-    @State private var isSavingEdit = false
+    @State private var savingItemId: String?
 
     init(
         bridge: AppStateBridge,
@@ -85,30 +85,39 @@ struct PendingQueueStrip: View {
         .onChange(of: sessionKey) { _, _ in
             expanded = false
             editingItem = nil
+            savingItemId = nil
         }
         .onChange(of: items.map(\.itemId)) { _, itemIds in
             if let editing = editingItem, !itemIds.contains(editing.itemId) {
                 editingItem = nil
             }
+            if let savingId = savingItemId, !itemIds.contains(savingId) {
+                savingItemId = nil
+            }
         }
         .sheet(item: $editingItem) { item in
+            let isSaving = savingItemId == item.itemId
             QueueEditSheet(
                 text: $editingText,
-                isSaving: isSavingEdit,
+                isSaving: isSaving,
+                errorKey: bridge.conversationActionError,
                 onCancel: {
-                    isSavingEdit = false
+                    if savingItemId == item.itemId { savingItemId = nil }
                     editingItem = nil
                 },
                 onSave: { trimmed in
-                    guard !isSavingEdit else { return }
-                    isSavingEdit = true
+                    guard savingItemId == nil else { return }
+                    savingItemId = item.itemId
                     Task {
                         await bridge.performQueueAction(itemId: item.itemId, action: .edit, text: trimmed)
-                        isSavingEdit = false
-                        if bridge.conversationActionError == nil { editingItem = nil }
+                        if savingItemId == item.itemId { savingItemId = nil }
+                        if editingItem?.itemId == item.itemId, bridge.conversationActionError == nil {
+                            editingItem = nil
+                        }
                     }
                 }
             )
+            .interactiveDismissDisabled(isSaving)
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
@@ -248,48 +257,5 @@ struct PendingQueuePill: View {
         .fixedSize(horizontal: true, vertical: false)
         .layoutPriority(1)
         .accessibilityIdentifier("queue.header")
-    }
-}
-
-struct QueueEditSheet: View {
-    @Binding var text: String
-    var isSaving: Bool = false
-    let onCancel: () -> Void
-    let onSave: (String) -> Void
-    @FocusState private var isFocused: Bool
-
-    private var trimmed: String {
-        text.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                TextField(L10n.conversationDraftPlaceholder.key, text: $text, axis: .vertical)
-                    .lineLimit(3...8)
-                    .focused($isFocused)
-                    .disabled(isSaving)
-            }
-            .navigationTitle(L10nKey.queueEdit.key)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(L10n.commonCancel.key, action: onCancel)
-                        .disabled(isSaving)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    if isSaving {
-                        ProgressView()
-                    } else {
-                        Button(L10nKey.queueSaveEdit.key) {
-                            guard !trimmed.isEmpty else { return }
-                            onSave(trimmed)
-                        }
-                        .disabled(trimmed.isEmpty)
-                    }
-                }
-            }
-            .onAppear { isFocused = true }
-        }
     }
 }

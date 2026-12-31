@@ -101,6 +101,13 @@ final class TranscriptUIKitCollectionView: UICollectionView {
         return body()
     }
 
+    /// Records the latest keyboard frame without mutating `contentInset.bottom`
+    /// so `layoutSubviews()` can still apply overlap once non-empty bounds arrive.
+    func rememberKeyboardFrame(_ endFrameInWindow: CGRect?, referenceBounds: CGRect) {
+        activeKeyboardEndFrameInWindow = endFrameInWindow
+        activeKeyboardReferenceBounds = referenceBounds
+    }
+
     /// Computes the net `contentInset.bottom` change that applying
     /// `endFrameInWindow` would produce, without mutating `contentInset.bottom`
     /// yet. Lets the coordinator snapshot pre-clamp `contentOffset.y` and run
@@ -216,6 +223,10 @@ final class TranscriptUIKitCollectionView: UICollectionView {
     /// Exposed for tests; the layout, contentSize, and inset callbacks are the
     /// production entry points.
     func sampleLayoutGeometry() {
+        if isSuppressingLayoutGeometryNotifications {
+            geometrySampler.syncAdjustedBottomInset(adjustedContentInset.bottom)
+            return
+        }
         guard let change = geometrySampler.consumeChange(
             viewportHeight: bounds.height,
             contentHeight: contentSize.height,
@@ -227,7 +238,6 @@ final class TranscriptUIKitCollectionView: UICollectionView {
         }
         let preChangeOffsetY = pendingPreBoundsChangeOffsetY
         pendingPreBoundsChangeOffsetY = nil
-        guard !isSuppressingLayoutGeometryNotifications else { return }
         let visibleBottomDelta = isHandlingWidthChange ? 0 : change.visibleBottomDelta
         onLayoutGeometryChanged?(visibleBottomDelta, preChangeOffsetY)
     }

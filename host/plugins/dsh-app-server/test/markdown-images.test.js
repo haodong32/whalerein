@@ -6,6 +6,7 @@ import test from 'node:test'
 import { pathToFileURL } from 'node:url'
 
 import { createAttachments } from '../src/attachments.js'
+import { ERROR } from '../src/constants.js'
 import { createWorkspaceImageRegistry } from '../src/markdown-images.js'
 
 const PNG_BYTES = Buffer.from(
@@ -115,5 +116,71 @@ test('supports file:// URLs and relative paths while blocking path traversal, sy
   } finally {
     rmSync(workspace, { recursive: true, force: true })
     rmSync(outside, { recursive: true, force: true })
+  }
+})
+
+test('enforces cross-session isolation, content-hash integrity on mutation, budget cap, and special paths', async () => {
+  const workspace = mkdtempSync(join(tmpdir(), 'wr-md-img-sec-'))
+  try {
+    const parenPng = join(workspace, 'shot (1).png')
+    writeFileSync(parenPng, PNG_BYTES)
+
+    const registry = createWorkspaceImageRegistry()
+    const userMsg = {
+      message_id: 'u1',
+      role: 'user',
+      text: '![user-img](<./shot (1).png>)',
+      blocks: [{ type: 'text', text: '![user-img](<./shot (1).png>)' }],
+    }
+    const assistantMsg = {
+      message_id: 'a1',
+      role: 'assistant',
+      text: '![Chart [v2]](<./shot (1).png>)\n![encoded](./shot%20(1).png)\n![unc](file://attacker/share/evil.png)',
+      blocks: [{
+        type: 'text',
+        text: '![Chart [v2]](<./shot (1).png>)\n![encoded](./shot%20(1).png)\n![unc](file://attacker/share/evil.png)',
+      }],
+    }
+
+    const [sameUser, promoted] = registry.promoteMessages([userMsg, assistantMsg], 'sess-a', workspace)
+    assert.equal(sameUser, userMsg)
+    const attachments = promoted.blocks.filter(b => b.type === 'attachment')
+    assert.equal(attachments.length, 2)
+    assert.equal(attachments[0].name, 'Chart [v2]')
+    assert.equal(attachments[1].name, 'encoded')
+    // UNC URL stays unpromoted.
+    assert.match(promoted.text, /file:\/\/attacker\/share\/evil\.png/)
+
+    // Tight byte budget prevents promotion overflow.
+    const [capped] = registry.promoteMessages([assistantMsg], 'sess-a', workspace, { maxSerializedBytes: 10 })
+    assert.equal(capped, assistantMsg)
+
+    const methods = createAttachments(null, { workspaceImages: registry })
+    const ref = {
+      attachmentId: attachments[0].native.attachment_id,
+      mediaType: 'text/plain', // Client spoofed mediaType must be overridden by verified image/png.
+      bytes: attachments[0].native.bytes,
+      name: attachments[0].native.name,
+    }
+
+    // Cross-session access is rejected.
+    await assert.rejects(
+      methods['attachment.open']({ session_id: 'sess-b', attachment_ref: ref }, makeClient()),
+      { code: ERROR.NOT_FOUND },
+    )
+
+    // Verified media_type is returned on valid open.
+    const opened = await methods['attachment.open']({ session_id: 'sess-a', attachment_ref: ref }, makeClient())
+    assert.equal(opened.media_type, 'image/png')
+    await methods['attachment.close']({ handle: opened.handle }, makeClient())
+
+    // Mutating the file on disk invalidates the content-addressed attachment_id.
+    writeFileSync(parenPng, Buffer.concat([PNG_BYTES, Buffer.from('tampered')]))
+    await assert.rejects(
+      methods['attachment.open']({ session_id: 'sess-a', attachment_ref: ref }, makeClient()),
+      { code: ERROR.NOT_FOUND },
+    )
+  } finally {
+    rmSync(workspace, { recursive: true, force: true })
   }
 })

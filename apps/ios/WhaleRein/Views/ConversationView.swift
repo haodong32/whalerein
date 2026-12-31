@@ -205,7 +205,7 @@ struct ConversationView: View {
     }
 
     private func markTranscriptReady(for key: String) {
-        guard readySessionKey != key else { return }
+        guard key == sessionKey, readySessionKey != key else { return }
         var transaction = Transaction()
         transaction.animation = nil
         withTransaction(transaction) { readySessionKey = key }
@@ -270,7 +270,7 @@ struct ConversationView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
-        .onAppear { markTranscriptReady(for: sessionKey) }
+        .task(id: sessionKey) { markTranscriptReady(for: sessionKey) }
         .onTapGesture { composerFocused.toggle() }
         .accessibilityIdentifier("conversation.empty")
     }
