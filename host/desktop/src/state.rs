@@ -102,6 +102,11 @@ pub struct AppState {
     sleep_guard: Arc<SleepGuard>,
     #[cfg(test)]
     disconnect_persisted: tokio::sync::Notify,
+    /// Test-only gate that parks a disconnect after the cleared selection is
+    /// persisted, so concurrent tray actions can be exercised deterministically
+    /// without relying on a slow relay handshake.
+    #[cfg(test)]
+    disconnect_gate: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -155,12 +160,24 @@ impl AppState {
             sleep_guard,
             #[cfg(test)]
             disconnect_persisted: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            disconnect_gate: tokio::sync::Mutex::new(()),
         }
     }
 
     #[cfg(test)]
     pub(crate) async fn wait_disconnect_persisted(&self) {
         self.disconnect_persisted.notified().await;
+    }
+
+    /// Park the next disconnect after its cleared selection is persisted.
+    ///
+    /// Holding this guard recreates the in-flight disconnect window without a
+    /// slow relay: the disconnect keeps the service-op lock while the test
+    /// toggles tray settings and observes the persisted/memory split.
+    #[cfg(test)]
+    pub(crate) async fn hold_disconnect(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.disconnect_gate.lock().await
     }
 
     /// The running runtime, or the startup failure that prevented one.
@@ -812,6 +829,9 @@ impl AppState {
         service::save_config(&selection.data_dir, &selection.config)?;
         #[cfg(test)]
         self.disconnect_persisted.notify_one();
+        // Test-only: hold the in-flight window until the test released it.
+        #[cfg(test)]
+        let _disconnect_gate = self.disconnect_gate.lock().await;
         let result = crate::runtime::standalone_journey::disconnect(&runtime).await;
         // Only ever remove a CA file this Hub wrote inside its own private state
         // directory: a hand-edited `service.json` must not turn a disconnect into
