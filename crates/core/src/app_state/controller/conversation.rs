@@ -172,19 +172,56 @@ impl AppController {
     ) -> AppResult<()> {
         let (session, generation) = self.session_scope()?;
         let host_id = session.host_id.clone();
-        let (presentation, catalog, workspace_root) = {
-            let state = self.shared.state.lock().expect("app state");
-            let row = state
+        let detected = detect_trigger(&text, cursor_utf16);
+        let is_at_trigger = detected
+            .as_ref()
+            .is_some_and(|trigger| trigger.kind == AppCompletionTrigger::At);
+        // Project the local draft synchronously before any Host RPC so plain
+        // typing and `/` triggers never wait on the network and a slow Host
+        // response can never roll back newer composer text.
+        let (applied, snapshots) = self.shared.mutate(|state| {
+            if !state.conversation.is_current(generation, &session) {
+                return None;
+            }
+            let input_seq = self
+                .shared
+                .composer_input_seq
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            let presentation = state.conversation.snapshot().connection_presentation;
+            let catalog = state.conversation.completion_catalog().to_vec();
+            let workspace_root = state
                 .session_list
                 .visible_row(&session.host_id, &session.session_id)
                 .map(|row| row.cwd.clone())
                 .filter(|cwd| !cwd.is_empty());
-            (
-                state.conversation.snapshot().connection_presentation,
-                state.conversation.completion_catalog().to_vec(),
-                row,
-            )
+            let known_can_browse = state.conversation.can_browse_host();
+            let offline = is_confirmed_offline(&presentation);
+            let initial_searching = !offline && known_can_browse && is_at_trigger;
+            let initial_status = completion_status(&presentation, initial_searching);
+            state.conversation.update_composer(
+                text.clone(),
+                cursor_utf16,
+                &catalog,
+                known_can_browse,
+                initial_status,
+                Vec::new(),
+            );
+            Some((input_seq, presentation, catalog, workspace_root))
+        });
+        self.shared.publish(snapshots, Vec::new());
+        let Some((input_seq, presentation, catalog, workspace_root)) = applied else {
+            return Err(AppError::new(ErrorCode::NotOpen));
         };
+        if !is_at_trigger {
+            return Ok(());
+        }
+        let Some(detected) = detected else {
+            return Ok(());
+        };
+        // Only an `@` popup can browse the Host; probe capabilities and search
+        // asynchronously, fencing every state write against `input_seq` inside
+        // the state lock so a newer keystroke is never overwritten.
         let can_browse = self
             .shared
             .backend
@@ -192,17 +229,22 @@ impl AppController {
             .await
             .map(|capabilities| capabilities.browse)
             .unwrap_or(false);
-        let detected = detect_trigger(&text, cursor_utf16);
         let offline = is_confirmed_offline(&presentation);
-        let searching = !offline
-            && can_browse
-            && detected
-                .as_ref()
-                .is_some_and(|trigger| trigger.kind == AppCompletionTrigger::At);
+        let searching = !offline && can_browse;
         let status = completion_status(&presentation, searching);
-        let applied = self
+        let mut still_current = false;
+        let applied_caps = self
             .shared
             .update_conversation(generation, &session, |conv| {
+                if self
+                    .shared
+                    .composer_input_seq
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    != input_seq
+                {
+                    return;
+                }
+                still_current = true;
                 conv.update_composer(
                     text.clone(),
                     cursor_utf16,
@@ -212,15 +254,9 @@ impl AppController {
                     Vec::new(),
                 );
             });
-        if !applied {
-            return Err(AppError::new(ErrorCode::NotOpen));
-        }
-        if !searching {
+        if !applied_caps || !still_current || !searching {
             return Ok(());
         }
-        let Some(detected) = detected else {
-            return Ok(());
-        };
         let root = workspace_root.unwrap_or_default();
         let (status, items) = match self
             .shared
@@ -244,6 +280,14 @@ impl AppController {
         };
         self.shared
             .update_conversation(generation, &session, |conv| {
+                if self
+                    .shared
+                    .composer_input_seq
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    != input_seq
+                {
+                    return;
+                }
                 conv.apply_completion_items(
                     AppCompletionTrigger::At,
                     &detected.query,

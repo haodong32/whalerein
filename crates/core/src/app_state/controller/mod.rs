@@ -219,6 +219,10 @@ struct Shared {
     attachments_restored: std::sync::atomic::AtomicBool,
     /// Wakes `AttachmentTransfer` waiters on every transfer transition.
     attachment_changed: tokio::sync::Notify,
+    /// Monotonic identity of the newest composer text/caret update started by
+    /// the shell. A dispatch awaits Host capability/search reads before it can
+    /// project the draft, so an older keystroke must not apply over a newer one.
+    composer_input_seq: std::sync::atomic::AtomicU64,
     wait_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     scenario: Option<String>,
 }
@@ -1006,6 +1010,7 @@ impl AppController {
                 downloads: Mutex::new(HashMap::new()),
                 attachments_restored: std::sync::atomic::AtomicBool::new(false),
                 attachment_changed: tokio::sync::Notify::new(),
+                composer_input_seq: std::sync::atomic::AtomicU64::new(0),
                 wait_task: Mutex::new(None),
                 scenario: self.shared.scenario.clone(),
             }),
@@ -1036,6 +1041,7 @@ impl AppController {
                 downloads: Mutex::new(HashMap::new()),
                 attachments_restored: std::sync::atomic::AtomicBool::new(false),
                 attachment_changed: tokio::sync::Notify::new(),
+                composer_input_seq: std::sync::atomic::AtomicU64::new(0),
                 wait_task: Mutex::new(None),
                 scenario,
             }),

@@ -289,7 +289,9 @@ AppDraftRemoteRef[]`. The unified trigger parser is Core-owned: `/` opens only
 at the start of the draft with no whitespace or path separator before the caret,
 so `/Users/...` never opens a command popup, while `@` opens after start-of-text
 or whitespace. Committing a remote reference replaces the `@query` token with
-the leaf name and appends one deduplicated draft reference; committing a skill
+the Host's workspace-relative display path (falling back to the entry's leaf
+name when the Host cannot express one) and appends one deduplicated draft
+reference; committing a skill
 or parameterized command inserts `/<trigger> ` inline into the draft text for
 further input; an instant command dispatches through the normal send pipeline.
 `HostOffline` is projected only for a confirmed offline state, never during the

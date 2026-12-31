@@ -344,8 +344,15 @@ pub(crate) fn commit_item(
             ) {
                 return None;
             }
-            let base = if !item.subtitle.trim().is_empty() {
-                item.subtitle.trim().to_owned()
+            // The subtitle is the Host's workspace-relative display path when
+            // it can express one, so a popup row and its inline mention read
+            // the same way. A Host that cannot express it (proto leaves
+            // `relative_path` empty) falls back to repeating the full path in
+            // the subtitle; the inline mention then uses the leaf name instead
+            // of leaking an absolute path into the user's prompt.
+            let subtitle = item.subtitle.trim();
+            let base = if !subtitle.is_empty() && subtitle != path.trim() {
+                subtitle.to_owned()
             } else {
                 crate::app_state::snapshot::path_leaf(path)
             };
@@ -636,6 +643,17 @@ mod tests {
             CompletionCommit::RemoteRef {
                 draft: "see @relative/leaf ".to_owned(),
             }
+        );
+
+        // A Host that cannot express a relative path repeats the full path in
+        // the subtitle; the inline mention then uses the leaf name.
+        let mut absolute_subtitle = remote_item("/work/README.md", false);
+        absolute_subtitle.subtitle = "/work/README.md".to_owned();
+        assert_eq!(
+            commit_item(&at, &absolute_subtitle, "see @readme"),
+            Some(CompletionCommit::RemoteRef {
+                draft: "see @README.md ".to_owned(),
+            })
         );
 
         let directory = commit_item(

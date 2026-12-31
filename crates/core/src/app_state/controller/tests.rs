@@ -6079,8 +6079,16 @@ struct BarrierBackend {
     interrupt_entered: Option<Arc<tokio::sync::Notify>>,
     interrupt_release: Option<Arc<tokio::sync::Notify>>,
     download_release: Arc<tokio::sync::Notify>,
+    /// Optional per-call gates, consumed in order by successive downloads so a
+    /// test can settle one specific in-flight download while others stay parked.
+    download_gates: std::sync::Mutex<std::collections::VecDeque<Arc<tokio::sync::Notify>>>,
     attachment_cache_dir: Option<std::path::PathBuf>,
     download_calls: std::sync::atomic::AtomicUsize,
+    /// Gates the first `remote_fs_capabilities` call so a test can interleave
+    /// two composer updates.
+    caps_entered: Option<Arc<tokio::sync::Notify>>,
+    caps_release: Option<Arc<tokio::sync::Notify>>,
+    caps_calls: std::sync::atomic::AtomicUsize,
     select_entered: Arc<tokio::sync::Notify>,
     select_release: Arc<tokio::sync::Notify>,
     create_entered: Arc<tokio::sync::Notify>,
@@ -6273,8 +6281,12 @@ impl BarrierBackend {
             interrupt_entered: None,
             interrupt_release: None,
             download_release: Arc::new(tokio::sync::Notify::new()),
+            download_gates: std::sync::Mutex::new(std::collections::VecDeque::new()),
             attachment_cache_dir: None,
             download_calls: std::sync::atomic::AtomicUsize::new(0),
+            caps_entered: None,
+            caps_release: None,
+            caps_calls: std::sync::atomic::AtomicUsize::new(0),
             select_entered: Arc::new(tokio::sync::Notify::new()),
             select_release: Arc::new(tokio::sync::Notify::new()),
             create_entered: Arc::new(tokio::sync::Notify::new()),
@@ -7615,6 +7627,38 @@ impl CoreBackend for BarrierBackend {
     fn attachment_cache_dir(&self) -> Option<std::path::PathBuf> {
         self.attachment_cache_dir.clone()
     }
+    fn remote_fs_capabilities(
+        &self,
+        _host_id: &str,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<crate::api::RemoteFsCapabilities>,
+    > {
+        let call = self
+            .caps_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let entered = self.caps_entered.clone();
+        let release = self.caps_release.clone();
+        Box::pin(async move {
+            // Gate only the first call so a test can hold one composer update
+            // at the Host round trip while a later update applies immediately.
+            if call == 0 {
+                if let Some(entered) = entered {
+                    entered.notify_waiters();
+                }
+                if let Some(release) = release {
+                    release.notified().await;
+                }
+            }
+            Ok(crate::api::RemoteFsCapabilities {
+                browse: false,
+                mkdir: false,
+                file_attachments: false,
+                composer_commands: false,
+            })
+        })
+    }
+
     fn download_attachment(
         &self,
         request: crate::app_state::backend::AttachmentRequest,
@@ -7625,8 +7669,16 @@ impl CoreBackend for BarrierBackend {
         self.download_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let release = Arc::clone(&self.download_release);
+        let gate = self
+            .download_gates
+            .lock()
+            .expect("download gates")
+            .pop_front();
         Box::pin(async move {
-            release.notified().await;
+            match gate {
+                Some(gate) => gate.notified().await,
+                None => release.notified().await,
+            }
             if cancel.is_cancelled() {
                 return Err(crate::api::CoreError::Cancelled);
             }
@@ -16400,5 +16452,170 @@ async fn cancelling_a_cached_download_by_occurrence_ref_aborts_the_inflight_task
     assert!(
         transfer.local_path.is_none(),
         "an aborted cached download must not commit a local copy"
+    );
+}
+
+#[tokio::test]
+async fn composer_text_updates_apply_in_dispatch_order() {
+    let mut backend = BarrierBackend::new();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    backend.caps_entered = Some(Arc::clone(&entered));
+    backend.caps_release = Some(Arc::clone(&release));
+    let controller = AppController::new(Arc::new(backend));
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .shared
+        .update(|state| state.conversation.open(&session));
+
+    let first_wait = entered.notified();
+    tokio::pin!(first_wait);
+    let first = {
+        let controller = controller.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::UpdateComposerCursor {
+                    text: "@sr".to_owned(),
+                    cursor_utf16: 3,
+                })
+                .await
+        })
+    };
+    // The older keystroke is now paused at the Host capability round trip.
+    first_wait.as_mut().await;
+
+    let second = {
+        let controller = controller.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::UpdateComposerCursor {
+                    text: "@src ".to_owned(),
+                    cursor_utf16: 5,
+                })
+                .await
+        })
+    };
+    second
+        .await
+        .expect("second dispatch")
+        .expect("second apply");
+    assert_eq!(conversation(&controller).draft.as_deref(), Some("@src "));
+
+    // Releasing the held, older update must not roll the composer back.
+    release.notify_waiters();
+    first.await.expect("first dispatch").expect("first apply");
+    assert_eq!(
+        conversation(&controller).draft.as_deref(),
+        Some("@src "),
+        "a delayed composer update must not overwrite newer text"
+    );
+}
+
+#[tokio::test]
+async fn plain_composer_typing_does_not_probe_host_capabilities() {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .shared
+        .update(|state| state.conversation.open(&session));
+
+    for (text, cursor) in [("h", 1), ("he", 2), ("hel", 3)] {
+        controller
+            .dispatch(AppAction::UpdateComposerCursor {
+                text: text.to_owned(),
+                cursor_utf16: cursor,
+            })
+            .await
+            .expect("plain typing");
+    }
+    assert_eq!(conversation(&controller).draft.as_deref(), Some("hel"));
+    assert_eq!(
+        backend.caps_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "plain text typing must not issue a Host capability round trip per keystroke"
+    );
+}
+
+#[tokio::test]
+async fn a_stale_generation_settle_releases_one_download_slot() {
+    use crate::app_state::action::NetworkTier;
+    use crate::app_state::snapshot::TransferOrigin;
+
+    let mut backend = BarrierBackend::new();
+    let dir = std::env::temp_dir().join(format!(
+        "whalerein-slot-accounting-{}",
+        crate::util::random_id(8)
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    backend.attachment_cache_dir = Some(dir);
+    let gates: Vec<_> = (0..4)
+        .map(|_| Arc::new(tokio::sync::Notify::new()))
+        .collect();
+    backend.download_gates = std::sync::Mutex::new(gates.iter().cloned().collect());
+    let backend = Arc::new(backend);
+    let scenario =
+        crate::app_state::scenario::scenario_by_id("conversation.idle-ready").expect("scenario");
+    let controller = AppController::with_parts(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>,
+        Arc::new(FixedClock::new(scenario.now_unix_ms)),
+        Some("conversation.idle-ready".to_owned()),
+    );
+    controller.seed(&scenario);
+    let session = SessionRef::new("host-local", "session-idle");
+    let ensure = |key: &str| AppAction::EnsureAttachmentCached {
+        session: session.clone(),
+        cache_key: key.to_owned(),
+        attachment_ref: key.to_owned(),
+        media_type: "image/png".to_owned(),
+        name: format!("{key}.png"),
+        size: 1024,
+        network_tier: NetworkTier::Unconstrained,
+        manual: true,
+    };
+    for key in ["a", "b", "c", "d"] {
+        controller.dispatch(ensure(key)).await.expect("ensure");
+    }
+    wait_until(&controller, |_| {
+        backend
+            .download_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 4
+    })
+    .await;
+
+    // Restart key `a`: cancel the running transfer, open a new generation and
+    // drop the queued retry so the pump has nothing to dispatch when the stale
+    // task settles. Its commit sees a stale generation and must release one
+    // slot, not two.
+    controller.shared.update(|state| {
+        state.attachments.cancel(&session, "a");
+        state.attachments.begin_cached_download(
+            &session,
+            "a",
+            "a",
+            "a.png",
+            "image/png",
+            TransferOrigin::Manual,
+        );
+        state.attachments.cancel(&session, "a");
+    });
+    gates[0].notify_one();
+    let key_a = (session.clone(), "a".to_owned());
+    wait_until(&controller, |controller| {
+        !controller
+            .shared
+            .downloads
+            .lock()
+            .expect("downloads")
+            .contains_key(&key_a)
+    })
+    .await;
+    let running = controller
+        .shared
+        .update(|state| state.attachments.running_count());
+    assert_eq!(
+        running, 3,
+        "one stale settle must release exactly one of the four dispatch slots"
     );
 }
