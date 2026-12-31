@@ -38,10 +38,19 @@ final class ComposerAttachmentIntake {
     private(set) var isStaging = false
     var failure: ComposerAttachmentFailure?
 
-    private let staging: LocalUploadStaging
+    private var staging: LocalUploadStaging
 
     init(staging: LocalUploadStaging = .shared) {
         self.staging = staging
+    }
+
+    /// Scopes subsequent uploads to the active instance's shell directory so
+    /// identity reset only purges files belonging to that instance.
+    func useShellInstanceDirectory(_ directory: URL) {
+        let scoped = LocalUploadStaging.forShellInstanceDirectory(directory)
+        if staging.rootDirectory != scoped.rootDirectory {
+            staging = scoped
+        }
     }
 
     var isCameraAvailable: Bool {

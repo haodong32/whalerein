@@ -65,6 +65,45 @@ final class LocalUploadStaging: @unchecked Sendable {
 
     static let shared = LocalUploadStaging()
 
+    /// Staging store scoped to one shell instance directory so forgetting,
+    /// revoking or switching one identity never deletes another instance's
+    /// active draft uploads.
+    static func forShellInstanceDirectory(
+        _ directory: URL,
+        fileManager: FileManager = .default
+    ) -> LocalUploadStaging {
+        LocalUploadStaging(
+            rootDirectory: directory.appendingPathComponent(Self.directoryName, isDirectory: true),
+            fileManager: fileManager
+        )
+    }
+
+    /// Sweeps abandoned staging files across all per-instance staging
+    /// directories as well as the legacy unscoped root.
+    @discardableResult
+    static func sweepAllAbandoned(
+        in dataDirectory: URL = AppStorageLocations.applicationSupportDirectory(),
+        olderThan maxAge: TimeInterval = orphanRetention,
+        fileManager: FileManager = .default
+    ) -> Int {
+        var removed = LocalUploadStaging(
+            rootDirectory: dataDirectory.appendingPathComponent(Self.directoryName, isDirectory: true),
+            fileManager: fileManager
+        ).sweepOrphans(referencedPaths: [], olderThan: maxAge)
+        let instancesRoot = AppStorageLocations.clientDirectory(in: dataDirectory)
+            .appendingPathComponent(AppStorageLocations.instancesDirectoryName, isDirectory: true)
+        let instanceDirs = (try? fileManager.contentsOfDirectory(
+            at: instancesRoot,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        for instanceDir in instanceDirs {
+            removed += forShellInstanceDirectory(instanceDir, fileManager: fileManager)
+                .sweepOrphans(referencedPaths: [], olderThan: maxAge)
+        }
+        return removed
+    }
+
     let rootDirectory: URL
     let maxImageBytes: Int
     let maxFileBytes: Int
@@ -200,6 +239,19 @@ final class LocalUploadStaging: @unchecked Sendable {
 
     func remove(stagingPath: String) {
         try? fileManager.removeItem(atPath: stagingPath)
+    }
+
+    /// Removes every staged upload, including files a live draft still
+    /// references.
+    ///
+    /// Identity reset uses this: picked attachment bytes are private user
+    /// content, and a forgotten/revoked/signed-out identity must not leave them
+    /// in the sandbox until the weekly orphan sweep. Core reconciles a draft
+    /// whose staged file disappeared, so clearing a sibling draft's staging
+    /// bytes only drops its chip.
+    @discardableResult
+    func purgeAll() -> Bool {
+        (try? fileManager.removeItem(at: rootDirectory)) != nil
     }
 
     /// Deletes staged files that no Core draft references any more.

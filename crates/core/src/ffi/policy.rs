@@ -64,6 +64,21 @@ pub fn session_route_key(host_id: String, host_fingerprint: String, session_id: 
     state::session_route_key(&host_id, &host_fingerprint, &session_id)
 }
 
+/// Normalize a Host path for display across POSIX and Windows separator
+/// families while preserving filesystem roots. Owned by Core so shells never
+/// parse Host paths locally.
+#[uniffi::export]
+pub fn normalize_remote_path(raw: String) -> String {
+    state::normalize_remote_path(&raw)
+}
+
+/// Primary display name (leaf folder/file name) for a Host path across POSIX
+/// and Windows separator families, falling back to the path itself for roots.
+#[uniffi::export]
+pub fn remote_path_display_name(raw: String) -> String {
+    state::remote_path_display_name(&raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
