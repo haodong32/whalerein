@@ -40,6 +40,10 @@ struct InlineImageAttachmentContent: View {
         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
     }
 
+    private var isCompact: Bool {
+        min(frame.width, frame.height) < 96
+    }
+
     @ViewBuilder
     private var content: some View {
         switch state {
@@ -72,16 +76,22 @@ struct InlineImageAttachmentContent: View {
         case .unavailable:
             ZStack {
                 Color(.tertiarySystemFill)
-                VStack(spacing: 4) {
+                if isCompact {
                     Image(systemName: "photo")
-                        .font(.system(size: 18, weight: .regular))
-                    Text(verbatim: L10n.conversationImageUnavailable.string)
-                        .font(.caption2)
-                        .multilineTextAlignment(.center)
-                        .lineLimit(2)
+                        .font(.system(size: 16, weight: .regular))
+                        .foregroundStyle(.secondary)
+                } else {
+                    VStack(spacing: 4) {
+                        Image(systemName: "photo")
+                            .font(.system(size: 18, weight: .regular))
+                        Text(verbatim: L10n.conversationImageUnavailable.string)
+                            .font(.caption2)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(8)
                 }
-                .foregroundStyle(.secondary)
-                .padding(8)
             }
             .opacity(0.55)
         }
@@ -173,20 +183,30 @@ struct InlineImageAttachmentContent: View {
 
     private func capsule(icon: String, title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 6) {
+            if isCompact {
                 Image(systemName: icon)
-                    .font(.system(size: 12, weight: .semibold))
-                Text(verbatim: title)
-                    .font(.caption.weight(.medium))
-                    .lineLimit(1)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 30, height: 30)
+                    .background(.regularMaterial, in: Circle())
+                    .contentShape(Circle())
+            } else {
+                HStack(spacing: 6) {
+                    Image(systemName: icon)
+                        .font(.system(size: 12, weight: .semibold))
+                    Text(verbatim: title)
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(.regularMaterial, in: Capsule())
+                .contentShape(Capsule())
             }
-            .foregroundStyle(.primary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(.regularMaterial, in: Capsule())
-            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(Text(verbatim: title))
         .accessibilityIdentifier("inlineImage.action")
     }
 
