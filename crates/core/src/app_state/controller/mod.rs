@@ -146,6 +146,13 @@ struct ResumeRuntime {
     host: Option<String>,
 }
 
+/// Backoff state for one Host whose watch keeps ending without an error.
+#[derive(Default)]
+struct WatchRetryState {
+    attempts: u32,
+    last_attempt: Option<tokio::time::Instant>,
+}
+
 /// Single-flight session list reconciler state shared across monitor events.
 #[derive(Default)]
 struct SessionListReconcile {
@@ -205,6 +212,8 @@ struct Shared {
     pairing: Mutex<PairingRuntime>,
     bootstrap: Mutex<BootstrapRuntime>,
     resume: Mutex<ResumeRuntime>,
+    /// Exponential backoff state for bare watch-end retries, per Host.
+    watch_retries: Mutex<HashMap<String, WatchRetryState>>,
     /// Dedupes the one background shell refresh a terminal Host authority loss
     /// schedules. Op-fenced like every other load; never runs under the state
     /// lock.
@@ -235,6 +244,17 @@ impl Drop for Shared {
         }
     }
 }
+
+/// Base delay before the retry after a recoverable watch end.
+const WATCH_RETRY_BASE: Duration = Duration::from_millis(500);
+/// Cap for the exponential watch-end retry backoff.
+const WATCH_RETRY_CAP: Duration = Duration::from_secs(8);
+/// Attempts after which a flapping watch stops auto-retrying. The conversation
+/// stays recoverable; a connection transition, monitor restart, foreground
+/// resume or network restore resets the count and retries again.
+const WATCH_RETRY_MAX_ATTEMPTS: u32 = 5;
+/// A watch that stayed live this long starts the backoff from the base again.
+const WATCH_RETRY_RESET_AFTER: Duration = Duration::from_secs(30);
 
 const SCOPES: [StoreScope; 7] = [
     StoreScope::Shell,
@@ -599,7 +619,44 @@ impl Shared {
         }
     }
 
-    fn end_watch(&self, generation: u64, session: &SessionRef) {
+    /// Delay before the next retry for this Host, or `None` once the capped
+    /// attempt budget for one flapping episode is spent.
+    ///
+    /// Attempts double from the base up to the cap. A watch that stayed live
+    /// longer than [`WATCH_RETRY_RESET_AFTER`] starts the episode fresh.
+    fn next_watch_retry_delay(&self, host_id: &str) -> Option<Duration> {
+        let now = tokio::time::Instant::now();
+        let mut retries = self.watch_retries.lock().expect("watch retries");
+        if retries
+            .get(host_id)
+            .and_then(|state| state.last_attempt)
+            .is_some_and(|last| now.duration_since(last) >= WATCH_RETRY_RESET_AFTER)
+        {
+            retries.remove(host_id);
+        }
+        let state = retries.entry(host_id.to_owned()).or_default();
+        if state.attempts >= WATCH_RETRY_MAX_ATTEMPTS {
+            return None;
+        }
+        state.attempts += 1;
+        state.last_attempt = Some(now);
+        let shift = (state.attempts - 1).min(10);
+        Some(
+            WATCH_RETRY_BASE
+                .saturating_mul(1u32 << shift)
+                .min(WATCH_RETRY_CAP),
+        )
+    }
+
+    /// Clear the flapping-watch backoff after a deliberate recovery signal.
+    fn reset_watch_retry(&self, host_id: &str) {
+        self.watch_retries
+            .lock()
+            .expect("watch retries")
+            .remove(host_id);
+    }
+
+    fn end_watch(self: &Arc<Self>, generation: u64, session: &SessionRef) {
         let (changed, snapshots) = self.mutate(|state| {
             if state.conversation.is_current(generation, session) {
                 state.conversation.watch_ended();
@@ -615,6 +672,26 @@ impl Shared {
                     session: session.clone(),
                 }],
             );
+            // A recoverable watch loss can end while the Host still reports
+            // Connected, so no connection transition will retrigger the
+            // reattach. Retry once in the background with capped exponential
+            // backoff: a retry whose watch ends again schedules exactly one
+            // more attempt, so a Host that keeps closing its watch cannot spin
+            // forever at a fixed interval.
+            let host_id = session.host_id.clone();
+            let recoverable = {
+                let state = self.state.lock().expect("app state");
+                state.conversation.needs_auto_reconnect(&host_id)
+            };
+            if recoverable {
+                if let Some(delay) = self.next_watch_retry_delay(&host_id) {
+                    let shared = Arc::clone(self);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(delay).await;
+                        conversation::schedule_conversation_auto_reconnect(shared, host_id);
+                    });
+                }
+            }
         }
     }
 
@@ -1005,6 +1082,7 @@ impl AppController {
                 pairing: Mutex::new(PairingRuntime::default()),
                 bootstrap: Mutex::new(BootstrapRuntime::default()),
                 resume: Mutex::new(ResumeRuntime::default()),
+                watch_retries: Mutex::new(HashMap::new()),
                 authority_refresh: Mutex::new(None),
                 session_model_persist: tokio::sync::Mutex::new(()),
                 downloads: Mutex::new(HashMap::new()),
@@ -1036,6 +1114,7 @@ impl AppController {
                 pairing: Mutex::new(PairingRuntime::default()),
                 bootstrap: Mutex::new(BootstrapRuntime::default()),
                 resume: Mutex::new(ResumeRuntime::default()),
+                watch_retries: Mutex::new(HashMap::new()),
                 authority_refresh: Mutex::new(None),
                 session_model_persist: tokio::sync::Mutex::new(()),
                 downloads: Mutex::new(HashMap::new()),

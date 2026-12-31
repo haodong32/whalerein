@@ -6111,6 +6111,12 @@ struct BarrierBackend {
     observe_live: bool,
     /// Held senders keep opted-in observations open until the backend drops.
     observe_senders: std::sync::Mutex<Vec<tokio::sync::mpsc::Sender<crate::api::SessionEvent>>>,
+    /// Deliver the establishing event and then immediately close the watch,
+    /// modelling a Host that keeps dropping the observation without an error.
+    observe_flaps: std::sync::atomic::AtomicBool,
+    /// When each observation was opened, in call order, so backoff can be
+    /// asserted from arrival timing rather than only counts.
+    observe_times: std::sync::Mutex<Vec<std::time::Instant>>,
     host_monitor: std::sync::Mutex<Option<HostMonitorChannels>>,
     /// Cached session rows returned without a Host call.
     cached_session_rows: Option<Vec<crate::api::SessionSummary>>,
@@ -6307,6 +6313,8 @@ impl BarrierBackend {
             observe_calls: std::sync::atomic::AtomicUsize::new(0),
             observe_live: false,
             observe_senders: std::sync::Mutex::new(Vec::new()),
+            observe_flaps: std::sync::atomic::AtomicBool::new(false),
+            observe_times: std::sync::Mutex::new(Vec::new()),
             host_monitor: std::sync::Mutex::new(None),
             cached_session_rows: None,
             session_page_offline: false,
@@ -6400,6 +6408,14 @@ impl BarrierBackend {
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst),
             })
             .expect("connection injection queue");
+    }
+
+    /// End every open observation stream, like a Host dropping the watch.
+    fn end_observations(&self) {
+        self.observe_senders
+            .lock()
+            .expect("observe senders")
+            .clear();
     }
 }
 
@@ -7587,7 +7603,12 @@ impl CoreBackend for BarrierBackend {
     > {
         self.observe_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.observe_times
+            .lock()
+            .expect("observe times")
+            .push(std::time::Instant::now());
         let live = self.observe_live;
+        let flaps = self.observe_flaps.load(std::sync::atomic::Ordering::SeqCst);
         let session = session.clone();
         Box::pin(async move {
             let (tx, rx) = tokio::sync::mpsc::channel(4);
@@ -7606,10 +7627,12 @@ impl CoreBackend for BarrierBackend {
                         )),
                     })
                     .await;
-                self.observe_senders
-                    .lock()
-                    .expect("observe senders")
-                    .push(tx);
+                if !flaps {
+                    self.observe_senders
+                        .lock()
+                        .expect("observe senders")
+                        .push(tx);
+                }
             }
             Ok(crate::app_state::backend::SessionSubscription { events: rx })
         })
@@ -15849,6 +15872,146 @@ async fn a_second_resume_does_not_abandon_the_in_flight_monitor_start() {
     .await;
 }
 
+// A Host that keeps dropping the watch without an error must not be reattached
+// once per `Connected` snapshot: repeated same-state snapshots are not
+// transitions. Recovery uses the bounded retry scheduled by the watch end, so
+// one reattach happens even while the Host stays connected.
+#[tokio::test]
+async fn repeated_connected_snapshots_do_not_storm_the_conversation_reconnect() {
+    let mut backend = BarrierBackend::new();
+    backend.observe_live = true;
+    backend
+        .observe_flaps
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    backend.sessions = Some(cached_page("session-1", "/work"));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+    controller.update_state(|state| state.shell.apply(paired_host_shell("host-local")));
+
+    // Start the monitor and settle the Host on Connected before opening the
+    // conversation, so later snapshots are same-state, not transitions.
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("resume");
+    wait_until(&controller, |_| {
+        backend
+            .start_monitor_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    })
+    .await;
+    backend.push_connection_state("host-local", crate::api::ConnectionState::Connected);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let session = SessionRef::new("host-local", "session-1");
+    controller
+        .dispatch(AppAction::OpenConversation { session })
+        .await
+        .expect("open conversation");
+    // The watch ends without an error, leaving the conversation recoverable.
+    wait_until(&controller, |controller| {
+        conversation(controller).watch.ended
+    })
+    .await;
+    assert_eq!(
+        conversation(&controller).availability,
+        crate::app_state::snapshot::ConversationAvailability::HostOffline
+    );
+    let observed = backend
+        .observe_calls
+        .load(std::sync::atomic::Ordering::SeqCst);
+
+    // Five identical Connected snapshots are not reconnection transitions.
+    for _ in 0..5 {
+        backend.push_connection_state("host-local", crate::api::ConnectionState::Connected);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            <= observed + 1,
+        "repeated Connected snapshots reattached the conversation per snapshot"
+    );
+
+    // Once the Host stops closing the watch, the bounded retry recovers without
+    // any connection transition.
+    backend
+        .observe_flaps
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    wait_until(&controller, |controller| {
+        conversation(controller).availability
+            == crate::app_state::snapshot::ConversationAvailability::Live
+    })
+    .await;
+}
+
+// A Host that keeps closing the watch without an error must not be retried
+// forever at a fixed interval: retries back off and stop after a bounded number
+// of attempts, while a real connection transition still recovers.
+#[tokio::test]
+async fn repeated_bare_watch_ends_back_off_instead_of_storming() {
+    let mut backend = BarrierBackend::new();
+    backend.observe_live = true;
+    backend
+        .observe_flaps
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    backend.sessions = Some(cached_page("session-1", "/work"));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+    controller.update_state(|state| state.shell.apply(paired_host_shell("host-local")));
+
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("resume");
+    wait_until(&controller, |_| {
+        backend
+            .start_monitor_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    })
+    .await;
+    backend.push_connection_state("host-local", crate::api::ConnectionState::Connected);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let session = SessionRef::new("host-local", "session-1");
+    controller
+        .dispatch(AppAction::OpenConversation { session })
+        .await
+        .expect("open conversation");
+    wait_until(&controller, |controller| {
+        conversation(controller).watch.ended
+    })
+    .await;
+    assert_eq!(
+        conversation(&controller).availability,
+        crate::app_state::snapshot::ConversationAvailability::HostOffline
+    );
+
+    let base = backend.observe_times.lock().expect("observe times").len();
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    let times = backend.observe_times.lock().expect("observe times").clone();
+    let retries: Vec<std::time::Instant> = times.into_iter().skip(base).collect();
+    assert!(
+        retries.len() <= 3,
+        "an unbroken flapping watch retried {} times in 2.2 s: {:?}",
+        retries.len(),
+        retries
+    );
+    if retries.len() >= 2 {
+        let first_gap = retries[1].duration_since(retries[0]);
+        if retries.len() >= 3 {
+            let second_gap = retries[2].duration_since(retries[1]);
+            assert!(
+                second_gap > first_gap + Duration::from_millis(300),
+                "retries did not back off: first gap {first_gap:?}, second gap {second_gap:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_rebuilt_controller_has_no_paused_conversation_to_reattach() {
     let backend = Arc::new(BarrierBackend::new());
@@ -15879,6 +16042,80 @@ async fn a_rebuilt_controller_has_no_paused_conversation_to_reattach() {
             .load(std::sync::atomic::Ordering::SeqCst),
         0,
         "a Core without a paused conversation must not start an observation"
+    );
+}
+
+// A bare observation-stream end carries no error: it is a transient Host
+// restart or link blip, not a terminal state. It must stay recoverable so the
+// monitor's next `Connected` transition reattaches it without a manual
+// reconnect.
+#[tokio::test]
+async fn a_bare_watch_end_recovers_when_the_host_connection_returns() {
+    let mut backend = BarrierBackend::new();
+    backend.observe_live = true;
+    backend.sessions = Some(cached_page("session-1", "/work"));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+    controller.update_state(|state| {
+        state.shell.apply(paired_host_shell("host-local"));
+    });
+
+    // Resume starts the Host monitor that owns the recovery hook.
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("resume");
+    wait_until(&controller, |_| {
+        backend
+            .start_monitor_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    })
+    .await;
+
+    let session = SessionRef::new("host-local", "session-1");
+    controller
+        .dispatch(AppAction::OpenConversation { session })
+        .await
+        .expect("open conversation");
+    wait_until(&controller, |controller| {
+        conversation(controller).availability
+            == crate::app_state::snapshot::ConversationAvailability::Live
+    })
+    .await;
+    assert_eq!(
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    // The Host drops the watch while the monitor still sees it connected.
+    backend.end_observations();
+    wait_until(&controller, |controller| {
+        conversation(controller).watch.ended
+    })
+    .await;
+    assert_eq!(
+        conversation(&controller).availability,
+        crate::app_state::snapshot::ConversationAvailability::HostOffline,
+        "a bare watch end must stay recoverable instead of terminal"
+    );
+
+    // The transport blips and comes back: the Connected hook reattaches.
+    backend.push_connection_state("host-local", crate::api::ConnectionState::Disconnected);
+    backend.push_connection_state("host-local", crate::api::ConnectionState::Connected);
+    wait_until(&controller, |controller| {
+        conversation(controller).availability
+            == crate::app_state::snapshot::ConversationAvailability::Live
+    })
+    .await;
+    assert_eq!(
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the recovered connection must reattach the conversation exactly once"
     );
 }
 

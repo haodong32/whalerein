@@ -1768,7 +1768,17 @@ impl ConversationStore {
             self.availability,
             ConversationAvailability::Live | ConversationAvailability::Reconnecting
         ) {
-            self.availability = ConversationAvailability::Unavailable;
+            // A bare observation-stream end carries no error: the Host dropped
+            // or restarted the watch, so the loss is transient and the Host may
+            // already be back. Classify it recoverable so the monitor's next
+            // `Connected` transition, a foreground resume, or a network restore
+            // reattaches it. Only an explicit terminal error keeps the terminal
+            // `Unavailable` projection.
+            self.availability = if self.error.is_some() {
+                ConversationAvailability::Unavailable
+            } else {
+                ConversationAvailability::HostOffline
+            };
             if !self.timeline.is_empty() {
                 self.history.cached = true;
             }
@@ -5903,7 +5913,15 @@ mod tests {
         let snapshot = store.snapshot();
         assert!(snapshot.watch.ended);
         assert!(!snapshot.watch.live);
-        assert_eq!(snapshot.availability, ConversationAvailability::Unavailable);
+        // A bare stream end carries no error, so it is a transient watch loss:
+        // it stays recoverable and keeps the non-terminal offline projection.
+        assert_eq!(snapshot.availability, ConversationAvailability::HostOffline);
+        assert!(store.needs_auto_reconnect("host"));
+        assert!(store.needs_resume_reconnect("host"));
+        assert!(matches!(
+            store.connection_presentation(),
+            crate::app_state::snapshot::SessionConnectionPresentation::HostOffline { .. }
+        ));
         assert!(!snapshot.running);
         store.open_failed(AppError::from_code("host_offline"));
         assert_eq!(store.snapshot().status, LoadStatus::Failed);

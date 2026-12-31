@@ -161,6 +161,7 @@ impl AppController {
             return Ok(());
         }
         let token = self.shared.identity_scope();
+        let monitor_hosts = hosts.clone();
         let mut subscription = self
             .shared
             .backend
@@ -168,6 +169,13 @@ impl AppController {
             .await
             .map_err(AppError::from)?;
         let shared = Arc::clone(&self.shared);
+        // A (re)started monitor is a deliberate retrigger for a conversation
+        // that turned recoverable while the Host stayed `Connected`: in that
+        // case no transition snapshot arrives, so a transition-only rule would
+        // leave it offline until a manual reconnect.
+        for host_id in monitor_hosts {
+            conversation::schedule_conversation_auto_reconnect(Arc::clone(&shared), host_id);
+        }
         let mut catalog_rx = subscription.catalog_changes;
         let mut last_catalog_version: std::collections::HashMap<String, u64> =
             std::collections::HashMap::new();
@@ -182,18 +190,22 @@ impl AppController {
                         let now_connected = snapshot.state == crate::api::ConnectionState::Connected;
                         let mut should_reconcile = false;
                         let mut authority_lost = false;
+                        let mut reconnected = false;
                         shared.commit(&token, |state| {
                             let was_authority_lost = state.shell.host_authority_lost(&host_id);
                             let prev = state.shell.apply_connection(snapshot);
                             if !was_authority_lost && state.shell.host_authority_lost(&host_id) {
                                 authority_lost = true;
                             }
-                            if now_connected && state.session_list.host_id() == host_id {
-                                let transitioned_to_connected =
-                                    prev.is_some_and(|p| p != crate::api::ConnectionState::Connected);
-                                if transitioned_to_connected || state.session_list.needs_reconcile() {
-                                    should_reconcile = true;
-                                }
+                            reconnected = now_connected
+                                && prev.is_some_and(|p| {
+                                    p != crate::api::ConnectionState::Connected
+                                });
+                            if now_connected
+                                && state.session_list.host_id() == host_id
+                                && (reconnected || state.session_list.needs_reconcile())
+                            {
+                                should_reconcile = true;
                             }
                         });
                         if authority_lost {
@@ -209,7 +221,11 @@ impl AppController {
                                 host_id.clone(),
                             );
                         }
-                        if now_connected {
+                        // Only a real Disconnected -> Connected transition
+                        // retries the conversation here. Repeated Connected
+                        // snapshots must not reattach once per snapshot; the
+                        // watch-end retry covers a still-connected Host.
+                        if reconnected {
                             conversation::schedule_conversation_auto_reconnect(
                                 Arc::clone(&shared),
                                 host_id,
@@ -237,6 +253,7 @@ impl AppController {
                                     host_id.clone(),
                                 );
                             }
+                            shared.reset_watch_retry(&host_id);
                             conversation::schedule_conversation_auto_reconnect(
                                 Arc::clone(&shared),
                                 host_id,
@@ -635,10 +652,7 @@ impl AppController {
             let target = target.clone();
             tokio::spawn(async move {
                 let _ = shared.backend.reset_reconnect(&target).await;
-                conversation::schedule_resume_conversation_reconnect(
-                    Arc::clone(&shared),
-                    target,
-                );
+                conversation::schedule_resume_conversation_reconnect(Arc::clone(&shared), target);
             });
             return Ok(());
         }
