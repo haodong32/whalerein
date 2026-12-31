@@ -48,6 +48,47 @@ final class ScenarioSmokeUITests: XCTestCase {
         )
     }
 
+    func testSessionListWorkspaceFilteringAndOpenConversation() {
+        launchScenario("sessions.multi-workspace")
+        let alphaPill = element("sessions.workspace./work/alpha")
+        let betaPill = element("sessions.workspace./work/beta")
+        let allPill = element("sessions.workspace.all")
+        let rowAlpha = element("session.row.session-a")
+        let rowBeta = element("session.row.session-c")
+
+        XCTAssertTrue(alphaPill.waitForExistence(timeout: 15), "Expected alpha workspace pill")
+        XCTAssertTrue(betaPill.exists, "Expected beta workspace pill")
+        XCTAssertTrue(rowAlpha.waitForExistence(timeout: 5), "Expected Alpha task row")
+        XCTAssertTrue(rowBeta.exists, "Expected Beta port row")
+
+        // Filter to alpha: Beta row hides, but Beta pill must stay in the rail (no shrinking).
+        alphaPill.tap()
+        XCTAssertTrue(
+            rowBeta.waitForNonExistence(timeout: 5),
+            "Expected Beta row to be filtered out when alpha workspace is selected"
+        )
+        XCTAssertTrue(betaPill.exists, "Expected beta workspace pill to remain visible while filtered")
+        XCTAssertTrue(rowAlpha.exists, "Expected Alpha task row to remain visible")
+
+        // Open Alpha conversation from the chevron-free row.
+        rowAlpha.tap()
+        XCTAssertTrue(
+            element("composer.input").waitForExistence(timeout: 10),
+            "Expected tapping session row to open conversation composer"
+        )
+
+        // Navigate back to the session list and clear the workspace filter.
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(allPill.waitForExistence(timeout: 10), "Expected workspace rail after returning")
+        XCTAssertTrue(betaPill.exists, "Expected beta workspace pill after returning from conversation")
+
+        allPill.tap()
+        XCTAssertTrue(
+            rowBeta.waitForExistence(timeout: 5),
+            "Expected Beta port row to return after tapping All"
+        )
+    }
+
     func testModelPickerScenarioLaunchesIntoConversation() {
         launchScenario("management.model-picker")
         XCTAssertTrue(

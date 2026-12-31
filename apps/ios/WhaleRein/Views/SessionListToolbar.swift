@@ -1,4 +1,5 @@
-// Host switcher menu and trailing toolbar items for the session list.
+// Host switcher title pill, Multi-Agent selector, overflow actions, Settings
+// entry, and context-aware bottom compose bar for the session list.
 //
 // The toolbar receives the screen's Host/Cloud projections and actions; it
 // owns no state of its own.
@@ -6,27 +7,58 @@
 import SwiftUI
 import WhaleReinMobile
 
-/// Navigation-bar controls for the session list: the Host switcher menu, the
-/// Settings entry and the bottom-bar compose button.
+/// Navigation-bar controls for the session list: the leading clickable Host
+/// switcher pill (with optional Multi-Agent dropdown), trailing overflow +
+/// Settings, and the bottom-bar search + context-aware compose button.
 struct SessionListToolbar: ToolbarContent {
     let bridge: AppStateBridge
     let cloud: CloudSignInModel?
     let host: HostRow?
+    let hostPresentation: SessionConnectionPresentation
     let cloudSwitcher: CloudHostSwitcherPresentation
+    let selectedWorkspace: WorkspaceSummaryView?
+    let showsArchivedControl: Bool
     let onSelectHost: (String) async -> Void
+    let onSelectAgent: (SessionAgentChipView) -> Void
+    let onToggleArchived: () -> Void
+    let onRefresh: () -> Void
     let onAddHost: (() -> Void)?
     let onSettings: () -> Void
-    let onCreate: (HostRow) -> Void
+    let onCreate: (HostRow, WorkspaceSummaryView?) -> Void
 
     var body: some ToolbarContent {
-        ToolbarItemGroup(placement: .topBarTrailing) {
-            Menu {
-                hostSwitcherMenuContent
-            } label: {
-                Image(systemName: "desktopcomputer")
+        ToolbarItem(placement: .topBarLeading) {
+            HStack(spacing: 6) {
+                hostSwitcherPill
+                if bridge.isMultiAgent, !bridge.sessionAgentChips.isEmpty {
+                    agentFilterMenu
+                }
             }
-            .accessibilityLabel(Text(L10n.hostsTitle.key))
-            .accessibilityIdentifier("sessions.hostMenu")
+        }
+
+        ToolbarItemGroup(placement: .topBarTrailing) {
+            if host != nil {
+                Menu {
+                    if showsArchivedControl {
+                        Button(action: onToggleArchived) {
+                            Label(
+                                bridge.showsArchived
+                                    ? L10nKey.sessionsHideArchived.key
+                                    : L10nKey.sessionsShowArchived.key,
+                                systemImage: "archivebox"
+                            )
+                        }
+                        .accessibilityIdentifier("sessions.archivedToggle")
+                    }
+                    Button(action: onRefresh) {
+                        Label(L10n.cloudRefresh.key, systemImage: "arrow.clockwise")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                }
+                .accessibilityLabel(Text(L10n.cloudRefresh.key))
+                .accessibilityIdentifier("sessions.moreMenu")
+            }
 
             Button(action: onSettings) {
                 Image(systemName: "gearshape")
@@ -61,6 +93,90 @@ struct SessionListToolbar: ToolbarContent {
             }
         }
         #endif
+    }
+
+    private var hasHostSwitcherChoices: Bool {
+        !bridge.hosts.isEmpty || !cloudSwitcher.eligibleHosts.isEmpty || onAddHost != nil
+    }
+
+    @ViewBuilder
+    private var hostSwitcherPill: some View {
+        if hasHostSwitcherChoices {
+            Menu {
+                hostSwitcherMenuContent
+            } label: {
+                HStack(spacing: 6) {
+                    if host != nil {
+                        ConnectionStatusIndicator(presentation: hostPresentation, style: .iconOnly)
+                    }
+                    Text(verbatim: SessionListPresentation.hostDisplayTitle(host))
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .modifier(LegacyHostPillBackgroundModifier())
+                .contentShape(Capsule())
+            }
+            .accessibilityLabel(Text(L10n.hostsTitle.key))
+            .accessibilityIdentifier("sessions.hostMenu")
+        } else {
+            Text(verbatim: SessionListPresentation.hostDisplayTitle(host))
+                .font(.headline)
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 6)
+                .accessibilityIdentifier("sessions.hostMenu")
+        }
+    }
+
+    private var agentFilterMenu: some View {
+        let selectedChip = bridge.sessionAgentChips.first(where: \.isSelected)
+        let hasOtherAttention = bridge.sessionAgentChips.contains { $0.needsAttention }
+        let label = selectedChip?.title ?? L10nKey.sessionsFilterAll.string
+        let isFiltered = selectedChip?.isAll == false
+
+        return Menu {
+            ForEach(bridge.sessionAgentChips, id: \.id) { chip in
+                Button {
+                    onSelectAgent(chip)
+                } label: {
+                    Text(verbatim: chip.title ?? L10nKey.sessionsFilterAll.string)
+                    if chip.isSelected {
+                        Image(systemName: "checkmark")
+                    }
+                }
+                .accessibilityIdentifier("sessions.agentChip.\(chip.id)")
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(verbatim: label)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                if hasOtherAttention {
+                    Circle()
+                        .fill(Color.orange)
+                        .frame(width: 6, height: 6)
+                }
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .bold))
+                    .opacity(0.65)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .foregroundStyle(isFiltered ? Color.accentColor : Color.secondary)
+            .background(
+                isFiltered ? Color.accentColor.opacity(0.14) : Color(.secondarySystemFill),
+                in: Capsule()
+            )
+            .contentShape(Capsule())
+        }
+        .accessibilityIdentifier("sessions.agentChips")
     }
 
     @ViewBuilder
@@ -109,9 +225,18 @@ struct SessionListToolbar: ToolbarContent {
 
     private func composeButton(for host: HostRow) -> some View {
         Button {
-            onCreate(host)
+            onCreate(host, selectedWorkspace)
         } label: {
-            Image(systemName: "square.and.pencil")
+            HStack(spacing: 5) {
+                Image(systemName: "square.and.pencil")
+                if let workspace = selectedWorkspace {
+                    Text(verbatim: workspace.name)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .lineLimit(1)
+                        .frame(maxWidth: 72, alignment: .leading)
+                }
+            }
         }
         .disabled(!hostIsOnline(host) || !bridge.canCreateSession(hostId: host.hostId))
         // `⌘+N` is the standard "new item" shortcut on iPad and Mac Catalyst.
@@ -122,6 +247,18 @@ struct SessionListToolbar: ToolbarContent {
 
     private func hostIsOnline(_ host: HostRow) -> Bool {
         bridge.hostStatus(for: host.hostId, fallbackOnline: host.online).isOnline
+    }
+}
+
+/// Applies a capsule fill on pre-iOS 26 bars; iOS 26 wraps toolbar items in a
+/// native Liquid Glass capsule automatically.
+private struct LegacyHostPillBackgroundModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content
+        } else {
+            content.background(Color(.secondarySystemGroupedBackground), in: Capsule())
+        }
     }
 }
 

@@ -71,6 +71,20 @@ enum SessionListPresentation {
         }
         return raw
     }
+
+    /// Top inset reserving space for the visible list header chrome above a
+    /// centered state overlay so pills remain tappable.
+    nonisolated static func overlayTopClearance(
+        showsAgentsAttention: Bool,
+        showsWorkspaceRail: Bool
+    ) -> CGFloat {
+        switch (showsAgentsAttention, showsWorkspaceRail) {
+        case (true, true): return 88
+        case (true, false): return 44
+        case (false, true): return 52
+        case (false, false): return 0
+        }
+    }
 }
 
 extension SessionListPresentation {

@@ -28,6 +28,7 @@ struct ConnectionStatusIndicator: View {
     enum Style: Equatable {
         case full
         case compact
+        case iconOnly
     }
 
     let presentation: SessionConnectionPresentation
@@ -53,7 +54,7 @@ struct ConnectionStatusIndicator: View {
     var body: some View {
         HStack(spacing: 6) {
             statusGlyph
-            if style == .full || !shown.isHealthy {
+            if style == .full || (style == .compact && !shown.isHealthy) {
                 Text(verbatim: label)
                     .font(style == .full ? .footnote.weight(.medium) : .caption.weight(.medium))
                     .foregroundStyle(.secondary)

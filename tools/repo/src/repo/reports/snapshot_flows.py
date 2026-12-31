@@ -323,6 +323,7 @@ FLOW_DEFINITIONS: tuple[dict[str, object], ...] = (
                 row=0,
                 default_state="content",
                 sheets=(
+                    _sheet("session-projects-sheet", "Projects directory", default_state="content"),
                     _sheet("host-agents", "Host agents", default_state="all-states"),
                     _sheet("session-create", "New session", default_state="agent-selection"),
                     _sheet("session-details", "Session details", default_state="overview-running"),

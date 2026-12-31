@@ -242,6 +242,119 @@ final class SessionsListSnapshots: XCTestCase {
             settle: .async(seconds: 0.25)
         )
     }
+
+    private func manyWorkspacesList() -> [WorkspaceSummaryView] {
+        let base = SessionBucketFixtures.updateBaseUnixMs
+        return [
+            SessionBucketFixtures.workspace(cwd: "/work/alpha", name: "alpha", sessionCount: 4, activeCount: 1, latestUpdatedAtUnixMs: base),
+            SessionBucketFixtures.workspace(cwd: "/Volumes/dev/workspace/whalerein", name: "whalerein", sessionCount: 8, activeCount: 0, latestUpdatedAtUnixMs: base - 60_000),
+            SessionBucketFixtures.workspace(cwd: "/work/beta", name: "beta", sessionCount: 3, activeCount: 0, latestUpdatedAtUnixMs: base - 120_000),
+            SessionBucketFixtures.workspace(cwd: "/work/infra-ops", name: "infra-ops", sessionCount: 2, activeCount: 0, latestUpdatedAtUnixMs: base - 180_000),
+            SessionBucketFixtures.workspace(cwd: "/Volumes/dev/worktrees/ios-sim-pool", name: "ios-sim-pool", sessionCount: 2, activeCount: 0, latestUpdatedAtUnixMs: base - 240_000),
+            SessionBucketFixtures.workspace(cwd: "/work/services/billing-api", name: "billing-api", sessionCount: 3, activeCount: 0, latestUpdatedAtUnixMs: base - 300_000),
+            SessionBucketFixtures.workspace(cwd: "/work/design-system", name: "design-system", sessionCount: 2, activeCount: 0, latestUpdatedAtUnixMs: base - 360_000),
+            SessionBucketFixtures.workspace(cwd: "/work/relay-edge", name: "relay-edge", sessionCount: 1, activeCount: 0, latestUpdatedAtUnixMs: base - 420_000),
+            SessionBucketFixtures.workspace(cwd: "/work/docs-site", name: "docs-site", sessionCount: 1, activeCount: 0, latestUpdatedAtUnixMs: base - 480_000),
+            SessionBucketFixtures.workspace(cwd: "/work/mobile-sdk", name: "mobile-sdk", sessionCount: 2, activeCount: 0, latestUpdatedAtUnixMs: base - 540_000),
+            SessionBucketFixtures.workspace(cwd: "/work/cli-tools", name: "cli-tools", sessionCount: 1, activeCount: 0, latestUpdatedAtUnixMs: base - 600_000),
+            SessionBucketFixtures.workspace(cwd: "/work/ml-eval", name: "ml-eval", sessionCount: 1, activeCount: 0, latestUpdatedAtUnixMs: base - 660_000),
+        ]
+    }
+
+    func test_sessionContentManyWorkspaces() async throws {
+        let bridge = try await SessionBucketFixtures.scenarioBridge()
+        SessionBucketFixtures.applySessionList(
+            bridge,
+            displayState: .content,
+            rows: SessionBucketFixtures.contentRows,
+            workspaces: manyWorkspacesList(),
+            agents: SessionBucketFixtures.contentAgents,
+            archivedCount: 1
+        )
+        assertSnapshotView(
+            screen(bridge),
+            bucket: .sessions,
+            kind: .screen,
+            component: "session-list",
+            state: "many-workspaces"
+        )
+    }
+
+    func test_projectsDirectorySheet() async throws {
+        let bridge = try await SessionBucketFixtures.scenarioBridge()
+        let workspaces = manyWorkspacesList()
+        SessionBucketFixtures.applySessionList(
+            bridge,
+            displayState: .content,
+            rows: SessionBucketFixtures.contentRows,
+            workspaces: workspaces,
+            agents: SessionBucketFixtures.contentAgents,
+            archivedCount: 1
+        )
+        let sheet = SessionProjectsSheetView(
+            workspaces: workspaces,
+            selectedCwd: "/work/alpha",
+            pinnedCwds: ["/Volumes/dev/workspace/whalerein"],
+            canCreate: true,
+            onSelectCwd: { _ in },
+            onTogglePin: { _ in },
+            onCreateInWorkspace: { _ in }
+        )
+        assertSnapshotSheet(
+            background: screen(bridge),
+            sheet: sheet,
+            detent: .large,
+            bucket: .sessions,
+            component: "session-projects-sheet",
+            state: "content"
+        )
+    }
+
+    func test_sessionContentNeedsConfirmation() async throws {
+        let bridge = try await SessionBucketFixtures.scenarioBridge()
+        SessionBucketFixtures.applySessionList(
+            bridge,
+            displayState: .content,
+            rows: [
+                SessionBucketFixtures.sessionRow(
+                    sessionId: "session-approval",
+                    title: "Fix OAuth token refresh race",
+                    status: .needsConfirmation
+                ),
+                SessionBucketFixtures.sessionRow(
+                    sessionId: "session-running",
+                    title: "Refactor the session list",
+                    status: .running,
+                    running: true
+                ),
+                SessionBucketFixtures.sessionRow(
+                    sessionId: "session-unread",
+                    title: "Port the settings screen",
+                    cwd: "/work/beta",
+                    workspaceName: "beta",
+                    status: .unread,
+                    updatedOffset: 1_800_000
+                ),
+                SessionBucketFixtures.sessionRow(
+                    sessionId: "session-idle",
+                    title: "Audit the fork flow",
+                    cwd: "/work/beta",
+                    workspaceName: "beta",
+                    updatedOffset: 3_600_000
+                ),
+            ],
+            workspaces: SessionBucketFixtures.contentWorkspaces,
+            agents: SessionBucketFixtures.contentAgents,
+            archivedCount: 1
+        )
+        assertSnapshotView(
+            screen(bridge),
+            bucket: .sessions,
+            kind: .screen,
+            component: "session-list",
+            state: "needs-confirmation"
+        )
+    }
 }
 
 // MARK: - Project drill-down

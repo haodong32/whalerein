@@ -43,6 +43,10 @@ pub(crate) struct SessionListStore {
     inventory: HashMap<String, SessionRow>,
     seen_at: HashMap<String, i64>,
     workspaces: Vec<WorkspaceSummaryView>,
+    /// Authoritative Host-level workspace catalog independent of `cwd_filter`
+    /// and `query`, so scoping to one project or searching never shrinks the
+    /// workspace rail or projects directory before the next unfiltered page.
+    host_workspaces: Vec<WorkspaceSummaryView>,
     agents: Vec<SessionListAgentSummary>,
     agent_filter: Option<String>,
     cwd_filter: Option<String>,
@@ -377,6 +381,7 @@ impl SessionListStore {
             self.cursor = None;
             self.has_more = false;
             self.workspaces.clear();
+            self.host_workspaces.clear();
             self.agents.clear();
             self.archived_count = 0;
             self.create_preference = None;
@@ -538,7 +543,7 @@ impl SessionListStore {
         );
         let window = self.rows.clone();
         self.remember_rows(&window);
-        self.workspaces = list
+        let incoming_workspaces: Vec<WorkspaceSummaryView> = list
             .workspaces
             .iter()
             .map(|workspace| WorkspaceSummaryView {
@@ -550,6 +555,20 @@ impl SessionListStore {
                 latest_updated_at_unix_ms: workspace.latest_updated_at_unix_ms,
             })
             .collect();
+        let unfiltered_host_page = self.agent_filter.is_none()
+            && self.cwd_filter.is_none()
+            && self.query.trim().is_empty();
+        if unfiltered_host_page {
+            self.host_workspaces = incoming_workspaces.clone();
+            self.workspaces = incoming_workspaces;
+        } else {
+            self.merge_host_workspaces(&incoming_workspaces);
+            self.workspaces = if self.host_workspaces.is_empty() {
+                incoming_workspaces
+            } else {
+                self.filtered_host_workspaces()
+            };
+        }
         self.archived_count = list.archived_count;
         self.cursor = list.next_cursor.clone();
         self.has_more = self.cursor.is_some();
@@ -585,6 +604,7 @@ impl SessionListStore {
         self.inventory.clear();
         self.seen_at.clear();
         self.workspaces.clear();
+        self.host_workspaces.clear();
         self.agents.clear();
         self.agent_filter = None;
         self.cwd_filter = None;
@@ -744,6 +764,7 @@ impl SessionListStore {
         self.reconcile_agent_filter();
         self.rows.clear();
         self.workspaces.clear();
+        self.host_workspaces.clear();
         self.archived_count = 0;
         self.cursor = None;
         self.has_more = false;
@@ -1002,8 +1023,35 @@ impl SessionListStore {
         }
     }
 
+    fn merge_host_workspaces(&mut self, incoming: &[WorkspaceSummaryView]) {
+        for workspace in incoming {
+            if let Some(existing) = self.host_workspaces.iter_mut().find(|current| {
+                current.cwd == workspace.cwd && current.instance_id == workspace.instance_id
+            }) {
+                *existing = workspace.clone();
+            } else {
+                self.host_workspaces.push(workspace.clone());
+            }
+        }
+    }
+
+    fn filtered_host_workspaces(&self) -> Vec<WorkspaceSummaryView> {
+        self.host_workspaces
+            .iter()
+            .filter(|workspace| {
+                self.agent_filter
+                    .as_deref()
+                    .is_none_or(|agent| workspace.instance_id == agent)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Local counts for the cache-first paint: the Host projection is not
     /// loaded yet, so summarize the same pre-archive filtered rows locally.
+    /// When an authoritative Host workspace catalog is already loaded, keep it
+    /// intact across `cwd_filter` and `query` transitions so the workspace rail
+    /// never shrinks and pops back.
     fn recompute_local_summaries(&mut self) {
         let pre_archive: Vec<SessionRow> = self
             .rows
@@ -1018,7 +1066,11 @@ impl SessionListStore {
             .cloned()
             .collect();
         self.archived_count = pre_archive.iter().filter(|row| row.archived).count() as u32;
-        self.workspaces = project_workspace_summaries(&pre_archive);
+        if self.host_workspaces.is_empty() {
+            self.workspaces = project_workspace_summaries(&pre_archive);
+        } else {
+            self.workspaces = self.filtered_host_workspaces();
+        }
     }
 }
 
@@ -2582,5 +2634,62 @@ mod tests {
             .find(|row| row.session_id == "desktop-new")
             .expect("desktop-new");
         assert_eq!(after.status, SessionStatus::Idle);
+    }
+
+    #[test]
+    fn cwd_filter_and_query_preserve_host_workspaces_without_shrinking() {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host-1");
+        let mut initial = list(
+            vec![summary("s1", "/work/alpha", 30, false)],
+            "remote",
+            true,
+        );
+        initial.workspaces = vec![
+            workspace("/work/alpha", "agent-a"),
+            workspace("/work/beta", "agent-a"),
+            workspace("/work/gamma", "agent-b"),
+        ];
+        store.apply_page(token, "host-1", &initial, &HashMap::new(), &[], false);
+        assert_eq!(store.snapshot().workspaces.len(), 3);
+
+        // Selecting one workspace keeps the full Host catalog intact before and
+        // after the filtered page lands.
+        assert!(store.set_cwd_filter(Some("/work/alpha")));
+        assert_eq!(store.snapshot().workspaces.len(), 3);
+
+        let token2 = store.begin_load("host-1");
+        let mut scoped = list(
+            vec![summary("s1", "/work/alpha", 40, false)],
+            "remote",
+            true,
+        );
+        scoped.workspaces = vec![workspace("/work/alpha", "agent-a")];
+        store.apply_page(token2, "host-1", &scoped, &HashMap::new(), &[], false);
+        assert_eq!(store.snapshot().workspaces.len(), 3);
+
+        // Clearing the workspace filter must never shrink workspaces while the
+        // unfiltered reload is in flight.
+        assert!(store.set_cwd_filter(None));
+        assert_eq!(store.snapshot().workspaces.len(), 3);
+
+        // Search preserves Host workspaces too, while Agent filter narrows to
+        // that Agent's workspaces.
+        assert!(store.set_query("alpha"));
+        assert_eq!(store.snapshot().workspaces.len(), 3);
+        assert!(store.set_agent_filter(Some("agent-a")));
+        assert_eq!(
+            store
+                .snapshot()
+                .workspaces
+                .iter()
+                .map(|w| w.cwd.as_str())
+                .collect::<Vec<_>>(),
+            ["/work/alpha", "/work/beta"]
+        );
+
+        // Switching Host clears the cached Host workspace catalog.
+        let _ = store.begin_load("host-2");
+        assert!(store.snapshot().workspaces.is_empty());
     }
 }

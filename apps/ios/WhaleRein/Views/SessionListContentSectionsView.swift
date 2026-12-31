@@ -1,6 +1,5 @@
-// Content sections of the Recent list and Projects mode: the inline refresh
-// error, the pinned/recent sessions, pagination and the project drill-down
-// sections.
+// Content sections of the unified session list: inline refresh error, matching
+// projects strip during search, pinned/recent sessions, and pagination.
 //
 // Rows render Core's single row source; this view never re-groups, re-pins or
 // re-orders them in Swift.
@@ -13,13 +12,13 @@ struct SessionListContentSectionsView: View {
     let bridge: AppStateBridge
     let displayState: SessionListDisplayState
     let isSearching: Bool
-    let viewMode: SessionListView.ViewMode
+    let searchText: String
     let activeSessions: [SessionRow]
     let recentSessions: [SessionRow]
     /// Row subtitle shape: on for a Multi-Agent Host with no active Agent filter.
     let multiAgent: Bool
-    @Binding var createContext: SessionCreateContext?
-    let onOpenProject: (ProjectDrillDownTarget) -> Void
+    let hidesWorkspaceName: Bool
+    let onSelectWorkspaceFromSearch: (String) -> Void
     let onSelect: (SessionRow) -> Void
     let onDetails: (SessionRow) -> Void
     let onFork: (SessionRow) -> Void
@@ -33,36 +32,94 @@ struct SessionListContentSectionsView: View {
                     SessionListInlineErrorRow(code: error.code, onRetry: onRefresh)
                 }
             }
-            if isSearching || viewMode == .recent {
-                if !activeSessions.isEmpty {
-                    Section {
-                        ForEach(activeSessions) { session in
-                            sessionRow(session)
-                        }
-                    } header: {
-                        SessionListSectionHeader(key: L10n.sessionsPinnedActive)
+            if isSearching, !matchingWorkspaces.isEmpty {
+                matchingProjectsSection
+            }
+            if !activeSessions.isEmpty {
+                Section {
+                    ForEach(activeSessions) { session in
+                        sessionRow(session)
                     }
-                }
-                if !recentSessions.isEmpty {
-                    Section {
-                        ForEach(recentSessions) { session in
-                            sessionRow(session)
-                        }
-                    } header: {
-                        if !isSearching, !activeSessions.isEmpty {
-                            SessionListSectionHeader(key: L10n.sessionsRecentTitle)
-                        }
-                    }
-                }
-                if bridge.hasMoreSessions {
-                    SessionListPaginationFooter(
-                        isLoading: bridge.isLoadingMoreSessions,
-                        onLoadMore: { Task { await bridge.loadMoreSessions() } }
+                } header: {
+                    SessionListSectionHeader(
+                        key: L10n.sessionsPinnedActive,
+                        count: activeSessions.count
                     )
                 }
-            } else {
-                projectSections
             }
+            if !recentSessions.isEmpty {
+                Section {
+                    ForEach(recentSessions) { session in
+                        sessionRow(session)
+                    }
+                } header: {
+                    if !isSearching, !activeSessions.isEmpty {
+                        SessionListSectionHeader(key: L10n.sessionsRecentTitle)
+                    }
+                }
+            }
+            if bridge.hasMoreSessions {
+                SessionListPaginationFooter(
+                    isLoading: bridge.isLoadingMoreSessions,
+                    onLoadMore: { Task { await bridge.loadMoreSessions() } }
+                )
+            }
+        }
+    }
+
+    private var matchingWorkspaces: [WorkspaceSummaryView] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !query.isEmpty else { return [] }
+        return Array(
+            WorkspaceAppearance.deduplicatedByCwd(bridge.sessionWorkspaces)
+                .filter {
+                    $0.name.lowercased().contains(query)
+                        || $0.cwd.lowercased().contains(query)
+                }
+                .prefix(6)
+        )
+    }
+
+    private var matchingProjectsSection: some View {
+        Section {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(matchingWorkspaces, id: \.cwd) { workspace in
+                        Button {
+                            onSelectWorkspaceFromSearch(workspace.cwd)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "folder")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text(verbatim: workspace.name)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Text(verbatim: "\(workspace.sessionCount)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(Color(.separator).opacity(0.45), lineWidth: 0.5)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+            .listRowBackground(Color.clear)
+        } header: {
+            Text(L10n.sessionsSearchMatchingProjects.key)
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .textCase(nil)
         }
     }
 
@@ -70,36 +127,15 @@ struct SessionListContentSectionsView: View {
         SessionNavigationRow(
             row: session,
             multiAgent: multiAgent,
+            showsContext: !hidesWorkspaceName || multiAgent,
             onSelect: onSelect,
             onDetails: onDetails,
             onFork: onFork
         )
     }
-
-    private var projectSections: some View {
-        ProjectSectionsView(
-            sections: bridge.sessionProjectSections,
-            bridge: bridge,
-            hostId: bridge.sessionHostId,
-            canCreateEmpty: bridge.canCreateSession(hostId: bridge.sessionHostId)
-                && bridge.hostStatus(
-                    for: bridge.sessionHostId,
-                    fallbackOnline: bridge.host(bridge.sessionHostId)?.online ?? false
-                ).isOnline,
-            onOpenProject: onOpenProject,
-            onCreateEmpty: {
-                createContext = SessionCreateContext(
-                    hostId: bridge.sessionHostId,
-                    agentId: nil,
-                    cwd: nil
-                )
-            }
-        )
-    }
 }
 
-/// Inline retry row for a failed refresh that still has rows on screen. The
-/// empty states must not claim "no matches" while this error is pending.
+/// Inline retry row for a failed refresh that still has rows on screen.
 struct SessionListInlineErrorRow: View {
     let code: ErrorCode
     let onRetry: () -> Void
@@ -125,12 +161,19 @@ struct SessionListInlineErrorRow: View {
 /// Shared uppercase-free section header for the pinned and recent groups.
 struct SessionListSectionHeader: View {
     let key: L10nKey
+    var count: Int? = nil
 
     var body: some View {
-        Text(key.key)
-            .font(.footnote.weight(.semibold))
-            .foregroundStyle(.secondary)
-            .textCase(nil)
+        HStack(spacing: 4) {
+            Text(key.key)
+            if let count {
+                Text(verbatim: "· \(count)")
+                    .monospacedDigit()
+            }
+        }
+        .font(.footnote.weight(.semibold))
+        .foregroundStyle(.secondary)
+        .textCase(nil)
     }
 }
 
@@ -161,7 +204,7 @@ struct SessionListPaginationFooter: View {
 
 struct SessionCreateContext: Identifiable {
     let hostId: String
-    /// Explicit project/workspace folder context from a project row.
+    /// Explicit project/workspace folder context from a project pill or sheet.
     var agentId: String? = nil
     var cwd: String? = nil
     var id: String { "\(hostId)/\(agentId ?? "")/\(cwd ?? "")" }

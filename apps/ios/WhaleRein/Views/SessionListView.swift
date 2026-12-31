@@ -1,5 +1,6 @@
-// Main Workbench: persistent Host status, Multi-Agent chips, pinned active
-// sessions, and the Recent / Projects switch.
+// Main Workbench: clickable Host switcher title pill, smart Top-5 Workspace
+// Rail with fixed directory sheet anchor, attention-first active sessions,
+// and context-aware compose.
 //
 // Every list decision (rows, workspaces, filters, pagination, display state) is
 // owned by Core's `SessionListStore`; this screen composes the header, content
@@ -30,41 +31,15 @@ struct SessionListView: View {
     var createLifecycle: SessionCreateLifecycle? = nil
     var createLifecycleIsCurrent: ((SessionCreateLifecycle) -> Bool)? = nil
 
-    enum ViewMode: String {
-        case recent
-        case projects
-    }
-
     @State var searchText = ""
     @State var createContext: SessionCreateContext?
-    @State var selectedProject: ProjectDrillDownTarget?
-    /// The workspace scope a pushed project drill-down applied, if any. The
-    /// root never sets a workspace scope, so a scope without this marker is a
-    /// late dispatch from a drill-down that already popped.
-    @State var activeProjectScopeCwd: String?
-    /// Recent/Projects is a device/scene UI preference, not session or identity
-    /// state: it is intentionally not cleared on forget, revoke, sign-out or a
-    /// service switch (`docs/ios-behavior.md`, "Launch and navigation").
-    @SceneStorage("sessions.viewMode") private var viewModeRaw = ViewMode.recent.rawValue
-
-    var viewMode: ViewMode {
-        ViewMode(rawValue: viewModeRaw) ?? .recent
-    }
-
-    var viewModeBinding: Binding<ViewMode> {
-        Binding(
-            get: { viewMode },
-            set: { viewModeRaw = $0.rawValue }
-        )
-    }
+    @State private var showsProjectsSheet = false
+    @AppStorage(WorkspacePinStorage.appStorageKey) private var pinnedCwdsRaw = ""
 
     var host: HostRow? {
         bridge.hosts.first { $0.hostId == bridge.selectedHostId } ?? bridge.hosts.first
     }
 
-    /// The selected Host changes before Core has published its Host-scoped
-    /// rows. Treat that gap as loading instead of rendering the previous
-    /// Host's row snapshot under the new Host's title.
     var effectiveDisplayState: SessionListDisplayState {
         AppStateBridge.sessionListDisplayState(
             bridge.sessionList,
@@ -96,10 +71,10 @@ struct SessionListView: View {
     }
 
     var hasArchivedControl: Bool {
-        guard hostsPresentation == .content, sessionOverlay == .content else {
+        guard hostsPresentation == .content else {
             return false
         }
-        return bridge.archivedCount > 0 || bridge.showsArchived
+        return bridge.showsArchived || (sessionOverlay == .content && bridge.archivedCount > 0)
     }
 
     /// Pinned rows from Core's single row source; search never pins.
@@ -121,24 +96,76 @@ struct SessionListView: View {
         )
     }
 
+    private var pinnedCwds: Set<String> {
+        WorkspacePinStorage.decode(pinnedCwdsRaw)
+    }
+
+    private var selectedWorkspace: WorkspaceSummaryView? {
+        guard let host,
+              bridge.sessionHostId == host.hostId,
+              let cwd = bridge.cwdFilter
+        else { return nil }
+        return bridge.sessionWorkspaces.first { $0.cwd == cwd }
+    }
+
+    private var canCreateOnCurrentHost: Bool {
+        guard let host else { return false }
+        return bridge.hostStatus(for: host.hostId, fallbackOnline: host.online).isOnline
+            && bridge.canCreateSession(hostId: host.hostId)
+    }
+
+    private var showsAgentsAttention: Bool {
+        host.map { SessionAgentsSummaryPill.shouldShow(for: bridge.sessionAgents(forHost: $0.hostId)) } ?? false
+    }
+
+    private func openCreateSheet(for hostId: String, workspace: WorkspaceSummaryView?) {
+        createContext = SessionCreateContext(
+            hostId: hostId,
+            agentId: bridge.agentFilter ?? workspace?.instanceId,
+            cwd: workspace?.cwd
+        )
+    }
+
     var body: some View {
         sessionListContent
-            .navigationTitle(SessionListPresentation.hostDisplayTitle(host))
-            .largeNavigationTitle()
+            .navigationTitle("")
+            .inlineNavigationTitle()
             .toolbar {
                 SessionListToolbar(
                     bridge: bridge,
                     cloud: cloud,
                     host: host,
+                    hostPresentation: hostPresentation,
                     cloudSwitcher: cloudSwitcher,
+                    selectedWorkspace: selectedWorkspace,
+                    showsArchivedControl: hasArchivedControl,
                     onSelectHost: onSelectHost,
+                    onSelectAgent: { chip in
+                        Task { await bridge.setSessionAgentFilter(chip.isAll ? nil : chip.id) }
+                    },
+                    onToggleArchived: { bridge.setShowsArchived(!bridge.showsArchived) },
+                    onRefresh: { Task { await onRefresh() } },
                     onAddHost: onAddHost,
                     onSettings: onSettings,
-                    onCreate: { createContext = SessionCreateContext(hostId: $0.hostId) }
+                    onCreate: { host, workspace in openCreateSheet(for: host.hostId, workspace: workspace) }
                 )
             }
             .cloudDevicesSheet(cloud)
             .task(id: bridge.selectedHostId) { await prepare() }
+            .sheet(isPresented: $showsProjectsSheet) {
+                SessionProjectsSheetView(
+                    workspaces: bridge.sessionWorkspaces,
+                    selectedCwd: bridge.cwdFilter,
+                    pinnedCwds: pinnedCwds,
+                    canCreate: canCreateOnCurrentHost,
+                    onSelectCwd: { cwd in Task { await bridge.setSessionWorkspaceFilter(cwd) } },
+                    onTogglePin: { cwd in togglePin(cwd) },
+                    onCreateInWorkspace: { workspace in
+                        guard let host else { return }
+                        openCreateSheet(for: host.hostId, workspace: workspace)
+                    }
+                )
+            }
             .sheet(item: $createContext) { context in
                 SessionCreateView(
                     hostId: context.hostId,
@@ -153,22 +180,26 @@ struct SessionListView: View {
             }
     }
 
+    private var showsWorkspaceRail: Bool {
+        !isSearching
+            && (effectiveDisplayState == .content || effectiveDisplayState == .empty)
+            && !bridge.sessionWorkspaces.isEmpty
+    }
+
     private var sessionListContent: some View {
         List(selection: $selectedId) {
             SessionListHeaderSection(
                 hasHost: host != nil,
                 hostName: host?.displayName,
-                hostPresentation: hostPresentation,
                 agents: host.map { bridge.sessionAgents(forHost: $0.hostId) } ?? [],
-                chips: bridge.sessionAgentChips,
-                showsAgentChips: bridge.isMultiAgent
-                    && effectiveDisplayState == .content
-                    && !isSearching,
-                showsModePicker: !isSearching && effectiveDisplayState == .content,
-                viewMode: viewModeBinding,
-                onSelectAgent: { chip in
-                    Task { await bridge.setSessionAgentFilter(chip.isAll ? nil : chip.id) }
-                }
+                workspaces: bridge.sessionWorkspaces,
+                selectedCwd: bridge.cwdFilter,
+                pinnedCwds: pinnedCwds,
+                showsWorkspaceRail: showsWorkspaceRail,
+                onSelectCwd: { cwd in
+                    Task { await bridge.setSessionWorkspaceFilter(cwd) }
+                },
+                onOpenDirectory: { showsProjectsSheet = true }
             )
             SessionListCloudFeedbackSection(
                 feedback: cloudSwitcher.feedback,
@@ -178,44 +209,52 @@ struct SessionListView: View {
                 bridge: bridge,
                 displayState: effectiveDisplayState,
                 isSearching: isSearching,
-                viewMode: viewMode,
+                searchText: searchText,
                 activeSessions: activeSessions,
                 recentSessions: recentSessions,
                 multiAgent: bridge.isMultiAgent && bridge.agentFilter == nil,
-                createContext: $createContext,
-                onOpenProject: { selectedProject = $0 },
+                hidesWorkspaceName: bridge.cwdFilter != nil && !isSearching,
+                onSelectWorkspaceFromSearch: { cwd in
+                    searchText = ""
+                    Task {
+                        await bridge.setSessionWorkspaceFilter(cwd)
+                        await bridge.searchSessions("")
+                    }
+                },
                 onSelect: onSelect,
                 onDetails: onDetails,
                 onFork: onFork,
                 onRefresh: { Task { await onRefresh() } }
             )
-            SessionListStateSection(
-                bridge: bridge,
-                host: host,
-                hostsPresentation: hostsPresentation,
-                overlay: sessionOverlay,
-                searchText: searchText,
-                onRetry: { Task { await onRefresh() } },
-                onCreate: { createContext = SessionCreateContext(hostId: $0.hostId) }
-            )
-            if hasArchivedControl {
-                SessionListArchivedSection(
-                    showsArchived: bridge.showsArchived,
-                    archivedCount: bridge.archivedCount,
-                    onToggle: { bridge.setShowsArchived(!bridge.showsArchived) }
-                )
-            }
         }
         .listStyle(.insetGrouped)
         .listSectionSpacing(.compact)
-        .contentMargins(.top, 4, for: .scrollContent)
+        .scrollContentBackground(.hidden)
+        .background(Color(.systemGroupedBackground))
+        .contentMargins(.top, 2, for: .scrollContent)
         .overlay {
-            SessionHostsOverlayView(
-                bridge: bridge,
-                presentation: hostsPresentation,
-                onAddHost: onAddHost,
-                onRetry: { Task { await onRefresh() } }
-            )
+            ZStack {
+                SessionListStateSection(
+                    bridge: bridge,
+                    host: host,
+                    hostsPresentation: hostsPresentation,
+                    overlay: sessionOverlay,
+                    searchText: searchText,
+                    onRetry: { Task { await onRefresh() } },
+                    onCreate: { openCreateSheet(for: $0.hostId, workspace: selectedWorkspace) }
+                )
+                .padding(.top, SessionListPresentation.overlayTopClearance(
+                    showsAgentsAttention: showsAgentsAttention,
+                    showsWorkspaceRail: showsWorkspaceRail
+                ))
+
+                SessionHostsOverlayView(
+                    bridge: bridge,
+                    presentation: hostsPresentation,
+                    onAddHost: onAddHost,
+                    onRetry: { Task { await onRefresh() } }
+                )
+            }
         }
         .searchable(text: $searchText, prompt: Text(L10nKey.sessionsSearch.key))
         .refreshable { await onRefresh() }
@@ -224,41 +263,17 @@ struct SessionListView: View {
             onRefresh: onRefresh
         ))
         .task(id: searchText) { await submitSearch() }
-        .navigationDestination(item: $selectedProject) { target in
-            ProjectDrillDownDestinationView(
-                target: target,
-                bridge: bridge,
-                selectedId: $selectedId,
-                activeProjectScopeCwd: $activeProjectScopeCwd,
-                onSelect: onSelect,
-                onDetails: onDetails,
-                onFork: onFork,
-                onCreate: { createContext = $0 }
-            )
-        }
-        .onAppear { resetProjectScopeIfAtRoot() }
-        .onChange(of: bridge.selectedHostId) { _, hostId in
-            if selectedProject?.hostId != hostId { selectedProject = nil }
-        }
-        .onChange(of: selectedProject) { _, _ in resetProjectScopeIfAtRoot() }
-        .onChange(of: bridge.cwdFilter) { _, _ in clearProjectFilterIfNeeded() }
-        .onChange(of: activeProjectScopeCwd) { _, scope in
-            if scope == nil, selectedProject == nil { clearProjectFilterIfNeeded() }
-        }
     }
 
-    private func resetProjectScopeIfAtRoot() {
-        guard selectedProject == nil else { return }
-        activeProjectScopeCwd = nil
-        clearProjectFilterIfNeeded()
-    }
-
-    /// Connection badge for the selected Host. The loaded list owns the
-    /// projected badge; while Core still lists another Host the header shows
-    /// the opening state instead of guessing.
     private var hostPresentation: SessionConnectionPresentation {
         guard let host, bridge.sessionHostId == host.hostId else { return .connecting }
         return bridge.sessionConnectionPresentation ?? .connecting
+    }
+
+    private func togglePin(_ cwd: String) {
+        var next = pinnedCwds
+        if next.contains(cwd) { next.remove(cwd) } else { next.insert(cwd) }
+        pinnedCwdsRaw = WorkspacePinStorage.encode(next)
     }
 
     private func submitSearch() async {
@@ -271,30 +286,14 @@ struct SessionListView: View {
 
     private func prepare() async {
         guard let host else { return }
-        async let support: Void = loadCreateSupportIfNeeded(hostId: host.hostId)
-        async let refresh: Void = refreshSessionsIfNeeded(hostId: host.hostId)
+        async let support: Void = {
+            if !bridge.createSupportKnown(hostId: host.hostId) || bridge.agents(for: host.hostId).isEmpty {
+                await bridge.loadCreateSupport(hostId: host.hostId)
+            }
+        }()
+        async let refresh: Void = {
+            if bridge.sessionHostId != host.hostId { await onRefresh() }
+        }()
         _ = await (support, refresh)
-    }
-
-    private func loadCreateSupportIfNeeded(hostId: String) async {
-        guard !bridge.createSupportKnown(hostId: hostId) || bridge.agents(for: hostId).isEmpty else { return }
-        await bridge.loadCreateSupport(hostId: hostId)
-    }
-
-    private func refreshSessionsIfNeeded(hostId: String) async {
-        guard bridge.sessionHostId != hostId else { return }
-        await onRefresh()
-    }
-
-    /// Clear a project scope left by `ProjectSessionsView` when the root list is
-    /// shown again, or a late one that lands after the drill-down popped.
-    private func clearProjectFilterIfNeeded() {
-        guard SessionListPresentation.shouldClearProjectScope(
-            cwdFilter: bridge.cwdFilter,
-            activeProjectScopeCwd: activeProjectScopeCwd,
-            listHostId: bridge.sessionHostId,
-            rootHostId: host?.hostId
-        ) else { return }
-        Task { await bridge.setSessionWorkspaceFilter(nil) }
     }
 }

@@ -22,10 +22,13 @@ struct SessionHostsOverlayView: View {
         switch presentation {
         case .loading:
             hostsLoadingState
+                .background(Color(.systemGroupedBackground))
         case .failed:
             hostsFailureState
+                .background(Color(.systemGroupedBackground))
         case .noHosts:
             noHostsState
+                .background(Color(.systemGroupedBackground))
         case .content:
             EmptyView()
         }
@@ -103,13 +106,8 @@ struct SessionListStateSection: View {
     @ViewBuilder
     var body: some View {
         if hostsPresentation == .content, overlay != .content {
-            Section {
-                stateContent
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 32)
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-            }
+            stateContent
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
