@@ -50,6 +50,17 @@ extension AppStateBridge {
         return target
     }
 
+    /// Captures Core's current open conversation target (session + generation)
+    /// before an async shell operation (such as staging a picked attachment),
+    /// so Core can fence the resulting scoped dispatch against session switches
+    /// or reopens.
+    func captureConversationTarget(
+        hostId: String,
+        sessionId: String
+    ) -> ScopedConversationTarget? {
+        try? conversationTarget(hostId: hostId, sessionId: sessionId)
+    }
+
     private func routeMatches(hostId: String, sessionId: String) -> Bool {
         guard let route = conversationRoute else { return true }
         return route.hostId == hostId && route.sessionId == sessionId

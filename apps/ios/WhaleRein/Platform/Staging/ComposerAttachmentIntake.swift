@@ -28,17 +28,25 @@ enum ComposerAttachmentFailure: String, Equatable, Identifiable {
 @MainActor
 @Observable
 final class ComposerAttachmentIntake {
-    /// Receives one staged upload per picked item. Core assigns the draft id.
-    @ObservationIgnored var onStaged: (StagedLocalUpload) -> Void = { _ in }
+    /// Captures Core's open conversation target (session + generation) before
+    /// an async staging job begins, so Core can fence the resulting
+    /// `StageLocalUpload` dispatch against session switches or reopens.
+    @ObservationIgnored var captureTarget: () -> AppStateBridge.ScopedConversationTarget? = { nil }
+    /// Forwards one staged upload to Core under the captured target and
+    /// returns whether Core accepted it.
+    @ObservationIgnored var onStaged: (StagedLocalUpload, AppStateBridge.ScopedConversationTarget?) async -> Bool = { _, _ in true }
 
     var isShowingPhotos = false
     var isShowingCamera = false
     var isShowingFiles = false
     var selectedPhotos: [PhotosPickerItem] = []
+    /// True while any staging operation is in flight. A counter rather than a
+    /// single flag so two concurrent picks cannot clear it for each other.
     private(set) var isStaging = false
     var failure: ComposerAttachmentFailure?
 
     private var staging: LocalUploadStaging
+    @ObservationIgnored private var stagingOperations = 0
 
     init(staging: LocalUploadStaging = .shared) {
         self.staging = staging
@@ -81,10 +89,11 @@ final class ComposerAttachmentIntake {
 
     func stagePhotoItems(_ items: [PhotosPickerItem]) async {
         guard !items.isEmpty else { return }
-        isStaging = true
+        let target = captureTarget()
+        beginStaging()
         defer {
             selectedPhotos = []
-            isStaging = false
+            endStaging()
         }
         for (index, item) in items.enumerated() {
             do {
@@ -99,7 +108,7 @@ final class ComposerAttachmentIntake {
                         kind: .photo
                     )
                 }
-                onStaged(upload)
+                await deliver(upload, target: target)
             } catch {
                 record(error)
             }
@@ -107,8 +116,9 @@ final class ComposerAttachmentIntake {
     }
 
     func stageCameraImage(_ image: UIImage) async {
-        isStaging = true
-        defer { isStaging = false }
+        let target = captureTarget()
+        beginStaging()
+        defer { endStaging() }
         do {
             let staging = self.staging
             let upload = try await stage {
@@ -118,7 +128,7 @@ final class ComposerAttachmentIntake {
                     kind: .camera
                 )
             }
-            onStaged(upload)
+            await deliver(upload, target: target)
         } catch {
             record(error)
         }
@@ -126,8 +136,9 @@ final class ComposerAttachmentIntake {
 
     /// Handles a clipboard `UIImage` from the text view's paste action.
     func stagePastedImage(_ image: UIImage) async {
-        isStaging = true
-        defer { isStaging = false }
+        let target = captureTarget()
+        beginStaging()
+        defer { endStaging() }
         do {
             let staging = self.staging
             let upload = try await stage {
@@ -137,7 +148,7 @@ final class ComposerAttachmentIntake {
                     kind: .photo
                 )
             }
-            onStaged(upload)
+            await deliver(upload, target: target)
         } catch {
             record(error)
         }
@@ -147,15 +158,16 @@ final class ComposerAttachmentIntake {
         switch result {
         case let .success(urls):
             guard !urls.isEmpty else { return }
-            isStaging = true
-            defer { isStaging = false }
+            let target = captureTarget()
+            beginStaging()
+            defer { endStaging() }
             for url in urls {
                 do {
                     let staging = self.staging
                     let upload = try await stage {
                         try staging.stageFile(at: url)
                     }
-                    onStaged(upload)
+                    await deliver(upload, target: target)
                 } catch {
                     record(error)
                 }
@@ -167,6 +179,31 @@ final class ComposerAttachmentIntake {
 
     func clearFailure() {
         failure = nil
+    }
+
+    /// Forwards a finished staging job to Core under the open generation
+    /// captured when the pick started. If Core rejects the scoped dispatch
+    /// (because the user switched sessions, closed, or reopened the chat),
+    /// delete the staged bytes and surface the attachment-failure alert.
+    private func deliver(
+        _ upload: StagedLocalUpload,
+        target: AppStateBridge.ScopedConversationTarget?
+    ) async {
+        let accepted = await onStaged(upload, target)
+        if !accepted {
+            staging.remove(upload)
+            failure = .stagingFailed
+        }
+    }
+
+    private func beginStaging() {
+        stagingOperations += 1
+        isStaging = true
+    }
+
+    private func endStaging() {
+        stagingOperations = max(0, stagingOperations - 1)
+        isStaging = stagingOperations > 0
     }
 
     /// Runs the blocking sandbox copy/encode off the main actor.

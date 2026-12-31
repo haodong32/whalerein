@@ -457,6 +457,21 @@ final class AppStateBridge {
         try? await dispatchScopedRaw(action, in: target)
     }
 
+    /// Scoped best-effort dispatch that reports whether Core accepted the
+    /// action against the captured open generation without mutating
+    /// `lastErrorCode` on a stale rejection.
+    func dispatchBestEffortAccepted(
+        _ action: AppAction,
+        in target: ScopedConversationTarget
+    ) async -> Bool {
+        do {
+            try await dispatchScopedRaw(action, in: target)
+            return true
+        } catch {
+            return false
+        }
+    }
+
     private func dispatchRaw(_ action: AppAction) async throws {
         #if DEBUG
         actionObserver?(action)
