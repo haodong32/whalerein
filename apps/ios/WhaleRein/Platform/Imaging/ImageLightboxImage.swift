@@ -67,7 +67,11 @@ struct ImageLightboxImage: View {
             }
         }
         .task(id: url) {
-            decoded = nil
+            // Keep any already-cached bitmap on screen during the zoom-in
+            // transition so frame 0 never flashes a blank black canvas/spinner.
+            if decoded == nil {
+                decoded = ImagePipeline.shared.cachedFullImage(at: url, maxPixel: pixelBudget)
+            }
             let image = await ImagePipeline.shared.fullImage(at: url, maxPixel: pixelBudget)
             guard !Task.isCancelled else { return }
             decoded = image

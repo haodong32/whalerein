@@ -75,6 +75,7 @@ struct ImageLightboxView: View {
         }
         .statusBarHidden()
         .preferredColorScheme(.dark)
+        .presentationBackground(.black)
         .simultaneousGesture(dismissGesture, isEnabled: !usesZoomTransition)
         .onChange(of: model.index) { _, newIndex in
             onPageChange?(newIndex)
