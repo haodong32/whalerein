@@ -363,6 +363,15 @@ async fn watch(
         return failure(command, &AppError::new(ErrorCode::InvalidInput));
     }
     let mut events = controller.subscribe_events();
+    // A one-shot scenario process has no background traffic of its own.
+    // Publish the scenario's current projection once after subscribing, so the
+    // stream carries its establishing StoreSnapshot instead of silently
+    // reporting zero events for a scenario that looks idle.
+    if controller.scenario_id().is_some() {
+        if let Err(error) = controller.dispatch(AppAction::RefreshShell).await {
+            return failure(command, &error);
+        }
+    }
     let deadline =
         tokio::time::Instant::now() + Duration::from_secs_f64(seconds.clamp(0.05, 900.0));
     let mut count = 0usize;
@@ -1397,21 +1406,54 @@ mod tests {
         let command = command();
         let mut output = Vec::new();
         let outcome = run_scenario(
-            "conversation.idle-ready",
-            &AppCommand::Watch { seconds: 0.15 },
+            "conversation.running-tools",
+            &AppCommand::Watch { seconds: 0.2 },
             &command,
             true,
             &mut output,
         )
         .await;
         assert_eq!(outcome.exit, 0);
-        assert!(outcome.data.expect("data")["events"].is_number());
+        let data = outcome.data.expect("data");
+        let events = data["events"].as_u64().expect("events");
+        assert!(
+            events > 0,
+            "a running scenario must stream at least its establishing snapshot: {data}"
+        );
         // The stream itself is NDJSON on the command output, independent of the
         // final CLI envelope.
         let text = String::from_utf8(output).expect("utf8");
-        for line in text.lines() {
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len() as u64, events, "one NDJSON line per event");
+        for line in lines {
             assert!(serde_json::from_str::<Value>(line).is_ok(), "line {line}");
         }
+    }
+
+    // A scenario with no live activity still publishes its establishing
+    // projection once, so the stream is honest instead of silently empty.
+    #[tokio::test]
+    async fn watch_reports_the_establishing_snapshot_for_a_static_scenario() {
+        let command = command();
+        let mut output = Vec::new();
+        let outcome = run_scenario(
+            "conversation.idle-ready",
+            &AppCommand::Watch { seconds: 0.2 },
+            &command,
+            true,
+            &mut output,
+        )
+        .await;
+        assert_eq!(outcome.exit, 0);
+        let data = outcome.data.expect("data");
+        let events = data["events"].as_u64().expect("events");
+        assert!(events > 0, "the establishing snapshot is streamed: {data}");
+        let text = String::from_utf8(output).expect("utf8");
+        assert_eq!(
+            text.lines().count() as u64,
+            events,
+            "one NDJSON line per event"
+        );
     }
 
     #[tokio::test]
