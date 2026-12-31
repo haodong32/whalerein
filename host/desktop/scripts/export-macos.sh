@@ -142,11 +142,12 @@ case "${NOTARIZE}" in
     ;;
 esac
 
-echo "==> Ensuring workspace UI dependencies & building host/desktop/ui"
-if [[ ! -f "${ROOT}/node_modules/.modules.yaml" ]]; then
+echo "==> Ensuring workspace dependencies & building Hub frontend and App Server plugin"
+if [[ ! -f "${ROOT}/node_modules/.modules.yaml" || ! -d "${ROOT}/host/plugins/opencode-app-server/node_modules/esbuild" ]]; then
   (cd "${ROOT}" && pnpm install --frozen-lockfile)
 fi
 (cd "${ROOT}" && pnpm --dir host/desktop/ui build)
+(cd "${ROOT}" && pnpm --filter @whalerein/opencode-app-server build)
 
 echo "==> Building ${PRODUCT_NAME}.app (channel=${CHANNEL}, target=${TARGET_TRIPLE})"
 (
