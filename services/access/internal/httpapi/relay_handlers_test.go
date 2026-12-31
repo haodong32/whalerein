@@ -460,6 +460,25 @@ func TestRelayObjectQuotaRefusalCarriesMeterAndResetTime(t *testing.T) {
 	}
 }
 
+func TestRelayTrafficQuotaRefusalCarriesRelayMeterAndResetTime(t *testing.T) {
+	resetAt := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+	f, fake := newRelayFixture(t)
+	fake.fetchErr = &relay.RelayQuotaError{ResetAt: resetAt}
+	recorder := doRequest(t, f.server.PublicHandler(), http.MethodGet,
+		"/v1/relay/objects/"+relayTestObjectID, nil, map[string]string{RelayEpochHeader: "6"})
+	if recorder.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	var response quotaExhaustedResponse
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("body = %s: %v", recorder.Body.String(), err)
+	}
+	if response.Code != quotaExhaustedCode || response.Reason != quotaExhaustedCode ||
+		response.Meter != "relay" || response.ResetAt != "2030-01-02T03:04:05Z" {
+		t.Fatalf("quota response = %+v", response)
+	}
+}
+
 func TestRelayErrorMappingAndDisabledCapability(t *testing.T) {
 	cases := []struct {
 		name   string
