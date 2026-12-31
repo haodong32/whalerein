@@ -12,7 +12,7 @@
 
 ## Workflow
 
-- **Worktree per task:** Start every edit, review, or doc task in a fresh worktree on a unique `codex/` branch (`wt switch --create "$branch" --base "$base"` when `wt` is available and non-interactive; otherwise `git worktree add`). Read-only questions need no worktree.
+- **Worktree per task:** Start every edit, review, or doc task in a fresh worktree on a unique `<type>/<slug>` branch per [docs/branches.md](docs/branches.md) (`wt switch --create "$branch" --base "$base"` when `wt` is available and non-interactive; otherwise `git worktree add`). Read-only questions need no worktree.
 - **Use `./repo` for monorepo tasks:** Run `./repo plan` to pick the smallest affected checks, iterate with `./repo check TARGET` and `./repo test TARGET --only TEXT`, and finish with affected-project unit tests and ≥90% coverage per package/crate.
 - **UI changes and visual audits use golden snapshots:** Every UI client (currently `apps/ios` and `host/desktop/ui`, and any future UI surface) maintains golden screenshot baselines. Any new or modified screen, sheet, modal, or component state must add or update its golden snapshots (`ios-snapshot`, `hub-snapshot`, or the client's snapshot target), update `snapshot_flows.py` if navigation changes, and be visually reviewed via `./repo report snapshots --serve`. For proactive UX/visual reviews or bug patrols—even when no UI code is modified—inspect the committed baseline PNGs under each UI client's `__Snapshots__/` directory alongside `tools/repo/src/repo/reports/snapshot_flows.py` (or the unified gallery via `./repo report snapshots --serve`). See [docs/testing.md](docs/testing.md).
 - **Keep working artifacts untracked:** Put temporary plans and acceptance notes in `.local-docs/plans/` and `.local-docs/acceptance/`.
@@ -25,5 +25,5 @@ Read the matching guide before acting on that area:
 - **Changing architecture, boundaries, or adding components:** [docs/architecture.md](docs/architecture.md), [Core](docs/architecture/core.md), [AppState](docs/architecture/app-state.md), [CLI](docs/architecture/cli.md), [Access](docs/architecture/access.md), [DSH plugin](docs/architecture/dsh-plugin.md), [iOS](docs/architecture/ios.md); confirm placement with `./repo check repo`.
 - **Choosing test layers or integration scope:** [docs/testing.md](docs/testing.md).
 - **Worktree build caches or `./repo` runner changes:** [tools/repo/README.md](tools/repo/README.md) and [whalerein-repo](.agents/skills/whalerein-repo/SKILL.md).
-- **Committing or opening a PR:** [docs/commits.md](docs/commits.md) and [docs/pull-requests.md](docs/pull-requests.md).
+- **Branching, committing, or opening a PR:** [docs/branches.md](docs/branches.md), [docs/commits.md](docs/commits.md), and [docs/pull-requests.md](docs/pull-requests.md).
 - **Full docs index:** [docs/README.md](docs/README.md).
