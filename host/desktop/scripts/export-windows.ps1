@@ -165,7 +165,7 @@ try {
         }
     }
 
-    if (-not (Test-Path (Join-Path $Root 'node_modules\.modules.yaml'))) {
+    if (-not (Test-Path (Join-Path $Root 'node_modules\.modules.yaml')) -or -not (Test-Path (Join-Path $Root 'host\plugins\opencode-app-server\node_modules\esbuild'))) {
         Invoke-Checked 'Installing workspace pnpm dependencies' {
             pnpm install --frozen-lockfile
         }
@@ -173,6 +173,9 @@ try {
 
     Invoke-Checked 'Building host/desktop/ui' {
         pnpm --dir host/desktop/ui build
+    }
+    Invoke-Checked 'Building opencode-app-server plugin' {
+        pnpm --filter '@whalerein/opencode-app-server' build
     }
 } finally {
     Pop-Location
