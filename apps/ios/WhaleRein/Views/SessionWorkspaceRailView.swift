@@ -69,32 +69,59 @@ struct SessionWorkspaceRailView: View {
     let onSelectCwd: (String?) -> Void
     let onOpenDirectory: () -> Void
 
-    private static let topLimit = 5
+    private static let defaultLimit = 5
+    private static let maxPinnedLimit = 10
+    @State private var showsLeadingFade = false
 
     private var uniqueWorkspaces: [WorkspaceSummaryView] {
         WorkspaceAppearance.deduplicatedByCwd(workspaces)
     }
 
+    private var railLimit: Int {
+        let pinnedCount = uniqueWorkspaces.filter { pinnedCwds.contains($0.cwd) }.count
+        return min(Self.maxPinnedLimit, max(Self.defaultLimit, pinnedCount))
+    }
+
     private var showsDirectoryAnchor: Bool {
-        uniqueWorkspaces.count > Self.topLimit
+        uniqueWorkspaces.count > railLimit
     }
 
     var body: some View {
         HStack(spacing: 6) {
-            ZStack(alignment: .trailing) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        allPill
-                        ForEach(displayedWorkspaces, id: \.cwd) { workspace in
-                            workspacePill(
-                                workspace,
-                                isColdTemporary: isColdSelected(workspace)
-                            )
-                        }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    allPill
+                    ForEach(displayedWorkspaces, id: \.cwd) { workspace in
+                        workspacePill(
+                            workspace,
+                            isColdTemporary: isColdSelected(workspace)
+                        )
                     }
-                    .padding(.vertical, 2)
-                    .padding(.trailing, showsDirectoryAnchor ? 18 : 2)
                 }
+                .padding(.vertical, 2)
+                .padding(.trailing, showsDirectoryAnchor ? 18 : 2)
+            }
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                geometry.contentOffset.x > 4
+            } action: { _, scrolled in
+                if showsLeadingFade != scrolled {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        showsLeadingFade = scrolled
+                    }
+                }
+            }
+            .overlay(alignment: .leading) {
+                if showsLeadingFade {
+                    LinearGradient(
+                        colors: [Color(.systemGroupedBackground), Color.clear],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .frame(width: 20)
+                    .allowsHitTesting(false)
+                }
+            }
+            .overlay(alignment: .trailing) {
                 if showsDirectoryAnchor {
                     LinearGradient(
                         colors: [Color.clear, Color(.systemGroupedBackground)],
@@ -126,7 +153,7 @@ struct SessionWorkspaceRailView: View {
     }
 
     private var topWorkspaces: [WorkspaceSummaryView] {
-        Array(rankedWorkspaces.prefix(Self.topLimit))
+        Array(rankedWorkspaces.prefix(railLimit))
     }
 
     private var displayedWorkspaces: [WorkspaceSummaryView] {
@@ -136,7 +163,7 @@ struct SessionWorkspaceRailView: View {
         else {
             return topWorkspaces
         }
-        return [selected] + topWorkspaces.prefix(max(0, Self.topLimit - 1))
+        return [selected] + topWorkspaces.prefix(max(0, railLimit - 1))
     }
 
     private func isColdSelected(_ workspace: WorkspaceSummaryView) -> Bool {
@@ -176,14 +203,21 @@ struct SessionWorkspaceRailView: View {
         isColdTemporary: Bool
     ) -> some View {
         let isSelected = selectedCwd == workspace.cwd
+        let isPinned = pinnedCwds.contains(workspace.cwd)
         return Button {
             onSelectCwd(isSelected ? nil : workspace.cwd)
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 if workspace.activeCount > 0 {
                     Circle()
                         .fill(Color.green)
                         .frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
+                }
+                if isPinned {
+                    Image(systemName: "star.fill")
+                        .font(.system(size: 9))
+                        .foregroundStyle(isSelected ? Color(.systemBackground).opacity(0.85) : Color.orange)
                         .accessibilityHidden(true)
                 }
                 Text(verbatim: workspace.name)

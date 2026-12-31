@@ -140,9 +140,7 @@ struct SessionListView: View {
                     selectedWorkspace: selectedWorkspace,
                     showsArchivedControl: hasArchivedControl,
                     onSelectHost: onSelectHost,
-                    onSelectAgent: { chip in
-                        Task { await bridge.setSessionAgentFilter(chip.isAll ? nil : chip.id) }
-                    },
+                    onSelectAgent: { chip in Task { await bridge.setSessionAgentFilter(chip.isAll ? nil : chip.id) } },
                     onToggleArchived: { bridge.setShowsArchived(!bridge.showsArchived) },
                     onRefresh: { Task { await onRefresh() } },
                     onAddHost: onAddHost,
@@ -192,13 +190,13 @@ struct SessionListView: View {
                 hasHost: host != nil,
                 hostName: host?.displayName,
                 agents: host.map { bridge.sessionAgents(forHost: $0.hostId) } ?? [],
+                agentChips: bridge.sessionAgentChips,
                 workspaces: bridge.sessionWorkspaces,
                 selectedCwd: bridge.cwdFilter,
                 pinnedCwds: pinnedCwds,
                 showsWorkspaceRail: showsWorkspaceRail,
-                onSelectCwd: { cwd in
-                    Task { await bridge.setSessionWorkspaceFilter(cwd) }
-                },
+                onClearAgent: { Task { await bridge.setSessionAgentFilter(nil) } },
+                onSelectCwd: { cwd in Task { await bridge.setSessionWorkspaceFilter(cwd) } },
                 onOpenDirectory: { showsProjectsSheet = true }
             )
             SessionListCloudFeedbackSection(
@@ -286,14 +284,10 @@ struct SessionListView: View {
 
     private func prepare() async {
         guard let host else { return }
-        async let support: Void = {
-            if !bridge.createSupportKnown(hostId: host.hostId) || bridge.agents(for: host.hostId).isEmpty {
-                await bridge.loadCreateSupport(hostId: host.hostId)
-            }
-        }()
-        async let refresh: Void = {
-            if bridge.sessionHostId != host.hostId { await onRefresh() }
-        }()
+        let needsSupport = !bridge.createSupportKnown(hostId: host.hostId) || bridge.agents(for: host.hostId).isEmpty
+        let needsRefresh = bridge.sessionHostId != host.hostId
+        async let support: Void = needsSupport ? bridge.loadCreateSupport(hostId: host.hostId) : ()
+        async let refresh: Void = needsRefresh ? onRefresh() : ()
         _ = await (support, refresh)
     }
 }

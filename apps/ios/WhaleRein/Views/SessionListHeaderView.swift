@@ -7,27 +7,29 @@
 import SwiftUI
 import WhaleReinMobile
 
-/// Compact list header: optional Agents attention pill and the Scheme A
-/// Workspace Rail, keeping vertical overhead minimal under the inline Host
-/// switcher pill.
+/// Lightweight scrollable first-row list header: optional Agents attention pill,
+/// active Agent filter badge (only when a specific Agent is filtered), and the
+/// Scheme A Workspace Rail. Rendered as a real list row (not an empty-section
+/// header) so pull-to-refresh never settles behind the navigation bar and
+/// scrolling gives the full screen back to session cards.
 struct SessionListHeaderSection: View {
     let hasHost: Bool
     let hostName: String?
     let agents: [SessionListAgentSummary]
+    let agentChips: [SessionAgentChipView]
     let workspaces: [WorkspaceSummaryView]
     let selectedCwd: String?
     let pinnedCwds: Set<String>
     let showsWorkspaceRail: Bool
+    let onClearAgent: () -> Void
     let onSelectCwd: (String?) -> Void
     let onOpenDirectory: () -> Void
     @State private var showsAgentsSheet = false
 
     @ViewBuilder
     var body: some View {
-        if hasHost && (showsAgentsAttention || showsWorkspaceRail) {
+        if hasHost && (showsAgentsAttention || showsWorkspaceRail || activeAgentChip != nil) {
             Section {
-                EmptyView()
-            } header: {
                 VStack(alignment: .leading, spacing: 8) {
                     if showsAgentsAttention {
                         HStack {
@@ -40,24 +42,56 @@ struct SessionListHeaderSection: View {
                             HostAgentsSheetView(hostName: hostName, agents: agents)
                         }
                     }
-                    if showsWorkspaceRail {
-                        SessionWorkspaceRailView(
-                            workspaces: workspaces,
-                            selectedCwd: selectedCwd,
-                            pinnedCwds: pinnedCwds,
-                            onSelectCwd: onSelectCwd,
-                            onOpenDirectory: onOpenDirectory
-                        )
+                    if showsWorkspaceRail || activeAgentChip != nil {
+                        HStack(spacing: 6) {
+                            if let chip = activeAgentChip {
+                                activeAgentPill(chip)
+                            }
+                            if showsWorkspaceRail {
+                                SessionWorkspaceRailView(
+                                    workspaces: workspaces,
+                                    selectedCwd: selectedCwd,
+                                    pinnedCwds: pinnedCwds,
+                                    onSelectCwd: onSelectCwd,
+                                    onOpenDirectory: onOpenDirectory
+                                )
+                            }
+                        }
                     }
                 }
-                .textCase(nil)
-                .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 4, trailing: 0))
+                .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 2, trailing: 0))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
             }
         }
     }
 
     private var showsAgentsAttention: Bool {
         SessionAgentsSummaryPill.shouldShow(for: agents)
+    }
+
+    private var activeAgentChip: SessionAgentChipView? {
+        agentChips.first { $0.isSelected && !$0.isAll }
+    }
+
+    private func activeAgentPill(_ chip: SessionAgentChipView) -> some View {
+        Button(action: onClearAgent) {
+            HStack(spacing: 4) {
+                Text(verbatim: chip.title ?? "")
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.bold))
+                    .opacity(0.75)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .foregroundStyle(Color.accentColor)
+            .background(Color.accentColor.opacity(0.14), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("sessions.agentChips")
     }
 }
 

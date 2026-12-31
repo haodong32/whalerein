@@ -28,33 +28,56 @@ struct SessionListToolbar: ToolbarContent {
 
     var body: some ToolbarContent {
         ToolbarItem(placement: .topBarLeading) {
-            HStack(spacing: 6) {
-                hostSwitcherPill
-                if bridge.isMultiAgent, !bridge.sessionAgentChips.isEmpty {
-                    agentFilterMenu
-                }
-            }
+            hostSwitcherPill
         }
 
         ToolbarItemGroup(placement: .topBarTrailing) {
             if host != nil {
                 Menu {
-                    if showsArchivedControl {
-                        Button(action: onToggleArchived) {
-                            Label(
-                                bridge.showsArchived
-                                    ? L10nKey.sessionsHideArchived.key
-                                    : L10nKey.sessionsShowArchived.key,
-                                systemImage: "archivebox"
-                            )
+                    if bridge.isMultiAgent, !bridge.sessionAgentChips.isEmpty {
+                        Section {
+                            ForEach(bridge.sessionAgentChips, id: \.id) { chip in
+                                Button {
+                                    onSelectAgent(chip)
+                                } label: {
+                                    Text(verbatim: chip.title ?? L10nKey.sessionsFilterAll.string)
+                                    if chip.isSelected {
+                                        Image(systemName: "checkmark")
+                                    } else if chip.needsAttention {
+                                        Image(systemName: "exclamationmark.circle.fill")
+                                    }
+                                }
+                                .accessibilityIdentifier("sessions.agentChip.\(chip.id)")
+                            }
                         }
-                        .accessibilityIdentifier("sessions.archivedToggle")
                     }
-                    Button(action: onRefresh) {
-                        Label(L10n.cloudRefresh.key, systemImage: "arrow.clockwise")
+                    Section {
+                        if showsArchivedControl {
+                            Button(action: onToggleArchived) {
+                                Label(
+                                    bridge.showsArchived
+                                        ? L10nKey.sessionsHideArchived.key
+                                        : L10nKey.sessionsShowArchived.key,
+                                    systemImage: "archivebox"
+                                )
+                            }
+                            .accessibilityIdentifier("sessions.archivedToggle")
+                        }
+                        Button(action: onRefresh) {
+                            Label(L10n.cloudRefresh.key, systemImage: "arrow.clockwise")
+                        }
                     }
                 } label: {
                     Image(systemName: "ellipsis")
+                        .overlay(alignment: .topTrailing) {
+                            if bridge.sessionAgentChips.contains(where: \.needsAttention) {
+                                Circle()
+                                    .fill(Color.orange)
+                                    .frame(width: 6, height: 6)
+                                    .offset(x: 3, y: -3)
+                                    .accessibilityLabel(Text(L10nKey.sessionsNeedsConfirmation.key))
+                            }
+                        }
                 }
                 .accessibilityLabel(Text(L10n.cloudRefresh.key))
                 .accessibilityIdentifier("sessions.moreMenu")
@@ -113,11 +136,13 @@ struct SessionListToolbar: ToolbarContent {
                         .font(.headline)
                         .foregroundStyle(.primary)
                         .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: 180, alignment: .leading)
                     Image(systemName: "chevron.down")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.secondary)
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 6)
                 .padding(.vertical, 4)
                 .modifier(LegacyHostPillBackgroundModifier())
                 .contentShape(Capsule())
@@ -133,50 +158,6 @@ struct SessionListToolbar: ToolbarContent {
                 .padding(.horizontal, 6)
                 .accessibilityIdentifier("sessions.hostMenu")
         }
-    }
-
-    private var agentFilterMenu: some View {
-        let selectedChip = bridge.sessionAgentChips.first(where: \.isSelected)
-        let hasOtherAttention = bridge.sessionAgentChips.contains { $0.needsAttention }
-        let label = selectedChip?.title ?? L10nKey.sessionsFilterAll.string
-        let isFiltered = selectedChip?.isAll == false
-
-        return Menu {
-            ForEach(bridge.sessionAgentChips, id: \.id) { chip in
-                Button {
-                    onSelectAgent(chip)
-                } label: {
-                    Text(verbatim: chip.title ?? L10nKey.sessionsFilterAll.string)
-                    if chip.isSelected {
-                        Image(systemName: "checkmark")
-                    }
-                }
-                .accessibilityIdentifier("sessions.agentChip.\(chip.id)")
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Text(verbatim: label)
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-                if hasOtherAttention {
-                    Circle()
-                        .fill(Color.orange)
-                        .frame(width: 6, height: 6)
-                }
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .bold))
-                    .opacity(0.65)
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .foregroundStyle(isFiltered ? Color.accentColor : Color.secondary)
-            .background(
-                isFiltered ? Color.accentColor.opacity(0.14) : Color(.secondarySystemFill),
-                in: Capsule()
-            )
-            .contentShape(Capsule())
-        }
-        .accessibilityIdentifier("sessions.agentChips")
     }
 
     @ViewBuilder
