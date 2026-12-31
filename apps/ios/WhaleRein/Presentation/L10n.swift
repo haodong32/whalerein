@@ -188,8 +188,16 @@ enum L10nKey: String, CaseIterable, Sendable {
     case cloudSwitchAndPair = "cloud.switchAndPair"
     case sessionsPinnedActive = "sessions.pinnedActive"
     case sessionsRecentTitle = "sessions.recentTitle"
-    case sessionsModeRecent = "sessions.mode.recent"
     case sessionsModeProjects = "sessions.mode.projects"
+    case sessionsProjectsActiveAndPinned = "sessions.projects.activeAndPinned"
+    case sessionsProjectsAllCount = "sessions.projects.allCount"
+    case sessionsProjectsActiveCount = "sessions.projects.activeCount"
+    case sessionsProjectsPin = "sessions.projects.pin"
+    case sessionsProjectsUnpin = "sessions.projects.unpin"
+    case sessionsProjectsPinned = "sessions.projects.pinned"
+    case sessionsSearchMatchingProjects = "sessions.search.matchingProjects"
+    case sessionsMoreOptions = "sessions.moreOptions"
+    case hostsLoading = "hosts.loading"
     case sessionsHostOfflineCached = "sessions.hostOfflineCached"
     case cloudSignOut = "cloud.signOut"
     case cloudSignOutPending = "cloud.signOutPending"
@@ -371,10 +379,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case sessionsFilterAll = "sessions.filter.all"
     case sessionsFilteredEmpty = "sessions.filtered.empty"
     case sessionsClearFilters = "sessions.clearFilters"
-    case sessionsProjectActive = "sessions.project.active"
     case sessionsProjectCount = "sessions.project.count"
-    case sessionsProjectEmpty = "sessions.project.empty"
-    case sessionsProjectStale = "sessions.project.stale"
     case sessionsArchivedOnly = "sessions.archivedOnly"
     case sessionsCreateAgentDefault = "sessions.create.agentDefault"
     case sessionsCreateCustomPathTitle = "sessions.create.customPathTitle"
@@ -402,8 +407,6 @@ enum L10nKey: String, CaseIterable, Sendable {
     case noticeSessionCreatedMessage = "notice.sessionCreated.message"
     case pairingDiscardedTitle = "pairing.discarded.title"
     case pairingDiscardedMessage = "pairing.discarded.message"
-    case sessionsEmptyComputer = "sessions.emptyComputer"
-    case sessionsEmptyNoProjects = "sessions.emptyNoProjects"
 
     var key: LocalizedStringKey { LocalizedStringKey(rawValue) }
 
@@ -953,8 +956,16 @@ enum L10n {
     static let cloudSwitchAndPair = L10nKey.cloudSwitchAndPair
     static let sessionsPinnedActive = L10nKey.sessionsPinnedActive
     static let sessionsRecentTitle = L10nKey.sessionsRecentTitle
-    static let sessionsModeRecent = L10nKey.sessionsModeRecent
     static let sessionsModeProjects = L10nKey.sessionsModeProjects
+    static let sessionsProjectsActiveAndPinned = L10nKey.sessionsProjectsActiveAndPinned
+    static let sessionsProjectsAllCount = L10nKey.sessionsProjectsAllCount
+    static let sessionsProjectsActiveCount = L10nKey.sessionsProjectsActiveCount
+    static let sessionsProjectsPin = L10nKey.sessionsProjectsPin
+    static let sessionsProjectsUnpin = L10nKey.sessionsProjectsUnpin
+    static let sessionsProjectsPinned = L10nKey.sessionsProjectsPinned
+    static let sessionsSearchMatchingProjects = L10nKey.sessionsSearchMatchingProjects
+    static let sessionsMoreOptions = L10nKey.sessionsMoreOptions
+    static let hostsLoading = L10nKey.hostsLoading
     static let sessionsHostOfflineCached = L10nKey.sessionsHostOfflineCached
     static let cloudHostID = L10nKey.cloudHostID
     static let cloudHostIDCopy = L10nKey.cloudHostIDCopy
@@ -1220,8 +1231,6 @@ extension L10n {
     static let noticeSessionCreatedMessage = L10nKey.noticeSessionCreatedMessage
     static let pairingDiscardedTitle = L10nKey.pairingDiscardedTitle
     static let pairingDiscardedMessage = L10nKey.pairingDiscardedMessage
-    static let sessionsEmptyComputer = L10nKey.sessionsEmptyComputer
-    static let sessionsEmptyNoProjects = L10nKey.sessionsEmptyNoProjects
 }
 
 // Transcript actions and question/tool presentation strings.
