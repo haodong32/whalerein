@@ -1768,7 +1768,17 @@ impl ConversationStore {
             self.availability,
             ConversationAvailability::Live | ConversationAvailability::Reconnecting
         ) {
-            self.availability = ConversationAvailability::Unavailable;
+            // A bare observation-stream end carries no error: the Host dropped
+            // or restarted the watch, so the loss is transient and the Host may
+            // already be back. Classify it recoverable so the monitor's next
+            // `Connected` transition, a foreground resume, or a network restore
+            // reattaches it. Only an explicit terminal error keeps the terminal
+            // `Unavailable` projection.
+            self.availability = if self.error.is_some() {
+                ConversationAvailability::Unavailable
+            } else {
+                ConversationAvailability::HostOffline
+            };
             if !self.timeline.is_empty() {
                 self.history.cached = true;
             }
@@ -1926,14 +1936,26 @@ impl ConversationStore {
                     state.run_phase,
                     RunPhase::Idle | RunPhase::SourceUnavailable | RunPhase::Unspecified
                 );
-                let approvals: Vec<ApprovalInfo> = state
-                    .approvals
-                    .iter()
-                    .filter(|approval| {
-                        !self.approval_resolved(&approval.approval_id, approval.version)
-                    })
-                    .map(approval_info)
-                    .collect();
+                let approvals_loaded = self.approvals_loaded || state.approvals_loaded;
+                let approvals: Vec<ApprovalInfo> =
+                    if state.approvals_loaded || !self.approvals_loaded {
+                        state
+                            .approvals
+                            .iter()
+                            .filter(|approval| {
+                                !self.approval_resolved(&approval.approval_id, approval.version)
+                            })
+                            .map(approval_info)
+                            .collect()
+                    } else {
+                        // An authoritative load already established the pending
+                        // set. A fresh or resumed observation attaches with an
+                        // empty approval cache while its bounded ApprovalList
+                        // read is in flight (or retrying); that baseline State
+                        // is not authoritative and must not silently clear a
+                        // known approval prompt.
+                        self.approvals.clone()
+                    };
                 let recovered_live = self.restore_live_on_event();
                 let before_running = self.running();
                 let before_working = self.working();
@@ -1957,7 +1979,6 @@ impl ConversationStore {
                 if cleared_preview {
                     self.preview = LivePreview::default();
                 }
-                let approvals_loaded = self.approvals_loaded || state.approvals_loaded;
                 let changed = before_running != effective_running
                     || before_working != effective_working
                     || self.approvals != approvals
@@ -2233,6 +2254,21 @@ impl ConversationStore {
     fn apply_questions(&mut self, mut view: QuestionView) {
         view.batches
             .retain(|batch| !self.question_resolved(&batch.batch_id, batch.version));
+        // Only `Current` may establish an empty pending collection. A fresh or
+        // resumed observation attaches with a non-authoritative `loading`
+        // baseline (and an outage can deliver `unavailable` with no accepted
+        // state) before the bounded question read returns; neither may erase a
+        // batch the user still has to answer. `Unsupported` is authoritative
+        // that the Agent cannot ask questions, so it does clear them.
+        if !matches!(
+            view.freshness,
+            CoreFreshness::Current | CoreFreshness::Unsupported
+        ) && view.batches.is_empty()
+            && !self.questions.batches.is_empty()
+        {
+            view.batches = std::mem::take(&mut self.questions.batches);
+            view.stamp = self.questions.stamp.clone();
+        }
         self.questions = view;
     }
 
@@ -4370,6 +4406,82 @@ mod tests {
     }
 
     #[test]
+    fn a_loading_question_baseline_does_not_erase_an_accepted_batch() {
+        let mut store = opened();
+        store.status = LoadStatus::Ready;
+        let stamp = QuestionStamp {
+            observation_epoch: "observation".into(),
+            revision: 1,
+        };
+        store.apply_event(&event(SessionEventPayload::Questions(
+            QuestionView::current(
+                stamp,
+                vec![QuestionBatchInfo {
+                    session_id: "session".into(),
+                    batch_id: "batch".into(),
+                    source_epoch: "observation".into(),
+                    version: 1,
+                    digest: vec![0; 32],
+                    phase: "QUESTION_OPEN".into(),
+                    questions: vec![QuestionItemInfo {
+                        id: "q1".into(),
+                        question: "Continue?".into(),
+                        detail: None,
+                        header: None,
+                        options: Vec::new(),
+                        multi_select: false,
+                        intent: None,
+                    }],
+                    answerable: true,
+                    content_unavailable: false,
+                }],
+            ),
+        )));
+        assert_eq!(store.snapshot().questions.batches.len(), 1);
+        assert!(matches!(
+            store.activity_inputs(),
+            Some(ActivityInputs {
+                phase: SessionActivityPhase::AwaitingQuestion,
+                ..
+            })
+        ));
+
+        // A fresh observation attaches with a non-authoritative `loading`
+        // baseline before its bounded question read returns. Only `Current`
+        // may establish an empty pending collection, so the accepted batch
+        // and its attention state must survive.
+        store.apply_event(&event(SessionEventPayload::Questions(
+            QuestionView::loading(),
+        )));
+        assert_eq!(
+            store.snapshot().questions.batches.len(),
+            1,
+            "a non-authoritative question view must not erase an accepted batch"
+        );
+        assert!(matches!(
+            store.activity_inputs(),
+            Some(ActivityInputs {
+                phase: SessionActivityPhase::AwaitingQuestion,
+                ..
+            })
+        ));
+
+        // An unavailable re-attach that carries no accepted state must not
+        // wipe it either: the outage can outlast the re-attach attempt.
+        store.apply_event(&event(SessionEventPayload::Questions(
+            QuestionView::unavailable(None, Vec::new(), "host_offline"),
+        )));
+        assert_eq!(store.snapshot().questions.batches.len(), 1);
+
+        // An Agent that does not support questions cannot answer them: the
+        // stale batch must not remain actionable.
+        store.apply_event(&event(SessionEventPayload::Questions(
+            QuestionView::unsupported("unsupported"),
+        )));
+        assert!(store.snapshot().questions.batches.is_empty());
+    }
+
+    #[test]
     fn same_batch_id_with_a_changed_guard_gets_a_new_guard_token() {
         fn batch(version: u64, source_epoch: &str, digest_byte: u8) -> QuestionBatchInfo {
             QuestionBatchInfo {
@@ -4618,6 +4730,37 @@ mod tests {
             store.snapshot().approvals.is_empty(),
             "an older State snapshot must not resurrect a resolved approval"
         );
+    }
+
+    #[test]
+    fn an_unloaded_state_does_not_erase_a_known_pending_approval() {
+        let mut store = opened();
+        store.apply_event(&conversation(ViewUpdate::State(state(
+            true,
+            vec![approval()],
+        ))));
+        assert_eq!(store.snapshot().approvals.len(), 1);
+
+        // A fresh or resumed observation attaches with an empty approval cache
+        // and a bounded ApprovalList read that is still in flight (or being
+        // retried). Its baseline State is therefore not authoritative about the
+        // pending set and must not silently clear the known approval prompt.
+        let unloaded = SessionState {
+            approvals_loaded: false,
+            ..state(true, Vec::new())
+        };
+        let deltas = store.apply_event(&conversation(ViewUpdate::State(unloaded)));
+        assert_eq!(
+            store.snapshot().approvals.len(),
+            1,
+            "a retried approval read must not erase a known pending approval"
+        );
+        assert!(matches!(
+            deltas
+                .iter()
+                .find(|delta| matches!(delta, LiveDelta::ApprovalsChanged { .. })),
+            Some(LiveDelta::ApprovalsChanged { approvals, .. }) if approvals.len() == 1
+        ));
     }
 
     #[test]
@@ -5903,7 +6046,15 @@ mod tests {
         let snapshot = store.snapshot();
         assert!(snapshot.watch.ended);
         assert!(!snapshot.watch.live);
-        assert_eq!(snapshot.availability, ConversationAvailability::Unavailable);
+        // A bare stream end carries no error, so it is a transient watch loss:
+        // it stays recoverable and keeps the non-terminal offline projection.
+        assert_eq!(snapshot.availability, ConversationAvailability::HostOffline);
+        assert!(store.needs_auto_reconnect("host"));
+        assert!(store.needs_resume_reconnect("host"));
+        assert!(matches!(
+            store.connection_presentation(),
+            crate::app_state::snapshot::SessionConnectionPresentation::HostOffline { .. }
+        ));
         assert!(!snapshot.running);
         store.open_failed(AppError::from_code("host_offline"));
         assert_eq!(store.snapshot().status, LoadStatus::Failed);

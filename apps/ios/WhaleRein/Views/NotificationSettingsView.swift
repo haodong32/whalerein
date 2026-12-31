@@ -46,20 +46,21 @@ struct NotificationSettingsView: View {
         Section {
             Toggle(
                 L10n.settingsNotificationsPush.key,
-                isOn: Binding(get: { state.alertsEnabled }, set: actions.setAlertsEnabled)
+                isOn: Binding(get: { state.alertsSwitchOn }, set: actions.setAlertsEnabled)
             )
+            .disabled(!state.notificationAlertsInEffect)
             .accessibilityIdentifier("settings.notifications.master")
             Toggle(
                 L10n.settingsNotificationsApprovals.key,
-                isOn: Binding(get: { state.approvalsEnabled }, set: actions.setApprovalsEnabled)
+                isOn: Binding(get: { state.approvalsSwitchOn }, set: actions.setApprovalsEnabled)
             )
-            .disabled(!state.alertsEnabled)
+            .disabled(!state.childAlertSwitchesEnabled)
             .accessibilityIdentifier("settings.notifications.approvals")
             Toggle(
                 L10n.settingsNotificationsCompletion.key,
-                isOn: Binding(get: { state.completionEnabled }, set: actions.setCompletionEnabled)
+                isOn: Binding(get: { state.completionSwitchOn }, set: actions.setCompletionEnabled)
             )
-            .disabled(!state.alertsEnabled)
+            .disabled(!state.childAlertSwitchesEnabled)
             .accessibilityIdentifier("settings.notifications.completion")
             Toggle(
                 L10n.settingsNotificationsHideTitle.key,
@@ -116,7 +117,7 @@ struct NotificationSettingsView: View {
                     set: actions.setLiveActivitiesEnabled
                 )
             )
-            .disabled(state.liveActivitySystem == .unsupported)
+            .disabled(!state.liveActivitySwitchEnabled)
             .accessibilityIdentifier("settings.notifications.liveActivity")
             liveActivityStatusRow
         }

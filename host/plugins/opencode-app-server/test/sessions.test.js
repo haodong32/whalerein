@@ -131,6 +131,46 @@ test('session.watch delivers opening batch, gap on stale from_seq, live stream, 
   await server.close()
 })
 
+// RFC v1 §10.3: `live.ended` MUST immediately precede that watch's
+// `run_phase:false` for the same session, with no other same-session
+// notification interleaved. Two watches on one connection previously received
+// ended(w1), ended(w2), run_phase(w1), run_phase(w2), so an adjacency-keyed
+// client could mis-attribute the turn outcome.
+test('two watches on one connection keep live.ended adjacent to run_phase', async () => {
+  const { fake, server, client, event, tick } = await createHarness()
+  addSession(fake, 'ses_1', [userRow('msg_u1', 'hi')])
+  const first = await server.methods['session.watch']({ session_id: 'ses_1', from_seq: 0 }, client)
+  const second = await server.methods['session.watch']({ session_id: 'ses_1', from_seq: 0 }, client)
+  await tick()
+  client.clear()
+
+  await event('session.execution.started', { sessionID: 'ses_1' })
+  await event('session.step.started', { sessionID: 'ses_1', assistantMessageID: 'msg_a1' })
+  await event('session.text.delta', { sessionID: 'ses_1', assistantMessageID: 'msg_a1', ordinal: 0, delta: 'hel' })
+  await event('session.text.ended', { sessionID: 'ses_1', assistantMessageID: 'msg_a1', ordinal: 0, text: 'hello' })
+  fake.appendMessage('ses_1', assistantRow('msg_a1', { text: 'hello' }))
+  await event('session.step.ended', { sessionID: 'ses_1', assistantMessageID: 'msg_a1', finish: 'stop' })
+  await event('session.execution.succeeded', { sessionID: 'ses_1' })
+
+  const observed = client.notifications
+    .map((entry, index) => ({ ...entry, index }))
+    .filter(entry => entry.method === 'live.ended'
+      || (entry.method === 'run_phase' && entry.params.running === false))
+  for (const watchId of [first.watch_id, second.watch_id]) {
+    const ended = observed.find(entry => entry.method === 'live.ended' && entry.params.watch_id === watchId)
+    assert.ok(ended, `watch ${watchId} received live.ended`)
+    const next = client.notifications[ended.index + 1]
+    assert.equal(
+      next?.method,
+      'run_phase',
+      `watch ${watchId} boundary order: ${JSON.stringify(observed.map(entry => [entry.method, entry.params.watch_id]))}`,
+    )
+    assert.equal(next.params.watch_id, watchId)
+    assert.equal(next.params.running, false)
+  }
+  await server.close()
+})
+
 test('session.create validates cwd/workspace_id/preset and switches agent', async () => {
   const { fixture, fake, server } = await createHarness()
   const created = await server.methods['session.create']({ cwd: fixture.directory, preset: 'plan' })

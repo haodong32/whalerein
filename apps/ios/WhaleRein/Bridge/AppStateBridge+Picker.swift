@@ -264,14 +264,17 @@ extension AppStateBridge {
 
     // MARK: - Draft attachment intents
 
-    func stageLocalUpload(_ upload: StagedLocalUpload) {
-        dispatchIgnoringFailure(.stageLocalUpload(
+    func stageLocalUpload(
+        _ upload: StagedLocalUpload,
+        in target: ScopedConversationTarget
+    ) async -> Bool {
+        await dispatchBestEffortAccepted(.stageLocalUpload(
             stagingPath: upload.stagingPath,
             name: upload.name,
             mediaType: upload.mediaType,
             sizeBytes: UInt64(max(0, upload.sizeBytes)),
             kind: Self.core(upload.kind)
-        ))
+        ), in: target)
     }
 
     func removeDraftItem(_ id: String) {

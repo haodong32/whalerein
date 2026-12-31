@@ -117,10 +117,15 @@ struct ComposerView: View {
         }
         .onAppear {
             // One intake object stages every local attachment for this composer;
-            // the callback forwards only the staged path to Core.
+            // Core fences the scoped dispatch with the open generation captured
+            // when the pick started.
             intake.useShellInstanceDirectory(bridge.shellInstanceDirectory)
-            intake.onStaged = { [bridge] upload in
-                bridge.stageLocalUpload(upload)
+            intake.captureTarget = { [weak bridge] in
+                bridge?.captureConversationTarget(hostId: hostId, sessionId: sessionId)
+            }
+            intake.onStaged = { [weak bridge] upload, target in
+                guard let bridge, let target else { return false }
+                return await bridge.stageLocalUpload(upload, in: target)
             }
         }
         .onChange(of: bridge.shellInstanceDirectory) { _, directory in

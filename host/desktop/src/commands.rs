@@ -1913,7 +1913,7 @@ mod command_tests {
         let bundle = tempfile::tempdir().unwrap().keep();
         std::fs::write(
             bundle.join("whalerein-opencode-app-server.mjs"),
-            b"// whalerein-plugin version=0.1.0 protocol=1 projection=whalerein/app-server/v1 product=opencode\n",
+            crate::test_support::opencode_plugin_source(),
         )
         .unwrap();
         Arc::new(
@@ -1971,7 +1971,7 @@ mod command_tests {
         let bundle = tempfile::tempdir().unwrap().keep();
         std::fs::write(
             bundle.join("whalerein-opencode-app-server.mjs"),
-            b"// whalerein-plugin version=0.1.0 protocol=1 projection=whalerein/app-server/v1 product=opencode\n",
+            crate::test_support::opencode_plugin_source(),
         )
         .unwrap();
         let home = tempfile::tempdir().unwrap().keep();

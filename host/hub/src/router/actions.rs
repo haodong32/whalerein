@@ -1579,10 +1579,29 @@ impl Hub {
                 Err(error) => return Err(error),
             };
             let _permit = self.isolation.try_begin_operation(&instance.public_id)?;
-            let pending = tokio::time::timeout_at(deadline, connection.approvals(native.as_ref()))
-                .await
-                .map_err(|_| HubError::Offline)?
-                .map_err(approval_list_error)?;
+            // An unscoped read aggregates every shared Agent, so it is
+            // best-effort per instance: one hung or broken adapter must not
+            // hide the other Agents' pending approvals (the phone would show an
+            // empty "Host offline" inbox until that Agent recovers). Bound each
+            // instance by the inventory deadline under the request's total
+            // deadline and skip the offender. A scoped read targets exactly one
+            // Agent and keeps its fatal semantics.
+            let instance_deadline = if scoped.is_some() {
+                deadline
+            } else {
+                (tokio::time::Instant::now() + self.isolation.inventory_deadline()).min(deadline)
+            };
+            let pending = match tokio::time::timeout_at(
+                instance_deadline,
+                connection.approvals(native.as_ref()),
+            )
+            .await
+            {
+                Ok(Ok(pending)) => pending,
+                Ok(Err(_)) | Err(_) if scoped.is_none() => continue,
+                Ok(Err(error)) => return Err(approval_list_error(error)),
+                Err(_) => return Err(HubError::Offline),
+            };
             if self.authority.require()? != binding
                 || self.grants.authenticate(&binding, device)?.grant_id != grant.grant_id
                 || !self.registry.is_publishable(

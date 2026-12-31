@@ -1382,10 +1382,11 @@ mod harness_tests {
 
     #[tokio::test]
     async fn keep_awake_toggle_does_not_revert_a_disconnect_in_flight() {
-        // A relay that accepts TCP but never answers the WebSocket handshake
-        // keeps the old transport task inside its connect timeout, so the
-        // disconnect path awaits the task for up to two seconds after it has
-        // persisted the cleared profile.
+        // A held relay makes the transport real. The in-flight disconnect
+        // window itself is created by the test-only `hold_disconnect` gate:
+        // the disconnect persists the cleared profile and then parks before
+        // stopping the transport, independent of how fast shutdown interrupts
+        // a handshake.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
@@ -1416,6 +1417,8 @@ mod harness_tests {
             .expect("the relay entered its connect attempt")
             .expect("accept task stays alive");
 
+        // Park the disconnect after the cleared profile is persisted.
+        let gate = state.hold_disconnect().await;
         let disconnect_handle = app.handle();
         let disconnect = tokio::spawn(async move {
             let state = disconnect_handle.state::<AppState>();
@@ -1439,11 +1442,23 @@ mod harness_tests {
         );
 
         // The owner clicks "Keep awake while sharing" in the tray while the
-        // disconnect is in flight.
-        act(&app.handle(), state.clone(), "prevent-sleep")
-            .await
-            .unwrap();
+        // disconnect is in flight. The toggle serializes behind the held
+        // service-op lock instead of racing the cleared selection.
+        let toggle = tokio::spawn({
+            let handle = app.handle();
+            async move {
+                let state = handle.state::<crate::state::AppState>();
+                act(&handle, state, "prevent-sleep").await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !toggle.is_finished(),
+            "the keep-awake toggle must wait behind the in-flight disconnect"
+        );
+        drop(gate);
         disconnect.await.unwrap().expect("disconnect completes");
+        toggle.await.unwrap().unwrap();
 
         let settings = state.service_settings();
         let persisted = crate::service::load_config(&app.state_dir())

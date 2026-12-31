@@ -98,6 +98,46 @@ async fn ac26_same_native_approval_id_on_two_instances_gets_distinct_public_ids_
     assert_eq!(fixture.adapter.resolve_count("reg-b"), 1);
 }
 
+// The unscoped approval inbox aggregates every shared Agent. One Agent whose
+// adapter cannot answer (transport error or a hung call) must not hide the
+// other Agents' pending approvals: the phone shows the union and can approve.
+#[tokio::test]
+async fn ac26_unscoped_approvals_skip_a_failing_agent() {
+    let fixture = fixture(vec![
+        approval_spec("reg-a", "fp-a"),
+        approval_spec("reg-b", "fp-b").with_approval_list_error(|| {
+            whalerein_hub::AdapterError::Transport("reg-b approvals down".into())
+        }),
+    ])
+    .await;
+    let a = attach_shared(&fixture, "reg-a").await;
+    let _b = attach_shared(&fixture, "reg-b").await;
+    let session_a = session_id(
+        &fixture
+            .hub
+            .sessions(&device(PHONE), &a.public_id)
+            .expect("a"),
+    );
+    let (_approval_a, _events) = emit_and_read(
+        &fixture,
+        "reg-a",
+        &session_a,
+        approval_fixture("approval-1", "native-shared", "guard-1"),
+    )
+    .await;
+
+    let approvals = fixture
+        .hub
+        .approvals(&device(PHONE), None)
+        .await
+        .expect("an unscoped inbox is best-effort per Agent");
+    assert!(
+        approvals.iter().any(|row| row.session == session_a),
+        "the healthy Agent's pending approval must survive a failing sibling: {:?}",
+        approvals
+    );
+}
+
 #[tokio::test]
 async fn ac26_public_digest_and_version_are_checked_before_dispatch() {
     let fixture = fixture(vec![approval_spec("reg-a", "fp-a")]).await;

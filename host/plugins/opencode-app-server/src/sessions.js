@@ -237,8 +237,12 @@ export function createSessions({ client, directory, live, approvals, models, que
   function broadcast(sessionId, frames) {
     const entries = bySession.get(sessionId)
     if (!entries || entries.size === 0) return
-    for (const frame of frames) {
-      for (const entry of entries) {
+    // Deliver each watch's frame set as one connection-ordered unit. RFC v1
+    // §10.3 requires a watch's `live.ended` to immediately precede its own
+    // `run_phase:false`; iterating frames first would split a two-frame turn
+    // boundary across every watch (ended(w1), ended(w2), run_phase(w1), ...).
+    for (const entry of entries) {
+      for (const frame of frames) {
         if (entry.closed) continue
         entry.client.notify(frame.method, { watch_id: entry.id, ...frame.params })
       }
