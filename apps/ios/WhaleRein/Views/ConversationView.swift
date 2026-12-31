@@ -24,8 +24,11 @@ struct ConversationView: View {
     @State private var intake = ComposerAttachmentIntake()
     @State private var transcriptNearBottom = true
     @State private var hasUnreadBelow = false
-    @State private var transcriptReady = false
+    @State private var readySessionKey: String?
     @State private var jumpNonce = 0
+
+    private var sessionKey: String { "\(hostId)/\(sessionId)" }
+    private var isTranscriptReady: Bool { readySessionKey == sessionKey }
     @State private var composerHeight: CGFloat = 0
     @State private var visiblePresentation: SessionConnectionPresentation?
     @State private var syncingGracePending = false
@@ -71,8 +74,8 @@ struct ConversationView: View {
                         intake: intake
                     )
                     .modifier(ComposerBackdropModifier())
-                    .opacity(isEmpty || transcriptReady ? 1 : 0)
-                    .allowsHitTesting(isEmpty || transcriptReady)
+                    .opacity(isEmpty || isTranscriptReady ? 1 : 0)
+                    .allowsHitTesting(isEmpty || isTranscriptReady)
                     .onGeometryChange(for: CGFloat.self) { proxy in
                         proxy.size.height
                     } action: { height in
@@ -91,9 +94,11 @@ struct ConversationView: View {
                 intake: intake
             ))
             .task { StreamMarkdownEngine.warmUp() }
-            .onChange(of: sessionId) { _, _ in
+            .onChange(of: sessionKey) { _, _ in
                 syncingGracePending = false
                 visiblePresentation = nil
+                transcriptNearBottom = true
+                hasUnreadBelow = false
             }
             .task(id: conversation?.connectionPresentation) {
                 let incoming = conversation?.connectionPresentation
@@ -126,9 +131,7 @@ struct ConversationView: View {
             }
     }
 
-    private var canFork: Bool {
-        conversation?.canFork == true
-    }
+    private var canFork: Bool { conversation?.canFork == true }
 
     private var isConfirmedOffline: Bool {
         switch conversation?.availability {
@@ -163,8 +166,6 @@ struct ConversationView: View {
     }
 
 
-    // MARK: - Canvas
-
     private var loadingIndicator: some View {
         ProgressView()
             .controlSize(.regular)
@@ -181,6 +182,7 @@ struct ConversationView: View {
         } else if isEmpty {
             emptyConversation
         } else {
+            let currentSessionKey = sessionKey
             ZStack {
                 ConversationTranscriptView(
                     bridge: bridge, reasoningVisible: reasoningVisible,
@@ -189,12 +191,12 @@ struct ConversationView: View {
                     scrollToBottomTrigger: bridge.scrollToBottomNonce + jumpNonce,
                     bottomContentInset: showsComposer ? composerHeight : 0,
                     isNearBottom: $transcriptNearBottom, hasUnreadBelow: $hasUnreadBelow,
-                    onInitialLayoutReady: markTranscriptReady,
-                    onReuseInComposer: reuseInComposer
+                    onInitialLayoutReady: { markTranscriptReady(for: currentSessionKey) },
+                    onReuseInComposer: reuseInComposer,
+                    onDismissKeyboard: { if composerFocused { composerFocused = false } }
                 )
-                if !transcriptReady { loadingIndicator }
+                if !isTranscriptReady { loadingIndicator }
             }
-            .onChange(of: "\(hostId)/\(sessionId)") { _, _ in transcriptReady = false }
         }
     }
 
@@ -206,11 +208,11 @@ struct ConversationView: View {
         composerFocused = true
     }
 
-    private func markTranscriptReady() {
-        guard !transcriptReady else { return }
+    private func markTranscriptReady(for key: String) {
+        guard readySessionKey != key else { return }
         var transaction = Transaction()
         transaction.animation = nil
-        withTransaction(transaction) { transcriptReady = true }
+        withTransaction(transaction) { readySessionKey = key }
     }
 
     private var showsComposer: Bool {
@@ -269,7 +271,8 @@ struct ConversationView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
-        .onTapGesture { composerFocused = true }
+        .onAppear { markTranscriptReady(for: sessionKey) }
+        .onTapGesture { composerFocused.toggle() }
         .accessibilityIdentifier("conversation.empty")
     }
 
@@ -283,7 +286,7 @@ struct ConversationView: View {
 
     @ViewBuilder
     private var jumpToBottomControl: some View {
-        if !transcriptNearBottom {
+        if !transcriptNearBottom && !isEmpty && isTranscriptReady {
             ConversationJumpToBottomButton(hasUnreadBelow: hasUnreadBelow) {
                 jumpNonce &+= 1
                 transcriptNearBottom = true

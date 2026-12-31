@@ -44,13 +44,14 @@ struct TranscriptCompletionFence {
 
 extension TranscriptCollectionView {
     @MainActor
-    final class Coordinator: NSObject, UICollectionViewDelegate {
+    final class Coordinator: NSObject, UICollectionViewDelegate, UIGestureRecognizerDelegate {
         private(set) var bridge: AppStateBridge
         private var hostId: String
         private var sessionId: String
         private var reasoningVisible = false
         private var wrapCodeLines = false
         private var onReuseInComposer: ((String) -> Void)?
+        private var onDismissKeyboard: (() -> Void)?
         private let isNearBottomBinding: Binding<Bool>
         private let hasUnreadBelowBinding: Binding<Bool>
 
@@ -102,7 +103,8 @@ extension TranscriptCollectionView {
             isNearBottom: Binding<Bool>,
             hasUnreadBelow: Binding<Bool>,
             onInitialLayoutReady: (() -> Void)? = nil,
-            onReuseInComposer: ((String) -> Void)? = nil
+            onReuseInComposer: ((String) -> Void)? = nil,
+            onDismissKeyboard: (() -> Void)? = nil
         ) {
             self.bridge = bridge
             self.hostId = hostId
@@ -110,6 +112,7 @@ extension TranscriptCollectionView {
             self.isNearBottomBinding = isNearBottom
             self.hasUnreadBelowBinding = hasUnreadBelow
             self.onReuseInComposer = onReuseInComposer
+            self.onDismissKeyboard = onDismissKeyboard
             super.init()
             self.scroll.onInitialLayoutReady = onInitialLayoutReady
         }
@@ -221,7 +224,8 @@ extension TranscriptCollectionView {
             sessionId: String,
             scrollToBottomTrigger: Int,
             onInitialLayoutReady: (() -> Void)? = nil,
-            onReuseInComposer: ((String) -> Void)? = nil
+            onReuseInComposer: ((String) -> Void)? = nil,
+            onDismissKeyboard: (() -> Void)? = nil
         ) {
             guard collectionView != nil, let dataSource else { return }
 
@@ -233,6 +237,7 @@ extension TranscriptCollectionView {
             self.reasoningVisible = reasoningVisible
             self.wrapCodeLines = wrapCodeLines
             self.onReuseInComposer = onReuseInComposer
+            self.onDismissKeyboard = onDismissKeyboard
             self.hostId = hostId
             self.sessionId = sessionId
             if let onInitialLayoutReady {
@@ -484,14 +489,48 @@ extension TranscriptCollectionView {
 
         /// Single geometry hook from the collection view: viewport size,
         /// content height (including `0 -> non-zero`) or adjusted insets changed.
-        func handleLayoutGeometryChanged() {
-            scroll.handleLayoutGeometryChanged()
+        func handleLayoutGeometryChanged(
+            visibleBottomDelta: CGFloat = 0,
+            preChangeOffsetY: CGFloat? = nil
+        ) {
+            scroll.handleLayoutGeometryChanged(
+                visibleBottomDelta: visibleBottomDelta,
+                preChangeOffsetY: preChangeOffsetY
+            )
+        }
+
+        /// Applies a composer height change inside one bottom-inset transaction
+        /// so shrinking the composer never double-shifts after UIKit clamps.
+        func applyComposerBottomContentInset(_ extraBottomInset: CGFloat) {
+            scroll.applyComposerBottomContentInset(extraBottomInset)
         }
 
         /// Shifts the viewport in lockstep when the floating composer changes
         /// height while the reader is browsing history.
         func handleComposerBottomInsetDelta(_ delta: CGFloat) {
             scroll.handleComposerBottomInsetDelta(delta)
+        }
+
+        @objc func handleTranscriptBackgroundTap() {
+            onDismissKeyboard?()
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            var view: UIView? = touch.view
+            while let current = view, current !== collectionView {
+                if current is UIControl || current is UITextView {
+                    return false
+                }
+                view = current.superview
+            }
+            return true
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
         }
 
         /// Preserves the reader's visible row across rotation or split-view
@@ -510,7 +549,9 @@ extension TranscriptCollectionView {
         // MARK: - Reader intent and scroll delegate
 
         func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
-            scroll.request(.scrolledToTop)
+            if let scrollHost, scrollHost.contentOffsetY > -scrollHost.adjustedTopInset + 1 {
+                scroll.request(.scrolledToTop)
+            }
             return true
         }
 
@@ -547,10 +588,10 @@ extension TranscriptCollectionView {
 
 
         func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+            guard !decelerate else { return }
             if needsDeferredUpdate {
                 applyDeferredUpdateIfNeeded()
             }
-            guard !decelerate else { return }
             scroll.flushPendingPostInteractionConvergeIfNeeded()
         }
 
@@ -570,7 +611,9 @@ extension TranscriptCollectionView {
                 hostId: hostId,
                 sessionId: sessionId,
                 scrollToBottomTrigger: lastScrollTrigger,
-                onInitialLayoutReady: scroll.onInitialLayoutReady
+                onInitialLayoutReady: scroll.onInitialLayoutReady,
+                onReuseInComposer: onReuseInComposer,
+                onDismissKeyboard: onDismissKeyboard
             )
         }
 

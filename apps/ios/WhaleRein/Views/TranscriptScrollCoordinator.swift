@@ -76,7 +76,10 @@ final class TranscriptScrollCoordinator {
 
     /// Single geometry hook from the collection view: viewport size,
     /// content height (including `0 -> non-zero`) or adjusted insets changed.
-    func handleLayoutGeometryChanged() {
+    func handleLayoutGeometryChanged(
+        visibleBottomDelta: CGFloat = 0,
+        preChangeOffsetY: CGFloat? = nil
+    ) {
         guard let scrollHost = owner.scrollHost, !owner.isApplyingOffsetPreserving else { return }
         if isAnimatingKeyboard {
             if owner.anchor.state == .pinnedToBottom, !scrollHost.isDragging {
@@ -86,13 +89,85 @@ final class TranscriptScrollCoordinator {
             }
             return
         }
+        // While a jump-to-bottom property animator is running, the model layer
+        // already sits at `bottomOffsetY`; forwarding `.layoutGeometryChanged`
+        // would prematurely settle `.jumpingToBottom` on frame 1.
+        if jumpAnimator?.isRunning == true {
+            return
+        }
+        // If SwiftUI or UIKit changed the effective visible bottom outside an
+        // explicit bottom-inset transaction (e.g. bounds shrink/grow or
+        // safeAreaInsets.bottom keyboard absorption), shift `.readingHistory`
+        // by the same net delta so the content above the composer stays anchored.
+        if owner.anchor.state == .readingHistory,
+           abs(visibleBottomDelta) > 0.5,
+           !scrollHost.isDragging {
+            let baseOffsetY = preChangeOffsetY ?? scrollHost.contentOffsetY
+            let target = TranscriptBottomDeltaOffset.targetOffset(
+                oldOffsetY: baseOffsetY,
+                bottomInsetDelta: visibleBottomDelta,
+                minOffset: -scrollHost.adjustedTopInset,
+                maxOffset: scrollHost.bottomOffsetY
+            )
+            if abs(target - scrollHost.contentOffsetY) > 0.5 {
+                withProgrammaticScroll {
+                    scrollHost.setOffsetY(target, animated: false)
+                }
+            }
+            _ = owner.anchor.handle(.refreshReports, metrics: currentMetrics())
+            owner.publishAnchorReports()
+            return
+        }
         request(.layoutGeometryChanged)
+    }
+
+    /// Unified bottom-inset transaction for composer height changes (multi-line
+    /// draft, approval/question card, queue strip). Snapshots `oldOffsetY`
+    /// before mutating `contentInset.bottom` so shrinking the composer never
+    /// double-shifts after UIKit clamps `contentOffset.y`.
+    func applyComposerBottomContentInset(_ extraBottomInset: CGFloat) {
+        guard let collectionView = owner.collectionView,
+              let scrollHost = owner.scrollHost
+        else { return }
+        let oldOffsetY = scrollHost.contentOffsetY
+        let delta = collectionView.performWithoutLayoutGeometryNotification {
+            collectionView.applyBottomContentInset(extraBottomInset, notify: false)
+        }
+        guard abs(delta) > 0.5,
+              !isAnimatingKeyboard,
+              !owner.isApplyingOffsetPreserving,
+              !scrollHost.isDragging
+        else { return }
+        switch owner.anchor.state {
+        case .awaitingInitialLayout:
+            request(.layoutGeometryChanged)
+        case .pinnedToBottom:
+            scheduleBottomConvergence()
+        case .jumpingToBottom:
+            if jumpAnimator?.isRunning == true {
+                startJumpAnimator()
+            }
+        case .readingHistory:
+            let target = TranscriptBottomDeltaOffset.targetOffset(
+                oldOffsetY: oldOffsetY,
+                bottomInsetDelta: delta,
+                minOffset: -scrollHost.adjustedTopInset,
+                maxOffset: scrollHost.bottomOffsetY
+            )
+            if abs(target - scrollHost.contentOffsetY) > 0.5 {
+                withProgrammaticScroll {
+                    scrollHost.setOffsetY(target, animated: false)
+                }
+            }
+            _ = owner.anchor.handle(.refreshReports, metrics: currentMetrics())
+            owner.publishAnchorReports()
+        }
     }
 
     /// Shifts the viewport in lockstep when the floating composer changes
     /// height (multi-line draft, approval/question card, queue strip) while
     /// the reader is browsing history.
-    func handleComposerBottomInsetDelta(_ delta: CGFloat) {
+    func handleComposerBottomInsetDelta(_ delta: CGFloat, oldOffsetY: CGFloat? = nil) {
         guard let scrollHost = owner.scrollHost,
               abs(delta) > 0.5,
               !isAnimatingKeyboard,
@@ -101,7 +176,7 @@ final class TranscriptScrollCoordinator {
         else { return }
         guard owner.anchor.state == .readingHistory else { return }
         let target = TranscriptBottomDeltaOffset.targetOffset(
-            oldOffsetY: scrollHost.contentOffsetY,
+            oldOffsetY: oldOffsetY ?? scrollHost.contentOffsetY,
             bottomInsetDelta: delta,
             minOffset: -scrollHost.adjustedTopInset,
             maxOffset: scrollHost.bottomOffsetY
@@ -280,10 +355,24 @@ final class TranscriptScrollCoordinator {
         animator.startAnimation()
     }
 
-    private func stopJumpAnimator() {
+    private func stopJumpAnimator(syncToPresentation: Bool = true) {
         guard let animator = jumpAnimator else { return }
+        let presentationOffsetY: CGFloat?
+        if syncToPresentation,
+           let collectionView = owner.collectionView,
+           let scrollHost = owner.scrollHost,
+           let originY = collectionView.layer.presentation()?.bounds.origin.y {
+            presentationOffsetY = owner.pagination.clampedOffsetY(originY, for: scrollHost)
+        } else {
+            presentationOffsetY = nil
+        }
         jumpAnimator = nil
         animator.stopAnimation(true)
+        if let presentationOffsetY, let scrollHost = owner.scrollHost {
+            withProgrammaticScroll {
+                scrollHost.setOffsetY(presentationOffsetY, animated: false)
+            }
+        }
     }
 
     /// Marks the scroll calls it wraps as programmatic, so their synchronous
@@ -331,7 +420,7 @@ final class TranscriptScrollCoordinator {
             }
             return
         }
-        guard !scrollHost.isDragging && !scrollHost.isDecelerating else {
+        guard !isAnimatingKeyboard, !scrollHost.isDragging && !scrollHost.isDecelerating else {
             needsPostInteractionConverge = true
             return
         }
@@ -391,32 +480,51 @@ final class TranscriptScrollCoordinator {
             endFrameInWindow = payload.endFrame
             referenceBounds = UIScreen.main.bounds
         }
-        let delta = collectionView.updateKeyboardFrame(
+        let delta = collectionView.pendingKeyboardBottomInsetDelta(
             endFrameInWindow,
             referenceBounds: referenceBounds
         )
         guard abs(delta) > 0.5 else { return }
+
+        let oldOffsetY = scrollHost.contentOffsetY
         guard !scrollHost.isDragging else {
+            _ = collectionView.performWithoutLayoutGeometryNotification {
+                collectionView.updateKeyboardFrame(
+                    endFrameInWindow,
+                    referenceBounds: referenceBounds
+                )
+            }
             _ = owner.anchor.handle(.refreshReports, metrics: currentMetrics())
             owner.publishAnchorReports()
             return
         }
 
+        let newBottomOffsetY = max(
+            -scrollHost.adjustedTopInset,
+            scrollHost.contentHeight - scrollHost.viewportHeight + scrollHost.adjustedBottomInset + delta
+        )
         let targetOffsetY: CGFloat
         switch owner.anchor.state {
         case .awaitingInitialLayout:
+            _ = collectionView.performWithoutLayoutGeometryNotification {
+                collectionView.updateKeyboardFrame(
+                    endFrameInWindow,
+                    referenceBounds: referenceBounds
+                )
+            }
             return
         case .pinnedToBottom:
-            targetOffsetY = scrollHost.bottomOffsetY
+            targetOffsetY = newBottomOffsetY
         case .jumpingToBottom:
-            stopJumpAnimator()
-            targetOffsetY = scrollHost.bottomOffsetY
+            stopJumpAnimator(syncToPresentation: false)
+            _ = owner.anchor.handle(.animationEnded, metrics: currentMetrics())
+            targetOffsetY = newBottomOffsetY
         case .readingHistory:
             targetOffsetY = TranscriptBottomDeltaOffset.targetOffset(
-                oldOffsetY: scrollHost.contentOffsetY,
+                oldOffsetY: oldOffsetY,
                 bottomInsetDelta: delta,
                 minOffset: -scrollHost.adjustedTopInset,
-                maxOffset: scrollHost.bottomOffsetY
+                maxOffset: newBottomOffsetY
             )
         }
 
@@ -435,6 +543,12 @@ final class TranscriptScrollCoordinator {
                 options: [payload.animationOptions, .beginFromCurrentState]
             ) {
                 self.withProgrammaticScroll {
+                    _ = collectionView.performWithoutLayoutGeometryNotification {
+                        collectionView.updateKeyboardFrame(
+                            endFrameInWindow,
+                            referenceBounds: referenceBounds
+                        )
+                    }
                     scrollHost.setOffsetY(targetOffsetY, animated: false)
                 }
             } completion: { [weak self] _ in
@@ -456,6 +570,12 @@ final class TranscriptScrollCoordinator {
             keyboardFence.invalidate()
             isAnimatingKeyboard = false
             withProgrammaticScroll {
+                _ = collectionView.performWithoutLayoutGeometryNotification {
+                    collectionView.updateKeyboardFrame(
+                        endFrameInWindow,
+                        referenceBounds: referenceBounds
+                    )
+                }
                 scrollHost.setOffsetY(targetOffsetY, animated: false)
             }
             _ = owner.anchor.handle(.refreshReports, metrics: currentMetrics())

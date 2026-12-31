@@ -712,7 +712,7 @@ struct TranscriptGeometrySamplerTests {
             collectionViewLayout: layout
         )
         var changes = 0
-        collectionView.onLayoutGeometryChanged = { changes += 1 }
+        collectionView.onLayoutGeometryChanged = { _, _ in changes += 1 }
 
         collectionView.sampleLayoutGeometry()
         #expect(changes >= 1)
@@ -740,7 +740,7 @@ struct TranscriptGeometrySamplerTests {
             collectionViewLayout: layout
         )
         var changes = 0
-        collectionView.onLayoutGeometryChanged = { changes += 1 }
+        collectionView.onLayoutGeometryChanged = { _, _ in changes += 1 }
 
         collectionView.applyBottomContentInset(-12)
         #expect(collectionView.contentInset.bottom == TranscriptUIKitCollectionView.baseBottomContentInset)
@@ -2037,6 +2037,192 @@ struct TranscriptCompletionFenceTests {
         isAnimating = true
         if fence.isCurrent(next) { isAnimating = false }
         #expect(!isAnimating)
+    }
+
+    @Test("geometry sampler reports exact visibleBottomDelta on viewport and bottom-inset changes")
+    func geometrySamplerComputesVisibleBottomDelta() {
+        var sampler = TranscriptGeometrySampler()
+        // Initial 0 -> non-zero layout reports 0 visibleBottomDelta.
+        let initial = sampler.consumeChange(
+            viewportHeight: 852,
+            contentHeight: 2_000,
+            adjustedTopInset: 100,
+            adjustedBottomInset: 112
+        )
+        #expect(initial == TranscriptGeometryChange(visibleBottomDelta: 0))
+
+        // Viewport shrinks by 300pt (SwiftUI keyboard shrink) -> +300 visibleBottomDelta.
+        let shrunk = sampler.consumeChange(
+            viewportHeight: 552,
+            contentHeight: 2_000,
+            adjustedTopInset: 100,
+            adjustedBottomInset: 112
+        )
+        #expect(shrunk == TranscriptGeometryChange(visibleBottomDelta: 300))
+
+        // Viewport restores by 300pt -> -300 visibleBottomDelta.
+        let restored = sampler.consumeChange(
+            viewportHeight: 852,
+            contentHeight: 2_000,
+            adjustedTopInset: 100,
+            adjustedBottomInset: 112
+        )
+        #expect(restored == TranscriptGeometryChange(visibleBottomDelta: -300))
+
+        // Bottom inset grows by 280pt -> +280 visibleBottomDelta.
+        let insetGrown = sampler.consumeChange(
+            viewportHeight: 852,
+            contentHeight: 2_000,
+            adjustedTopInset: 100,
+            adjustedBottomInset: 392
+        )
+        #expect(insetGrown == TranscriptGeometryChange(visibleBottomDelta: 280))
+    }
+
+    @Test("performWithoutLayoutGeometryNotification syncs sampler without firing re-entrant hook")
+    @MainActor
+    func suppressedGeometryNotificationKeepsSamplerSynced() {
+        let layout = TranscriptCollectionLayout.makeListLayout()
+        let collectionView = TranscriptUIKitCollectionView(
+            frame: CGRect(x: 0, y: 0, width: 390, height: 844),
+            collectionViewLayout: layout
+        )
+        var changes = 0
+        collectionView.onLayoutGeometryChanged = { _, _ in changes += 1 }
+        collectionView.sampleLayoutGeometry()
+        let baseline = changes
+
+        collectionView.performWithoutLayoutGeometryNotification {
+            _ = collectionView.applyBottomContentInset(120, notify: false)
+            collectionView.adjustedContentInsetDidChange()
+        }
+        #expect(changes == baseline)
+
+        // A follow-up sample sees no unconsumed delta.
+        collectionView.sampleLayoutGeometry()
+        #expect(changes == baseline)
+    }
+
+    @Test("pendingKeyboardBottomInsetDelta previews delta without mutating contentInset")
+    @MainActor
+    func pendingKeyboardDeltaDoesNotMutateInset() {
+        let layout = TranscriptCollectionLayout.makeListLayout()
+        let collectionView = TranscriptUIKitCollectionView(
+            frame: CGRect(x: 0, y: 0, width: 390, height: 844),
+            collectionViewLayout: layout
+        )
+        _ = collectionView.applyBottomContentInset(80, notify: false)
+        let beforeInset = collectionView.contentInset.bottom
+
+        let keyboard = CGRect(x: 0, y: 544, width: 390, height: 300)
+        let screen = CGRect(x: 0, y: 0, width: 390, height: 844)
+        let delta = collectionView.pendingKeyboardBottomInsetDelta(keyboard, referenceBounds: screen)
+        #expect(delta == 300)
+        #expect(collectionView.contentInset.bottom == beforeInset)
+    }
+
+    @Test("readingHistory shifts on visibleBottomDelta and uses preChangeOffsetY to avoid double-shift")
+    @MainActor
+    func readingHistoryShiftsOnVisibleBottomDeltaWithoutDoubleShift() throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let host = FakeTranscriptScrollHost()
+        let binding = BindingBox(isNearBottom: true, hasUnreadBelow: false)
+        let layout = TranscriptCollectionLayout.makeListLayout()
+        let collectionView = TranscriptUIKitCollectionView(frame: .zero, collectionViewLayout: layout)
+        let coordinator = TranscriptCollectionView.Coordinator(
+            bridge: bridge,
+            hostId: "host-a",
+            sessionId: "session-a",
+            isNearBottom: Binding(get: { binding.isNearBottom }, set: { binding.isNearBottom = $0 }),
+            hasUnreadBelow: Binding(get: { binding.hasUnreadBelow }, set: { binding.hasUnreadBelow = $0 })
+        )
+        coordinator.configure(collectionView: collectionView, scrollHost: host)
+        defer { withExtendedLifetime(collectionView) {} }
+
+        host.viewportHeight = 844
+        host.contentHeight = 2_400
+        host.adjustedTopInset = 100
+        host.adjustedBottomInset = 100
+        coordinator.update(
+            bridge: bridge,
+            reasoningVisible: false,
+            hostId: "host-a",
+            sessionId: "session-a",
+            scrollToBottomTrigger: 0
+        )
+        // Enter readingHistory at offset 800.
+        host.isUserInteracting = true
+        host.contentOffsetY = 800
+        coordinator.scrollViewDidScroll(collectionView)
+        host.isUserInteracting = false
+        #expect(coordinator.anchor.state == .readingHistory)
+
+        // Keyboard opens via viewport shrink (+300): shifts offset 800 -> 1100.
+        host.viewportHeight = 544
+        coordinator.handleLayoutGeometryChanged(visibleBottomDelta: 300, preChangeOffsetY: 800)
+        #expect(host.contentOffsetY == 1_100)
+
+        // Near bottom (offset 1900, max 1956), keyboard closes (-300):
+        // simulate UIKit clamping contentOffsetY down to 1656 before our hook runs.
+        host.contentOffsetY = 1_656
+        host.viewportHeight = 844
+        coordinator.handleLayoutGeometryChanged(visibleBottomDelta: -300, preChangeOffsetY: 1_900)
+        // Must shift once from preChangeOffsetY (1900 - 300 = 1600), not from 1656 (1356).
+        #expect(host.contentOffsetY == 1_600)
+    }
+
+    @Test("status bar tap on a short conversation already at top keeps pinnedToBottom")
+    @MainActor
+    func statusBarTapAtTopKeepsPinnedToBottom() throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let host = FakeTranscriptScrollHost()
+        let binding = BindingBox(isNearBottom: true, hasUnreadBelow: false)
+        let layout = TranscriptCollectionLayout.makeListLayout()
+        let collectionView = TranscriptUIKitCollectionView(frame: .zero, collectionViewLayout: layout)
+        let coordinator = TranscriptCollectionView.Coordinator(
+            bridge: bridge,
+            hostId: "host-a",
+            sessionId: "session-a",
+            isNearBottom: Binding(get: { binding.isNearBottom }, set: { binding.isNearBottom = $0 }),
+            hasUnreadBelow: Binding(get: { binding.hasUnreadBelow }, set: { binding.hasUnreadBelow = $0 })
+        )
+        coordinator.configure(collectionView: collectionView, scrollHost: host)
+        defer { withExtendedLifetime(collectionView) {} }
+
+        host.viewportHeight = 844
+        host.contentHeight = 300
+        host.adjustedTopInset = 100
+        host.adjustedBottomInset = 100
+        coordinator.update(
+            bridge: bridge,
+            reasoningVisible: false,
+            hostId: "host-a",
+            sessionId: "session-a",
+            scrollToBottomTrigger: 0
+        )
+        #expect(coordinator.anchor.state == .pinnedToBottom)
+        #expect(host.contentOffsetY == -100)
+
+        #expect(coordinator.scrollViewShouldScrollToTop(collectionView))
+        #expect(coordinator.anchor.state == .pinnedToBottom)
+    }
+
+    @Test("transcript background tap forwards onDismissKeyboard")
+    @MainActor
+    func transcriptBackgroundTapDismissesKeyboard() throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let binding = BindingBox(isNearBottom: true, hasUnreadBelow: false)
+        var dismissCount = 0
+        let coordinator = TranscriptCollectionView.Coordinator(
+            bridge: bridge,
+            hostId: "host-a",
+            sessionId: "session-a",
+            isNearBottom: Binding(get: { binding.isNearBottom }, set: { binding.isNearBottom = $0 }),
+            hasUnreadBelow: Binding(get: { binding.hasUnreadBelow }, set: { binding.hasUnreadBelow = $0 }),
+            onDismissKeyboard: { dismissCount += 1 }
+        )
+        coordinator.handleTranscriptBackgroundTap()
+        #expect(dismissCount == 1)
     }
 }
 
