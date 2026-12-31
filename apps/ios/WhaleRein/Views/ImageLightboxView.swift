@@ -87,7 +87,7 @@ struct ImageLightboxView: View {
         ImageLightboxPage(
             url: item.url,
             pixelBudget: pixelBudget,
-            debugImage: debugImages[item.url.absoluteString],
+            debugImage: debugImage(for: item),
             onPixelSize: { size in
                 model.recordPixelSize(
                     width: Int(size.width.rounded()),
@@ -107,6 +107,14 @@ struct ImageLightboxView: View {
         .accessibilityValue(Text(verbatim: model.pageLabel))
         .accessibilityHint(Text(verbatim: model.dismissHint))
         .accessibilityIdentifier("imageLightbox.page")
+    }
+
+    private func debugImage(for item: ImageLightboxItem) -> UIImage? {
+        #if DEBUG
+        return debugImages[item.url.absoluteString]
+        #else
+        return nil
+        #endif
     }
 
     private static func pixelBudget(for size: CGSize, scale: CGFloat) -> Int {
