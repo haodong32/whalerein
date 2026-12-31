@@ -161,11 +161,11 @@ try {
 
     if (-not $SkipTests) {
         Invoke-Checked 'Running Windows pipe plugin tests' {
-            node --test host/plugins/dsh-app-server/test/windows-pipe.test.js
+            node --test host/plugins/app-server-kit/test/windows-pipe.test.js
         }
     }
 
-    if (-not (Test-Path (Join-Path $Root 'node_modules\.modules.yaml'))) {
+    if (-not (Test-Path (Join-Path $Root 'node_modules\.modules.yaml')) -or -not (Test-Path (Join-Path $Root 'host\plugins\opencode-app-server\node_modules\esbuild'))) {
         Invoke-Checked 'Installing workspace pnpm dependencies' {
             pnpm install --frozen-lockfile
         }
@@ -173,6 +173,9 @@ try {
 
     Invoke-Checked 'Building host/desktop/ui' {
         pnpm --dir host/desktop/ui build
+    }
+    Invoke-Checked 'Building opencode-app-server plugin' {
+        pnpm --filter '@whalerein/opencode-app-server' build
     }
 } finally {
     Pop-Location
