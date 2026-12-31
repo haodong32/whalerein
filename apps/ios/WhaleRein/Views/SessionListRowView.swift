@@ -156,9 +156,13 @@ struct SessionNavigationRow: View {
     var body: some View {
         SessionRowCell(row: row, multiAgent: multiAgent, showsContext: showsContext)
             .contentShape(Rectangle())
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityIdentifier("session.row.\(row.sessionId)")
             .background {
                 NavigationLink(value: scopedId) { EmptyView() }
                     .opacity(0)
+                    .accessibilityHidden(true)
             }
             .tag(scopedId)
             .simultaneousGesture(TapGesture().onEnded {

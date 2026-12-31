@@ -7904,6 +7904,23 @@
         }
       }
     },
+    "sessions.moreOptions" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "More options"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更多选项"
+          }
+        }
+      }
+    },
     "sessions.mode.recent" : {
       "extractionState" : "manual",
       "localizations" : {

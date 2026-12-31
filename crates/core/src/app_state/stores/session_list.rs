@@ -495,6 +495,13 @@ impl SessionListStore {
         }
         self.absorb_seen(persisted_seen);
         let host_baseline = self.seen_at.values().copied().max().unwrap_or(0);
+        // Capture filter state BEFORE `reconcile_agent_filter()` can clear a
+        // newly-disabled agent filter: this page was fetched under the prior
+        // filter and must not overwrite the full Host workspace catalog.
+        let page_was_unfiltered = self.agent_filter.is_none()
+            && self.cwd_filter.is_none()
+            && self.query.trim().is_empty();
+        let page_had_query = !self.query.trim().is_empty();
         if !agents.is_empty() {
             self.agents = agents.to_vec();
             self.reconcile_agent_filter();
@@ -555,14 +562,15 @@ impl SessionListStore {
                 latest_updated_at_unix_ms: workspace.latest_updated_at_unix_ms,
             })
             .collect();
-        let unfiltered_host_page = self.agent_filter.is_none()
-            && self.cwd_filter.is_none()
-            && self.query.trim().is_empty();
-        if unfiltered_host_page {
+        if page_was_unfiltered {
             self.host_workspaces = incoming_workspaces.clone();
             self.workspaces = incoming_workspaces;
         } else {
-            self.merge_host_workspaces(&incoming_workspaces);
+            // Search responses report query-hit counts, not full workspace
+            // totals; never overwrite `host_workspaces` counts from a query.
+            if !page_had_query {
+                self.merge_new_host_workspaces(&incoming_workspaces);
+            }
             self.workspaces = if self.host_workspaces.is_empty() {
                 incoming_workspaces
             } else {
@@ -860,6 +868,15 @@ impl SessionListStore {
             return false;
         }
         self.agent_filter = agent_id;
+        // Drop a workspace filter that does not belong to the newly selected
+        // Agent so the list never lands in an invisible empty scope.
+        if let Some(cwd) = self.cwd_filter.as_deref() {
+            if !self.host_workspaces.is_empty()
+                && !self.filtered_host_workspaces().iter().any(|w| w.cwd == cwd)
+            {
+                self.cwd_filter = None;
+            }
+        }
         self.reset_page();
         self.recompute_local_summaries();
         self.bump();
@@ -1023,13 +1040,14 @@ impl SessionListStore {
         }
     }
 
-    fn merge_host_workspaces(&mut self, incoming: &[WorkspaceSummaryView]) {
+    /// Add newly discovered workspaces from a scoped page without overwriting
+    /// authoritative Host-level counts already in `host_workspaces`.
+    fn merge_new_host_workspaces(&mut self, incoming: &[WorkspaceSummaryView]) {
         for workspace in incoming {
-            if let Some(existing) = self.host_workspaces.iter_mut().find(|current| {
+            let exists = self.host_workspaces.iter().any(|current| {
                 current.cwd == workspace.cwd && current.instance_id == workspace.instance_id
-            }) {
-                *existing = workspace.clone();
-            } else {
+            });
+            if !exists {
                 self.host_workspaces.push(workspace.clone());
             }
         }
@@ -2691,5 +2709,98 @@ mod tests {
         // Switching Host clears the cached Host workspace catalog.
         let _ = store.begin_load("host-2");
         assert!(store.snapshot().workspaces.is_empty());
+    }
+
+    #[test]
+    fn switching_agent_filter_clears_incompatible_cwd_and_query_preserves_counts() {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host-1");
+        let mut initial = list(
+            vec![summary("s1", "/work/alpha", 30, false)],
+            "remote",
+            true,
+        );
+        let mut alpha = workspace("/work/alpha", "agent-a");
+        alpha.session_count = 7;
+        let mut gamma = workspace("/work/gamma", "agent-b");
+        gamma.session_count = 4;
+        initial.workspaces = vec![alpha, gamma];
+        store.apply_page(token, "host-1", &initial, &HashMap::new(), &[], false);
+
+        // Search page with reduced hit counts must not overwrite authoritative
+        // Host workspace session counts.
+        assert!(store.set_query("s1"));
+        let token_q = store.begin_load("host-1");
+        let mut q_page = list(
+            vec![summary("s1", "/work/alpha", 30, false)],
+            "remote",
+            true,
+        );
+        let mut hit = workspace("/work/alpha", "agent-a");
+        hit.session_count = 1;
+        q_page.workspaces = vec![hit];
+        store.apply_page(token_q, "host-1", &q_page, &HashMap::new(), &[], false);
+        assert_eq!(
+            store
+                .snapshot()
+                .workspaces
+                .iter()
+                .find(|w| w.cwd == "/work/alpha")
+                .expect("alpha")
+                .session_count,
+            7
+        );
+
+        // Selecting /work/alpha (agent-a only) then switching Agent filter to
+        // agent-b must clear the now-invisible cwd_filter.
+        assert!(store.set_query(""));
+        assert!(store.set_cwd_filter(Some("/work/alpha")));
+        assert_eq!(store.snapshot().cwd_filter.as_deref(), Some("/work/alpha"));
+        assert!(store.set_agent_filter(Some("agent-b")));
+        assert_eq!(store.snapshot().cwd_filter, None);
+    }
+
+    #[test]
+    fn reconcile_disabled_agent_filter_does_not_overwrite_host_workspaces() {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host-1");
+        let mut initial = list(
+            vec![summary("s1", "/work/alpha", 30, false)],
+            "remote",
+            true,
+        );
+        initial.workspaces = vec![
+            workspace("/work/alpha", "agent-a"),
+            workspace("/work/beta", "agent-b"),
+        ];
+        store.apply_page(
+            token,
+            "host-1",
+            &initial,
+            &HashMap::new(),
+            &[agent("agent-a", "A", true), agent("agent-b", "B", true)],
+            false,
+        );
+
+        // Request was scoped to agent-a, which becomes Disabled in the reply.
+        assert!(store.set_agent_filter(Some("agent-a")));
+        let token2 = store.begin_load("host-1");
+        let mut filtered_reply = list(vec![], "remote", true);
+        filtered_reply.workspaces = vec![workspace("/work/alpha", "agent-a")];
+        let mut disabled_a = agent("agent-a", "A", false);
+        disabled_a.availability = crate::app_state::snapshot::AgentAvailability::Disabled;
+        store.apply_page(
+            token2,
+            "host-1",
+            &filtered_reply,
+            &HashMap::new(),
+            &[disabled_a, agent("agent-b", "B", true)],
+            false,
+        );
+
+        // Reconciling agent-a to None must NOT treat `filtered_reply` as an
+        // unfiltered Host page and wipe /work/beta from host_workspaces.
+        assert_eq!(store.snapshot().agent_filter, None);
+        assert_eq!(store.snapshot().workspaces.len(), 2);
     }
 }

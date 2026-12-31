@@ -20,6 +20,7 @@ struct SessionListToolbar: ToolbarContent {
     let showsArchivedControl: Bool
     let onSelectHost: (String) async -> Void
     let onSelectAgent: (SessionAgentChipView) -> Void
+    let onOpenDirectory: () -> Void
     let onToggleArchived: () -> Void
     let onRefresh: () -> Void
     let onAddHost: (() -> Void)?
@@ -52,6 +53,12 @@ struct SessionListToolbar: ToolbarContent {
                         }
                     }
                     Section {
+                        if !bridge.sessionWorkspaces.isEmpty {
+                            Button(action: onOpenDirectory) {
+                                Label(L10n.sessionsModeProjects.key, systemImage: "folder")
+                            }
+                            .accessibilityIdentifier("sessions.moreMenu.projects")
+                        }
                         if showsArchivedControl {
                             Button(action: onToggleArchived) {
                                 Label(
@@ -79,7 +86,7 @@ struct SessionListToolbar: ToolbarContent {
                             }
                         }
                 }
-                .accessibilityLabel(Text(L10n.cloudRefresh.key))
+                .accessibilityLabel(Text(L10n.sessionsMoreOptions.key))
                 .accessibilityIdentifier("sessions.moreMenu")
             }
 

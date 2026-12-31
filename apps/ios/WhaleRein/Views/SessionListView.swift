@@ -141,6 +141,7 @@ struct SessionListView: View {
                     showsArchivedControl: hasArchivedControl,
                     onSelectHost: onSelectHost,
                     onSelectAgent: { chip in Task { await bridge.setSessionAgentFilter(chip.isAll ? nil : chip.id) } },
+                    onOpenDirectory: { showsProjectsSheet = true },
                     onToggleArchived: { bridge.setShowsArchived(!bridge.showsArchived) },
                     onRefresh: { Task { await onRefresh() } },
                     onAddHost: onAddHost,

@@ -31,19 +31,7 @@ enum SessionListHostsPresentation: Equatable {
     case noHosts
 }
 
-/// Empty presentation for Projects mode when Core projects no project rows.
-enum ProjectEmptyPresentation: Equatable {
-    /// A filter hides every project; offer Clear filters.
-    case filteredEmpty
-    /// Sessions exist but none has a working directory, so Core projects no
-    /// projects for them.
-    case sessionsWithoutProjects
-    /// The Host has no sessions at all.
-    case noSessions
-}
-
-/// Rules shared by the root list and the project drill-down overlays so the two
-/// surfaces cannot drift apart.
+/// Rules for the root session list overlays and header layout.
 enum SessionListPresentation {
     /// True when the content page must keep the list surface instead of
     /// claiming an empty result: rows are visible, or a zero-row refresh failed
@@ -88,21 +76,6 @@ enum SessionListPresentation {
 }
 
 extension SessionListPresentation {
-    /// Whether Core's workspace scope is stray relative to the root list. The
-    /// root never owns a workspace scope: a live project drill-down marks the
-    /// scope it applied, so only an unowned scope on this Host is cleared.
-    nonisolated static func shouldClearProjectScope(
-        cwdFilter: String?,
-        activeProjectScopeCwd: String?,
-        listHostId: String,
-        rootHostId: String?
-    ) -> Bool {
-        guard cwdFilter != nil, activeProjectScopeCwd == nil, let rootHostId else {
-            return false
-        }
-        return listHostId == rootHostId
-    }
-
     /// Classify the Host-load strip. An empty list is only authoritative after
     /// a successful load; `.idle`/`.loading` stay loading and a failed load
     /// reports the failure rather than claiming the account has no Hosts.
@@ -169,18 +142,5 @@ extension SessionListPresentation {
                 return filterActive ? .filteredEmpty : .content
             }
         }
-    }
-}
-
-extension ProjectSectionsView {
-    /// Pick the Projects-mode empty copy. Core skips sessions without a working
-    /// directory when it groups workspaces, so an empty project list can
-    /// coexist with visible sessions; that case must not claim "no matches".
-    nonisolated static func emptyPresentation(
-        filterActive: Bool,
-        sessionsExist: Bool
-    ) -> ProjectEmptyPresentation {
-        if sessionsExist { return .sessionsWithoutProjects }
-        return filterActive ? .filteredEmpty : .noSessions
     }
 }

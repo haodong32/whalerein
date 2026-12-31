@@ -110,50 +110,6 @@ struct SessionListPresentationTests {
         )
     }
 
-    // MARK: - Project drill-down
-
-    @Test("a Host switch makes a fixed-Host drill-down stale, not loading")
-    func projectHostScope() {
-        #expect(
-            ProjectSessionsView.hostScope(
-                listHostId: "host-a",
-                projectHostId: "host-a",
-                hostExists: true
-            )
-                == .current
-        )
-        #expect(
-            ProjectSessionsView.hostScope(
-                listHostId: "",
-                projectHostId: "host-a",
-                hostExists: true
-            )
-                == .awaitingLoad
-        )
-        #expect(
-            ProjectSessionsView.hostScope(
-                listHostId: "host-b",
-                projectHostId: "host-a",
-                hostExists: true
-            )
-                == .stale
-        )
-        // An identity reset clears the list Host. When this project's Host is
-        // gone too, no load will ever scope the list to it: stale (retry/back),
-        // not an endless first-load spinner.
-        #expect(
-            ProjectSessionsView.hostScope(
-                listHostId: "",
-                projectHostId: "host-a",
-                hostExists: false
-            )
-                == .stale
-        )
-        #expect(
-            projectOverlay(hostScope: .stale, displayState: .loading) == .stale
-        )
-    }
-
     @Test("no enabled agents projects a dedicated guidance overlay instead of failure")
     func noEnabledAgentsOverlay() {
         #expect(
@@ -168,151 +124,40 @@ struct SessionListPresentationTests {
         )
     }
 
-    @Test("project drill-down keeps no-enabled-Agents guidance instead of claiming an empty project")
-    func projectNoEnabledAgentsOverlay() {
-        #expect(
-            projectOverlay(
-                hostScope: .current,
-                displayState: .empty,
-                emptyReason: .noEnabledAgents
-            ) == .noEnabledAgents
+    @Test("workspace deduplication merges multi-Agent counts and keeps newest timestamp")
+    func workspaceDeduplicationMergesMultiAgentEntries() {
+        let older = WorkspaceSummaryView(
+            cwd: "/work/whalerein",
+            name: "whalerein",
+            instanceId: "claude",
+            sessionCount: 3,
+            activeCount: 0,
+            latestUpdatedAtUnixMs: 1_000
         )
-        #expect(
-            projectOverlay(
-                hostScope: .current,
-                displayState: .content,
-                emptyReason: .noEnabledAgents,
-                rows: 0
-            ) == .noEnabledAgents
+        let newer = WorkspaceSummaryView(
+            cwd: "/work/whalerein",
+            name: "whalerein",
+            instanceId: "codex",
+            sessionCount: 2,
+            activeCount: 1,
+            latestUpdatedAtUnixMs: 2_000
         )
-    }
-
-    @Test("the project drill-down owns the archived visibility control")
-    func projectArchivedControl() {
-        #expect(
-            !ProjectSessionsView.showsArchivedControl(archivedCount: 0, showsArchived: false)
+        let other = WorkspaceSummaryView(
+            cwd: "/work/alpha",
+            name: "alpha",
+            instanceId: "claude",
+            sessionCount: 1,
+            activeCount: 0,
+            latestUpdatedAtUnixMs: 500
         )
-        #expect(
-            ProjectSessionsView.showsArchivedControl(archivedCount: 2, showsArchived: false)
-        )
-        // Revealing archived rows from the drill-down needs a matching hide
-        // affordance on the same screen.
-        #expect(
-            ProjectSessionsView.showsArchivedControl(archivedCount: 0, showsArchived: true)
-        )
-    }
-
-    @Test("Projects-mode empty copy accounts for sessions without a working directory")
-    func projectsEmptyPresentation() {
-        // A truly empty Host.
-        #expect(
-            ProjectSectionsView.emptyPresentation(filterActive: false, sessionsExist: false)
-                == .noSessions
-        )
-        // A filter that hides every project.
-        #expect(
-            ProjectSectionsView.emptyPresentation(filterActive: true, sessionsExist: false)
-                == .filteredEmpty
-        )
-        // Sessions exist but Core projects no project for them (blank cwd), so
-        // "no sessions match" would contradict the visible Recent list.
-        #expect(
-            ProjectSectionsView.emptyPresentation(filterActive: false, sessionsExist: true)
-                == .sessionsWithoutProjects
-        )
-        #expect(
-            ProjectSectionsView.emptyPresentation(filterActive: true, sessionsExist: true)
-                == .sessionsWithoutProjects
-        )
-    }
-
-    @Test("the root clears only a project scope that no drill-down owns")
-    func strayProjectScopeCleanup() {
-        // A late scope from a popped drill-down is stray.
-        #expect(
-            SessionListPresentation.shouldClearProjectScope(
-                cwdFilter: "/work/alpha",
-                activeProjectScopeCwd: nil,
-                listHostId: "host-a",
-                rootHostId: "host-a"
-            )
-        )
-        // The live drill-down owns its scope.
-        #expect(
-            !SessionListPresentation.shouldClearProjectScope(
-                cwdFilter: "/work/alpha",
-                activeProjectScopeCwd: "/work/alpha",
-                listHostId: "host-a",
-                rootHostId: "host-a"
-            )
-        )
-        // Nothing to clear without a scope.
-        #expect(
-            !SessionListPresentation.shouldClearProjectScope(
-                cwdFilter: nil,
-                activeProjectScopeCwd: nil,
-                listHostId: "host-a",
-                rootHostId: "host-a"
-            )
-        )
-        // A Host-scoped list for another Host must not clear its scope.
-        #expect(
-            !SessionListPresentation.shouldClearProjectScope(
-                cwdFilter: "/work/alpha",
-                activeProjectScopeCwd: nil,
-                listHostId: "host-b",
-                rootHostId: "host-a"
-            )
-        )
-        // Without a selected Host the root has no authoritative target.
-        #expect(
-            !SessionListPresentation.shouldClearProjectScope(
-                cwdFilter: "/work/alpha",
-                activeProjectScopeCwd: nil,
-                listHostId: "host-a",
-                rootHostId: nil
-            )
-        )
-    }
-
-    @Test("project overlays prefer stale scope and the inline error over empty copy")
-    func projectOverlayPrecedence() {
-        #expect(
-            projectOverlay(hostScope: .current, displayState: .empty, emptyReason: nil)
-                == .projectEmpty
-        )
-        #expect(
-            projectOverlay(
-                hostScope: .current,
-                displayState: .empty,
-                emptyReason: .filtered,
-                filterActive: true
-            ) == .filteredEmpty
-        )
-        #expect(
-            projectOverlay(hostScope: .current, displayState: .empty, emptyReason: .archivedOnly)
-                == .archivedOnly
-        )
-        #expect(
-            projectOverlay(hostScope: .current, displayState: .content, rows: 2) == .content
-        )
-        // A filtered zero-row window keeps the existing filter copy...
-        #expect(
-            projectOverlay(
-                hostScope: .current,
-                displayState: .content,
-                filterActive: true
-            ) == .filteredEmpty
-        )
-        // ...unless the inline refresh error row is the only actionable surface.
-        #expect(
-            projectOverlay(
-                hostScope: .current,
-                displayState: .content,
-                filterActive: true,
-                hasInlineError: true
-            ) == .content
-        )
+        let merged = WorkspaceAppearance.deduplicatedByCwd([older, newer, other])
+        #expect(merged.count == 2)
+        #expect(merged[0].cwd == "/work/whalerein")
+        #expect(merged[0].sessionCount == 5)
+        #expect(merged[0].activeCount == 1)
+        #expect(merged[0].instanceId == "codex")
+        #expect(merged[0].latestUpdatedAtUnixMs == 2_000)
+        #expect(WorkspaceAppearance.shortPath("/Volumes/dev/workspace/whalerein") == ".../workspace/whalerein")
     }
 
     // MARK: - Shared overlay rule
@@ -350,14 +195,6 @@ struct SessionListPresentationTests {
             rootOverlay(
                 displayState: .content,
                 emptyReason: nil,
-                filterActive: true,
-                hasInlineError: true
-            ) == .content
-        )
-        #expect(
-            projectOverlay(
-                hostScope: .current,
-                displayState: .content,
                 filterActive: true,
                 hasInlineError: true
             ) == .content
@@ -417,24 +254,6 @@ struct SessionListPresentationTests {
             visibleRowCount: rows,
             filterActive: filterActive,
             isSearching: isSearching,
-            hasInlineError: hasInlineError
-        )
-    }
-
-    private func projectOverlay(
-        hostScope: ProjectHostScope,
-        displayState: SessionListDisplayState,
-        emptyReason: SessionListEmptyReason? = nil,
-        rows: Int = 0,
-        filterActive: Bool = false,
-        hasInlineError: Bool = false
-    ) -> ProjectSessionsOverlay {
-        ProjectSessionsView.overlayState(
-            hostScope: hostScope,
-            displayState: displayState,
-            emptyReason: emptyReason,
-            visibleRowCount: rows,
-            filterActive: filterActive,
             hasInlineError: hasInlineError
         )
     }

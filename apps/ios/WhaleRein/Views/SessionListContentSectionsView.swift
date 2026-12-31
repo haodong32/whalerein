@@ -68,13 +68,17 @@ struct SessionListContentSectionsView: View {
     }
 
     private var matchingWorkspaces: [WorkspaceSummaryView] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !query.isEmpty else { return [] }
+        let tokens = searchText
+            .lowercased()
+            .split(whereSeparator: \.isWhitespace)
+            .map(String.init)
+        guard !tokens.isEmpty else { return [] }
         return Array(
             WorkspaceAppearance.deduplicatedByCwd(bridge.sessionWorkspaces)
-                .filter {
-                    $0.name.lowercased().contains(query)
-                        || $0.cwd.lowercased().contains(query)
+                .filter { workspace in
+                    let name = workspace.name.lowercased()
+                    let cwd = workspace.cwd.lowercased()
+                    return tokens.allSatisfy { name.contains($0) || cwd.contains($0) }
                 }
                 .prefix(6)
         )

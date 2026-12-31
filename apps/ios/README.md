@@ -452,9 +452,9 @@ temporary directory.
    data location; Debug also exposes State Gallery, the Markdown showcase and
    fixture reset. Forget and revoke return to the invitation flow and clear
    identity-scoped switcher state (selected Host, pending routes and remembered
-   create choice); the Recent/Projects view-mode preference
-   (`@SceneStorage("sessions.viewMode")`) is a device-level UI preference that
-   is intentionally kept.
+   create choice); starred workspace pins
+   (`@AppStorage("sessions.pinnedWorkspaces.v1")`) are a device-level UI
+   preference that is intentionally kept.
 
 ### Fixtures and determinism
 

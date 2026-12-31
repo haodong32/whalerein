@@ -194,6 +194,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case sessionsProjectsAllCount = "sessions.projects.allCount"
     case sessionsProjectsActiveCount = "sessions.projects.activeCount"
     case sessionsSearchMatchingProjects = "sessions.search.matchingProjects"
+    case sessionsMoreOptions = "sessions.moreOptions"
     case sessionsHostOfflineCached = "sessions.hostOfflineCached"
     case cloudSignOut = "cloud.signOut"
     case cloudSignOutPending = "cloud.signOutPending"
@@ -960,6 +961,7 @@ enum L10n {
     static let sessionsProjectsAllCount = L10nKey.sessionsProjectsAllCount
     static let sessionsProjectsActiveCount = L10nKey.sessionsProjectsActiveCount
     static let sessionsSearchMatchingProjects = L10nKey.sessionsSearchMatchingProjects
+    static let sessionsMoreOptions = L10nKey.sessionsMoreOptions
     static let sessionsHostOfflineCached = L10nKey.sessionsHostOfflineCached
     static let cloudHostID = L10nKey.cloudHostID
     static let cloudHostIDCopy = L10nKey.cloudHostIDCopy

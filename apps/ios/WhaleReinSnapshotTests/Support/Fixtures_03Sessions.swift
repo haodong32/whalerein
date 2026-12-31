@@ -340,50 +340,6 @@ enum SessionBucketFixtures {
         }
     }
 
-    static func projectSessionsScreen(
-        _ bridge: AppStateBridge,
-        hostId: String? = nil,
-        project: WorkspaceSummaryView,
-        agentName: String? = nil
-    ) -> some View {
-        NavigationStack {
-            ProjectSessionsView(
-                hostId: hostId ?? self.hostId,
-                project: project,
-                agentName: agentName,
-                bridge: bridge,
-                selectedId: .constant(nil),
-                activeProjectScopeCwd: .constant(nil),
-                onSelect: { _ in },
-                onDetails: { _ in },
-                onFork: { _ in },
-                onCreate: {}
-            )
-        }
-    }
-
-    static func projectSectionsScreen(
-        _ bridge: AppStateBridge,
-        sections: [SessionProjectSectionView],
-        canCreateEmpty: Bool = true
-    ) -> some View {
-        NavigationStack {
-            List {
-                ProjectSectionsView(
-                    sections: sections,
-                    bridge: bridge,
-                    hostId: hostId,
-                    canCreateEmpty: canCreateEmpty,
-                    onOpenProject: { _ in },
-                    onCreateEmpty: {}
-                )
-            }
-            .listStyle(.insetGrouped)
-            .listSectionSpacing(.compact)
-            .navigationTitle(hostDisplayName)
-        }
-    }
-
     static func createSheet(
         _ bridge: AppStateBridge,
         hostId: String,
@@ -448,14 +404,6 @@ enum SessionBucketFixtures {
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(uiColor: .secondarySystemBackground))
-    }
-
-    static func projectRowSurface(_ project: WorkspaceSummaryView) -> some View {
-        SessionProjectRow(project: project)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(uiColor: .secondarySystemBackground))
     }
 
     static func receiptSurface(

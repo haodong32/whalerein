@@ -333,13 +333,7 @@ struct RootPresentationTests {
 
         let listSource = try Self.appSource("Views/SessionListView.swift")
         let prepareStart = try #require(listSource.range(of: "private func prepare() async"))
-        let nextFunc = try #require(
-            listSource.range(
-                of: "private func loadCreateSupportIfNeeded(",
-                range: prepareStart.upperBound..<listSource.endIndex
-            )
-        )
-        let prepareBlock = listSource[prepareStart.lowerBound..<nextFunc.lowerBound]
+        let prepareBlock = listSource[prepareStart.lowerBound...]
         #expect(
             !prepareBlock.contains("selectedId ="),
             "SessionListView.prepare() must not write selectedId asynchronously"
