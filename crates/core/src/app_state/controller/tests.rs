@@ -6064,6 +6064,11 @@ struct BarrierBackend {
     draft_release: Option<Arc<tokio::sync::Notify>>,
     draft_value: Option<String>,
     saved_drafts: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    saved_draft_docs: std::sync::Mutex<
+        std::collections::HashMap<String, crate::app_state::backend::DraftDocument>,
+    >,
+    saved_outbox: std::sync::Mutex<Vec<crate::app_state::stores::outbox::OutboxEntry>>,
+    send_records: std::sync::Mutex<std::collections::HashSet<String>>,
     recovery_entered: Option<Arc<tokio::sync::Notify>>,
     recovery_release: Option<Arc<tokio::sync::Notify>>,
     recovery_result: Option<SendFollowResult>,
@@ -6280,6 +6285,9 @@ impl BarrierBackend {
             draft_release: None,
             draft_value: None,
             saved_drafts: std::sync::Mutex::new(std::collections::HashMap::new()),
+            saved_draft_docs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            saved_outbox: std::sync::Mutex::new(Vec::new()),
+            send_records: std::sync::Mutex::new(std::collections::HashSet::new()),
             recovery_entered: None,
             recovery_release: None,
             recovery_result: None,
@@ -7419,10 +7427,77 @@ impl CoreBackend for BarrierBackend {
         &self,
         key: &crate::api::SessionKey,
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<()>> {
+        let composite = format!("{}/{}", key.host_id, key.session_id);
         self.saved_drafts
             .lock()
             .expect("saved drafts")
-            .remove(&format!("{}/{}", key.host_id, key.session_id));
+            .remove(&composite);
+        self.saved_draft_docs
+            .lock()
+            .expect("saved draft docs")
+            .remove(&composite);
+        Box::pin(async { Ok(()) })
+    }
+    fn load_draft_document(
+        &self,
+        key: &crate::api::SessionKey,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<Option<crate::app_state::backend::DraftDocument>>,
+    > {
+        let composite = format!("{}/{}", key.host_id, key.session_id);
+        if let Some(doc) = self
+            .saved_draft_docs
+            .lock()
+            .expect("saved draft docs")
+            .get(&composite)
+            .cloned()
+        {
+            return Box::pin(async move { Ok(Some(doc)) });
+        }
+        let key = key.clone();
+        Box::pin(async move {
+            Ok(self
+                .load_draft(&key)
+                .await?
+                .map(|text| crate::app_state::backend::DraftDocument {
+                    text,
+                    ..crate::app_state::backend::DraftDocument::default()
+                }))
+        })
+    }
+    fn save_draft_document(
+        &self,
+        key: &crate::api::SessionKey,
+        document: &crate::app_state::backend::DraftDocument,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<()>> {
+        let composite = format!("{}/{}", key.host_id, key.session_id);
+        if document.is_empty() {
+            self.saved_draft_docs
+                .lock()
+                .expect("saved draft docs")
+                .remove(&composite);
+            self.saved_drafts
+                .lock()
+                .expect("saved drafts")
+                .remove(&composite);
+        } else {
+            self.saved_draft_docs
+                .lock()
+                .expect("saved draft docs")
+                .insert(composite.clone(), document.clone());
+            if document.text.is_empty() {
+                self.saved_drafts
+                    .lock()
+                    .expect("saved drafts")
+                    .remove(&composite);
+            } else {
+                self.saved_drafts
+                    .lock()
+                    .expect("saved drafts")
+                    .insert(composite, document.text.clone());
+            }
+        }
         Box::pin(async { Ok(()) })
     }
     fn recover_retained_send(
@@ -7450,6 +7525,54 @@ impl CoreBackend for BarrierBackend {
             }
             Ok(result)
         })
+    }
+    fn send_message_with_attachments(
+        &self,
+        _operation_id: &str,
+        key: &crate::api::SessionKey,
+        text: &str,
+        delivery: crate::api::DeliveryMode,
+        _attachments: &crate::app_state::backend::SendAttachments,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::CommandHandle>>
+    {
+        self.send_message(key, text, delivery)
+    }
+    fn save_outbox_entry(
+        &self,
+        entry: &crate::app_state::stores::outbox::OutboxEntry,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<()>> {
+        let mut guard = self.saved_outbox.lock().expect("saved outbox");
+        if let Some(existing) = guard.iter_mut().find(|e| e.client_id == entry.client_id) {
+            *existing = entry.clone();
+        } else {
+            guard.push(entry.clone());
+        }
+        Box::pin(async { Ok(()) })
+    }
+    fn delete_outbox_entry(
+        &self,
+        client_id: &str,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<()>> {
+        self.saved_outbox
+            .lock()
+            .expect("saved outbox")
+            .retain(|entry| entry.client_id != client_id);
+        Box::pin(async { Ok(()) })
+    }
+    fn load_outbox_entries(
+        &self,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<Vec<crate::app_state::stores::outbox::OutboxEntry>>,
+    > {
+        let entries = self.saved_outbox.lock().expect("saved outbox").clone();
+        Box::pin(async move { Ok(entries) })
+    }
+    fn has_send_record(&self, operation_id: &str) -> bool {
+        self.send_records
+            .lock()
+            .expect("send records")
+            .contains(operation_id)
     }
     fn send_message(
         &self,
@@ -15062,7 +15185,9 @@ async fn network_restored_resets_every_known_host_and_is_idempotent() {
         4
     );
     // An empty shell has nothing to reset and is a no-op.
-    controller.update_state(|state| state.reset_identity());
+    controller.update_state(|state| {
+        let _ = state.reset_identity();
+    });
     controller
         .dispatch(AppAction::NetworkRestored)
         .await
@@ -17039,5 +17164,400 @@ async fn a_stale_generation_settle_releases_one_download_slot() {
     assert_eq!(
         running, 3,
         "one stale settle must release exactly one of the four dispatch slots"
+    );
+}
+
+#[tokio::test]
+async fn photo_send_keeps_session_running_across_close_and_reopen_while_in_flight() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let photo = dir.path().join("Camera-20261231.jpg");
+    std::fs::write(&photo, b"fake-jpeg-bytes").expect("write photo");
+
+    let backend = Arc::new(BarrierBackend::new());
+    let scenario =
+        crate::app_state::scenario::scenario_by_id("conversation.idle-ready").expect("scenario");
+    let controller = AppController::with_parts(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>,
+        Arc::new(FixedClock::new(scenario.now_unix_ms)),
+        Some("conversation.idle-ready".to_owned()),
+    );
+    controller.seed(&scenario);
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .dispatch(AppAction::StageLocalUpload {
+            staging_path: photo.to_string_lossy().to_string(),
+            name: "Camera-20261231.jpg".to_owned(),
+            media_type: "image/jpeg".to_owned(),
+            size_bytes: 15,
+            kind: crate::app_state::snapshot::AppDraftLocalUploadKind::Camera,
+        })
+        .await
+        .expect("stage photo");
+
+    let send_task = {
+        let controller = controller.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::SendMessage {
+                    text: String::new(),
+                    delivery: AppDeliveryChoice::Send,
+                })
+                .await
+        })
+    };
+    backend.send_entered.notified().await;
+
+    let StoreSnapshot::SessionList(list) = controller.snapshot(StoreScope::SessionList) else {
+        panic!("expected session list snapshot");
+    };
+    let list_row = list
+        .rows
+        .into_iter()
+        .find(|row| row.session_id == "session-idle")
+        .expect("session row");
+    assert!(
+        list_row.running,
+        "in-flight photo send must immediately mark session running"
+    );
+    assert_eq!(list_row.status, SessionStatus::Running);
+
+    // Exit the conversation page BEFORE the photo finishes sending.
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close conversation");
+    let StoreSnapshot::SessionList(list_after_close) = controller.snapshot(StoreScope::SessionList)
+    else {
+        panic!("expected session list snapshot");
+    };
+    let row_after_close = list_after_close
+        .rows
+        .into_iter()
+        .find(|row| row.session_id == "session-idle")
+        .expect("session row");
+    assert!(
+        row_after_close.running,
+        "closing conversation while photo upload is in flight must not lose Running status"
+    );
+    assert_eq!(row_after_close.status, SessionStatus::Running);
+
+    // Reopen the conversation while the photo is STILL uploading.
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("reopen conversation");
+    let reopened = conversation(&controller);
+    assert!(
+        reopened.running,
+        "reopened conversation must still project running while photo upload is in flight"
+    );
+    assert!(
+        reopened.timeline.iter().any(|item| {
+            item.state == ItemState::Pending
+                && item.blocks.iter().any(|block| {
+                    matches!(
+                        &block.payload,
+                        crate::app_state::snapshot::BlockPayload::Attachment { name, .. }
+                            if name == "Camera-20261231.jpg"
+                    )
+                })
+        }),
+        "reopened conversation must preserve the pending photo bubble"
+    );
+
+    // Complete the upload and verify receipt settles cleanly.
+    backend.send_release.notify_one();
+    send_task.await.expect("join").expect("send ok");
+    let settled = conversation(&controller);
+    assert_eq!(settled.command.status, AppCommandStatus::Settled);
+}
+
+#[tokio::test]
+async fn photo_send_failed_after_close_persists_retryable_bubble_and_clears_running() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let photo = dir.path().join("Camera-fail.jpg");
+    std::fs::write(&photo, b"fake-jpeg-bytes").expect("write photo");
+
+    let mut backend = BarrierBackend::new();
+    backend.send_failure = SendFailure::Timeout;
+    let backend = Arc::new(backend);
+    let scenario =
+        crate::app_state::scenario::scenario_by_id("conversation.idle-ready").expect("scenario");
+    let controller = AppController::with_parts(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>,
+        Arc::new(FixedClock::new(scenario.now_unix_ms)),
+        Some("conversation.idle-ready".to_owned()),
+    );
+    controller.seed(&scenario);
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .dispatch(AppAction::StageLocalUpload {
+            staging_path: photo.to_string_lossy().to_string(),
+            name: "Camera-fail.jpg".to_owned(),
+            media_type: "image/jpeg".to_owned(),
+            size_bytes: 15,
+            kind: crate::app_state::snapshot::AppDraftLocalUploadKind::Camera,
+        })
+        .await
+        .expect("stage photo");
+
+    let send_task = {
+        let controller = controller.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::SendMessage {
+                    text: String::new(),
+                    delivery: AppDeliveryChoice::Send,
+                })
+                .await
+        })
+    };
+    backend.send_entered.notified().await;
+
+    // Exit before the upload fails.
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close conversation");
+    backend.send_release.notify_one();
+    assert!(send_task.await.expect("join").is_err());
+
+    // Running status clears in session list once the send fails.
+    let StoreSnapshot::SessionList(list) = controller.snapshot(StoreScope::SessionList) else {
+        panic!("expected session list snapshot");
+    };
+    let list_row = list
+        .rows
+        .into_iter()
+        .find(|row| row.session_id == "session-idle")
+        .expect("session row");
+    assert!(!list_row.running);
+    assert!(
+        list_row.has_failed_send,
+        "failed photo send after closing conversation must surface has_failed_send in session list"
+    );
+
+    // Reopening the session surfaces the retryable Failed photo bubble intact.
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("reopen conversation");
+    let reopened = conversation(&controller);
+    assert!(
+        reopened.timeline.iter().any(|item| {
+            item.state == ItemState::Failed
+                && item.blocks.iter().any(|block| {
+                    matches!(
+                        &block.payload,
+                        crate::app_state::snapshot::BlockPayload::Attachment { name, .. }
+                            if name == "Camera-fail.jpg"
+                    )
+                })
+        }),
+        "reopened conversation must keep the failed photo bubble for retry"
+    );
+    assert!(
+        photo.is_file(),
+        "staging photo file must remain on disk until the retry succeeds or user discards it"
+    );
+}
+
+#[tokio::test]
+async fn clear_draft_after_close_preserves_staged_photo_attachments() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let photo = dir.path().join("Camera-draft.jpg");
+    std::fs::write(&photo, b"fake-jpeg-bytes").expect("write photo");
+
+    let backend = Arc::new(BarrierBackend::new());
+    let scenario =
+        crate::app_state::scenario::scenario_by_id("conversation.idle-ready").expect("scenario");
+    let controller = AppController::with_parts(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>,
+        Arc::new(FixedClock::new(scenario.now_unix_ms)),
+        Some("conversation.idle-ready".to_owned()),
+    );
+    controller.seed(&scenario);
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .dispatch(AppAction::StageLocalUpload {
+            staging_path: photo.to_string_lossy().to_string(),
+            name: "Camera-draft.jpg".to_owned(),
+            media_type: "image/jpeg".to_owned(),
+            size_bytes: 15,
+            kind: crate::app_state::snapshot::AppDraftLocalUploadKind::Camera,
+        })
+        .await
+        .expect("stage photo");
+
+    // Simulate a racing ClearDraft arriving after CloseConversation.
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close");
+    controller
+        .dispatch(AppAction::ClearDraft {
+            session: session.clone(),
+        })
+        .await
+        .expect("clear draft");
+
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("reopen");
+    controller
+        .dispatch(AppAction::LoadDraft {
+            session: session.clone(),
+        })
+        .await
+        .expect("load draft");
+    let conv = conversation(&controller);
+    assert_eq!(
+        conv.draft_local_uploads.len(),
+        1,
+        "ClearDraft after CloseConversation must not wipe persisted photo attachments"
+    );
+    assert_eq!(conv.draft_local_uploads[0].name, "Camera-draft.jpg");
+}
+
+#[tokio::test]
+async fn bootstrap_hydrates_persisted_outbox_and_projects_failed_send_badge() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let photo = dir.path().join("Camera-coldstart.jpg");
+    std::fs::write(&photo, b"fake-jpeg-bytes").expect("write photo");
+
+    let backend = Arc::new(BarrierBackend::new());
+    let session = SessionRef::new("host-local", "session-idle");
+    backend
+        .send_records
+        .lock()
+        .expect("send records")
+        .insert("0123456789abcdef0123456789abcdef".to_owned());
+    backend.saved_outbox.lock().expect("saved outbox").extend([
+        crate::app_state::stores::outbox::OutboxEntry {
+            client_id: "local-10".to_owned(),
+            sequence: 10,
+            operation_id: "fedcba9876543210fedcba9876543210".to_owned(),
+            session: session.clone(),
+            text: String::new(),
+            delivery: AppDeliveryChoice::Send,
+            attachments: crate::app_state::backend::SendAttachments {
+                local_uploads: vec![crate::app_state::snapshot::AppDraftLocalUpload {
+                    id: "u-cold".to_owned(),
+                    name: "Camera-coldstart.jpg".to_owned(),
+                    media_type: "image/jpeg".to_owned(),
+                    size_bytes: 15,
+                    kind: crate::app_state::snapshot::AppDraftLocalUploadKind::Camera,
+                    staging_path: photo.to_string_lossy().to_string(),
+                    thumbnail_path: None,
+                    upload_state: crate::app_state::snapshot::AppDraftUploadState::Staged,
+                    error: None,
+                }],
+                remote_refs: Vec::new(),
+            },
+            created_at_unix_ms: 1_000,
+            state: crate::app_state::stores::outbox::OutboxState::Sending,
+            interrupt_after_send: false,
+            stop_dispatched: false,
+            queued_behind_turn: false,
+            accepted_pending_host_sync: false,
+        },
+        crate::app_state::stores::outbox::OutboxEntry {
+            client_id: "local-11".to_owned(),
+            sequence: 11,
+            operation_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            session: session.clone(),
+            text: "interrupted on wire".to_owned(),
+            delivery: AppDeliveryChoice::Send,
+            attachments: crate::app_state::backend::SendAttachments::default(),
+            created_at_unix_ms: 1_001,
+            state: crate::app_state::stores::outbox::OutboxState::Sending,
+            interrupt_after_send: false,
+            stop_dispatched: false,
+            queued_behind_turn: false,
+            accepted_pending_host_sync: false,
+        },
+    ]);
+
+    let scenario =
+        crate::app_state::scenario::scenario_by_id("conversation.idle-ready").expect("scenario");
+    let controller = AppController::with_parts(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>,
+        Arc::new(FixedClock::new(scenario.now_unix_ms)),
+        Some("conversation.idle-ready".to_owned()),
+    );
+    controller
+        .dispatch(AppAction::Bootstrap)
+        .await
+        .expect("bootstrap");
+    controller.seed(&scenario);
+    controller.shared.update(|_| {});
+
+    let StoreSnapshot::SessionList(list) = controller.snapshot(StoreScope::SessionList) else {
+        panic!("expected session list snapshot");
+    };
+    let row = list
+        .rows
+        .into_iter()
+        .find(|row| row.session_id == "session-idle")
+        .expect("session row");
+    assert!(
+        row.has_failed_send,
+        "Bootstrap must project has_failed_send for interrupted persisted outbox entries"
+    );
+
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open conversation");
+    let conv = conversation(&controller);
+    assert!(
+        conv.timeline.iter().any(|item| {
+            item.client_id.as_deref() == Some("local-10") && item.state == ItemState::Failed
+        }),
+        "photo upload interrupted before wire must hydrate as Failed"
+    );
+    assert!(
+        conv.timeline.iter().any(|item| {
+            item.client_id.as_deref() == Some("local-11") && item.state == ItemState::Uncertain
+        }),
+        "send with durable SendRecord must hydrate as Uncertain"
+    );
+
+    // Discarding both entries clears has_failed_send on the session list.
+    controller
+        .dispatch(AppAction::DiscardLocalItem {
+            item_id: "local-10".to_owned(),
+            restore_to_draft: false,
+        })
+        .await
+        .expect("discard failed photo");
+    controller
+        .dispatch(AppAction::DiscardLocalItem {
+            item_id: "local-11".to_owned(),
+            restore_to_draft: false,
+        })
+        .await
+        .expect("discard uncertain");
+    let StoreSnapshot::SessionList(list_after) = controller.snapshot(StoreScope::SessionList)
+    else {
+        panic!("expected session list snapshot");
+    };
+    let row_after = list_after
+        .rows
+        .into_iter()
+        .find(|row| row.session_id == "session-idle")
+        .expect("session row");
+    assert!(
+        !row_after.has_failed_send,
+        "discarding all failed/uncertain entries must clear has_failed_send"
     );
 }

@@ -139,6 +139,7 @@
     <string name="conversation_sessions_cached">显示的是缓存的会话</string>
     <string name="conversation_sessions_selected">已选中</string>
     <string name="conversation_sessions_pending">有待处理输入</string>
+    <string name="conversation_sessions_send_failed">发送失败</string>
     <string name="conversation_sessions_empty">此主机上暂无会话。</string>
     <string name="conversation_sessions_loading">正在加载会话…</string>
     <string name="conversation_sessions_unavailable">当前无法加载会话。</string>

@@ -709,6 +709,32 @@ impl SessionListStore {
         }
     }
 
+    /// Project the durable outbox's failed/uncertain send indicator onto the
+    /// active Host's session rows so users see unsent failures from the list.
+    pub(crate) fn sync_failed_sends(
+        &mut self,
+        failed_session_ids: &std::collections::HashSet<&str>,
+    ) {
+        let mut changed = false;
+        for row in &mut self.rows {
+            let next = failed_session_ids.contains(row.session_id.as_str());
+            if row.has_failed_send != next {
+                row.has_failed_send = next;
+                changed = true;
+            }
+        }
+        for (session_id, row) in &mut self.inventory {
+            let next = failed_session_ids.contains(session_id.as_str());
+            if row.has_failed_send != next {
+                row.has_failed_send = next;
+                changed = true;
+            }
+        }
+        if changed {
+            self.bump();
+        }
+    }
+
     /// Update the Host's projected Agent catalog even when session paging fails
     /// so the header Agents status pill stays aligned with the Hub.
     pub(crate) fn apply_agents(

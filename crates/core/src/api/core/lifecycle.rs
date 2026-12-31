@@ -626,6 +626,48 @@ impl Core {
         crate::drafts::clear_host(&cache, host_id)
     }
 
+    /// Persist one encrypted outbox entry payload in the local cache.
+    pub(crate) fn save_outbox_payload(
+        &self,
+        client_id: &str,
+        host_id: &str,
+        session_id: &str,
+        payload: &[u8],
+        created_at_unix_ms: i64,
+    ) -> CoreResult<()> {
+        let cache = self.cache()?;
+        let key = self.profile_cache_key()?;
+        crate::drafts::save_outbox(
+            &cache,
+            &key,
+            client_id,
+            host_id,
+            session_id,
+            payload,
+            created_at_unix_ms,
+        )
+    }
+
+    /// Delete one persisted outbox entry by its `client_id`.
+    pub(crate) fn delete_outbox_payload(&self, client_id: &str) -> CoreResult<()> {
+        let cache = self.cache()?;
+        crate::drafts::delete_outbox(&cache, client_id)
+    }
+
+    /// Load all decrypted outbox payloads in creation order.
+    pub(crate) fn load_outbox_payloads(&self) -> CoreResult<Vec<crate::cache::RawOutboxRow>> {
+        let cache = self.cache()?;
+        let key = self.profile_cache_key()?;
+        crate::drafts::load_outbox(&cache, &key)
+    }
+
+    /// True when a durable `SendRecord` exists on disk for `operation_id`.
+    pub(crate) fn has_send_record(&self, operation_id: &str) -> bool {
+        self.send_record_path(operation_id)
+            .map(|path| path.is_file())
+            .unwrap_or(false)
+    }
+
     /// Persist the confirmed create-sheet choice for one Host.
     ///
     /// Only the confirmed-create transition writes this preference, and the row

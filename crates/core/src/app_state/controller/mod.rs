@@ -296,7 +296,10 @@ impl Shared {
         // Clearing sibling projections is part of the same state transition:
         // snapshot revisions are compared after the Host reconciliation is
         // applied. This is the single Host-removal reconcile point.
-        state.clear_hosts_from_stores(&removed_hosts);
+        let dropped_host_uploads = state.clear_hosts_from_stores(&removed_hosts);
+        // Active in-flight outbox sends keep their session's running status
+        // visible in the session list even after closing the conversation page.
+        state.reconcile_outbox_projections();
         // Policy A is reconciled once per transition, after every store has
         // applied its change, so the shell landing projection carries the same
         // session list state the shell will render.
@@ -325,6 +328,9 @@ impl Shared {
             }
         }
         drop(state);
+        if !dropped_host_uploads.is_empty() {
+            conversation::delete_staged_uploads(&dropped_host_uploads);
+        }
         if !removed_hosts.is_empty() {
             self.cancel_downloads_for_hosts(&removed_hosts);
             // The Host's cached attachment files live outside the cache
@@ -471,7 +477,14 @@ impl Shared {
         // complete it; otherwise the queue would stay Loading forever.
         let runtime = tokio::runtime::Handle::try_current().ok();
         let (
-            (deltas, queue_token, seen_to_persist, claimed_deferred_interrupt, sent_upload_seeds),
+            (
+                deltas,
+                queue_token,
+                seen_to_persist,
+                claimed_deferred_interrupt,
+                sent_upload_seeds,
+                retired_outbox_ids,
+            ),
             snapshots,
         ) = self.mutate(|state| {
             if !state.conversation.is_current(generation, &session) {
@@ -492,7 +505,7 @@ impl Shared {
                         .conversation
                         .reconcile_carried_stops_with_messages(&session, messages);
                 }
-                return (Vec::new(), None, None, false, Vec::new());
+                return (Vec::new(), None, None, false, Vec::new(), Vec::new());
             }
             let was_running = state.conversation.running();
             let had_queued_items = state
@@ -501,6 +514,22 @@ impl Shared {
                 .queue
                 .is_some_and(|queue| !queue.items.is_empty());
             let deltas = state.conversation.apply_event(&event);
+            let mut retired_outbox_ids = Vec::new();
+            if let Some(messages) = history_messages {
+                for retired in state
+                    .outbox
+                    .retire_committed_for_session(&session, messages)
+                {
+                    retired_outbox_ids.push(retired.client_id);
+                }
+            }
+            for delta in &deltas {
+                if let LiveDelta::MessageCommitted { item, .. } = delta {
+                    for retired in state.outbox.retire_committed_by_item(&session, item) {
+                        retired_outbox_ids.push(retired.client_id);
+                    }
+                }
+            }
             let mut sent_upload_seeds = Vec::new();
             if self.backend.attachment_cache_dir().is_some()
                 && state.conversation.has_pending_sent_uploads()
@@ -573,9 +602,20 @@ impl Shared {
                 seen_to_persist,
                 claimed_deferred_interrupt,
                 sent_upload_seeds,
+                retired_outbox_ids,
             )
         });
         self.publish(snapshots, deltas);
+        if !retired_outbox_ids.is_empty() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let shared = Arc::clone(self);
+                handle.spawn(async move {
+                    for client_id in retired_outbox_ids {
+                        let _ = shared.backend.delete_outbox_entry(&client_id).await;
+                    }
+                });
+            }
+        }
         if !sent_upload_seeds.is_empty() {
             self.seed_sent_uploads_into_attachment_cache(&session, sent_upload_seeds);
         }
@@ -1528,7 +1568,14 @@ impl AppController {
                 self.shared.stop_observation();
                 let ((session, dropped_uploads), snapshots) = self.shared.mutate(|state| {
                     let session = state.conversation.session().cloned();
-                    let dropped = state.conversation.drain_pending_sent_uploads();
+                    let dropped: Vec<_> = state
+                        .conversation
+                        .drain_pending_sent_uploads()
+                        .into_iter()
+                        .filter(|upload| {
+                            !state.outbox.references_staging_path(&upload.staging_path)
+                        })
+                        .collect();
                     state.close_conversation();
                     (session, dropped)
                 });
@@ -1636,15 +1683,32 @@ impl AppController {
                 restore_to_draft,
             } => {
                 let (session, generation) = self.session_scope()?;
-                let orphaned = self.shared.mutate_mut(|state| {
+                let (orphaned, removed_outbox) = self.shared.mutate_mut(|state| {
                     if state.conversation.is_current(generation, &session) {
-                        state
+                        let outbox_removed = state.outbox.remove(&item_id);
+                        let mut orphaned = state
                             .conversation
-                            .discard_local_item_with_restore(&item_id, restore_to_draft)
+                            .discard_local_item_with_restore(&item_id, restore_to_draft);
+                        if !restore_to_draft {
+                            if let Some(entry) = &outbox_removed {
+                                for upload in &entry.attachments.local_uploads {
+                                    if !orphaned
+                                        .iter()
+                                        .any(|u| u.staging_path == upload.staging_path)
+                                    {
+                                        orphaned.push(upload.clone());
+                                    }
+                                }
+                            }
+                        }
+                        (orphaned, outbox_removed.is_some())
                     } else {
-                        Vec::new()
+                        (Vec::new(), false)
                     }
                 });
+                if removed_outbox {
+                    let _ = self.shared.backend.delete_outbox_entry(&item_id).await;
+                }
                 if restore_to_draft {
                     self.persist_draft_document(&session).await;
                 } else {

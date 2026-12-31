@@ -189,7 +189,7 @@ impl Core {
         self.data_dir().join("send-operations")
     }
 
-    fn send_record_path(&self, id: &str) -> CoreResult<std::path::PathBuf> {
+    pub(super) fn send_record_path(&self, id: &str) -> CoreResult<std::path::PathBuf> {
         if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(CoreError::InvalidInput("invalid operation ID".into()));
         }

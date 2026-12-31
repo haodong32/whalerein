@@ -1141,6 +1141,53 @@ impl CoreBackend for LiveCoreBackend {
         })
     }
 
+    fn save_outbox_entry(
+        &self,
+        entry: &crate::app_state::stores::outbox::OutboxEntry,
+    ) -> BoxFuture<'_, CoreResult<()>> {
+        let entry = entry.clone();
+        Box::pin(async move {
+            let payload = serde_json::to_vec(&entry)
+                .map_err(|_| CoreError::Internal("outbox encoding failed".into()))?;
+            self.core.save_outbox_payload(
+                &entry.client_id,
+                &entry.session.host_id,
+                &entry.session.session_id,
+                &payload,
+                entry.created_at_unix_ms,
+            )
+        })
+    }
+
+    fn delete_outbox_entry(&self, client_id: &str) -> BoxFuture<'_, CoreResult<()>> {
+        let client_id = client_id.to_owned();
+        Box::pin(async move { self.core.delete_outbox_payload(&client_id) })
+    }
+
+    fn load_outbox_entries(
+        &self,
+    ) -> BoxFuture<'_, CoreResult<Vec<crate::app_state::stores::outbox::OutboxEntry>>> {
+        Box::pin(async move {
+            let rows = self.core.load_outbox_payloads()?;
+            let mut entries = Vec::with_capacity(rows.len());
+            for row in rows {
+                match serde_json::from_slice::<crate::app_state::stores::outbox::OutboxEntry>(
+                    &row.payload,
+                ) {
+                    Ok(entry) => entries.push(entry),
+                    Err(_) => {
+                        let _ = self.core.delete_outbox_payload(&row.client_id);
+                    }
+                }
+            }
+            Ok(entries)
+        })
+    }
+
+    fn has_send_record(&self, operation_id: &str) -> bool {
+        self.core.has_send_record(operation_id)
+    }
+
     fn create_preference(
         &self,
         host_id: &str,

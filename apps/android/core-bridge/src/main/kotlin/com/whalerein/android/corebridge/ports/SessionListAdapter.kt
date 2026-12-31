@@ -222,6 +222,7 @@ private fun SessionRow.toSummary(): SessionSummary = SessionSummary(
     title = title.ifEmpty { null },
     updatedAtMillis = updatedAtUnixMs,
     hasPendingInput = queuedPrompts > 0u,
+    hasFailedSend = hasFailedSend,
 )
 
 private fun AppSessionDetail.toDetails(session: SessionRef): SessionDetails = SessionDetails(

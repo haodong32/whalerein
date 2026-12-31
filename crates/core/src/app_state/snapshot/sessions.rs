@@ -69,6 +69,10 @@ pub struct SessionRow {
     /// badge.
     #[serde(default)]
     pub pinned: bool,
+    /// True when this session has at least one failed or uncertain local
+    /// outbox submission awaiting retry or recovery.
+    #[serde(default)]
+    pub has_failed_send: bool,
 }
 
 impl SessionRow {

@@ -15,6 +15,7 @@ pub(crate) mod draft_attachments;
 #[cfg(test)]
 mod invariants_proptest;
 pub(crate) mod op_fence;
+pub mod outbox;
 pub(crate) mod pairing;
 pub(crate) mod remote_browser;
 pub(crate) mod session_list;
@@ -41,6 +42,8 @@ pub(crate) struct AppState {
     pub attachments: attachments::AttachmentStore,
     pub diagnostics: diagnostics::DiagnosticsStore,
     pub remote_browser: remote_browser::RemoteBrowserStore,
+    /// Session-scoped durable outbox surviving conversation close/reopen.
+    pub outbox: outbox::OutboxStore,
     /// Reconciliation state for the session activity projection.
     pub activity: crate::app_state::activity::ActivityTracker,
     /// Monotonic identity fence, advanced by [`AppState::reset_identity`].
@@ -98,7 +101,9 @@ impl AppState {
     ///
     /// The exhaustive destructuring makes classifying a newly added store a
     /// compile error instead of a silently missed reset hook.
-    pub(crate) fn reset_identity(&mut self) {
+    pub(crate) fn reset_identity(
+        &mut self,
+    ) -> Vec<crate::app_state::snapshot::AppDraftLocalUpload> {
         self.close_conversation();
         self.identity_epoch = self.identity_epoch.advance();
         let AppState {
@@ -109,6 +114,7 @@ impl AppState {
             attachments,
             diagnostics,
             remote_browser,
+            outbox,
             activity,
             identity_epoch: _,
         } = self;
@@ -117,10 +123,12 @@ impl AppState {
         session_management.reset_identity();
         attachments.reset_identity();
         remote_browser.reset_identity();
+        let dropped_uploads = outbox.reset_identity();
         activity.reset();
         // Diagnostics holds one redacted capture chosen by the user, not a
         // signed-in projection, so an identity reset leaves it intact.
         let _ = diagnostics;
+        dropped_uploads
     }
 
     /// Mutate the Cloud store and remove Cloud-derived Host rows when the
@@ -393,9 +401,12 @@ impl AppState {
     ///
     /// Uses exhaustive destructuring so adding a new store is a compile error
     /// until its account-switch rule is decided.
-    pub(crate) fn clear_hosts_from_stores(&mut self, removed_hosts: &[String]) {
+    pub(crate) fn clear_hosts_from_stores(
+        &mut self,
+        removed_hosts: &[String],
+    ) -> Vec<crate::app_state::snapshot::AppDraftLocalUpload> {
         if removed_hosts.is_empty() {
-            return;
+            return Vec::new();
         }
         if self
             .conversation
@@ -412,6 +423,7 @@ impl AppState {
             attachments,
             diagnostics,
             remote_browser,
+            outbox,
             activity,
             identity_epoch: _,
         } = self;
@@ -420,10 +432,48 @@ impl AppState {
         session_management.clear_hosts(removed_hosts);
         attachments.clear_hosts(removed_hosts);
         remote_browser.clear_hosts(removed_hosts);
+        let dropped_uploads = outbox.clear_hosts(removed_hosts);
         activity.clear_hosts(removed_hosts);
         // Diagnostics holds one redacted capture chosen by the user, not a
         // Host-scoped projection.
         let _ = diagnostics;
+        dropped_uploads
+    }
+
+    /// Project active in-flight outbox sends and failed-send indicators into
+    /// `SessionListStore` so a session stays `Running` while uploading (and
+    /// briefly after acceptance before the Host list catches up) and surfaces
+    /// failed sends in the list even after the user exited the conversation.
+    pub(crate) fn reconcile_outbox_projections(&mut self) {
+        if let Some(open) = self.conversation.session().cloned() {
+            if !self.conversation.running() {
+                self.outbox.clear_accepted_host_sync(&open);
+            }
+        }
+        for session in self.outbox.running_sessions() {
+            let Some(row) = self.session_list.row(&session.host_id, &session.session_id) else {
+                continue;
+            };
+            if !row.running {
+                let needs_confirmation =
+                    row.status == crate::app_state::snapshot::SessionStatus::NeedsConfirmation;
+                self.session_list.sync_live_status(
+                    &session.host_id,
+                    &session.session_id,
+                    needs_confirmation,
+                    true,
+                    None,
+                );
+            }
+        }
+        let active_host = self.session_list.host_id().to_owned();
+        let failed_sessions = self.outbox.failed_sessions();
+        let failed_ids: std::collections::HashSet<&str> = failed_sessions
+            .iter()
+            .filter(|session| session.host_id == active_host)
+            .map(|session| session.session_id.as_str())
+            .collect();
+        self.session_list.sync_failed_sends(&failed_ids);
     }
 
     pub(crate) fn shell_snapshot(&self) -> ShellSnapshot {
@@ -541,6 +591,7 @@ mod tests {
             attachments: _,
             diagnostics: _,
             remote_browser: _,
+            outbox: _,
             activity: _,
             identity_epoch: _,
         } = &state;

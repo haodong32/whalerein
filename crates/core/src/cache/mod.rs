@@ -32,6 +32,15 @@ pub(crate) use attachments::AttachmentCacheRecord;
 pub(crate) use conversation::HistoryView;
 pub(crate) use sessions::{sort_sessions, workspace_summaries};
 
+/// One persisted outbox row (sealed on disk, decrypted by `drafts::load_outbox`).
+#[derive(Debug, Clone)]
+pub(crate) struct RawOutboxRow {
+    pub client_id: String,
+    pub host_id: String,
+    pub session_id: String,
+    pub payload: Vec<u8>,
+}
+
 pub const CACHE_NONCE_LEN: usize = 12;
 pub const SCHEMA_VERSION: i64 = 5;
 const HISTORY_CACHE_BYTES: u64 = 128 * 1024 * 1024;
@@ -528,12 +537,21 @@ impl Cache {
                  created_at_unix_ms INTEGER NOT NULL,
                  last_accessed_unix_ms INTEGER NOT NULL,
                  PRIMARY KEY(host_id,session_id,cache_key)
+             );
+             CREATE TABLE IF NOT EXISTS outbox (
+                 client_id TEXT PRIMARY KEY,
+                 host_id TEXT NOT NULL,
+                 session_id TEXT NOT NULL,
+                 sealed_payload BLOB NOT NULL,
+                 created_at_unix_ms INTEGER NOT NULL
              );",
         )?;
-        // Keep the LRU scan ordered without a separate sort step.
+        // Keep the LRU scan and session-scoped outbox scans ordered without a separate sort step.
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_attachment_cache_lru
-               ON attachment_cache(last_accessed_unix_ms ASC);",
+               ON attachment_cache(last_accessed_unix_ms ASC);
+             CREATE INDEX IF NOT EXISTS idx_outbox_session
+               ON outbox(host_id, session_id, created_at_unix_ms ASC);",
         )?;
         #[cfg(test)]
         conn.execute_batch(
@@ -1201,6 +1219,65 @@ impl Cache {
         Ok(())
     }
 
+    /// Persist one sealed outbox entry keyed by its stable `client_id`.
+    pub(crate) fn put_outbox(
+        &self,
+        client_id: &str,
+        host_id: &str,
+        session_id: &str,
+        sealed_payload: &[u8],
+        created_at_unix_ms: i64,
+    ) -> Result<(), CacheError> {
+        let conn = self.conn.lock().expect("cache mutex");
+        conn.execute(
+            "INSERT INTO outbox(client_id, host_id, session_id, sealed_payload, created_at_unix_ms)
+             VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(client_id) DO UPDATE SET
+                 host_id = excluded.host_id,
+                 session_id = excluded.session_id,
+                 sealed_payload = excluded.sealed_payload,
+                 created_at_unix_ms = excluded.created_at_unix_ms",
+            params![
+                client_id,
+                host_id,
+                session_id,
+                sealed_payload,
+                created_at_unix_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Remove one outbox entry once it has settled or been discarded.
+    pub(crate) fn delete_outbox(&self, client_id: &str) -> Result<(), CacheError> {
+        self.conn
+            .lock()
+            .expect("cache mutex")
+            .execute("DELETE FROM outbox WHERE client_id=?1", params![client_id])?;
+        Ok(())
+    }
+
+    /// List all persisted outbox rows in creation order.
+    pub(crate) fn list_outbox(&self) -> Result<Vec<RawOutboxRow>, CacheError> {
+        let conn = self.conn.lock().expect("cache mutex");
+        let mut stmt = conn.prepare(
+            "SELECT client_id, host_id, session_id, sealed_payload
+             FROM outbox
+             ORDER BY created_at_unix_ms ASC, client_id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(RawOutboxRow {
+                    client_id: row.get(0)?,
+                    host_id: row.get(1)?,
+                    session_id: row.get(2)?,
+                    payload: row.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// Remember the confirmed create-sheet choice for one Host.
     ///
     /// Only the confirmed-create transition writes these rows. Empty strings
@@ -1286,6 +1363,7 @@ impl Cache {
             "history_receipts",
             "commands",
             "attachment_cache",
+            "outbox",
         ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE host_id=?1"),
@@ -1306,7 +1384,7 @@ impl Cache {
         }
         let conn = self.conn.lock().expect("cache mutex");
         conn.execute_batch(
-            "DELETE FROM sessions; DELETE FROM commands; DELETE FROM hosts; DELETE FROM history_receipts; DELETE FROM conversation_views; DELETE FROM conversation_messages; DELETE FROM conversation_stages; DELETE FROM conversation_stage_messages; DELETE FROM conversation_recent; DELETE FROM drafts; DELETE FROM session_create_preferences; DELETE FROM attachment_cache; DELETE FROM model_catalogs; DELETE FROM session_models;
+            "DELETE FROM sessions; DELETE FROM commands; DELETE FROM hosts; DELETE FROM history_receipts; DELETE FROM conversation_views; DELETE FROM conversation_messages; DELETE FROM conversation_stages; DELETE FROM conversation_stage_messages; DELETE FROM conversation_recent; DELETE FROM drafts; DELETE FROM session_create_preferences; DELETE FROM attachment_cache; DELETE FROM model_catalogs; DELETE FROM session_models; DELETE FROM outbox;
              UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='cache_generation';",
         )?;
         #[cfg(test)]

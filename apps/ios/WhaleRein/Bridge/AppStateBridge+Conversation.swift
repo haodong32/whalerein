@@ -267,7 +267,7 @@ extension AppStateBridge {
         draftSaveTask?.cancel()
         draftSaveTask = nil
         resetLivePreview()
-        flushCurrentDraftIfNeeded(nextHostId: nil, nextSessionId: nil)
+        let pendingDraft = pendingDraftFlush(nextHostId: nil, nextSessionId: nil)
         conversationRoute = nil
         pendingSessionFocus = nil
         draftText = ""
@@ -280,6 +280,10 @@ extension AppStateBridge {
             // OpenConversation cannot run after CloseConversation and resurrect the session.
             await previous?.value
             guard let self, self.conversationGeneration == generation else { return }
+            if let pendingDraft {
+                await self.dispatchBestEffort(pendingDraft)
+            }
+            guard self.conversationGeneration == generation else { return }
             await self.dispatchBestEffort(.closeConversation)
         }
     }
@@ -312,6 +316,9 @@ extension AppStateBridge {
         let sessionId = route.sessionId
         if hostId == nextHostId && sessionId == nextSessionId { return nil }
         let text = draftText
+        if text.isEmpty && isSending(hostId: hostId, sessionId: sessionId) {
+            return nil
+        }
         return text.isEmpty
             ? .clearDraft(session: route)
             : .saveDraft(session: route, text: text)
