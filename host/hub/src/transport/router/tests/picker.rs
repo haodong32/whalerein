@@ -538,16 +538,45 @@ async fn send_with_attachments_for_an_unknown_session_is_not_found() {
 }
 
 #[tokio::test]
-async fn host_router_startup_sweeps_previous_session_staging() {
-    let (hub, _router, _device) = fixture().await;
+async fn first_router_for_a_state_directory_sweeps_previous_session_staging() {
+    // No router exists for this state directory yet in this process, which is
+    // the same shape as a real process start on a data directory a crashed
+    // Host left behind.
+    let dir = tempfile::tempdir().unwrap();
+    let hub = crate::Hub::open_with_limits(
+        crate::HubConfig::new(dir.path().join("hub")),
+        crate::IsolationConfig::default(),
+    )
+    .unwrap();
     let root = crate::transport::staging::staging_root(&hub.config().state_dir);
     let session_dir = root.join("0123456789abcdef0123456789abcdef");
     std::fs::create_dir_all(&session_dir).unwrap();
     std::fs::write(session_dir.join("leftover.txt"), b"x").unwrap();
-    let _restarted = HostRouter::new(hub.clone(), "host-2", HostIdentity::generate());
+    let _router = HostRouter::new(hub.clone(), "host-1", HostIdentity::generate());
     assert!(
         !session_dir.exists(),
         "a new process must remove files staged by the previous one"
+    );
+}
+
+#[tokio::test]
+async fn a_reconfigured_router_keeps_live_session_staging() {
+    // The desktop rebuilds the transport in place (mode switch, enrollment or
+    // route migration) while the Hub process and its state lock stay alive. A
+    // send that already staged its attachment must survive that rebuild.
+    let (hub, _router, _device) = fixture().await;
+    let staged = crate::transport::staging::stage_bytes(
+        &hub.config().state_dir,
+        "0123456789abcdef0123456789abcdef",
+        "live.txt",
+        "text/plain",
+        b"x",
+    )
+    .unwrap();
+    let _rebuilt = HostRouter::new(hub.clone(), "host-2", HostIdentity::generate());
+    assert!(
+        std::path::Path::new(&staged.path).exists(),
+        "reconfiguring the relay must not delete a live send's staged attachment"
     );
 }
 

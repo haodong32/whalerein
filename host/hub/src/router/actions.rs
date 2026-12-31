@@ -150,6 +150,7 @@ impl Hub {
             open_answers: question::OpenAnswers::default(),
             grant_revocations: tokio::sync::watch::channel(()).0,
             inventory_refresh: Mutex::new(BTreeMap::new()),
+            transport_startup_cleanup_done: AtomicBool::new(false),
         }))
     }
 

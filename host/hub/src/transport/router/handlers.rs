@@ -2,6 +2,7 @@ use super::*;
 
 impl HostRouter {
     pub fn new(hub: Arc<Hub>, host_id: impl Into<String>, identity: HostIdentity) -> Self {
+        let first_start = hub.claim_transport_startup_cleanup();
         let attachment_ttl_ms = attachment_ttl_ms();
         if attachment_ttl_ms > 24 * 60 * 60 * 1000 {
             logging::warn(
@@ -30,12 +31,14 @@ impl HostRouter {
             use std::os::unix::fs::PermissionsExt as _;
             let _ = std::fs::set_permissions(&spool_dir, std::fs::Permissions::from_mode(0o700));
         }
-        let removed = crate::transport::attachment_spool::cleanup_spool_directory(&spool_dir);
-        if removed > 0 {
-            logging::info(
-                LogFields::new("attachment", "spool_recovered"),
-                &format!("attachment spool recovered files={removed}"),
-            );
+        if first_start {
+            let removed = crate::transport::attachment_spool::cleanup_spool_directory(&spool_dir);
+            if removed > 0 {
+                logging::info(
+                    LogFields::new("attachment", "spool_recovered"),
+                    &format!("attachment spool recovered files={removed}"),
+                );
+            }
         }
         // Session attachment staging is process-scoped scratch space below the
         // Hub data directory. The state lock proves no other writer is alive, so
@@ -54,12 +57,14 @@ impl HostRouter {
             use std::os::unix::fs::PermissionsExt as _;
             let _ = std::fs::set_permissions(&staging_root, std::fs::Permissions::from_mode(0o700));
         }
-        let recovered = crate::transport::staging::cleanup_startup(&hub.config().state_dir);
-        if recovered > 0 {
-            logging::info(
-                LogFields::new("attachment", "staging_recovered"),
-                &format!("attachment staging recovered session_dirs={recovered}"),
-            );
+        if first_start {
+            let recovered = crate::transport::staging::cleanup_startup(&hub.config().state_dir);
+            if recovered > 0 {
+                logging::info(
+                    LogFields::new("attachment", "staging_recovered"),
+                    &format!("attachment staging recovered session_dirs={recovered}"),
+                );
+            }
         }
         let channel_authority = hub.authority().map(|binding| binding.authority);
         let router = Self {
@@ -131,6 +136,7 @@ impl HostRouter {
             disconnect_times: Mutex::new(std::collections::VecDeque::new()),
             ready_since: Mutex::new(None),
             disconnect_notify: Arc::new(tokio::sync::Notify::new()),
+            shutdown_tx: tokio::sync::watch::channel(false).0,
             #[cfg(test)]
             spool_fail_next: AtomicBool::new(false),
         };
@@ -623,6 +629,13 @@ impl HostRouter {
         })
     }
 
+    /// Test handle to observe cooperative shutdown of this router's background
+    /// loops via `receiver_count()`.
+    #[cfg(test)]
+    pub(crate) fn shutdown_sender(&self) -> tokio::sync::watch::Sender<bool> {
+        self.shutdown_tx.clone()
+    }
+
     /// Start the attachment reaper once. Safe to call from synchronous and
     /// asynchronous contexts; without a Tokio runtime it retries later.
     pub(crate) fn ensure_maintenance(&self) {
@@ -637,25 +650,36 @@ impl HostRouter {
         // Hub (and its single-writer state lock) alive after the router drops.
         let hub = Arc::downgrade(&self.hub);
         let metrics = Arc::clone(&self.metrics);
+        let shutdown_maintenance = self.shutdown_tx.subscribe();
         runtime.spawn(async move {
-            run_attachment_maintenance(hub, metrics).await;
+            run_attachment_maintenance(hub, metrics, shutdown_maintenance).await;
         });
         let hub_for_catalog = Arc::downgrade(&self.hub);
         let channels = Arc::clone(&self.channel_registry);
         let outbox = Arc::clone(&self.outbox);
         let catalog_version = Arc::clone(&self.catalog_version);
         let host_id = self.host_id.clone();
+        let shutdown_broadcaster = self.shutdown_tx.subscribe();
         runtime.spawn(async move {
-            run_catalog_broadcaster(hub_for_catalog, channels, outbox, catalog_version, host_id)
-                .await;
+            run_catalog_broadcaster(
+                hub_for_catalog,
+                channels,
+                outbox,
+                catalog_version,
+                host_id,
+                shutdown_broadcaster,
+            )
+            .await;
         });
         let hub_for_reconcile = Arc::downgrade(&self.hub);
         let channels_for_reconcile = Arc::clone(&self.channel_registry);
+        let shutdown_reconciler = self.shutdown_tx.subscribe();
         runtime.spawn(async move {
             run_catalog_reconciler(
                 hub_for_reconcile,
                 channels_for_reconcile,
                 CATALOG_RECONCILE_INTERVAL,
+                shutdown_reconciler,
             )
             .await;
         });
