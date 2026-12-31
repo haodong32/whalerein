@@ -74,8 +74,8 @@ const OPENCODE_INSTALL_HOOKS: InstallHooks = InstallHooks {
 
 /// Handshake capability to Hub operation mapping.
 ///
-/// Only methods the OpenCode plugin implements are mapped; queue, question,
-/// attachment and wait groups are deliberately absent.
+/// Only methods the OpenCode plugin implements are mapped; fork, queue,
+/// and wait groups are deliberately absent.
 const OPENCODE_OPERATION_MAP: &[(&str, OperationKind)] = &[
     ("session.list", OperationKind::ListSessions),
     ("session.create", OperationKind::CreateSession),
@@ -90,6 +90,9 @@ const OPENCODE_OPERATION_MAP: &[(&str, OperationKind)] = &[
     ("model.select", OperationKind::SetModel),
     ("approval.decide", OperationKind::Approve),
     ("question.answer", OperationKind::AnswerQuestion),
+    ("attachment.open", OperationKind::AttachmentOpen),
+    ("attachment.pull", OperationKind::AttachmentPull),
+    ("attachment.close", OperationKind::AttachmentClose),
     ("commands.list", OperationKind::ListComposerCommands),
 ];
 

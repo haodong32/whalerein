@@ -172,8 +172,8 @@ fn spec_carries_the_frozen_product_identity() {
     assert_eq!(OPENCODE_PLUGIN_FILE, "whalerein-opencode-app-server.mjs");
     assert_eq!(file.version_marker, OPENCODE_VERSION_MARKER);
 
-    // Capability map: RFC Core required group + model.*, no fork, queue,
-    // question, attachment or wait groups.
+    // Capability map: RFC Core required group + model.*, question.answer,
+    // attachment.* — no fork, queue, or wait groups.
     for method in [
         "session.list",
         "session.create",
@@ -188,6 +188,9 @@ fn spec_carries_the_frozen_product_identity() {
         "model.select",
         "approval.decide",
         "question.answer",
+        "attachment.open",
+        "attachment.pull",
+        "attachment.close",
     ] {
         assert!(
             OPENCODE_SPEC
@@ -201,7 +204,6 @@ fn spec_carries_the_frozen_product_identity() {
         assert!(
             *method != "session.fork"
                 && !method.starts_with("queue.")
-                && !method.starts_with("attachment.")
                 && !method.starts_with("session.wait"),
             "{method} must not be mapped"
         );

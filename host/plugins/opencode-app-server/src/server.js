@@ -12,7 +12,13 @@ import { realpath, stat } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 
 import {
-  cleanupDeadEndpoints, createApprovalArbiter, createRequestDedupe, runtimeDirectory, startTransport,
+  cleanupDeadEndpoints,
+  createApprovalArbiter,
+  createAttachments,
+  createRequestDedupe,
+  createWorkspaceImageRegistry,
+  runtimeDirectory,
+  startTransport,
 } from '@whalerein/app-server-kit'
 
 import { createApprovals } from './approvals.js'
@@ -61,6 +67,8 @@ export async function createAppServer({ ctx, options = {} } = {}) {
     client: router.client,
     onChanged: sessionId => sessions?.notifyQuestionsChanged(sessionId),
   })
+  const workspaceImages = createWorkspaceImageRegistry()
+  const attachments = createAttachments(null, { workspaceImages })
   sessions = createSessions({
     client: router.client,
     directory: identity.profile_dir,
@@ -68,8 +76,15 @@ export async function createAppServer({ ctx, options = {} } = {}) {
     approvals,
     models,
     questions,
+    workspaceImages,
   })
-  const methods = { ...sessions.methods, ...models.methods, ...approvals.methods, ...questions.methods }
+  const methods = {
+    ...sessions.methods,
+    ...models.methods,
+    ...approvals.methods,
+    ...questions.methods,
+    ...attachments,
+  }
   const dedupe = createRequestDedupe({
     ttlMs: options.dedupeTtlMs,
     maxEntries: options.dedupeMaxEntries,

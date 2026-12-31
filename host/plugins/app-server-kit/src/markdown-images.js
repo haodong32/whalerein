@@ -66,6 +66,95 @@ export function detectRasterMediaType(header) {
   return null
 }
 
+function isTableRow(line) {
+  const trimmed = line.trim()
+  return trimmed.startsWith('|') && trimmed.indexOf('|', 1) > 0
+}
+
+/**
+ * Extracts inline Markdown image references `![alt](dest)` from a single line,
+ * skipping inline backtick code spans so documentation examples are untouched.
+ */
+function extractInlineImages(line) {
+  const results = []
+  let i = 0
+  while (i < line.length) {
+    // Skip inline code spans delimited by N backticks.
+    if (line[i] === '`') {
+      let ticks = 0
+      while (i + ticks < line.length && line[i + ticks] === '`') ticks += 1
+      const delim = '`'.repeat(ticks)
+      const close = line.indexOf(delim, i + ticks)
+      if (close !== -1) {
+        i = close + ticks
+        continue
+      }
+      i += ticks
+      continue
+    }
+    if (line[i] === '\\' && i + 1 < line.length) {
+      i += 2
+      continue
+    }
+    if (line[i] === '!' && line[i + 1] === '[') {
+      let depth = 0
+      let closeBracket = -1
+      for (let j = i + 1; j < line.length; j += 1) {
+        const ch = line[j]
+        if (ch === '\\' && j + 1 < line.length) {
+          j += 1
+          continue
+        }
+        if (ch === '[') depth += 1
+        else if (ch === ']') {
+          depth -= 1
+          if (depth === 0) {
+            closeBracket = j
+            break
+          }
+        }
+      }
+      if (closeBracket !== -1 && line[closeBracket + 1] === '(') {
+        const destStart = closeBracket + 2
+        let closeParen = -1
+        if (line[destStart] === '<') {
+          const angleEnd = line.indexOf('>', destStart + 1)
+          if (angleEnd !== -1) {
+            const afterAngle = line.indexOf(')', angleEnd + 1)
+            if (afterAngle !== -1) closeParen = afterAngle
+          }
+        } else {
+          let parenDepth = 0
+          for (let k = destStart; k < line.length; k += 1) {
+            const ch = line[k]
+            if (ch === '\\' && k + 1 < line.length) {
+              k += 1
+              continue
+            }
+            if (ch === '(') parenDepth += 1
+            else if (ch === ')') {
+              if (parenDepth === 0) {
+                closeParen = k
+                break
+              }
+              parenDepth -= 1
+            }
+          }
+        }
+        if (closeParen !== -1) {
+          const alt = line.slice(i + 2, closeBracket)
+          const rawDest = line.slice(destStart, closeParen).trim()
+          if (rawDest) results.push({ alt, rawDest })
+          i = closeParen + 1
+          continue
+        }
+      }
+    }
+    i += 1
+  }
+  return results
+}
+
 function parseStandaloneImageLine(line) {
   const trimmed = line.trim()
   if (!trimmed.startsWith('![') || !trimmed.endsWith(')')) return null
@@ -345,6 +434,8 @@ export function createWorkspaceImageRegistry({
     const lines = text.split('\n')
     const blocks = []
     let buffer = []
+    let pendingTableAttachments = []
+    let inTable = false
     let fenceChar = null
     let fenceLen = 0
     let promoted = false
@@ -355,10 +446,32 @@ export function createWorkspaceImageRegistry({
       if (joined.length > 0) blocks.push({ type: 'text', text: joined })
     }
 
+    const flushTableAttachments = () => {
+      if (pendingTableAttachments.length === 0) return
+      flushBuffer()
+      blocks.push(...pendingTableAttachments)
+      pendingTableAttachments = []
+    }
+
+    const consumeAttachment = (attachment, removedBytes = 0) => {
+      const addedBytes = Buffer.byteLength(JSON.stringify(attachment)) - removedBytes
+      if (budget.remainingBytes !== null && addedBytes > budget.remainingBytes) return false
+      promoted = true
+      budget.remainingCount -= 1
+      if (budget.remainingBytes !== null && addedBytes > 0) {
+        budget.remainingBytes -= addedBytes
+      }
+      return true
+    }
+
     for (const line of lines) {
       if (fenceChar === null) {
         const openMatch = line.match(FENCE_OPEN)
         if (openMatch) {
+          if (inTable) {
+            inTable = false
+            flushTableAttachments()
+          }
           fenceChar = openMatch[1][0]
           fenceLen = openMatch[1].length
           buffer.push(line)
@@ -374,36 +487,63 @@ export function createWorkspaceImageRegistry({
         continue
       }
 
-      if (budget.remainingCount > 0) {
-        const parsed = parseStandaloneImageLine(line)
-        if (parsed) {
+      const tableRow = isTableRow(line)
+      if (inTable && !tableRow) {
+        inTable = false
+        flushTableAttachments()
+      }
+      if (tableRow) inTable = true
+
+      const standalone = !tableRow ? parseStandaloneImageLine(line) : null
+      if (standalone && budget.remainingCount > 0) {
+        const attachment = await resolveAndRegister(
+          sessionId,
+          workspaceRoot,
+          standalone.rawDest,
+          standalone.alt,
+          signal,
+        )
+        if (attachment && consumeAttachment(attachment, Buffer.byteLength(line))) {
+          flushBuffer()
+          blocks.push(attachment)
+          continue
+        }
+      }
+
+      buffer.push(line)
+
+      if (!standalone && budget.remainingCount > 0 && line.includes('![')) {
+        const inlineImages = extractInlineImages(line)
+        const emitted = []
+        for (const img of inlineImages) {
+          if (budget.remainingCount <= 0) break
           const attachment = await resolveAndRegister(
             sessionId,
             workspaceRoot,
-            parsed.rawDest,
-            parsed.alt,
+            img.rawDest,
+            img.alt,
             signal,
           )
-          if (attachment) {
-            const addedBytes = Buffer.byteLength(JSON.stringify(attachment)) - Buffer.byteLength(line)
-            if (budget.remainingBytes === null || addedBytes <= budget.remainingBytes) {
-              promoted = true
-              budget.remainingCount -= 1
-              if (budget.remainingBytes !== null && addedBytes > 0) {
-                budget.remainingBytes -= addedBytes
-              }
-              flushBuffer()
-              blocks.push(attachment)
-              continue
-            }
+          if (attachment && consumeAttachment(attachment, 0)) {
+            emitted.push(attachment)
+          }
+        }
+        if (emitted.length > 0) {
+          if (tableRow) {
+            pendingTableAttachments.push(...emitted)
+          } else {
+            flushBuffer()
+            blocks.push(...emitted)
           }
         }
       }
-      buffer.push(line)
     }
 
     if (!promoted) return null
     flushBuffer()
+    if (pendingTableAttachments.length > 0) {
+      blocks.push(...pendingTableAttachments)
+    }
     return blocks
   }
 

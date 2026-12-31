@@ -60,6 +60,9 @@ export const IMPLEMENTED_METHODS = Object.freeze([
   'question.answer_admission',
   'question.cancel',
   'commands.list',
+  'attachment.open',
+  'attachment.pull',
+  'attachment.close',
 ])
 
 /** Additive `session.send` content-part capabilities advertised by this plugin. */
@@ -83,9 +86,6 @@ export const KNOWN_METHODS = Object.freeze([
   'queue.update',
   'question.content',
   'question.abort_answer',
-  'attachment.open',
-  'attachment.pull',
-  'attachment.close',
 ])
 
 /** `client_request_id` idempotency is wired to `session.send` only. */
@@ -105,11 +105,11 @@ export const WATCH_METHODS = Object.freeze([
   'questions.changed',
 ])
 
-/** Feature flags for the handshake (`attachments` is deliberately false). */
+/** Feature flags for the handshake. */
 export const FEATURES = Object.freeze({
   live_text: true,
   live_reasoning: true,
   tool_activity: true,
   conversation_notices: true,
-  attachments: false,
+  attachments: true,
 })

@@ -14,7 +14,15 @@ import { basename, isAbsolute } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import {
-  createActivityBook, createWatchBook, fingerprint, rpcError, ERROR, requiredString, seqCursor, sessionIdOf,
+  createActivityBook,
+  createWatchBook,
+  ERROR,
+  fingerprint,
+  PAGE_BUDGET,
+  requiredString,
+  rpcError,
+  seqCursor,
+  sessionIdOf,
 } from '@whalerein/app-server-kit'
 
 import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT, SOURCE_PROJECTION } from './constants.js'
@@ -146,7 +154,9 @@ function blockIdOf(prefix, ordinal) {
  * @param {object} options.approvals approval bridge
  * @param {object} options.models model bridge
  */
-export function createSessions({ client, directory, live, approvals, models, questions } = {}) {
+export function createSessions({
+  client, directory, live, approvals, models, questions, workspaceImages = null,
+} = {}) {
   const books = new Map()
   const bySession = new Map()
   const watches = createWatchBook({ maxPerClient: MAX_WATCHES })
@@ -182,6 +192,7 @@ export function createSessions({ client, directory, live, approvals, models, que
     if (!id) return undefined
     const book = bookOf(id)
     if (typeof value.title === 'string') book.title = value.title
+    if (typeof value.directory === 'string' && value.directory.length > 0) book.directory = value.directory
     return book
   }
 
@@ -259,7 +270,7 @@ export function createSessions({ client, directory, live, approvals, models, que
     activity.broadcast(payload)
   }
 
-  function deliverSettled(sessionId, entries, triggerId) {
+  async function deliverSettled(sessionId, entries, triggerId) {
     const book = bookOf(sessionId)
     const baseline = book.baseline !== true
     book.baseline = true
@@ -278,9 +289,17 @@ export function createSessions({ client, directory, live, approvals, models, que
       const cursor = seqCursor(seq)
       const from = book.cursor
       book.cursor = cursor
+      let delivered = message
+      if (workspaceImages) {
+        const workspaceRoot = book.directory ?? directory
+        const [promoted] = await workspaceImages.promoteMessages([message], sessionId, workspaceRoot, {
+          maxSerializedBytes: PAGE_BUDGET - 2048,
+        })
+        delivered = promoted
+      }
       frames.push({
         method: 'history.batch',
-        params: { session_id: sessionId, ...(from === undefined ? {} : { from }), cursor, messages: [message] },
+        params: { session_id: sessionId, ...(from === undefined ? {} : { from }), cursor, messages: [delivered] },
       })
     }
     if (frames.length > 0) broadcast(sessionId, frames)
@@ -293,7 +312,7 @@ export function createSessions({ client, directory, live, approvals, models, que
     } catch {
       return
     }
-    deliverSettled(sessionId, entries, triggerId)
+    await deliverSettled(sessionId, entries, triggerId)
   }
 
   async function finishTurn(sessionId, outcome) {
@@ -308,7 +327,7 @@ export function createSessions({ client, directory, live, approvals, models, que
           break
         }
       }
-      deliverSettled(sessionId, entries, stringOf(lastRaw?.id) ?? book.lastAssistantId ?? undefined)
+      await deliverSettled(sessionId, entries, stringOf(lastRaw?.id) ?? book.lastAssistantId ?? undefined)
     } catch {
       // A failed re-read still ends the turn so the client is not stuck.
     }
@@ -396,11 +415,19 @@ export function createSessions({ client, directory, live, approvals, models, que
     }
   }
 
-  async function history(params = {}) {
+  async function history(params = {}, transportClient) {
     const sessionId = sessionIdOf(params)
     const entries = await syncMessages(sessionId)
     const messages = entries.map(entry => entry.message)
-    return buildHistoryPage({ messages, params })
+    const page = buildHistoryPage({ messages, params })
+    if (workspaceImages) {
+      const workspaceRoot = bookOf(sessionId).directory ?? directory
+      page.messages = await workspaceImages.promoteMessages(page.messages, sessionId, workspaceRoot, {
+        maxSerializedBytes: PAGE_BUDGET - 2048,
+        signal: transportClient?.signal,
+      })
+    }
+    return page
   }
 
   async function watch(params = {}, transportClient) {

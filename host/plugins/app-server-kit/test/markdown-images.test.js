@@ -85,3 +85,48 @@ test('asynchronously promotes workspace, sibling-worktree, and file:// raster im
     rmSync(siblingWorktree, { recursive: true, force: true })
   }
 })
+
+test('promotes Markdown table-cell images as a gallery after the table while skipping inline code spans', async () => {
+  const workspace = mkdtempSync(join(tmpdir(), 'wr-kit-table-'))
+  try {
+    const aPath = join(workspace, 'mixed.png')
+    const bPath = join(workspace, 'images-only.png')
+    writeFileSync(aPath, PNG_BYTES)
+    writeFileSync(bPath, PNG_BYTES)
+
+    const body = [
+      '组件 golden：',
+      '',
+      '| 图文混合 | 纯图片 |',
+      '| --- | --- |',
+      `| ![mixed](${aPath}) | ![images-only](${bPath}) |`,
+      '',
+      '示例语法：`![ignored](./mixed.png)` 不应被提升。',
+      '- 列表行：![inline](./mixed.png)',
+    ].join('\n')
+
+    const registry = createWorkspaceImageRegistry()
+    const [promoted] = await registry.promoteMessages([{
+      message_id: 'm-table',
+      role: 'assistant',
+      text: body,
+      blocks: [{ type: 'text', text: body }],
+    }], 'sess-table', workspace)
+
+    // Table stays intact in block 0, followed by its two promoted images, then prose + inline image.
+    assert.equal(promoted.blocks[0].type, 'text')
+    assert.match(promoted.blocks[0].text, /\| 图文混合 \| 纯图片 \|/)
+    assert.match(promoted.blocks[0].text, /\| !\[mixed\]/)
+    assert.equal(promoted.blocks[1].type, 'attachment')
+    assert.equal(promoted.blocks[1].name, 'mixed')
+    assert.equal(promoted.blocks[2].type, 'attachment')
+    assert.equal(promoted.blocks[2].name, 'images-only')
+    assert.equal(promoted.blocks[3].type, 'text')
+    assert.match(promoted.blocks[3].text, /`!\[ignored\]\(\.\/mixed\.png\)`/)
+    assert.equal(promoted.blocks[4].type, 'attachment')
+    assert.equal(promoted.blocks[4].name, 'inline')
+    assert.equal(promoted.blocks.length, 5)
+  } finally {
+    rmSync(workspace, { recursive: true, force: true })
+  }
+})
