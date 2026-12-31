@@ -2254,6 +2254,21 @@ impl ConversationStore {
     fn apply_questions(&mut self, mut view: QuestionView) {
         view.batches
             .retain(|batch| !self.question_resolved(&batch.batch_id, batch.version));
+        // Only `Current` may establish an empty pending collection. A fresh or
+        // resumed observation attaches with a non-authoritative `loading`
+        // baseline (and an outage can deliver `unavailable` with no accepted
+        // state) before the bounded question read returns; neither may erase a
+        // batch the user still has to answer. `Unsupported` is authoritative
+        // that the Agent cannot ask questions, so it does clear them.
+        if !matches!(
+            view.freshness,
+            CoreFreshness::Current | CoreFreshness::Unsupported
+        ) && view.batches.is_empty()
+            && !self.questions.batches.is_empty()
+        {
+            view.batches = std::mem::take(&mut self.questions.batches);
+            view.stamp = self.questions.stamp.clone();
+        }
         self.questions = view;
     }
 
@@ -4388,6 +4403,82 @@ mod tests {
         assert!(batch.questions[0].multi_select);
         assert!(store.question_batch("batch").is_some());
         assert!(store.question_batch("missing").is_none());
+    }
+
+    #[test]
+    fn a_loading_question_baseline_does_not_erase_an_accepted_batch() {
+        let mut store = opened();
+        store.status = LoadStatus::Ready;
+        let stamp = QuestionStamp {
+            observation_epoch: "observation".into(),
+            revision: 1,
+        };
+        store.apply_event(&event(SessionEventPayload::Questions(
+            QuestionView::current(
+                stamp,
+                vec![QuestionBatchInfo {
+                    session_id: "session".into(),
+                    batch_id: "batch".into(),
+                    source_epoch: "observation".into(),
+                    version: 1,
+                    digest: vec![0; 32],
+                    phase: "QUESTION_OPEN".into(),
+                    questions: vec![QuestionItemInfo {
+                        id: "q1".into(),
+                        question: "Continue?".into(),
+                        detail: None,
+                        header: None,
+                        options: Vec::new(),
+                        multi_select: false,
+                        intent: None,
+                    }],
+                    answerable: true,
+                    content_unavailable: false,
+                }],
+            ),
+        )));
+        assert_eq!(store.snapshot().questions.batches.len(), 1);
+        assert!(matches!(
+            store.activity_inputs(),
+            Some(ActivityInputs {
+                phase: SessionActivityPhase::AwaitingQuestion,
+                ..
+            })
+        ));
+
+        // A fresh observation attaches with a non-authoritative `loading`
+        // baseline before its bounded question read returns. Only `Current`
+        // may establish an empty pending collection, so the accepted batch
+        // and its attention state must survive.
+        store.apply_event(&event(SessionEventPayload::Questions(
+            QuestionView::loading(),
+        )));
+        assert_eq!(
+            store.snapshot().questions.batches.len(),
+            1,
+            "a non-authoritative question view must not erase an accepted batch"
+        );
+        assert!(matches!(
+            store.activity_inputs(),
+            Some(ActivityInputs {
+                phase: SessionActivityPhase::AwaitingQuestion,
+                ..
+            })
+        ));
+
+        // An unavailable re-attach that carries no accepted state must not
+        // wipe it either: the outage can outlast the re-attach attempt.
+        store.apply_event(&event(SessionEventPayload::Questions(
+            QuestionView::unavailable(None, Vec::new(), "host_offline"),
+        )));
+        assert_eq!(store.snapshot().questions.batches.len(), 1);
+
+        // An Agent that does not support questions cannot answer them: the
+        // stale batch must not remain actionable.
+        store.apply_event(&event(SessionEventPayload::Questions(
+            QuestionView::unsupported("unsupported"),
+        )));
+        assert!(store.snapshot().questions.batches.is_empty());
     }
 
     #[test]
