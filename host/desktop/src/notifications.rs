@@ -6,7 +6,7 @@
 //! production sink and the event wiring below touch Tauri.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -59,37 +59,82 @@ impl NotificationSink for NoopSink {
     fn send(&self, _note: DesktopNotification) {}
 }
 
-/// Production sink backed by `tauri-plugin-notification`.
-///
-/// Permission is checked lazily on the first send and the answer is cached, so a
-/// declined user is never re-prompted during this run. Desktop builds grant the
-/// permission unconditionally, so the check is a harmless no-op there.
-pub(crate) struct TauriNotificationSink<R: tauri::Runtime> {
-    app: AppHandle<R>,
-    permission: AtomicU8,
+/// Minimal platform notification boundary so permission-gating logic can be
+/// exercised cleanly in unit tests without embedding test state in the
+/// production sink.
+pub(crate) trait NotificationPlatform: Send + Sync {
+    fn permission_state(&self) -> Option<PermissionState>;
+    fn request_permission(&self) -> Option<PermissionState>;
+    fn show(&self, note: DesktopNotification);
 }
 
-impl<R: tauri::Runtime> TauriNotificationSink<R> {
-    pub(crate) fn new(app: AppHandle<R>) -> Self {
+pub(crate) struct TauriNotificationPlatform<R: tauri::Runtime> {
+    app: AppHandle<R>,
+}
+
+impl<R: tauri::Runtime> NotificationPlatform for TauriNotificationPlatform<R> {
+    fn permission_state(&self) -> Option<PermissionState> {
+        self.app.notification().permission_state().ok()
+    }
+
+    fn request_permission(&self) -> Option<PermissionState> {
+        self.app.notification().request_permission().ok()
+    }
+
+    fn show(&self, note: DesktopNotification) {
+        let _ = self
+            .app
+            .notification()
+            .builder()
+            .title(note.title)
+            .body(note.body)
+            .show();
+    }
+}
+
+/// Permission-gated notification sink.
+///
+/// Permission is checked lazily on the first send. A granted answer is cached as
+/// a fast path and a declined user is never re-prompted during this run. A
+/// denied answer is not sticky: the cheap, non-prompting platform state is
+/// re-read before each send, so a permission the owner grants later in System
+/// Settings starts delivering without a Hub restart. Desktop builds grant the
+/// permission unconditionally, so the check is a harmless no-op there.
+pub(crate) struct PermissionGatedSink<P: NotificationPlatform> {
+    platform: P,
+    permission: AtomicU8,
+    /// Whether the one prompting permission request already ran this run.
+    prompted: AtomicBool,
+}
+
+impl<P: NotificationPlatform> PermissionGatedSink<P> {
+    fn with_platform(platform: P) -> Self {
         Self {
-            app,
+            platform,
             permission: AtomicU8::new(PERMISSION_UNKNOWN),
+            prompted: AtomicBool::new(false),
         }
     }
 
     fn permission_granted(&self) -> bool {
-        match self.permission.load(Ordering::Relaxed) {
-            PERMISSION_GRANTED => true,
-            PERMISSION_DENIED => false,
-            _ => {
-                let granted = match self.app.notification().permission_state() {
-                    Ok(PermissionState::Granted) => true,
-                    Ok(_) => matches!(
-                        self.app.notification().request_permission(),
-                        Ok(PermissionState::Granted)
-                    ),
-                    Err(_) => false,
-                };
+        // The cheap, non-prompting platform state is authoritative on every
+        // send, so a permission the owner grants (or revokes) in System Settings
+        // takes effect without a restart. Only a still-prompting state reaches
+        // the OS prompt, and only once per run: a denied user is never asked
+        // again.
+        match self.platform.permission_state() {
+            Some(PermissionState::Granted) => {
+                self.permission.store(PERMISSION_GRANTED, Ordering::Relaxed);
+                true
+            }
+            Some(_) => {
+                if self.prompted.swap(true, Ordering::Relaxed) {
+                    return false;
+                }
+                let granted = matches!(
+                    self.platform.request_permission(),
+                    Some(PermissionState::Granted)
+                );
                 self.permission.store(
                     if granted {
                         PERMISSION_GRANTED
@@ -100,22 +145,27 @@ impl<R: tauri::Runtime> TauriNotificationSink<R> {
                 );
                 granted
             }
+            // A platform that cannot report state keeps the last answer.
+            None => self.permission.load(Ordering::Relaxed) == PERMISSION_GRANTED,
         }
     }
 }
 
-impl<R: tauri::Runtime> NotificationSink for TauriNotificationSink<R> {
+impl<P: NotificationPlatform> NotificationSink for PermissionGatedSink<P> {
     fn send(&self, note: DesktopNotification) {
         if !self.permission_granted() {
             return;
         }
-        let _ = self
-            .app
-            .notification()
-            .builder()
-            .title(note.title)
-            .body(note.body)
-            .show();
+        self.platform.show(note);
+    }
+}
+
+/// Production sink backed by `tauri-plugin-notification`.
+pub(crate) type TauriNotificationSink<R> = PermissionGatedSink<TauriNotificationPlatform<R>>;
+
+impl<R: tauri::Runtime> TauriNotificationSink<R> {
+    pub(crate) fn new(app: AppHandle<R>) -> Self {
+        Self::with_platform(TauriNotificationPlatform { app })
     }
 }
 
@@ -854,6 +904,63 @@ mod tests {
         let sink = TauriNotificationSink::new(app.handle().clone());
         assert!(sink.permission_granted());
         assert!(sink.permission_granted());
+    }
+
+    #[test]
+    fn tauri_sink_recovers_delivery_after_the_permission_is_granted() {
+        struct FakePlatform {
+            state: Mutex<PermissionState>,
+            prompt: Mutex<PermissionState>,
+            prompt_calls: std::sync::atomic::AtomicUsize,
+            deliveries: Mutex<Vec<DesktopNotification>>,
+        }
+
+        impl NotificationPlatform for Arc<FakePlatform> {
+            fn permission_state(&self) -> Option<PermissionState> {
+                Some(*self.state.lock().unwrap())
+            }
+
+            fn request_permission(&self) -> Option<PermissionState> {
+                self.prompt_calls.fetch_add(1, Ordering::SeqCst);
+                Some(*self.prompt.lock().unwrap())
+            }
+
+            fn show(&self, note: DesktopNotification) {
+                self.deliveries.lock().unwrap().push(note);
+            }
+        }
+
+        let platform = Arc::new(FakePlatform {
+            state: Mutex::new(PermissionState::Denied),
+            prompt: Mutex::new(PermissionState::Denied),
+            prompt_calls: std::sync::atomic::AtomicUsize::new(0),
+            deliveries: Mutex::new(Vec::new()),
+        });
+        let sink = PermissionGatedSink::with_platform(Arc::clone(&platform));
+
+        // The owner declines the first prompt: nothing is delivered and a
+        // second denied send does not re-prompt.
+        sink.send(DesktopNotification::new("denied fault"));
+        sink.send(DesktopNotification::new("denied fault 2"));
+        assert!(platform.deliveries.lock().unwrap().is_empty());
+        assert_eq!(platform.prompt_calls.load(Ordering::SeqCst), 1);
+
+        // The owner grants the permission in System Settings later in the same
+        // run: the next fault must deliver without a Hub restart.
+        *platform.state.lock().unwrap() = PermissionState::Granted;
+        *platform.prompt.lock().unwrap() = PermissionState::Granted;
+        sink.send(DesktopNotification::new("granted fault"));
+        assert_eq!(
+            *platform.deliveries.lock().unwrap(),
+            vec![DesktopNotification::new("granted fault")]
+        );
+
+        // Revoking the permission suppresses delivery again without re-prompting.
+        *platform.state.lock().unwrap() = PermissionState::Denied;
+        *platform.prompt.lock().unwrap() = PermissionState::Denied;
+        sink.send(DesktopNotification::new("revoked fault"));
+        assert_eq!(platform.deliveries.lock().unwrap().len(), 1);
+        assert_eq!(platform.prompt_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
