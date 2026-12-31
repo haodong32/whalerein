@@ -74,28 +74,37 @@ export function createSessionWatches(
         if (reason !== 'resume_unavailable') resetWatchState(state)
         client.notify('session.gap', { watch_id: entry.id, session_id: sessionId, reason, latest_seq: latestSeq })
       }
+      let writeChain = Promise.resolve()
       const write = (notifications, onWrite) => {
-        if (signal.aborted) return
-        for (let index = 0; index < notifications.length; index += 1) {
-          let note = notifications[index]
-          if (
-            workspaceImages && workspaceRoot &&
-            note.method === 'history.messages' &&
-            Array.isArray(note.params?.messages)
-          ) {
-            const promoted = workspaceImages.promoteMessages(note.params.messages, sessionId, workspaceRoot, {
-              maxSerializedBytes: PAGE_BUDGET - 2048,
-            })
-            if (promoted !== note.params.messages) {
-              note = { ...note, params: { ...note.params, messages: promoted } }
+        if (signal.aborted || notifications.length === 0) return writeChain
+        writeChain = writeChain.then(async () => {
+          if (signal.aborted) return
+          for (let index = 0; index < notifications.length; index += 1) {
+            let note = notifications[index]
+            if (
+              workspaceImages &&
+              note.method === 'history.messages' &&
+              Array.isArray(note.params?.messages)
+            ) {
+              const promoted = await workspaceImages.promoteMessages(note.params.messages, sessionId, workspaceRoot, {
+                maxSerializedBytes: PAGE_BUDGET - 2048,
+                signal,
+              })
+              if (signal.aborted) return
+              if (promoted !== note.params.messages) {
+                note = { ...note, params: { ...note.params, messages: promoted } }
+              }
             }
+            if (Buffer.byteLength(JSON.stringify({ method: note.method, params: note.params })) > PAGE_BUDGET) {
+              gap('event_too_large')
+              continue
+            }
+            client.notify(note.method, note.params, index === notifications.length - 1 ? onWrite : undefined)
           }
-          if (Buffer.byteLength(JSON.stringify({ method: note.method, params: note.params })) > PAGE_BUDGET) {
-            gap('event_too_large')
-            continue
-          }
-          client.notify(note.method, note.params, index === notifications.length - 1 ? onWrite : undefined)
-        }
+        }).catch(() => {
+          if (!signal.aborted) gap('native_watch_unavailable')
+        })
+        return writeChain
       }
       // The projector holds one durable assistant/message briefly so a matching
       // committed assistant-stream end can annotate it with its attempt id.
@@ -104,7 +113,7 @@ export function createSessionWatches(
         settlementTimer = setTimeout(() => {
           settlementTimer = undefined
           if (signal.aborted) return
-          write(projectWatchFrame(state, { type: 'flush' }, ids))
+          void write(projectWatchFrame(state, { type: 'flush' }, ids))
           scheduleFlush()
         }, SETTLEMENT_HOLD_MS)
         settlementTimer.unref?.()
@@ -130,19 +139,19 @@ export function createSessionWatches(
           // through the byte-bounded session.history page path, so only a
           // client already at the delivered cursor can resume without gaps.
           if (fromSeq !== undefined && fromSeq !== opening.value.cursor) gap('resume_unavailable')
-          write(projectWatchSnapshot(state, { ...opening.value, records: [], hasMore: true }, ids))
+          await write(projectWatchSnapshot(state, { ...opening.value, records: [], hasMore: true }, ids))
           entry.flushQuestionChange(QUESTIONS_CHANGED)
           for await (const event of iterator) {
             if (signal.aborted) break
             const frame = frameToProject(event)
             const onWrite = previewTrace?.received(frame.type === 'assistant-stream' ? frame.frame : undefined)
-            write(projectWatchFrame(state, frame, ids), onWrite)
+            await write(projectWatchFrame(state, frame, ids), onWrite)
             scheduleFlush()
           }
           if (!signal.aborted) {
             clearTimeout(settlementTimer)
             settlementTimer = undefined
-            write(projectWatchFrame(state, { type: 'flush' }, ids))
+            await write(projectWatchFrame(state, { type: 'flush' }, ids))
             gap('native_watch_closed')
           }
         } catch {

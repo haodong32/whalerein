@@ -1,10 +1,14 @@
 import {
-  cleanupDeadEndpoints, createApprovalArbiter, createRequestDedupe, runtimeDirectory, startTransport,
+  cleanupDeadEndpoints,
+  createApprovalArbiter,
+  createRequestDedupe,
+  createWorkspaceImageRegistry,
+  runtimeDirectory,
+  startTransport,
 } from '@whalerein/app-server-kit'
 
 import { createAttachments } from './src/attachments.js'
 import { createIdentity } from './src/identity.js'
-import { createWorkspaceImageRegistry } from './src/markdown-images.js'
 import { createPreviewTrace } from './src/preview-trace.js'
 import { DSH_PRODUCT } from './src/product.js'
 import { createSessions } from './src/sessions.js'

@@ -1,30 +1,74 @@
 import { createHash } from 'node:crypto'
-import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from 'node:fs'
+import { constants } from 'node:fs'
 import { open as openAsync, realpath } from 'node:fs/promises'
-import { basename, extname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { basename, extname, isAbsolute, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const MAX_DEFAULT_ENTRIES = 256
 const MAX_DEFAULT_IMAGE_BYTES = 20 * 1024 * 1024
 const MAX_IMAGES_PER_MESSAGE = 16
+const STREAM_CHUNK_BYTES = 64 * 1024
 const OPEN_NOFOLLOW_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)
 const IS_WIN32 = process.platform === 'win32'
 
-const IMAGE_MEDIA_TYPES = new Map([
-  ['.png', 'image/png'],
-  ['.jpg', 'image/jpeg'],
-  ['.jpeg', 'image/jpeg'],
-  ['.webp', 'image/webp'],
-  ['.gif', 'image/gif'],
-  ['.heic', 'image/heic'],
+const IMAGE_EXTENSIONS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.heic',
+  '.heif',
 ])
 
+const HEIC_BRANDS = new Set(['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1', 'avif'])
+
 const FENCE_OPEN = /^\s*(`{3,}|~{3,})/
+
+/**
+ * Verifies real binary raster image magic bytes so renamed non-image files
+ * (e.g. `.env`, keys, SVG, scripts) can never be served as image attachments.
+ */
+export function detectRasterMediaType(header) {
+  if (!header || header.length < 12) return null
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47 &&
+    header[4] === 0x0d && header[5] === 0x0a && header[6] === 0x1a && header[7] === 0x0a
+  ) {
+    return 'image/png'
+  }
+  // JPEG: FF D8 FF
+  if (header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) {
+    return 'image/jpeg'
+  }
+  // GIF: GIF87a / GIF89a
+  if (
+    header[0] === 0x47 && header[1] === 0x49 && header[2] === 0x46 && header[3] === 0x38 &&
+    (header[4] === 0x37 || header[4] === 0x39) && header[5] === 0x61
+  ) {
+    return 'image/gif'
+  }
+  // WebP: RIFF....WEBP
+  if (
+    header[0] === 0x52 && header[1] === 0x49 && header[2] === 0x46 && header[3] === 0x46 &&
+    header[8] === 0x57 && header[9] === 0x45 && header[10] === 0x42 && header[11] === 0x50
+  ) {
+    return 'image/webp'
+  }
+  // HEIC/HEIF/AVIF: ....ftyp<brand>
+  if (
+    header[4] === 0x66 && header[5] === 0x74 && header[6] === 0x79 && header[7] === 0x70
+  ) {
+    const brand = header.subarray(8, 12).toString('ascii')
+    if (HEIC_BRANDS.has(brand)) return 'image/heic'
+  }
+  return null
+}
 
 function parseStandaloneImageLine(line) {
   const trimmed = line.trim()
   if (!trimmed.startsWith('![') || !trimmed.endsWith(')')) return null
-  // Find the matching `](` delimiter for alt text.
   let depth = 0
   let closeBracket = -1
   for (let i = 1; i < trimmed.length; i += 1) {
@@ -56,7 +100,6 @@ function parseMarkdownImageTarget(rawDest) {
     if (end === -1) return null
     target = target.slice(1, end).trim()
   } else {
-    // Strip optional Markdown title after whitespace: ![alt](/path.png "title")
     const titleMatch = target.match(/^(.+?)\s+(?:"[^"]*"|'[^']*'|\([^)]*\))$/)
     if (titleMatch) target = titleMatch[1].trim()
   }
@@ -65,21 +108,21 @@ function parseMarkdownImageTarget(rawDest) {
   if (/^file:/i.test(target)) {
     try {
       const parsed = new URL(target)
-      // Reject remote UNC hostnames (e.g. file://attacker/share/a.png on Windows).
       if (parsed.hostname && parsed.hostname.toLowerCase() !== 'localhost') return null
-      return fileURLToPath(parsed)
+      return { path: fileURLToPath(parsed), isExplicitAbsolute: true }
     } catch {
       return null
     }
   }
-  if (target.includes('%')) {
+  let decoded = target
+  if (decoded.includes('%')) {
     try {
-      return decodeURIComponent(target)
+      decoded = decodeURIComponent(decoded)
     } catch {
-      return target
+      decoded = target
     }
   }
-  return target
+  return { path: decoded, isExplicitAbsolute: isAbsolute(decoded) }
 }
 
 function isContainedPath(realTarget, realRoot) {
@@ -88,10 +131,6 @@ function isContainedPath(realTarget, realRoot) {
   if (lhs === rhs) return false
   const rel = relative(rhs, lhs)
   return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
-}
-
-function mediaTypeForPath(filePath) {
-  return IMAGE_MEDIA_TYPES.get(extname(filePath).toLowerCase()) ?? null
 }
 
 function sanitizeDisplayName(value, fallback) {
@@ -108,26 +147,54 @@ function sanitizeDisplayName(value, fallback) {
   return trimmed || fallback
 }
 
-function readBoundedSync(realPath, maxBytes) {
-  const fd = openSync(realPath, OPEN_NOFOLLOW_FLAGS)
+function notFoundError() {
+  const error = new Error('attachment unavailable')
+  error.code = 'ENOENT'
+  return error
+}
+
+/**
+ * Inspects and stream-hashes a regular raster image file asynchronously without
+ * holding the full file in memory or blocking the Node.js event loop.
+ */
+async function probeAndHashRasterImage(realPath, maxBytes, signal) {
+  const handle = await openAsync(realPath, OPEN_NOFOLLOW_FLAGS)
   try {
-    const info = fstatSync(fd)
+    signal?.throwIfAborted?.()
+    const info = await handle.stat()
     if (!info.isFile() || info.size <= 0 || info.size > maxBytes) return null
-    const buf = Buffer.allocUnsafe(info.size + 1)
+
+    const chunk = Buffer.allocUnsafe(Math.min(STREAM_CHUNK_BYTES, info.size + 1))
+    const hash = createHash('sha256')
     let total = 0
-    while (total < buf.length) {
-      const n = readSync(fd, buf, total, buf.length - total, total)
-      if (n === 0) break
-      total += n
+    let mediaType = null
+
+    while (true) {
+      signal?.throwIfAborted?.()
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, total)
+      if (bytesRead === 0) break
+      if (total === 0) {
+        mediaType = detectRasterMediaType(chunk.subarray(0, bytesRead))
+        if (!mediaType) return null
+      }
+      total += bytesRead
+      if (total > maxBytes) return null
+      hash.update(chunk.subarray(0, bytesRead))
     }
-    if (total === 0 || total > maxBytes || total !== info.size) return null
-    return { bytes: buf.subarray(0, total), info }
+
+    if (total === 0 || total !== info.size || !mediaType) return null
+    return {
+      attachmentId: `sha256:${hash.digest('hex')}`,
+      mediaType,
+      size: info.size,
+      mtimeMs: info.mtimeMs,
+    }
   } finally {
-    closeSync(fd)
+    await handle.close()
   }
 }
 
-async function readBoundedAsync(realPath, maxBytes, signal) {
+async function readVerifiedImageAsync(realPath, maxBytes, expectedAttachmentId, signal) {
   const handle = await openAsync(realPath, OPEN_NOFOLLOW_FLAGS)
   try {
     signal?.throwIfAborted?.()
@@ -142,35 +209,38 @@ async function readBoundedAsync(realPath, maxBytes, signal) {
       total += bytesRead
     }
     if (total === 0 || total > maxBytes || total !== info.size) return null
-    return buf.subarray(0, total)
+    const data = buf.subarray(0, total)
+    const mediaType = detectRasterMediaType(data)
+    if (!mediaType) return null
+    const actualId = `sha256:${createHash('sha256').update(data).digest('hex')}`
+    if (actualId !== expectedAttachmentId) return null
+    return { data, mediaType }
   } finally {
     await handle.close()
   }
 }
 
-function notFoundError() {
-  const error = new Error('attachment unavailable')
-  error.code = 'ENOENT'
-  return error
-}
-
 /**
- * Session-scoped, workspace-sandboxed registry for local raster images
- * referenced via Markdown `![alt](path)` in assistant replies.
+ * Session-scoped registry that asynchronously promotes local raster image
+ * Markdown references (`![alt](path)`) in assistant replies into standard
+ * RFC v1 `attachment` blocks served through `attachment.open/pull/close`.
  *
- * Promoted images become standard RFC v1 `attachment` blocks whose `native`
- * payload carries `attachment_id: "sha256:..."`, so they flow through the
- * existing `attachment.open/pull/close` RPC, Core LRU cache, and client
- * inline image viewers with zero protocol changes.
+ * Security invariants:
+ * - Only assistant-emitted references are registered, scoped by `session_id`
+ *   and content hash (`sha256:`); clients never supply filesystem paths.
+ * - Relative paths are strictly confined to `workspaceRoot`.
+ * - Explicit absolute / `file://` paths are verified by extension allowlist,
+ *   `O_NOFOLLOW` regular-file `fstat`, binary raster magic bytes, and byte cap.
+ * - All filesystem reads and SHA-256 hashing are asynchronous.
  */
 export function createWorkspaceImageRegistry({
   maxEntries = MAX_DEFAULT_ENTRIES,
   maxBytes = MAX_DEFAULT_IMAGE_BYTES,
   maxPerMessage = MAX_IMAGES_PER_MESSAGE,
 } = {}) {
-  /** @type {Map<string, { realPath: string, realRoot: string, mediaType: string, bytes: number, name: string }>} */
+  /** @type {Map<string, { realPath: string, mediaType: string, bytes: number, name: string }>} */
   const entries = new Map()
-  /** @type {Map<string, { mtimeMs: number, size: number, attachmentId: string }>} */
+  /** @type {Map<string, { mtimeMs: number, size: number, mediaType: string, attachmentId: string }>} */
   const digestCache = new Map()
 
   function remember(key, record) {
@@ -193,67 +263,63 @@ export function createWorkspaceImageRegistry({
     }
   }
 
-  function resolveAndRegister(sessionId, workspaceRoot, rawDest, altText) {
+  async function resolveAndRegister(sessionId, workspaceRoot, rawDest, altText, signal) {
     if (typeof sessionId !== 'string' || !sessionId) return null
-    if (typeof workspaceRoot !== 'string' || !workspaceRoot) return null
-    const parsedPath = parseMarkdownImageTarget(rawDest)
-    if (!parsedPath) return null
+    const parsed = parseMarkdownImageTarget(rawDest)
+    if (!parsed) return null
+    if (!IMAGE_EXTENSIONS.has(extname(parsed.path).toLowerCase())) return null
 
-    let realRoot
     let realTarget
     try {
-      realRoot = realpathSync(workspaceRoot)
-      const candidate = isAbsolute(parsedPath) ? parsedPath : resolve(realRoot, parsedPath)
-      realTarget = realpathSync(candidate)
-      if (!isContainedPath(realTarget, realRoot)) return null
+      if (parsed.isExplicitAbsolute) {
+        realTarget = await realpath(parsed.path)
+      } else {
+        if (typeof workspaceRoot !== 'string' || !workspaceRoot) return null
+        const realRoot = await realpath(workspaceRoot)
+        const candidate = resolve(realRoot, parsed.path)
+        realTarget = await realpath(candidate)
+        if (!isContainedPath(realTarget, realRoot)) return null
+      }
     } catch {
       return null
     }
-    const mediaType = mediaTypeForPath(realTarget)
-    if (!mediaType) return null
+    if (!IMAGE_EXTENSIONS.has(extname(realTarget).toLowerCase())) return null
 
     let attachmentId
+    let mediaType
     let size
-    let mtimeMs
     try {
-      const fd = openSync(realTarget, OPEN_NOFOLLOW_FLAGS)
+      const handle = await openAsync(realTarget, OPEN_NOFOLLOW_FLAGS)
       let info
       try {
-        info = fstatSync(fd)
+        info = await handle.stat()
       } finally {
-        closeSync(fd)
+        await handle.close()
       }
       if (!info.isFile() || info.size <= 0 || info.size > maxBytes) return null
-      size = info.size
-      mtimeMs = info.mtimeMs
-    } catch {
-      return null
-    }
-
-    const cached = digestCache.get(realTarget)
-    if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
-      attachmentId = cached.attachmentId
-      rememberDigest(realTarget, cached)
-    } else {
-      let read
-      try {
-        read = readBoundedSync(realTarget, maxBytes)
-      } catch {
-        return null
+      const cached = digestCache.get(realTarget)
+      if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+        attachmentId = cached.attachmentId
+        mediaType = cached.mediaType
+        size = cached.size
+        rememberDigest(realTarget, cached)
+      } else {
+        const probed = await probeAndHashRasterImage(realTarget, maxBytes, signal)
+        if (!probed) return null
+        attachmentId = probed.attachmentId
+        mediaType = probed.mediaType
+        size = probed.size
+        rememberDigest(realTarget, probed)
       }
-      if (!read) return null
-      size = read.info.size
-      mtimeMs = read.info.mtimeMs
-      attachmentId = `sha256:${createHash('sha256').update(read.bytes).digest('hex')}`
-      rememberDigest(realTarget, { mtimeMs, size, attachmentId })
+    } catch (error) {
+      if (signal?.aborted || error?.name === 'AbortError') throw error
+      return null
     }
 
     const fallbackName = sanitizeDisplayName(basename(realTarget), 'image')
     const name = sanitizeDisplayName(altText, fallbackName)
-    const key = `${sessionId}\0${attachmentId}`
-    remember(key, {
+    remember(`${sessionId}\0${attachmentId}`, {
       realPath: realTarget,
-      realRoot,
       mediaType,
       bytes: size,
       name: fallbackName,
@@ -274,7 +340,7 @@ export function createWorkspaceImageRegistry({
     }
   }
 
-  function splitTextBlock(text, sessionId, workspaceRoot, budget) {
+  async function splitTextBlock(text, sessionId, workspaceRoot, budget, signal) {
     if (typeof text !== 'string' || !text.includes('![')) return null
     const lines = text.split('\n')
     const blocks = []
@@ -311,7 +377,13 @@ export function createWorkspaceImageRegistry({
       if (budget.remainingCount > 0) {
         const parsed = parseStandaloneImageLine(line)
         if (parsed) {
-          const attachment = resolveAndRegister(sessionId, workspaceRoot, parsed.rawDest, parsed.alt)
+          const attachment = await resolveAndRegister(
+            sessionId,
+            workspaceRoot,
+            parsed.rawDest,
+            parsed.alt,
+            signal,
+          )
           if (attachment) {
             const addedBytes = Buffer.byteLength(JSON.stringify(attachment)) - Buffer.byteLength(line)
             if (budget.remainingBytes === null || addedBytes <= budget.remainingBytes) {
@@ -335,15 +407,15 @@ export function createWorkspaceImageRegistry({
     return blocks
   }
 
-  function promoteMessage(message, sessionId, workspaceRoot, { remainingBytes = null } = {}) {
-    if (!message || message.role !== 'assistant' || !workspaceRoot) return message
+  async function promoteMessage(message, sessionId, workspaceRoot, { remainingBytes = null, signal } = {}) {
+    if (!message || message.role !== 'assistant') return message
     if (!Array.isArray(message.blocks) || message.blocks.length === 0) return message
     const budget = { remainingCount: maxPerMessage, remainingBytes }
     let changed = false
     const nextBlocks = []
     for (const block of message.blocks) {
       if (block?.type === 'text' && typeof block.text === 'string') {
-        const expanded = splitTextBlock(block.text, sessionId, workspaceRoot, budget)
+        const expanded = await splitTextBlock(block.text, sessionId, workspaceRoot, budget, signal)
         if (expanded) {
           changed = true
           nextBlocks.push(...expanded)
@@ -360,18 +432,18 @@ export function createWorkspaceImageRegistry({
     return { ...message, text: nextText, blocks: nextBlocks }
   }
 
-  function promoteMessages(messages, sessionId, workspaceRoot, { maxSerializedBytes = null } = {}) {
-    if (!Array.isArray(messages) || messages.length === 0 || !workspaceRoot) return messages
+  async function promoteMessages(messages, sessionId, workspaceRoot, { maxSerializedBytes = null, signal } = {}) {
+    if (!Array.isArray(messages) || messages.length === 0) return messages
     let remainingBytes = null
     if (Number.isSafeInteger(maxSerializedBytes) && maxSerializedBytes > 0) {
       const currentBytes = Buffer.byteLength(JSON.stringify(messages))
-      // Leave conservative slack for wrapper/envelope overhead.
       remainingBytes = Math.max(0, maxSerializedBytes - currentBytes)
     }
     let changed = false
-    const next = messages.map(message => {
+    const next = []
+    for (const message of messages) {
       const before = remainingBytes === null ? 0 : Buffer.byteLength(JSON.stringify(message))
-      const updated = promoteMessage(message, sessionId, workspaceRoot, { remainingBytes })
+      const updated = await promoteMessage(message, sessionId, workspaceRoot, { remainingBytes, signal })
       if (updated !== message) {
         changed = true
         if (remainingBytes !== null) {
@@ -379,8 +451,8 @@ export function createWorkspaceImageRegistry({
           if (delta > 0) remainingBytes = Math.max(0, remainingBytes - delta)
         }
       }
-      return updated
-    })
+      next.push(updated)
+    }
     return changed ? next : messages
   }
 
@@ -389,7 +461,6 @@ export function createWorkspaceImageRegistry({
     const key = `${sessionId}\0${attachmentId}`
     const record = entries.get(key)
     if (!record) return null
-    // Refresh LRU recency on access.
     entries.delete(key)
     entries.set(key, record)
     return record
@@ -399,29 +470,20 @@ export function createWorkspaceImageRegistry({
     const key = `${sessionId}\0${attachmentId}`
     const record = lookup(sessionId, attachmentId)
     if (!record) return null
-    let data
+    let verified
     try {
       const currentReal = await realpath(record.realPath)
-      if (!isContainedPath(currentReal, record.realRoot)) {
-        entries.delete(key)
-        throw notFoundError()
-      }
-      data = await readBoundedAsync(currentReal, maxBytes, signal)
+      verified = await readVerifiedImageAsync(currentReal, maxBytes, attachmentId, signal)
     } catch (error) {
       if (signal?.aborted || error?.name === 'AbortError') throw error
       if (error?.code === 'ENOENT') throw error
       throw notFoundError()
     }
-    if (!data) {
+    if (!verified) {
       entries.delete(key)
       throw notFoundError()
     }
-    const actualId = `sha256:${createHash('sha256').update(data).digest('hex')}`
-    if (actualId !== attachmentId) {
-      entries.delete(key)
-      throw notFoundError()
-    }
-    return { data, mediaType: record.mediaType, name: record.name }
+    return { data: verified.data, mediaType: verified.mediaType, name: record.name }
   }
 
   return { promoteMessage, promoteMessages, lookup, readImage }

@@ -627,11 +627,10 @@ export function createSessions(ctx, {
       })
       if (workspaceImages) {
         const cwd = await resolveSessionWorkspace(sessionId, client.signal)
-        if (cwd) {
-          result.messages = workspaceImages.promoteMessages(result.messages, sessionId, cwd, {
-            maxSerializedBytes: PAGE_BUDGET - 2048,
-          })
-        }
+        result.messages = await workspaceImages.promoteMessages(result.messages, sessionId, cwd, {
+          maxSerializedBytes: PAGE_BUDGET - 2048,
+          signal: client.signal,
+        })
       }
       assertPageFits(result)
       return result
@@ -731,11 +730,10 @@ export function createSessions(ctx, {
     })
     if (workspaceImages) {
       const cwd = await resolveSessionWorkspace(sessionId, client.signal)
-      if (cwd) {
-        page.messages = workspaceImages.promoteMessages(page.messages, sessionId, cwd, {
-          maxSerializedBytes: PAGE_BUDGET - 2048,
-        })
-      }
+      page.messages = await workspaceImages.promoteMessages(page.messages, sessionId, cwd, {
+        maxSerializedBytes: PAGE_BUDGET - 2048,
+        signal: client.signal,
+      })
     }
     assertPageFits(page)
     return page

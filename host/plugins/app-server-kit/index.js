@@ -76,3 +76,8 @@ export {
   boundedItems,
   asRpcError,
 } from './src/values.js'
+
+export {
+  createWorkspaceImageRegistry,
+  detectRasterMediaType,
+} from './src/markdown-images.js'
