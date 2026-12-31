@@ -160,7 +160,7 @@ private struct AttachmentBlockCard: View {
             }
             .padding(10)
             .background(
-                embeddedInBubble ? Color(.systemBackground) : Color(.secondarySystemBackground),
+                embeddedInBubble ? Color(.tertiarySystemBackground) : Color(.secondarySystemBackground),
                 in: RoundedRectangle(cornerRadius: 12, style: .continuous)
             )
             .overlay {

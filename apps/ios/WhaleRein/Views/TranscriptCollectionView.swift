@@ -47,7 +47,7 @@ struct TranscriptCollectionView: UIViewRepresentable {
         // past the composer into the keyboard's top edge.
         collectionView.keyboardDismissMode = .onDrag
         collectionView.contentInset = UIEdgeInsets(
-            top: 4,
+            top: 12,
             left: 0,
             bottom: TranscriptUIKitCollectionView.baseBottomContentInset,
             right: 0

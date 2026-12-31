@@ -50,7 +50,6 @@ struct ComposerBackdropModifier: ViewModifier {
             startPoint: .top,
             endPoint: .bottom
         )
-        .padding(.top, -16)
         .ignoresSafeArea(edges: .bottom)
         .allowsHitTesting(false)
         .accessibilityHidden(true)

@@ -19,15 +19,15 @@ struct ComposerStopButton: View {
                 if isInterrupting {
                     ProgressView()
                         .controlSize(.mini)
-                        .tint(isProminent ? Color(.systemBackground) : Color.primary)
+                        .tint(isProminent ? Color(.systemBackground) : Color(.label))
                 } else {
                     Image(systemName: "stop.fill")
                         .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(isProminent ? Color(.systemBackground) : Color.primary)
+                        .foregroundStyle(isProminent ? Color(.systemBackground) : Color(.label))
                 }
             }
             .frame(width: 34, height: 34)
-            .background(isProminent ? Color.primary : Color(.tertiarySystemFill), in: Circle())
+            .background(isProminent ? Color(.label) : Color(.secondarySystemFill), in: Circle())
             .opacity(isInterrupting ? 0.65 : 1)
             .contentShape(Circle())
         }

@@ -120,7 +120,7 @@ struct WorkingPreviewView: View {
                             PulsingDot()
                             Spacer(minLength: 0)
                         }
-                        .padding(.top, 2)
+                        .padding(.top, 6)
                     }
                 }
             }

@@ -53,12 +53,11 @@ struct ConversationView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(.systemBackground))
             .modifier(ConversationScrollEdgeModifier())
-            .overlay(alignment: .bottomTrailing) {
-                // Above the scroll-edge feather so the floating control is
-                // never washed out by the pre-iOS 26 gradient.
+            .overlay(alignment: .bottom) {
+                // Centered above the composer so the floating control never
+                // collides with right-aligned user bubbles.
                 jumpToBottomControl
-                    .padding(.trailing, 16)
-                    .padding(.bottom, 8)
+                    .padding(.bottom, 10)
                     .animation(.snappy(duration: 0.2), value: transcriptNearBottom)
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -259,11 +258,13 @@ struct ConversationView: View {
     private var emptyConversation: some View {
         VStack(spacing: 12) {
             WhaleReinMarkView(size: 40)
-            Text(verbatim: emptyContext)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 24)
+            if let context = emptyContext {
+                Text(verbatim: context)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+            }
             Text(L10n.conversationEmptyPrompt.key)
                 .font(.headline)
         }
@@ -274,12 +275,13 @@ struct ConversationView: View {
         .accessibilityIdentifier("conversation.empty")
     }
 
-    private var emptyContext: String {
-        let folder = conversation?.workspaceName ?? "~"
-        if let agent = conversation?.agentName, !agent.isEmpty {
-            return "\(folder) · \(agent)"
-        }
-        return folder
+    private var emptyContext: String? {
+        let folder = conversation?.workspaceName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let agent = conversation?.agentName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !folder.isEmpty && !agent.isEmpty { return "\(folder) · \(agent)" }
+        if !folder.isEmpty { return folder }
+        if !agent.isEmpty { return agent }
+        return nil
     }
 
     @ViewBuilder
