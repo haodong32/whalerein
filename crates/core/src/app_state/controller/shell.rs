@@ -623,10 +623,23 @@ impl AppController {
             return Ok(());
         }
         let target = target.expect("checked above");
-        // The cold-start data branch is already doing exactly this Host's monitor
-        // start and first page load; duplicating it would restart the monitor and
-        // issue a second page-one query for no new data.
+        // The cold-start data branch already owns this Host's monitor start and
+        // first page load. Decide that BEFORE begin_resume: begin_resume aborts
+        // the previous resume task, and that task may be parked in
+        // `start_host_monitor` after `stop_host_monitor_task`, i.e. the only
+        // monitor owner. Aborting it here would leave no monitor running. The
+        // deduped path still honours the Resume contract's backoff and paused
+        // conversation reconnect; only the monitor/page work is deduped.
         if self.shared.bootstrap_data_in_flight(&target) {
+            let shared = Arc::clone(&self.shared);
+            let target = target.clone();
+            tokio::spawn(async move {
+                let _ = shared.backend.reset_reconnect(&target).await;
+                conversation::schedule_resume_conversation_reconnect(
+                    Arc::clone(&shared),
+                    target,
+                );
+            });
             return Ok(());
         }
         let generation = self.shared.begin_resume();

@@ -6106,6 +6106,11 @@ struct BarrierBackend {
     last_session_entered: Option<Arc<tokio::sync::Notify>>,
     last_session_release: Option<Arc<tokio::sync::Notify>>,
     observe_calls: std::sync::atomic::AtomicUsize,
+    /// Deliver one current `State` event and keep the observation open, so a
+    /// reattached conversation settles `Live` instead of ending immediately.
+    observe_live: bool,
+    /// Held senders keep opted-in observations open until the backend drops.
+    observe_senders: std::sync::Mutex<Vec<tokio::sync::mpsc::Sender<crate::api::SessionEvent>>>,
     host_monitor: std::sync::Mutex<Option<HostMonitorChannels>>,
     /// Cached session rows returned without a Host call.
     cached_session_rows: Option<Vec<crate::api::SessionSummary>>,
@@ -6300,6 +6305,8 @@ impl BarrierBackend {
             last_session_entered: None,
             last_session_release: None,
             observe_calls: std::sync::atomic::AtomicUsize::new(0),
+            observe_live: false,
+            observe_senders: std::sync::Mutex::new(Vec::new()),
             host_monitor: std::sync::Mutex::new(None),
             cached_session_rows: None,
             session_page_offline: false,
@@ -7572,7 +7579,7 @@ impl CoreBackend for BarrierBackend {
     }
     fn observe(
         &self,
-        _session: &crate::api::SessionKey,
+        session: &crate::api::SessionKey,
         _interests: crate::api::ObservationInterests,
     ) -> crate::app_state::backend::BoxFuture<
         '_,
@@ -7580,8 +7587,30 @@ impl CoreBackend for BarrierBackend {
     > {
         self.observe_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Box::pin(async {
-            let (_tx, rx) = tokio::sync::mpsc::channel(4);
+        let live = self.observe_live;
+        let session = session.clone();
+        Box::pin(async move {
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            if live {
+                // A reattached observation must settle `Live` like a real Host
+                // watch: one current State event, then keep the stream open.
+                let _ = tx
+                    .send(crate::api::SessionEvent {
+                        session,
+                        observation_id: "obs".into(),
+                        generation: 1,
+                        delivery: None,
+                        preview_range: None,
+                        payload: crate::api::SessionEventPayload::Conversation(ViewUpdate::State(
+                            SessionState::default(),
+                        )),
+                    })
+                    .await;
+                self.observe_senders
+                    .lock()
+                    .expect("observe senders")
+                    .push(tx);
+            }
             Ok(crate::app_state::backend::SessionSubscription { events: rx })
         })
     }
@@ -14299,6 +14328,8 @@ async fn bootstrap_publishes_the_cache_projection_before_any_network_await() {
     let sessions_release = Arc::new(tokio::sync::Notify::new());
     backend.sessions_entered = Some(Arc::clone(&sessions_entered));
     backend.sessions_release = Some(Arc::clone(&sessions_release));
+    // The observation must settle Live after the reattach, like a real watch.
+    backend.observe_live = true;
     let backend = Arc::new(backend);
     let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
 
@@ -14755,19 +14786,25 @@ async fn bootstrap_skips_the_cloud_directory_for_a_standalone_profile() {
 #[tokio::test]
 async fn resume_skips_duplicate_work_while_the_bootstrap_data_branch_is_in_flight() {
     let mut backend = BarrierBackend::new();
-    backend.local_shell = Some(crate::app_state::backend::ShellStatus {
+    // The authoritative control branch must keep the paired Host list so the
+    // foreground Resume still resolves a target while the data branch is parked.
+    let paired = crate::app_state::backend::ShellStatus {
         paired: true,
         signed_in: true,
         default_host: Some("host-local".into()),
         hosts: vec![cached_host("host-local")],
         ..crate::app_state::backend::ShellStatus::default()
-    });
+    };
+    backend.local_shell = Some(paired.clone());
+    backend.shell_first = Some(paired);
     backend.cached_session_rows = Some(vec![cached_summary("session-cached", "/work")]);
     backend.sessions = Some(cached_page("session-remote", "/work"));
     let sessions_entered = Arc::new(tokio::sync::Notify::new());
     let sessions_release = Arc::new(tokio::sync::Notify::new());
     backend.sessions_entered = Some(Arc::clone(&sessions_entered));
     backend.sessions_release = Some(Arc::clone(&sessions_release));
+    // The observation must settle Live after the reattach, like a real watch.
+    backend.observe_live = true;
     let backend = Arc::new(backend);
     let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
 
@@ -14780,7 +14817,32 @@ async fn resume_skips_duplicate_work_while_the_bootstrap_data_branch_is_in_fligh
         .await
         .expect("the data branch reaches its page request");
 
-    // A foreground resume during the cold start must not duplicate that work.
+    // A conversation opened and paused during the cold start still waits for a
+    // foreground wake: the Bootstrap data branch never reattaches it.
+    let session = SessionRef::new("host-local", "session-remote");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open conversation");
+    wait_until(&controller, |_| {
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    })
+    .await;
+    controller
+        .dispatch(AppAction::PauseConversation)
+        .await
+        .expect("pause conversation");
+    // Let the paused observation task settle before the foreground wake.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // A foreground resume during the cold start must not duplicate that work,
+    // but it must still honor the Resume contract and reattach the paused
+    // conversation once the data branch is current.
     controller
         .dispatch(AppAction::Resume)
         .await
@@ -14809,6 +14871,39 @@ async fn resume_skips_duplicate_work_while_the_bootstrap_data_branch_is_in_fligh
             .any(|row| row.session_id == "session-remote")
     })
     .await;
+    // The wake must reattach the paused conversation exactly once and leave it
+    // live; the bounded poll absorbs the background task handoff.
+    let mut observed = (
+        conversation(&controller).availability,
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+    );
+    for _ in 0..100 {
+        if observed
+            == (
+                crate::app_state::snapshot::ConversationAvailability::Live,
+                2,
+            )
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        observed = (
+            conversation(&controller).availability,
+            backend
+                .observe_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+        );
+    }
+    assert_eq!(
+        observed,
+        (
+            crate::app_state::snapshot::ConversationAvailability::Live,
+            2
+        ),
+        "the resume must reattach the paused conversation exactly once"
+    );
 }
 
 #[tokio::test]
@@ -15662,6 +15757,96 @@ async fn network_restored_reattaches_the_paused_open_conversation() {
         "repeated network recovery must not open duplicate observations"
     );
     assert_eq!(conversation(&controller).session.as_ref(), Some(&session));
+}
+
+// A second foreground Resume must not abort a first Resume that is already
+// parked in `start_host_monitor` after stopping the previous monitor, even when
+// a cold-start data branch is in flight: `begin_resume` aborts the previous
+// task, so the dedupe decision has to be made before it.
+#[tokio::test]
+async fn a_second_resume_does_not_abandon_the_in_flight_monitor_start() {
+    let mut backend = BarrierBackend::new();
+    backend.observe_live = true;
+    backend.sessions = Some(cached_page("session-1", "/work"));
+    let monitor_entered = Arc::new(tokio::sync::Notify::new());
+    let monitor_release = Arc::new(tokio::sync::Notify::new());
+    backend.monitor_entered = Some(Arc::clone(&monitor_entered));
+    backend.monitor_release = Some(Arc::clone(&monitor_release));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+    controller.update_state(|state| state.shell.apply(paired_host_shell("host-local")));
+
+    let session = SessionRef::new("host-local", "session-1");
+    controller
+        .dispatch(AppAction::OpenConversation { session })
+        .await
+        .expect("open conversation");
+    wait_until(&controller, |controller| {
+        conversation(controller).availability
+            == crate::app_state::snapshot::ConversationAvailability::Live
+    })
+    .await;
+    controller
+        .dispatch(AppAction::PauseConversation)
+        .await
+        .expect("pause conversation");
+
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("first resume");
+    tokio::time::timeout(Duration::from_secs(5), monitor_entered.notified())
+        .await
+        .expect("the first resume reaches its monitor start");
+
+    // The cold-start data branch is in flight for the same Host (the window
+    // before `register_resume`). A second Resume must leave the first task
+    // alone: it is the only owner of the Host monitor right now.
+    let generation = controller.shared.begin_bootstrap();
+    let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+    let parked = tokio::spawn(async move {
+        let _ = hold_rx.await;
+    });
+    controller.shared.register_bootstrap_branch(
+        generation,
+        parked,
+        true,
+        Some("host-local".to_owned()),
+    );
+
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("second resume");
+    monitor_release.notify_one();
+
+    let monitor_running = |controller: &AppController| {
+        controller
+            .shared
+            .host_monitor
+            .lock()
+            .expect("host monitor")
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+    };
+    let mut running = false;
+    for _ in 0..200 {
+        if monitor_running(&controller) {
+            running = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(hold_tx);
+    assert!(
+        running,
+        "the second Resume abandoned the in-flight monitor start"
+    );
+    wait_until(&controller, |controller| {
+        conversation(controller).availability
+            == crate::app_state::snapshot::ConversationAvailability::Live
+    })
+    .await;
 }
 
 #[tokio::test]
