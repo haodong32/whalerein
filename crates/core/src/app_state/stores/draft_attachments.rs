@@ -28,6 +28,14 @@ fn payload_too_large() -> AppError {
     AppError::new(ErrorCode::PayloadTooLarge)
 }
 
+/// An upload travels as an image when its picker kind says so or its declared
+/// media type is an image. The Files/document picker stages images as `File`
+/// rows, so both staging and sending must use this one predicate; checking the
+/// kind alone lets those rows bypass the image bounds until the send fails.
+fn is_image_upload(upload: &AppDraftLocalUpload) -> bool {
+    upload.kind.is_image() || is_image_media_type(&upload.media_type)
+}
+
 /// Validate one candidate staged upload against the current draft.
 ///
 /// `uploads` is the draft without the candidate so re-staging the same path is
@@ -42,14 +50,14 @@ pub(crate) fn validate_staged_upload(
     if candidate.size_bytes == 0 {
         return Err(invalid_input());
     }
-    let image = candidate.kind.is_image() || is_image_media_type(&candidate.media_type);
+    let image = is_image_upload(candidate);
     let existing_images: Vec<&AppDraftLocalUpload> = uploads
         .iter()
-        .filter(|upload| upload.kind.is_image())
+        .filter(|upload| is_image_upload(upload))
         .collect();
     let existing_files: Vec<&AppDraftLocalUpload> = uploads
         .iter()
-        .filter(|upload| !upload.kind.is_image())
+        .filter(|upload| !is_image_upload(upload))
         .collect();
     if image {
         if candidate.kind.is_image() && !is_image_media_type(&candidate.media_type) {
@@ -100,7 +108,7 @@ pub(crate) fn validate_send_attachments(
         if upload.staging_path.trim().is_empty() {
             return Err(invalid_input());
         }
-        if upload.kind.is_image() || is_image_media_type(&upload.media_type) {
+        if is_image_upload(upload) {
             images += 1;
             image_bytes = image_bytes.saturating_add(upload.size_bytes);
         } else {
@@ -116,7 +124,7 @@ pub(crate) fn validate_send_attachments(
     if image_bytes > MAX_IMAGE_TOTAL_BYTES
         || uploads
             .iter()
-            .filter(|upload| upload.kind.is_image())
+            .filter(|upload| is_image_upload(upload))
             .any(|upload| upload.size_bytes > MAX_IMAGE_BYTES)
     {
         return Err(payload_too_large());

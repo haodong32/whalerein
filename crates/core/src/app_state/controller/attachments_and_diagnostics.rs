@@ -737,15 +737,18 @@ impl AppController {
             }
         }
         let mut persist: Option<crate::app_state::backend::CachedAttachment> = None;
-        let state_after = self
-            .shared
-            .commit(token, |state| match result {
+        // Keep the outer `Option` from `commit` distinct from the inner
+        // `Option` returned by the closure: `None` means the identity scope was
+        // rejected so the closure never ran, while `Some(_)` means the closure
+        // ran and already released its single dispatch slot.
+        let commit_outcome = self.shared.commit(token, |state| {
+            state.attachments.release_slot();
+            match result {
                 Ok(outcome) => {
                     if !state
                         .attachments
                         .complete(session, cache_key, generation, &outcome)
                     {
-                        state.attachments.release_slot();
                         return None;
                     }
                     // The verified outcome is authoritative for the media type;
@@ -757,7 +760,6 @@ impl AppController {
                     };
                     let ext =
                         crate::attachments::attachment_extension(verified_media_type).to_owned();
-                    state.attachments.release_slot();
                     state.attachments.remember_cached(
                         session,
                         cache_key,
@@ -783,7 +785,6 @@ impl AppController {
                 }
                 Err(error) => {
                     let app_error = AppError::from(error);
-                    state.attachments.release_slot();
                     if app_error.code == ErrorCode::Cancelled {
                         state
                             .attachments
@@ -795,8 +796,18 @@ impl AppController {
                     }
                     state.attachments.get(session, cache_key).cloned()
                 }
-            })
-            .flatten();
+            }
+        });
+        let state_after = match commit_outcome {
+            Some(transfer) => transfer,
+            None => {
+                // A rejected identity scope skips the transition entirely;
+                // release the dispatch slot once here so capacity cannot leak.
+                self.shared
+                    .mutate_mut(|state| state.attachments.release_slot());
+                None
+            }
+        };
         if let Some(record) = persist {
             // Persistence is best effort: the bytes are verified and usable for
             // this session even if the metadata row cannot be written.
@@ -811,11 +822,6 @@ impl AppController {
                 // so no block keeps a stale local path.
                 self.sync_cached_attachment_index();
             }
-        } else {
-            // A rejected identity scope skips the transition entirely; release
-            // the dispatch slot so capacity cannot leak.
-            self.shared
-                .mutate_mut(|state| state.attachments.release_slot());
         }
         if let Some(transfer) = state_after {
             self.shared.attachment_changed.notify_waiters();

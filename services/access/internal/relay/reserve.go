@@ -209,6 +209,11 @@ func (s *Service) Reserve(ctx context.Context, req ReserveRequest) (reservation 
 	if err := s.checkObjectBlock(ctx, workspace); err != nil {
 		return Reservation{}, err
 	}
+	if s.mode == BackendAccessHTTP {
+		if err := s.checkRelayBlock(ctx, workspace); err != nil {
+			return Reservation{}, err
+		}
+	}
 	sessionID, durableCommandParent, err := s.reservationSession(ctx, req, grant)
 	if err != nil {
 		return Reservation{}, err

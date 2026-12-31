@@ -155,24 +155,17 @@ enum SessionCreatePresentation {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    /// Normalize a browsed or entered path for display (trims whitespace and
-    /// trailing separators while preserving root `/`).
+    /// Normalize a browsed or entered path for display via Core's shared
+    /// cross-platform path rule (trims whitespace and trailing separators while
+    /// preserving POSIX and Windows roots).
     static func normalizedDisplayPath(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count > 1 else { return trimmed }
-        var normalized = trimmed
-        while normalized.count > 1, normalized.hasSuffix("/") {
-            normalized.removeLast()
-        }
-        return normalized
+        WhaleReinMobile.normalizeRemotePath(raw: raw)
     }
 
-    /// Primary row title for a custom folder path: its last path component,
-    /// falling back to the full path for root `/`.
+    /// Primary row title for a custom folder path, delegated to Core so the
+    /// iOS shell never parses Host paths locally.
     static func folderDisplayName(for normalizedPath: String) -> String {
-        guard normalizedPath != "/" else { return "/" }
-        let last = (normalizedPath as NSString).lastPathComponent
-        return last.isEmpty ? normalizedPath : last
+        WhaleReinMobile.remotePathDisplayName(raw: normalizedPath)
     }
 
     /// Maps a browsed or manually entered path to `.recent` if it matches an

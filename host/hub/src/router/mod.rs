@@ -503,6 +503,24 @@ pub struct Hub {
     /// instance. `ListSessions` is never blocked on an adapter crawl, so a
     /// burst of list requests coalesces into one debounced refresh.
     inventory_refresh: Mutex<std::collections::BTreeMap<String, std::time::Instant>>,
+    /// Whether the one-time crash-leftover sweep for transport staging/spool
+    /// has already run for this Hub instance. A transport rebuild reuses the
+    /// same Hub (and state lock) and must not delete live staged attachments.
+    transport_startup_cleanup_done: AtomicBool,
+}
+
+impl Hub {
+    /// Claims the one-time crash-leftover sweep for this Hub instance.
+    ///
+    /// Returns `true` only on the first call for this `Hub` (startup on a state
+    /// directory that may hold leftovers from a crashed process). Subsequent
+    /// `HostRouter` rebuilds on the same live `Hub` return `false` so active
+    /// session staging survives relay reconfiguration.
+    pub(crate) fn claim_transport_startup_cleanup(&self) -> bool {
+        !self
+            .transport_startup_cleanup_done
+            .swap(true, Ordering::SeqCst)
+    }
 }
 
 impl fmt::Debug for Hub {

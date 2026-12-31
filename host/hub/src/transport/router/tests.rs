@@ -12804,3 +12804,35 @@ async fn history_read_size_failure_is_payload_too_large() {
         "an exact read size failure must keep payload_too_large: {exact:?}"
     );
 }
+
+#[tokio::test]
+async fn a_dropped_router_stops_its_background_loops() {
+    let (hub, router, _device) = fixture().await;
+    let shutdown = router.shutdown_sender();
+    // Let the three spawned loops (attachment maintenance, catalog broadcaster,
+    // catalog reconciler) enter their wait points.
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        shutdown.receiver_count(),
+        3,
+        "all three background loops should hold a shutdown receiver while the router lives"
+    );
+
+    // The Hub outlives a transport rebuild; dropping the replaced router must
+    // cooperatively stop all three loops instead of leaving them running.
+    drop(router);
+    for _ in 0..32 {
+        if shutdown.receiver_count() == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        shutdown.receiver_count(),
+        0,
+        "a dropped router must stop all three background loops"
+    );
+    drop(hub);
+}

@@ -118,9 +118,13 @@ struct ComposerView: View {
         .onAppear {
             // One intake object stages every local attachment for this composer;
             // the callback forwards only the staged path to Core.
+            intake.useShellInstanceDirectory(bridge.shellInstanceDirectory)
             intake.onStaged = { [bridge] upload in
                 bridge.stageLocalUpload(upload)
             }
+        }
+        .onChange(of: bridge.shellInstanceDirectory) { _, directory in
+            intake.useShellInstanceDirectory(directory)
         }
         .sheet(isPresented: $showsOptions) {
             ComposerOptionsView(

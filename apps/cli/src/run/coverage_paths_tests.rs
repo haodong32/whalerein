@@ -2138,3 +2138,57 @@ fn json_mode_disables_interactive_prompts_even_on_a_terminal() {
     assert!(human_exec.is_interactive_with_tty(true));
     assert!(!human_exec.is_interactive_with_tty(false));
 }
+
+#[tokio::test]
+async fn session_list_search_matches_working_directory_and_multiple_terms() {
+    let f = Fixture::paired().await;
+    {
+        let mut host = f.access.host.lock().unwrap();
+        let mut second = host.sessions[0].clone();
+        second.session_id = "session-alpha".into();
+        second.title = "Beta notes".into();
+        second.cwd = "/work/alpha".into();
+        host.sessions.push(second);
+    }
+    // A term that only appears in the working directory still matches, exactly
+    // like Core's/Host's title-or-cwd rule.
+    let by_cwd = f.run(&["session", "list", "--search", "alpha"]).await;
+    assert_eq!(by_cwd.exit, 0, "{by_cwd:?}");
+    assert_eq!(by_cwd.to_json()["data"]["total"], 1);
+    assert_eq!(
+        by_cwd.to_json()["data"]["sessions"][0]["session_id"],
+        "session-alpha"
+    );
+
+    // Multiple whitespace terms are ANDed across title and cwd, not matched as
+    // one contiguous title substring.
+    let multi = f.run(&["session", "list", "--search", "beta alpha"]).await;
+    assert_eq!(multi.to_json()["data"]["total"], 1);
+    assert_eq!(
+        multi.to_json()["data"]["sessions"][0]["session_id"],
+        "session-alpha"
+    );
+}
+
+#[tokio::test]
+async fn approval_list_resolves_session_selectors_before_forwarding() {
+    let f = Fixture::paired().await;
+    let listed = f.run(&["session", "approval", "list", "@latest"]).await;
+    assert_eq!(listed.exit, 0, "{listed:?}");
+    assert_eq!(
+        f.access
+            .host
+            .lock()
+            .unwrap()
+            .approval_filters
+            .last()
+            .cloned(),
+        Some("session-1".to_owned()),
+        "the Host must receive the resolved session id, not the selector"
+    );
+    assert_eq!(
+        listed.to_json()["data"]["session_id"],
+        "session-1",
+        "the JSON contract reports the resolved identity"
+    );
+}

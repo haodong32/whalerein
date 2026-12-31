@@ -20,6 +20,10 @@ const (
 	// ObjectMeterName is the durable usage meter for S3 download bytes. It must
 	// match the meter package's object meter constant.
 	ObjectMeterName = "object"
+	// RelayMeterName is the durable usage meter for bytes that stream through
+	// this node (access-http uploads and downloads). It must match the meter
+	// package's relay meter constant.
+	RelayMeterName = "relay"
 	// DefaultMaxInflightObjects bounds concurrent object reservations per
 	// workspace when the configuration leaves the cap unset.
 	DefaultMaxInflightObjects = 8
@@ -30,6 +34,8 @@ var (
 	// ErrObjectQuota reports an active object block. The HTTP layer turns the
 	// concrete ObjectQuotaError into the typed quota_exhausted refusal.
 	ErrObjectQuota = errors.New("relay object quota exhausted")
+	// ErrRelayQuota reports an active relay block on an access-http transfer.
+	ErrRelayQuota = errors.New("relay traffic quota exhausted")
 	// ErrTooManyInflightObjects reports that a workspace already holds its
 	// configured number of live reservations. The refusal is explicit so the
 	// caller backs off instead of a reservation being silently dropped.
@@ -46,6 +52,17 @@ func (e *ObjectQuotaError) Error() string { return ErrObjectQuota.Error() }
 
 // Is keeps errors.Is(err, ErrObjectQuota) working through the concrete type.
 func (e *ObjectQuotaError) Is(target error) bool { return target == ErrObjectQuota }
+
+// RelayQuotaError carries the absolute reset time Cloud set on the workspace's
+// relay block. It is a terminal cost-control refusal, not a credential error.
+type RelayQuotaError struct {
+	ResetAt time.Time
+}
+
+func (e *RelayQuotaError) Error() string { return ErrRelayQuota.Error() }
+
+// Is keeps errors.Is(err, ErrRelayQuota) working through the concrete type.
+func (e *RelayQuotaError) Is(target error) bool { return target == ErrRelayQuota }
 
 // ObjectQuota is the narrow store seam for object admission. The store owns
 // workspace attribution, the durable block row, the idempotent download charge
@@ -136,6 +153,27 @@ func (s *Service) checkObjectBlock(ctx context.Context, workspace string) error 
 		return nil
 	}
 	return &ObjectQuotaError{ResetAt: block.Until}
+}
+
+// checkRelayBlock refuses an access-http object transfer when the workspace has
+// an active relay block. The device WebSocket and Host authority routes already
+// deny a blocked workspace; access-http object bytes are relay-meter bytes and
+// must be refused here too, or a blocked workspace keeps paying for them. A
+// store error fails open for the same reason as the object check.
+func (s *Service) checkRelayBlock(ctx context.Context, workspace string) error {
+	if s == nil || s.quota == nil || workspace == "" {
+		return nil
+	}
+	now := s.now()
+	block, ok, err := s.quota.ActiveWorkspaceBlock(ctx, workspace, RelayMeterName, now)
+	if err != nil {
+		s.logDebug("relay block check failed", err)
+		return nil
+	}
+	if !ok || !block.Blocked || !block.Until.After(now) {
+		return nil
+	}
+	return &RelayQuotaError{ResetAt: block.Until}
 }
 
 // admitInflight takes the per-workspace admission gate and checks the durable

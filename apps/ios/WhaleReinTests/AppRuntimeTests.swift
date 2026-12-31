@@ -1923,4 +1923,39 @@ struct AppRuntimeTests {
         #expect(runtime.standaloneFlowSession === session, "the restore keeps the same container")
         #expect(runtime.router.presented == nil)
     }
+
+    @Test("identity reset purges only the active instance's staged upload bytes")
+    func identityResetPurgesStagedUploadBytes() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let activeDir = try #require(runtime.bridge?.shellInstanceDirectory)
+        let activeStaging = LocalUploadStaging.forShellInstanceDirectory(activeDir)
+        try activeStaging.prepare()
+        let activeMarker = activeStaging.rootDirectory
+            .appendingPathComponent("identity-reset-\(UUID().uuidString).png", isDirectory: false)
+        try Data("private".utf8).write(to: activeMarker)
+
+        // A sibling instance's staged draft uploads must stay untouched when
+        // another identity is forgotten or signed out.
+        let siblingDir = AppStorageLocations.instanceDirectory(in: dir, instanceId: "sibling-instance")
+        let siblingStaging = LocalUploadStaging.forShellInstanceDirectory(siblingDir)
+        try siblingStaging.prepare()
+        let siblingMarker = siblingStaging.rootDirectory
+            .appendingPathComponent("sibling-\(UUID().uuidString).png", isDirectory: false)
+        try Data("sibling".utf8).write(to: siblingMarker)
+
+        #expect(FileManager.default.fileExists(atPath: activeMarker.path))
+        #expect(FileManager.default.fileExists(atPath: siblingMarker.path))
+
+        runtime.activation.clearIdentityScopedFiles()
+
+        #expect(
+            !FileManager.default.fileExists(atPath: activeMarker.path),
+            "a signed-out identity must not leave picked attachment bytes staged"
+        )
+        #expect(
+            FileManager.default.fileExists(atPath: siblingMarker.path),
+            "resetting one identity must not delete a sibling instance's staged uploads"
+        )
+    }
 }

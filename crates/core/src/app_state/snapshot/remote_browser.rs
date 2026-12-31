@@ -139,6 +139,45 @@ pub struct RemoteBrowserSnapshot {
     pub loading_more: bool,
 }
 
+/// Normalize a browsed or entered Host path for display by trimming surrounding
+/// whitespace and trailing path separators while preserving filesystem roots
+/// (`/` and Windows drive roots like `C:\`).
+pub fn normalize_remote_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= 1 {
+        return trimmed.to_owned();
+    }
+    let mut normalized = trimmed;
+    while normalized.chars().count() > 1 {
+        let Some(last) = normalized.chars().last() else {
+            break;
+        };
+        if last != '/' && last != '\\' {
+            break;
+        }
+        if last == '\\' && normalized.ends_with(":\\") {
+            break;
+        }
+        if last == '/' && normalized.ends_with(":/") {
+            break;
+        }
+        normalized = &normalized[..normalized.len() - last.len_utf8()];
+    }
+    normalized.to_owned()
+}
+
+/// Primary display name for a Host folder path across both POSIX and Windows
+/// separator families, falling back to the normalized path itself for a
+/// filesystem root.
+pub fn remote_path_display_name(raw: &str) -> String {
+    let normalized = normalize_remote_path(raw);
+    let stripped = normalized.trim_matches(['/', '\\']);
+    if stripped.is_empty() || stripped.ends_with(':') {
+        return normalized;
+    }
+    path_leaf(&normalized)
+}
+
 /// Leaf name of one Host path, for `@` completion token replacement.
 pub(crate) fn path_leaf(path: &str) -> String {
     let trimmed = path.trim_end_matches(['/', '\\']);
@@ -374,6 +413,23 @@ mod tests {
         assert_eq!(path_leaf(r"C:\Users\me\file.txt"), "file.txt");
         assert_eq!(path_leaf("/"), "/");
         assert_eq!(path_leaf("single"), "single");
+        assert_eq!(
+            normalize_remote_path("  /work/whalerein/  "),
+            "/work/whalerein"
+        );
+        assert_eq!(normalize_remote_path("/"), "/");
+        assert_eq!(
+            normalize_remote_path(r"C:\Users\a\Documents\"),
+            r"C:\Users\a\Documents"
+        );
+        assert_eq!(normalize_remote_path(r"C:\"), r"C:\");
+        assert_eq!(remote_path_display_name("/Users/a/Documents"), "Documents");
+        assert_eq!(remote_path_display_name("/"), "/");
+        assert_eq!(
+            remote_path_display_name(r"C:\Users\a\Documents\"),
+            "Documents"
+        );
+        assert_eq!(remote_path_display_name(r"C:\"), r"C:\");
 
         assert!(path_is_under("/work", "/work"));
         assert!(path_is_under("/work", "/work/alpha"));

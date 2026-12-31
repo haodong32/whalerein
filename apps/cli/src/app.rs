@@ -445,6 +445,7 @@ fn scope(store: AppStore) -> StoreScope {
         AppStore::Management => StoreScope::SessionManagement,
         AppStore::Attachments => StoreScope::Attachments,
         AppStore::Diagnostics => StoreScope::Diagnostics,
+        AppStore::RemoteBrowser => StoreScope::RemoteBrowser,
     }
 }
 
@@ -631,8 +632,13 @@ fn open_projection_failure(snapshot: &ConversationSnapshot) -> Option<(AppError,
                 return Some((AppError::new(ErrorCode::Unavailable), message));
             }
             if !initial_history_settled(snapshot) {
+                // The conversation itself is live and ready; only the bounded
+                // wait for its first history page elapsed. That is the timeout
+                // band (7), not Host/transport unavailability (5), so a caller
+                // retries or raises its budget instead of retargeting a healthy
+                // Host.
                 return Some((
-                    AppError::new(ErrorCode::Unavailable),
+                    AppError::new(ErrorCode::Timeout),
                     "Conversation history did not settle after opening".to_owned(),
                 ));
             }
@@ -851,6 +857,9 @@ fn render_snapshot(snapshot: &StoreSnapshot) -> String {
             render_snapshot(&StoreSnapshot::SessionManagement(
                 all.session_management.clone(),
             )),
+            render_snapshot(&StoreSnapshot::Attachments(all.attachments.clone())),
+            render_snapshot(&StoreSnapshot::Diagnostics(all.diagnostics.clone())),
+            render_snapshot(&StoreSnapshot::RemoteBrowser(all.remote_browser.clone())),
         ]
         .join("\n---\n"),
     }
@@ -1270,6 +1279,20 @@ mod tests {
             "a ready live capped snapshot is a successful open like the mobile projection"
         );
 
+        // A live but still-loading first history page is a bounded wait that
+        // elapsed, not Host/transport unavailability: scripts must see the
+        // timeout band (7) instead of retargeting an otherwise healthy Host.
+        snapshot.history.window_capped = false;
+        snapshot.history.loading = true;
+        assert_eq!(
+            open_projection_failure(&snapshot)
+                .expect("history pending")
+                .0
+                .code,
+            ErrorCode::Timeout
+        );
+        snapshot.history.loading = false;
+
         snapshot.error = Some(AppError::new(ErrorCode::Unavailable));
         assert_eq!(
             open_projection_failure(&snapshot)
@@ -1441,6 +1464,19 @@ mod tests {
         assert_eq!(approve.exit, 0);
     }
 
+    #[test]
+    fn remote_browser_store_is_selectable_from_the_cli() {
+        use clap::Parser as _;
+        let parsed = crate::cli::Cli::try_parse_from([
+            "whalerein",
+            "app",
+            "snapshot",
+            "--store",
+            "remote-browser",
+        ]);
+        assert!(parsed.is_ok(), "remote-browser store rejected: {parsed:?}");
+    }
+
     #[tokio::test]
     async fn every_store_scope_is_rendered() {
         for (store, label) in [
@@ -1450,6 +1486,7 @@ mod tests {
             (AppStore::Management, "session_management"),
             (AppStore::Attachments, "attachments"),
             (AppStore::Diagnostics, "diagnostics"),
+            (AppStore::RemoteBrowser, "remote_browser"),
         ] {
             let mut output = Vec::new();
             let outcome = run_scenario(

@@ -24,15 +24,15 @@ import (
 // PrepareUpload authorizes one exact-length upload before the HTTP layer reads
 // a single body byte. The returned target carries the reserved scope.
 func (s *Service) PrepareUpload(ctx context.Context, req UploadRequest) (UploadTarget, error) {
-	object, err := s.loadObject(ctx, req.ObjectRequest, func(object store.PayloadObject) error {
-		return s.verifyHost(ctx, auth.RelayAuthUpload, req.ObjectRequest, auth.RelayFields{
+	object, _, err := s.loadObject(ctx, req.ObjectRequest, auth.RelayAuthUpload, func(object store.PayloadObject) auth.RelayFields {
+		return auth.RelayFields{
 			RelayVersion:    req.RelayVersion,
 			HostID:          object.HostID,
 			ObjectID:        object.ObjectID,
 			CiphertextBytes: uint64(object.Length),
 			SHA256:          object.Digest,
 			SignedAtUnixMs:  req.SignedAtUnixMs,
-		})
+		}
 	}, true, false, false, false)
 	if err != nil {
 		return UploadTarget{}, err
@@ -46,10 +46,14 @@ func (s *Service) PrepareUpload(ctx context.Context, req UploadRequest) (UploadT
 	if req.ContentLength != object.Length {
 		return UploadTarget{}, fmt.Errorf("%w: Content-Length does not match the reservation", ErrConflict)
 	}
+	workspace := s.workspaceFor(ctx, object.HostID, object.DeviceID)
+	if err := s.checkRelayBlock(ctx, workspace); err != nil {
+		return UploadTarget{}, err
+	}
 	return UploadTarget{
 		Ref: refFor(object), Length: object.Length, ObjectID: object.ObjectID,
 		RequestID: object.RequestID, HostID: object.HostID, DeviceID: object.DeviceID,
-		Workspace: s.workspaceFor(ctx, object.HostID, object.DeviceID),
+		Workspace: workspace,
 	}, nil
 }
 
@@ -79,6 +83,9 @@ func (s *Service) Upload(ctx context.Context, target UploadTarget, body io.Reade
 	if body == nil || target.Length <= 0 {
 		return fmt.Errorf("%w: upload target is incomplete", ErrInvalid)
 	}
+	if err := s.checkRelayBlock(ctx, target.Workspace); err != nil {
+		return err
+	}
 	return translate(s.backend.Write(ctx, target.Ref, read))
 }
 
@@ -86,10 +93,8 @@ func (s *Service) Upload(ctx context.Context, target UploadTarget, body io.Reade
 // object.
 func (s *Service) Finish(ctx context.Context, req FinishRequest) (Object, error) {
 	started := time.Now()
-	var hostAuthFields auth.RelayFields
-	hostAuthenticated := false
-	object, err := s.loadObject(ctx, req.ObjectRequest, func(object store.PayloadObject) error {
-		fields := auth.RelayFields{
+	object, hostFields, err := s.loadObject(ctx, req.ObjectRequest, auth.RelayAuthFinish, func(object store.PayloadObject) auth.RelayFields {
+		return auth.RelayFields{
 			RelayVersion:    req.RelayVersion,
 			HostID:          object.HostID,
 			ObjectID:        object.ObjectID,
@@ -97,12 +102,6 @@ func (s *Service) Finish(ctx context.Context, req FinishRequest) (Object, error)
 			SHA256:          req.SHA256,
 			SignedAtUnixMs:  req.SignedAtUnixMs,
 		}
-		if err := s.verifyHost(ctx, auth.RelayAuthFinish, req.ObjectRequest, fields); err != nil {
-			return err
-		}
-		hostAuthFields = fields
-		hostAuthenticated = true
-		return nil
 	}, true, false, false, false)
 	if err != nil {
 		s.observeRelay("", relayRequestID("", req.ObjectID), req.ObjectID, observation.RelayFinish, observation.OutcomeError, 0)
@@ -112,9 +111,7 @@ func (s *Service) Finish(ctx context.Context, req FinishRequest) (Object, error)
 		return Object{}, err
 	}
 	releaseOnTransient := func(cause error) {
-		if hostAuthenticated && retryableRelayMutationFailure(cause) {
-			_ = s.releaseRelaySignature(ctx, auth.RelayAuthFinish, hostAuthFields, req.Signature)
-		}
+		s.releaseHostSignatureAfterTransientFailure(ctx, auth.RelayAuthFinish, hostFields, req.Signature, cause)
 	}
 	requestID := relayRequestID(object.RequestID, object.ObjectID)
 	if err := s.checkResultParent(ctx, object); err != nil {
@@ -222,13 +219,13 @@ func (s *Service) Verify(ctx context.Context, req ObjectRequest) (err error) {
 		}
 		return ErrForbidden
 	}
-	object, err := s.loadObject(ctx, req, func(object store.PayloadObject) error {
-		return s.verifyHost(ctx, auth.RelayAuthObject, req, auth.RelayFields{
+	object, _, err := s.loadObject(ctx, req, auth.RelayAuthObject, func(object store.PayloadObject) auth.RelayFields {
+		return auth.RelayFields{
 			RelayVersion:   req.RelayVersion,
 			HostID:         object.HostID,
 			ObjectID:       object.ObjectID,
 			SignedAtUnixMs: req.SignedAtUnixMs,
-		})
+		}
 	}, true, true, false, false)
 	if err != nil {
 		s.observeRelay("", relayRequestID("", req.ObjectID), req.ObjectID, observation.RelayVerify, observation.OutcomeError, 0)
@@ -288,13 +285,13 @@ func (s *Service) Verify(ctx context.Context, req ObjectRequest) (err error) {
 // and closes the returned reader.
 func (s *Service) Fetch(ctx context.Context, req ObjectRequest) (FetchResult, error) {
 	started := time.Now()
-	object, err := s.loadObject(ctx, req, func(object store.PayloadObject) error {
-		return s.verifyHost(ctx, auth.RelayAuthObject, req, auth.RelayFields{
+	object, _, err := s.loadObject(ctx, req, auth.RelayAuthObject, func(object store.PayloadObject) auth.RelayFields {
+		return auth.RelayFields{
 			RelayVersion:   req.RelayVersion,
 			HostID:         object.HostID,
 			ObjectID:       object.ObjectID,
 			SignedAtUnixMs: req.SignedAtUnixMs,
-		})
+		}
 	}, true, false, false, false)
 	if err != nil {
 		s.observeRelay("", relayRequestID("", req.ObjectID), req.ObjectID, observation.RelayFetch, observation.OutcomeError, 0)
@@ -386,6 +383,14 @@ func (s *Service) Fetch(ctx context.Context, req ObjectRequest) (FetchResult, er
 			Digest:          append([]byte(nil), object.Digest...),
 			ExpiresAtUnixMs: plan.ExpiresAt.UnixMilli(),
 		}, nil
+	}
+	if err := s.checkRelayBlock(ctx, workspace); err != nil {
+		recordFetch(false)
+		s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayFetch, observation.OutcomeError, 0)
+		if s.metrics != nil {
+			s.metrics.ObserveAccessStage("relay_fetch", time.Since(started), string(observation.OutcomeError))
+		}
+		return FetchResult{}, err
 	}
 	reader, opened, err := s.backend.Open(ctx, refFor(object))
 	if err != nil {
@@ -514,13 +519,13 @@ func (s *Service) normalizePlan(plan *DownloadPlan, object store.PayloadObject) 
 // contents; the owner, authentication, object-id, expiry-tolerant and backend
 // checks still apply.
 func (s *Service) Delete(ctx context.Context, req ObjectRequest) (DeleteResult, error) {
-	object, err := s.loadObject(ctx, req, func(object store.PayloadObject) error {
-		return s.verifyHost(ctx, auth.RelayAuthObject, req, auth.RelayFields{
+	object, _, err := s.loadObject(ctx, req, auth.RelayAuthObject, func(object store.PayloadObject) auth.RelayFields {
+		return auth.RelayFields{
 			RelayVersion:   req.RelayVersion,
 			HostID:         object.HostID,
 			ObjectID:       object.ObjectID,
 			SignedAtUnixMs: req.SignedAtUnixMs,
-		})
+		}
 	}, false, false, true, true)
 	if err != nil {
 		return DeleteResult{}, err
@@ -559,30 +564,38 @@ func (s *Service) Cleanup(ctx context.Context) error {
 
 // loadObject performs the checks shared by every object route: epoch, owner,
 // object id, authentication, expiry, attachment fence and (optionally) the bound
-// grant revisions. The verify callback runs only for Host-authority callers and
-// builds the operation-specific canonical text. Only Delete sets allowExpired
-// and allowFenced: an expired row is already terminal, so deleting it remains an
-// idempotent no-op while every read, verify, finish and upload still refuses it;
-// an attachment-scope fence blocks those same reads, verification and
-// publication (upload preparation and finish), but deletion is cleanup-only (no
-// contents are returned and authority is unchanged) so the owner can still
-// release its reservation after a fence.
-func (s *Service) loadObject(ctx context.Context, req ObjectRequest, verify func(store.PayloadObject) error, requireGrant, limitVerify, allowExpired, allowFenced bool) (store.PayloadObject, error) {
+// grant revisions. For Host-authority callers, buildFields constructs the
+// operation-specific canonical fields; loadObject verifies the signature and
+// automatically releases it on any subsequent transient error before returning,
+// returning the verified fields so callers with post-load mutations (Finish)
+// can reuse them. Only Delete sets allowExpired and allowFenced: an expired row
+// is already terminal, so deleting it remains an idempotent no-op while every
+// read, verify, finish and upload still refuses it; an attachment-scope fence
+// blocks those same reads, verification and publication (upload preparation and
+// finish), but deletion is cleanup-only (no contents are returned and authority
+// is unchanged) so the owner can still release its reservation after a fence.
+func (s *Service) loadObject(ctx context.Context, req ObjectRequest, hostPurpose string, buildFields func(store.PayloadObject) auth.RelayFields, requireGrant, limitVerify, allowExpired, allowFenced bool) (loaded store.PayloadObject, hostFields *auth.RelayFields, retErr error) {
+	var verifiedFields *auth.RelayFields
+	defer func() {
+		if retErr != nil {
+			s.releaseHostSignatureAfterTransientFailure(ctx, hostPurpose, verifiedFields, req.Signature, retErr)
+		}
+	}()
 	if !s.Enabled() {
-		return store.PayloadObject{}, ErrDisabled
+		return store.PayloadObject{}, nil, ErrDisabled
 	}
 	if req.RelayVersion != Epoch {
-		return store.PayloadObject{}, ErrEpoch
+		return store.PayloadObject{}, nil, ErrEpoch
 	}
 	if err := s.checkOwner(req.OwnerNode); err != nil {
-		return store.PayloadObject{}, err
+		return store.PayloadObject{}, nil, err
 	}
 	if !objectIDPattern.MatchString(req.ObjectID) {
-		return store.PayloadObject{}, fmt.Errorf("%w: object id must be 32 lowercase hex digits", ErrInvalid)
+		return store.PayloadObject{}, nil, fmt.Errorf("%w: object id must be 32 lowercase hex digits", ErrInvalid)
 	}
 	useDevice := strings.TrimSpace(req.BearerToken) != ""
 	if !useDevice && len(req.Signature) == 0 {
-		return store.PayloadObject{}, ErrUnauthorized
+		return store.PayloadObject{}, nil, ErrUnauthorized
 	}
 	// Authenticate a Device bearer before touching the store: an invalid
 	// credential must answer the same way whether or not the object exists.
@@ -590,7 +603,7 @@ func (s *Service) loadObject(ctx context.Context, req ObjectRequest, verify func
 	if useDevice {
 		resolved, err := s.auth.AuthenticateDeviceToken(ctx, req.BearerToken)
 		if err != nil {
-			return store.PayloadObject{}, translateAuth(err)
+			return store.PayloadObject{}, nil, translateAuth(err)
 		}
 		identity = resolved
 	}
@@ -598,7 +611,7 @@ func (s *Service) loadObject(ctx context.Context, req ObjectRequest, verify func
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			if useDevice {
-				return store.PayloadObject{}, ErrNotFound
+				return store.PayloadObject{}, nil, ErrNotFound
 			}
 			if strings.TrimSpace(req.HostID) != "" {
 				// A Host that names itself can be authenticated before the row
@@ -612,54 +625,56 @@ func (s *Service) loadObject(ctx context.Context, req ObjectRequest, verify func
 					ObjectID:       req.ObjectID,
 					SignedAtUnixMs: req.SignedAtUnixMs,
 				}); err != nil {
-					return store.PayloadObject{}, err
+					return store.PayloadObject{}, nil, err
 				}
 				if limitVerify && !s.allowVerify(req.HostID) {
-					return store.PayloadObject{}, ErrRateLimited
+					return store.PayloadObject{}, nil, ErrRateLimited
 				}
-				return store.PayloadObject{}, ErrNotFound
+				return store.PayloadObject{}, nil, ErrNotFound
 			}
 			// A Host proof is verified against the key of the Host stored on
 			// the object, so a missing object cannot be authenticated without
 			// first learning that it exists. Answer every unauthenticated Host
 			// request the same way to keep object existence out of the status.
-			return store.PayloadObject{}, ErrUnauthorized
+			return store.PayloadObject{}, nil, ErrUnauthorized
 		}
-		return store.PayloadObject{}, err
+		return store.PayloadObject{}, nil, err
 	}
 	if useDevice {
 		if err := s.checkDeviceScope(ctx, identity, object); err != nil {
-			return store.PayloadObject{}, err
+			return store.PayloadObject{}, nil, err
 		}
 	} else {
-		if err := verify(object); err != nil {
-			return store.PayloadObject{}, err
+		fields := buildFields(object)
+		if err := s.verifyHost(ctx, hostPurpose, req, fields); err != nil {
+			return store.PayloadObject{}, nil, err
 		}
+		verifiedFields = &fields
 	}
 	// The budget applies only after authentication and is shared by found and
 	// missing objects, so a drained budget never distinguishes existence.
 	if limitVerify && !s.allowVerify(object.HostID) {
-		return store.PayloadObject{}, ErrRateLimited
+		return store.PayloadObject{}, nil, ErrRateLimited
 	}
 	if !allowExpired && !object.ExpiresAt.After(s.now()) {
-		return store.PayloadObject{}, ErrExpired
+		return store.PayloadObject{}, nil, ErrExpired
 	}
 	if !allowFenced {
 		if err := s.checkAttachmentFence(ctx, object); err != nil {
-			return store.PayloadObject{}, err
+			return store.PayloadObject{}, nil, err
 		}
 	}
 	if requireGrant {
 		if err := s.checkGrant(ctx, object); err != nil {
-			return store.PayloadObject{}, err
+			return store.PayloadObject{}, nil, err
 		}
 	}
 	// An object row belongs to exactly one backend. Rows from the other
 	// deployment mode are refused rather than reinterpreted.
 	if objectMode(object.Backend) != s.mode {
-		return store.PayloadObject{}, fmt.Errorf("%w: object belongs to the %s backend", ErrBackendMismatch, objectMode(object.Backend))
+		return store.PayloadObject{}, nil, fmt.Errorf("%w: object belongs to the %s backend", ErrBackendMismatch, objectMode(object.Backend))
 	}
-	return object, nil
+	return object, verifiedFields, nil
 }
 
 // checkAttachmentFence rejects an attachment object reserved under a Host
@@ -726,6 +741,18 @@ func (s *Service) Fence(ctx context.Context, req FenceRequest) error {
 // fn reports that its error left no durable side effect (releaseOnErr == true),
 // the consumed signature is released on a bounded detached context so the
 // identical signed request can be retried after a transient failure.
+// releaseHostSignatureAfterTransientFailure releases a consumed Host relay
+// signature when an object route failed on a transient store/context error
+// before any durable mutation. The route authenticated the signature before the
+// fallible read (fence, grant, store), so without the release the Host's retry
+// of the identical signed request would be rejected as a replay.
+func (s *Service) releaseHostSignatureAfterTransientFailure(ctx context.Context, purpose string, fields *auth.RelayFields, signature []byte, err error) {
+	if fields == nil || !retryableRelayMutationFailure(err) {
+		return
+	}
+	_ = s.releaseRelaySignature(ctx, purpose, *fields, signature)
+}
+
 func (s *Service) withRelaySignature(
 	ctx context.Context,
 	purpose string,

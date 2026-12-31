@@ -507,6 +507,13 @@ func (s *Server) writeRelayError(w http.ResponseWriter, r *http.Request, err err
 		s.denyObjectQuota(w, r, objectQuota.ResetAt)
 		return
 	}
+	// An active relay block on an access-http transfer is the same typed
+	// cost-control refusal, charged to the relay meter.
+	var relayQuota *relay.RelayQuotaError
+	if errors.As(err, &relayQuota) {
+		s.denyRelayQuotaReset(w, r, relayQuota.ResetAt)
+		return
+	}
 	// Backend-specific outcomes live here rather than in the global classifier
 	// so the relay wire contract stays in its own file. Existing mappings are
 	// unchanged.

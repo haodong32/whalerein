@@ -44,12 +44,19 @@ func (s *Server) denyRelayQuota(w http.ResponseWriter, r *http.Request, deviceID
 	if !blocked {
 		return false
 	}
+	s.denyRelayQuotaReset(w, r, resetAt)
+	return true
+}
+
+// denyRelayQuotaReset writes the typed relay refusal for an already-resolved
+// reset time (for example a relay block found at the access-http object
+// boundary).
+func (s *Server) denyRelayQuotaReset(w http.ResponseWriter, r *http.Request, resetAt time.Time) {
 	if meta := requestMetaFrom(r.Context()); meta != nil {
 		meta.errorCode = quotaExhaustedCode
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	s.writeQuotaExhausted(w, "relay", resetAt)
-	return true
 }
 
 // denyObjectQuota writes the same stable quota_exhausted document for an

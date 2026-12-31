@@ -1201,6 +1201,14 @@ impl ConversationStore {
         &self.completion_catalog
     }
 
+    /// The last Host capability answer projected for the open Agent catalog.
+    ///
+    /// A non-`@` composer update reuses it instead of issuing another Host
+    /// round trip, so the capability probe runs only when a popup can browse.
+    pub(crate) fn can_browse_host(&self) -> bool {
+        self.completion_can_browse_host
+    }
+
     /// Commit one completion item and project its draft transition.
     ///
     /// Returns the instant command to dispatch, if any. The popup is dismissed

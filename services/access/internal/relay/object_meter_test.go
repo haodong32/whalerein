@@ -16,6 +16,7 @@ type fakeObjectQuota struct {
 	workspace    string
 	workspaceErr error
 	block        *store.WorkspaceBlock
+	blockMeter   string
 	blockErr     error
 	charges      map[string]time.Time
 	chargeErr    error
@@ -37,11 +38,14 @@ func (f *fakeObjectQuota) WorkspaceForDevice(context.Context, string, string) (s
 	return f.workspace, f.workspaceErr
 }
 
-func (f *fakeObjectQuota) ActiveWorkspaceBlock(context.Context, string, string, time.Time) (store.WorkspaceBlock, bool, error) {
+func (f *fakeObjectQuota) ActiveWorkspaceBlock(_ context.Context, _ string, meter string, _ time.Time) (store.WorkspaceBlock, bool, error) {
 	if f.blockErr != nil {
 		return store.WorkspaceBlock{}, false, f.blockErr
 	}
 	if f.block == nil {
+		return store.WorkspaceBlock{}, false, nil
+	}
+	if f.blockMeter != "" && f.blockMeter != meter {
 		return store.WorkspaceBlock{}, false, nil
 	}
 	return *f.block, true, nil

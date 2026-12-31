@@ -1020,6 +1020,79 @@ mod picker_scenario_tests {
         assert_eq!(conversation(&controller).draft_local_uploads.len(), 3);
     }
 
+    // Images picked through the Files/document picker stage with the `File`
+    // kind but still travel as images, so staging has to charge them against
+    // the image budget exactly like the photo picker. Otherwise a draft can
+    // stage past the image bound and only fail when the prompt is sent.
+    #[tokio::test]
+    async fn file_picked_images_share_the_image_count_bound() {
+        let controller =
+            AppController::for_scenario("conversation.idle-ready").expect("controller");
+        let directory = tempfile::tempdir().expect("temp dir");
+        for index in 0..5 {
+            let file = directory.path().join(format!("shot-{index}.png"));
+            std::fs::write(&file, b"png").expect("write");
+            controller
+                .dispatch(AppAction::StageLocalUpload {
+                    staging_path: file.to_string_lossy().into_owned(),
+                    name: format!("shot-{index}.png"),
+                    media_type: "image/png".to_owned(),
+                    size_bytes: 4,
+                    kind: crate::app_state::snapshot::AppDraftLocalUploadKind::File,
+                })
+                .await
+                .expect("stage file-picked image");
+        }
+        let sixth = directory.path().join("sixth.png");
+        std::fs::write(&sixth, b"png").expect("write");
+        controller
+            .dispatch(AppAction::StageLocalUpload {
+                staging_path: sixth.to_string_lossy().into_owned(),
+                name: "sixth.png".to_owned(),
+                media_type: "image/png".to_owned(),
+                size_bytes: 4,
+                kind: crate::app_state::snapshot::AppDraftLocalUploadKind::Photo,
+            })
+            .await
+            .expect_err("sixth image must be rejected while staging");
+        assert_eq!(conversation(&controller).draft_local_uploads.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn file_picked_images_share_the_image_total_byte_bound() {
+        let controller =
+            AppController::for_scenario("conversation.idle-ready").expect("controller");
+        let directory = tempfile::tempdir().expect("temp dir");
+        let three_mib = 3 * 1024 * 1024;
+        for index in 0..2 {
+            let file = directory.path().join(format!("big-{index}.png"));
+            std::fs::write(&file, b"png").expect("write");
+            controller
+                .dispatch(AppAction::StageLocalUpload {
+                    staging_path: file.to_string_lossy().into_owned(),
+                    name: format!("big-{index}.png"),
+                    media_type: "image/png".to_owned(),
+                    size_bytes: three_mib,
+                    kind: crate::app_state::snapshot::AppDraftLocalUploadKind::File,
+                })
+                .await
+                .expect("stage file-picked image");
+        }
+        let third = directory.path().join("third.png");
+        std::fs::write(&third, b"png").expect("write");
+        controller
+            .dispatch(AppAction::StageLocalUpload {
+                staging_path: third.to_string_lossy().into_owned(),
+                name: "third.png".to_owned(),
+                media_type: "image/png".to_owned(),
+                size_bytes: three_mib,
+                kind: crate::app_state::snapshot::AppDraftLocalUploadKind::Photo,
+            })
+            .await
+            .expect_err("image total must be bounded while staging");
+        assert_eq!(conversation(&controller).draft_local_uploads.len(), 2);
+    }
+
     #[tokio::test]
     async fn an_accepted_send_clears_the_draft_and_its_staging_files() {
         let controller =

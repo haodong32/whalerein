@@ -977,15 +977,25 @@ async fn purge_device_attachments_with(
     .await
 }
 
-async fn run_attachment_maintenance(hub: std::sync::Weak<Hub>, metrics: Arc<AttachmentMetrics>) {
+async fn run_attachment_maintenance(
+    hub: std::sync::Weak<Hub>,
+    metrics: Arc<AttachmentMetrics>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
     let interval = std::time::Duration::from_secs(60 * 60);
     loop {
+        if *shutdown.borrow() {
+            return;
+        }
         let Some(hub) = hub.upgrade() else {
             return;
         };
         attachment_maintenance_once(&hub, crate::util::now_unix_ms(), &metrics, true).await;
         drop(hub);
-        tokio::time::sleep(interval).await;
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            _ = tokio::time::sleep(interval) => {}
+        }
     }
 }
 
@@ -1001,6 +1011,7 @@ async fn run_catalog_broadcaster(
     outbox: Arc<Mutex<Option<Outbox>>>,
     catalog_version: Arc<AtomicU64>,
     host_id: String,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut rx = {
         let Some(hub) = hub.upgrade() else {
@@ -1010,11 +1021,21 @@ async fn run_catalog_broadcaster(
     };
     let coalesce = std::time::Duration::from_millis(200);
     loop {
-        match rx.recv().await {
+        if *shutdown.borrow() {
+            return;
+        }
+        let recv = tokio::select! {
+            _ = shutdown.changed() => return,
+            recv = rx.recv() => recv,
+        };
+        match recv {
             Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
         }
-        tokio::time::sleep(coalesce).await;
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            _ = tokio::time::sleep(coalesce) => {}
+        }
         while matches!(
             rx.try_recv(),
             Ok(()) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
@@ -1087,9 +1108,16 @@ async fn run_catalog_reconciler(
     hub: std::sync::Weak<Hub>,
     channels: Arc<ChannelRegistry>,
     interval: std::time::Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     loop {
-        tokio::time::sleep(interval).await;
+        if *shutdown.borrow() {
+            return;
+        }
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            _ = tokio::time::sleep(interval) => {}
+        }
         let Some(hub) = hub.upgrade() else {
             return;
         };
@@ -1206,8 +1234,18 @@ pub struct HostRouter {
     ready_since: Mutex<Option<std::time::Instant>>,
     /// Woken when abnormal disconnects cross the urgent migration threshold (>= 3).
     disconnect_notify: Arc<tokio::sync::Notify>,
+    /// Cooperative shutdown signal for the background loops spawned by this
+    /// router. A transport rebuild replaces the router while the Hub process
+    /// lives on, so dropping the router signals its loops to exit cleanly.
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
     #[cfg(test)]
     spool_fail_next: AtomicBool,
+}
+
+impl Drop for HostRouter {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+    }
 }
 
 /// Readiness and snapshot probe for an embedded relay's localhost listener.

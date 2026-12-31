@@ -330,6 +330,10 @@ final class ActivationCoordinator {
                 instanceId: shellInstanceDirectory.lastPathComponent
             )
             try? FileManager.default.removeItem(at: cache)
+            // Staged composer uploads are private user content scoped to this
+            // instance. Forgetting/revoking/signing out clears only this
+            // instance's staging directory without touching sibling instances.
+            LocalUploadStaging.forShellInstanceDirectory(shellInstanceDirectory).purgeAll()
         }
         ImagePipeline.shared.purge()
         StreamMarkdownEngine.purgeAll()

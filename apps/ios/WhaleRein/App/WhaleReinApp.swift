@@ -263,10 +263,7 @@ struct WhaleReinApp: App {
     /// chip; it can never turn a send into a corrupt payload.
     private func sweepAbandonedUploadStaging() {
         Task.detached(priority: .utility) {
-            let staging = LocalUploadStaging.shared
-            try? staging.prepare()
-            staging.sweepOrphans(
-                referencedPaths: [],
+            LocalUploadStaging.sweepAllAbandoned(
                 olderThan: LocalUploadStaging.orphanRetention
             )
         }

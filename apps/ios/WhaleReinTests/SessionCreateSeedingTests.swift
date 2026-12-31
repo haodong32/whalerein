@@ -124,6 +124,17 @@ struct SessionCreateSeedingTests {
         #expect(SessionCreatePresentation.normalizedDisplayPath("/") == "/")
         #expect(SessionCreatePresentation.folderDisplayName(for: "/Users/a/Documents") == "Documents")
         #expect(SessionCreatePresentation.folderDisplayName(for: "/") == "/")
+        // A Windows Host reports backslash-separated paths; the custom-folder
+        // row must still show only the folder name instead of the whole path.
+        #expect(
+            SessionCreatePresentation.normalizedDisplayPath(#"C:\Users\a\Documents\"#)
+                == #"C:\Users\a\Documents"#
+        )
+        #expect(SessionCreatePresentation.normalizedDisplayPath(#"C:\"#) == #"C:\"#)
+        #expect(
+            SessionCreatePresentation.folderDisplayName(for: #"C:\Users\a\Documents"#)
+                == "Documents"
+        )
 
         let recent = [
             WorkspaceSummaryView(
