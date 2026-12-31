@@ -142,6 +142,8 @@ struct BootstrapRuntime {
 struct ResumeRuntime {
     generation: u64,
     task: Option<tokio::task::JoinHandle<()>>,
+    /// Deduped foreground reconnect task spawned while Bootstrap owns the monitor.
+    dedupe_task: Option<tokio::task::JoinHandle<()>>,
     /// Host the in-flight resume refresh owns.
     host: Option<String>,
 }
@@ -214,6 +216,8 @@ struct Shared {
     resume: Mutex<ResumeRuntime>,
     /// Exponential backoff state for bare watch-end retries, per Host.
     watch_retries: Mutex<HashMap<String, WatchRetryState>>,
+    /// Pending delayed retry task after a recoverable bare watch end.
+    watch_retry_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Dedupes the one background shell refresh a terminal Host authority loss
     /// schedules. Op-fenced like every other load; never runs under the state
     /// lock.
@@ -648,8 +652,21 @@ impl Shared {
         )
     }
 
+    /// Abort any pending delayed watch-end retry task.
+    fn abort_watch_retry_task(&self) {
+        if let Some(task) = self
+            .watch_retry_task
+            .lock()
+            .expect("watch retry task")
+            .take()
+        {
+            task.abort();
+        }
+    }
+
     /// Clear the flapping-watch backoff after a deliberate recovery signal.
     fn reset_watch_retry(&self, host_id: &str) {
+        self.abort_watch_retry_task();
         self.watch_retries
             .lock()
             .expect("watch retries")
@@ -685,11 +702,21 @@ impl Shared {
             };
             if recoverable {
                 if let Some(delay) = self.next_watch_retry_delay(&host_id) {
-                    let shared = Arc::clone(self);
-                    tokio::spawn(async move {
+                    let weak = Arc::downgrade(self);
+                    let task = tokio::spawn(async move {
                         tokio::time::sleep(delay).await;
-                        conversation::schedule_conversation_auto_reconnect(shared, host_id);
+                        if let Some(shared) = weak.upgrade() {
+                            conversation::schedule_conversation_auto_reconnect(shared, host_id);
+                        }
                     });
+                    if let Some(previous) = self
+                        .watch_retry_task
+                        .lock()
+                        .expect("watch retry task")
+                        .replace(task)
+                    {
+                        previous.abort();
+                    }
                 }
             }
         }
@@ -743,6 +770,7 @@ impl Shared {
         self.abort_pairing();
         self.abort_bootstrap();
         self.abort_resume();
+        self.abort_watch_retry_task();
         self.stop_observation();
         self.stop_host_monitor_task();
         self.abort_session_list_reconcile();
@@ -789,6 +817,7 @@ impl Shared {
     }
 
     fn stop_observation(&self) {
+        self.abort_watch_retry_task();
         let mut observation = self.observation.lock().expect("observation lock");
         if let Some(observation) = observation.take() {
             observation.task.abort();
@@ -902,10 +931,20 @@ impl Shared {
         runtime.host = Some(host);
     }
 
+    fn set_resume_dedupe_task(&self, task: tokio::task::JoinHandle<()>) {
+        let mut runtime = self.resume.lock().expect("resume");
+        if let Some(previous) = runtime.dedupe_task.replace(task) {
+            previous.abort();
+        }
+    }
+
     fn abort_resume(&self) {
         let mut runtime = self.resume.lock().expect("resume");
         runtime.generation = runtime.generation.wrapping_add(1);
         if let Some(task) = runtime.task.take() {
+            task.abort();
+        }
+        if let Some(task) = runtime.dedupe_task.take() {
             task.abort();
         }
         runtime.host = None;
@@ -1083,6 +1122,7 @@ impl AppController {
                 bootstrap: Mutex::new(BootstrapRuntime::default()),
                 resume: Mutex::new(ResumeRuntime::default()),
                 watch_retries: Mutex::new(HashMap::new()),
+                watch_retry_task: Mutex::new(None),
                 authority_refresh: Mutex::new(None),
                 session_model_persist: tokio::sync::Mutex::new(()),
                 downloads: Mutex::new(HashMap::new()),
@@ -1115,6 +1155,7 @@ impl AppController {
                 bootstrap: Mutex::new(BootstrapRuntime::default()),
                 resume: Mutex::new(ResumeRuntime::default()),
                 watch_retries: Mutex::new(HashMap::new()),
+                watch_retry_task: Mutex::new(None),
                 authority_refresh: Mutex::new(None),
                 session_model_persist: tokio::sync::Mutex::new(()),
                 downloads: Mutex::new(HashMap::new()),

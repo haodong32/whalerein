@@ -648,12 +648,16 @@ impl AppController {
         // deduped path still honours the Resume contract's backoff and paused
         // conversation reconnect; only the monitor/page work is deduped.
         if self.shared.bootstrap_data_in_flight(&target) {
-            let shared = Arc::clone(&self.shared);
+            let weak = Arc::downgrade(&self.shared);
             let target = target.clone();
-            tokio::spawn(async move {
+            let task = tokio::spawn(async move {
+                let Some(shared) = weak.upgrade() else {
+                    return;
+                };
                 let _ = shared.backend.reset_reconnect(&target).await;
-                conversation::schedule_resume_conversation_reconnect(Arc::clone(&shared), target);
+                conversation::schedule_resume_conversation_reconnect(shared, target);
             });
+            self.shared.set_resume_dedupe_task(task);
             return Ok(());
         }
         let generation = self.shared.begin_resume();
