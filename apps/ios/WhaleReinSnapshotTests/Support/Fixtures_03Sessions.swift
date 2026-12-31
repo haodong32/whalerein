@@ -200,6 +200,7 @@ enum SessionBucketFixtures {
         running: Bool = false,
         agentAvailable: Bool = true,
         canFork: Bool = true,
+        hasFailedSend: Bool = false,
         updatedOffset: Int64 = 0
     ) -> SessionRow {
         let updated = updateBaseUnixMs - updatedOffset
@@ -223,7 +224,8 @@ enum SessionBucketFixtures {
             workspaceName: workspaceName,
             canFork: canFork,
             status: status,
-            pinned: status == .running || status == .needsConfirmation
+            pinned: status == .running || status == .needsConfirmation,
+            hasFailedSend: hasFailedSend
         )
     }
 

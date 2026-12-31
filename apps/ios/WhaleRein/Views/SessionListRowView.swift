@@ -84,6 +84,22 @@ struct SessionRowCell: View {
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(.secondary)
                     }
+                    if row.hasFailedSend {
+                        HStack(spacing: 4) {
+                            Image(systemName: "exclamationmark.circle.fill")
+                                .font(.caption2)
+                                .accessibilityHidden(true)
+                            Text(L10nKey.sessionsReceiptFailed.key)
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(Color.red)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.red.opacity(0.12), in: Capsule())
+                        .fixedSize()
+                        .accessibilityIdentifier("session.status.sendFailed")
+                    }
                     SessionStatusBadge(
                         status: row.status,
                         queuedPrompts: row.queuedPrompts
@@ -143,6 +159,7 @@ struct SessionRowCell: View {
             || row.archived
             || showsStatusBadge
             || !row.agentAvailable
+            || row.hasFailedSend
     }
 }
 

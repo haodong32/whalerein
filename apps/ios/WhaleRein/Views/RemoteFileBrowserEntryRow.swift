@@ -54,6 +54,15 @@ struct RemoteFileBrowserEntryRow: View {
 
                     Spacer(minLength: 8)
 
+                    if !isDirectory && entry.sizeBytes > 0 {
+                        Text(verbatim: ByteCountFormatter.string(
+                            fromByteCount: Int64(clamping: entry.sizeBytes),
+                            countStyle: .file
+                        ))
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                    }
+
                     if isDirectory {
                         Image(systemName: "chevron.right")
                             .font(.caption.weight(.semibold))
@@ -65,10 +74,15 @@ struct RemoteFileBrowserEntryRow: View {
             }
             .buttonStyle(.plain)
             .disabled(!isDirectory && mode == .singleDirectory)
-            .opacity(!isDirectory && mode == .singleDirectory ? 0.38 : 1)
+            .opacity(rowOpacity)
         }
         .padding(.leading, mode == .multiSelectReference ? 6 : 14)
         .padding(.trailing, 14)
+    }
+
+    private var rowOpacity: Double {
+        if !isDirectory && mode == .singleDirectory { return 0.38 }
+        return entry.isHidden ? 0.72 : 1
     }
 
     private var selectionButton: some View {

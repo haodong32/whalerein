@@ -244,7 +244,7 @@ pub struct CachedAttachment {
 ///
 /// Core owns the selected staging files and remote references so a retry or a
 /// queued send re-submits the exact same payload without re-picking.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SendAttachments {
     pub local_uploads: Vec<AppDraftLocalUpload>,
     pub remote_refs: Vec<AppDraftRemoteRef>,
@@ -754,6 +754,32 @@ pub trait CoreBackend: Send + Sync + 'static {
         let key = key.clone();
         let text = document.text.clone();
         Box::pin(async move { self.save_draft(&key, &text).await })
+    }
+
+    /// Persist one durable outbox entry. Default is a no-op for read-only and
+    /// scenario backends.
+    fn save_outbox_entry(
+        &self,
+        _entry: &crate::app_state::stores::outbox::OutboxEntry,
+    ) -> BoxFuture<'_, CoreResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Delete one durable outbox entry by `client_id`.
+    fn delete_outbox_entry(&self, _client_id: &str) -> BoxFuture<'_, CoreResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Load all persisted outbox entries in creation order.
+    fn load_outbox_entries(
+        &self,
+    ) -> BoxFuture<'_, CoreResult<Vec<crate::app_state::stores::outbox::OutboxEntry>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// True when a durable `SendRecord` exists on disk for `operation_id`.
+    fn has_send_record(&self, _operation_id: &str) -> bool {
+        false
     }
 
     /// Read the remembered create-sheet choice for one Host from the local

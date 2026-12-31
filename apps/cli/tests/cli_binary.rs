@@ -1844,6 +1844,27 @@ fn a_missing_named_profile_reports_the_required_sign_in() {
     assert_eq!(value["data"]["account_state"], "signed_out");
 }
 
+// The deterministic scenario catalog is compiled in: listing it needs no
+// profile, Core, secret store or network, so it must answer on a fresh install
+// before any sign-in.
+#[test]
+fn app_scenarios_lists_the_catalog_before_sign_in() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("missing.toml");
+    let result = bare_invocation(&config)
+        .args(["app", "scenarios"])
+        .output()
+        .unwrap();
+    let value = outcome(&result, 0);
+    let scenarios = value["data"]["scenarios"]
+        .as_array()
+        .expect("scenario catalog");
+    assert!(!scenarios.is_empty(), "{value}");
+    assert!(scenarios
+        .iter()
+        .any(|scenario| scenario["id"] == "conversation.running-tools"));
+}
+
 #[test]
 fn an_unreadable_active_profile_pointer_is_a_configuration_error() {
     let temp = tempfile::tempdir().unwrap();

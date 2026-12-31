@@ -6064,6 +6064,11 @@ struct BarrierBackend {
     draft_release: Option<Arc<tokio::sync::Notify>>,
     draft_value: Option<String>,
     saved_drafts: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    saved_draft_docs: std::sync::Mutex<
+        std::collections::HashMap<String, crate::app_state::backend::DraftDocument>,
+    >,
+    saved_outbox: std::sync::Mutex<Vec<crate::app_state::stores::outbox::OutboxEntry>>,
+    send_records: std::sync::Mutex<std::collections::HashSet<String>>,
     recovery_entered: Option<Arc<tokio::sync::Notify>>,
     recovery_release: Option<Arc<tokio::sync::Notify>>,
     recovery_result: Option<SendFollowResult>,
@@ -6106,6 +6111,17 @@ struct BarrierBackend {
     last_session_entered: Option<Arc<tokio::sync::Notify>>,
     last_session_release: Option<Arc<tokio::sync::Notify>>,
     observe_calls: std::sync::atomic::AtomicUsize,
+    /// Deliver one current `State` event and keep the observation open, so a
+    /// reattached conversation settles `Live` instead of ending immediately.
+    observe_live: bool,
+    /// Held senders keep opted-in observations open until the backend drops.
+    observe_senders: std::sync::Mutex<Vec<tokio::sync::mpsc::Sender<crate::api::SessionEvent>>>,
+    /// Deliver the establishing event and then immediately close the watch,
+    /// modelling a Host that keeps dropping the observation without an error.
+    observe_flaps: std::sync::atomic::AtomicBool,
+    /// When each observation was opened, in call order, so backoff can be
+    /// asserted from arrival timing rather than only counts.
+    observe_times: std::sync::Mutex<Vec<std::time::Instant>>,
     host_monitor: std::sync::Mutex<Option<HostMonitorChannels>>,
     /// Cached session rows returned without a Host call.
     cached_session_rows: Option<Vec<crate::api::SessionSummary>>,
@@ -6269,6 +6285,9 @@ impl BarrierBackend {
             draft_release: None,
             draft_value: None,
             saved_drafts: std::sync::Mutex::new(std::collections::HashMap::new()),
+            saved_draft_docs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            saved_outbox: std::sync::Mutex::new(Vec::new()),
+            send_records: std::sync::Mutex::new(std::collections::HashSet::new()),
             recovery_entered: None,
             recovery_release: None,
             recovery_result: None,
@@ -6300,6 +6319,10 @@ impl BarrierBackend {
             last_session_entered: None,
             last_session_release: None,
             observe_calls: std::sync::atomic::AtomicUsize::new(0),
+            observe_live: false,
+            observe_senders: std::sync::Mutex::new(Vec::new()),
+            observe_flaps: std::sync::atomic::AtomicBool::new(false),
+            observe_times: std::sync::Mutex::new(Vec::new()),
             host_monitor: std::sync::Mutex::new(None),
             cached_session_rows: None,
             session_page_offline: false,
@@ -6393,6 +6416,14 @@ impl BarrierBackend {
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst),
             })
             .expect("connection injection queue");
+    }
+
+    /// End every open observation stream, like a Host dropping the watch.
+    fn end_observations(&self) {
+        self.observe_senders
+            .lock()
+            .expect("observe senders")
+            .clear();
     }
 }
 
@@ -7396,10 +7427,77 @@ impl CoreBackend for BarrierBackend {
         &self,
         key: &crate::api::SessionKey,
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<()>> {
+        let composite = format!("{}/{}", key.host_id, key.session_id);
         self.saved_drafts
             .lock()
             .expect("saved drafts")
-            .remove(&format!("{}/{}", key.host_id, key.session_id));
+            .remove(&composite);
+        self.saved_draft_docs
+            .lock()
+            .expect("saved draft docs")
+            .remove(&composite);
+        Box::pin(async { Ok(()) })
+    }
+    fn load_draft_document(
+        &self,
+        key: &crate::api::SessionKey,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<Option<crate::app_state::backend::DraftDocument>>,
+    > {
+        let composite = format!("{}/{}", key.host_id, key.session_id);
+        if let Some(doc) = self
+            .saved_draft_docs
+            .lock()
+            .expect("saved draft docs")
+            .get(&composite)
+            .cloned()
+        {
+            return Box::pin(async move { Ok(Some(doc)) });
+        }
+        let key = key.clone();
+        Box::pin(async move {
+            Ok(self
+                .load_draft(&key)
+                .await?
+                .map(|text| crate::app_state::backend::DraftDocument {
+                    text,
+                    ..crate::app_state::backend::DraftDocument::default()
+                }))
+        })
+    }
+    fn save_draft_document(
+        &self,
+        key: &crate::api::SessionKey,
+        document: &crate::app_state::backend::DraftDocument,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<()>> {
+        let composite = format!("{}/{}", key.host_id, key.session_id);
+        if document.is_empty() {
+            self.saved_draft_docs
+                .lock()
+                .expect("saved draft docs")
+                .remove(&composite);
+            self.saved_drafts
+                .lock()
+                .expect("saved drafts")
+                .remove(&composite);
+        } else {
+            self.saved_draft_docs
+                .lock()
+                .expect("saved draft docs")
+                .insert(composite.clone(), document.clone());
+            if document.text.is_empty() {
+                self.saved_drafts
+                    .lock()
+                    .expect("saved drafts")
+                    .remove(&composite);
+            } else {
+                self.saved_drafts
+                    .lock()
+                    .expect("saved drafts")
+                    .insert(composite, document.text.clone());
+            }
+        }
         Box::pin(async { Ok(()) })
     }
     fn recover_retained_send(
@@ -7427,6 +7525,54 @@ impl CoreBackend for BarrierBackend {
             }
             Ok(result)
         })
+    }
+    fn send_message_with_attachments(
+        &self,
+        _operation_id: &str,
+        key: &crate::api::SessionKey,
+        text: &str,
+        delivery: crate::api::DeliveryMode,
+        _attachments: &crate::app_state::backend::SendAttachments,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::CommandHandle>>
+    {
+        self.send_message(key, text, delivery)
+    }
+    fn save_outbox_entry(
+        &self,
+        entry: &crate::app_state::stores::outbox::OutboxEntry,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<()>> {
+        let mut guard = self.saved_outbox.lock().expect("saved outbox");
+        if let Some(existing) = guard.iter_mut().find(|e| e.client_id == entry.client_id) {
+            *existing = entry.clone();
+        } else {
+            guard.push(entry.clone());
+        }
+        Box::pin(async { Ok(()) })
+    }
+    fn delete_outbox_entry(
+        &self,
+        client_id: &str,
+    ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<()>> {
+        self.saved_outbox
+            .lock()
+            .expect("saved outbox")
+            .retain(|entry| entry.client_id != client_id);
+        Box::pin(async { Ok(()) })
+    }
+    fn load_outbox_entries(
+        &self,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<Vec<crate::app_state::stores::outbox::OutboxEntry>>,
+    > {
+        let entries = self.saved_outbox.lock().expect("saved outbox").clone();
+        Box::pin(async move { Ok(entries) })
+    }
+    fn has_send_record(&self, operation_id: &str) -> bool {
+        self.send_records
+            .lock()
+            .expect("send records")
+            .contains(operation_id)
     }
     fn send_message(
         &self,
@@ -7572,7 +7718,7 @@ impl CoreBackend for BarrierBackend {
     }
     fn observe(
         &self,
-        _session: &crate::api::SessionKey,
+        session: &crate::api::SessionKey,
         _interests: crate::api::ObservationInterests,
     ) -> crate::app_state::backend::BoxFuture<
         '_,
@@ -7580,8 +7726,37 @@ impl CoreBackend for BarrierBackend {
     > {
         self.observe_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Box::pin(async {
-            let (_tx, rx) = tokio::sync::mpsc::channel(4);
+        self.observe_times
+            .lock()
+            .expect("observe times")
+            .push(std::time::Instant::now());
+        let live = self.observe_live;
+        let flaps = self.observe_flaps.load(std::sync::atomic::Ordering::SeqCst);
+        let session = session.clone();
+        Box::pin(async move {
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            if live {
+                // A reattached observation must settle `Live` like a real Host
+                // watch: one current State event, then keep the stream open.
+                let _ = tx
+                    .send(crate::api::SessionEvent {
+                        session,
+                        observation_id: "obs".into(),
+                        generation: 1,
+                        delivery: None,
+                        preview_range: None,
+                        payload: crate::api::SessionEventPayload::Conversation(ViewUpdate::State(
+                            SessionState::default(),
+                        )),
+                    })
+                    .await;
+                if !flaps {
+                    self.observe_senders
+                        .lock()
+                        .expect("observe senders")
+                        .push(tx);
+                }
+            }
             Ok(crate::app_state::backend::SessionSubscription { events: rx })
         })
     }
@@ -14299,6 +14474,8 @@ async fn bootstrap_publishes_the_cache_projection_before_any_network_await() {
     let sessions_release = Arc::new(tokio::sync::Notify::new());
     backend.sessions_entered = Some(Arc::clone(&sessions_entered));
     backend.sessions_release = Some(Arc::clone(&sessions_release));
+    // The observation must settle Live after the reattach, like a real watch.
+    backend.observe_live = true;
     let backend = Arc::new(backend);
     let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
 
@@ -14755,19 +14932,25 @@ async fn bootstrap_skips_the_cloud_directory_for_a_standalone_profile() {
 #[tokio::test]
 async fn resume_skips_duplicate_work_while_the_bootstrap_data_branch_is_in_flight() {
     let mut backend = BarrierBackend::new();
-    backend.local_shell = Some(crate::app_state::backend::ShellStatus {
+    // The authoritative control branch must keep the paired Host list so the
+    // foreground Resume still resolves a target while the data branch is parked.
+    let paired = crate::app_state::backend::ShellStatus {
         paired: true,
         signed_in: true,
         default_host: Some("host-local".into()),
         hosts: vec![cached_host("host-local")],
         ..crate::app_state::backend::ShellStatus::default()
-    });
+    };
+    backend.local_shell = Some(paired.clone());
+    backend.shell_first = Some(paired);
     backend.cached_session_rows = Some(vec![cached_summary("session-cached", "/work")]);
     backend.sessions = Some(cached_page("session-remote", "/work"));
     let sessions_entered = Arc::new(tokio::sync::Notify::new());
     let sessions_release = Arc::new(tokio::sync::Notify::new());
     backend.sessions_entered = Some(Arc::clone(&sessions_entered));
     backend.sessions_release = Some(Arc::clone(&sessions_release));
+    // The observation must settle Live after the reattach, like a real watch.
+    backend.observe_live = true;
     let backend = Arc::new(backend);
     let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
 
@@ -14780,7 +14963,32 @@ async fn resume_skips_duplicate_work_while_the_bootstrap_data_branch_is_in_fligh
         .await
         .expect("the data branch reaches its page request");
 
-    // A foreground resume during the cold start must not duplicate that work.
+    // A conversation opened and paused during the cold start still waits for a
+    // foreground wake: the Bootstrap data branch never reattaches it.
+    let session = SessionRef::new("host-local", "session-remote");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open conversation");
+    wait_until(&controller, |_| {
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    })
+    .await;
+    controller
+        .dispatch(AppAction::PauseConversation)
+        .await
+        .expect("pause conversation");
+    // Let the paused observation task settle before the foreground wake.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // A foreground resume during the cold start must not duplicate that work,
+    // but it must still honor the Resume contract and reattach the paused
+    // conversation once the data branch is current.
     controller
         .dispatch(AppAction::Resume)
         .await
@@ -14809,6 +15017,39 @@ async fn resume_skips_duplicate_work_while_the_bootstrap_data_branch_is_in_fligh
             .any(|row| row.session_id == "session-remote")
     })
     .await;
+    // The wake must reattach the paused conversation exactly once and leave it
+    // live; the bounded poll absorbs the background task handoff.
+    let mut observed = (
+        conversation(&controller).availability,
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+    );
+    for _ in 0..100 {
+        if observed
+            == (
+                crate::app_state::snapshot::ConversationAvailability::Live,
+                2,
+            )
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        observed = (
+            conversation(&controller).availability,
+            backend
+                .observe_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+        );
+    }
+    assert_eq!(
+        observed,
+        (
+            crate::app_state::snapshot::ConversationAvailability::Live,
+            2
+        ),
+        "the resume must reattach the paused conversation exactly once"
+    );
 }
 
 #[tokio::test]
@@ -14944,7 +15185,9 @@ async fn network_restored_resets_every_known_host_and_is_idempotent() {
         4
     );
     // An empty shell has nothing to reset and is a no-op.
-    controller.update_state(|state| state.reset_identity());
+    controller.update_state(|state| {
+        let _ = state.reset_identity();
+    });
     controller
         .dispatch(AppAction::NetworkRestored)
         .await
@@ -15664,6 +15907,236 @@ async fn network_restored_reattaches_the_paused_open_conversation() {
     assert_eq!(conversation(&controller).session.as_ref(), Some(&session));
 }
 
+// A second foreground Resume must not abort a first Resume that is already
+// parked in `start_host_monitor` after stopping the previous monitor, even when
+// a cold-start data branch is in flight: `begin_resume` aborts the previous
+// task, so the dedupe decision has to be made before it.
+#[tokio::test]
+async fn a_second_resume_does_not_abandon_the_in_flight_monitor_start() {
+    let mut backend = BarrierBackend::new();
+    backend.observe_live = true;
+    backend.sessions = Some(cached_page("session-1", "/work"));
+    let monitor_entered = Arc::new(tokio::sync::Notify::new());
+    let monitor_release = Arc::new(tokio::sync::Notify::new());
+    backend.monitor_entered = Some(Arc::clone(&monitor_entered));
+    backend.monitor_release = Some(Arc::clone(&monitor_release));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+    controller.update_state(|state| state.shell.apply(paired_host_shell("host-local")));
+
+    let session = SessionRef::new("host-local", "session-1");
+    controller
+        .dispatch(AppAction::OpenConversation { session })
+        .await
+        .expect("open conversation");
+    wait_until(&controller, |controller| {
+        conversation(controller).availability
+            == crate::app_state::snapshot::ConversationAvailability::Live
+    })
+    .await;
+    controller
+        .dispatch(AppAction::PauseConversation)
+        .await
+        .expect("pause conversation");
+
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("first resume");
+    tokio::time::timeout(Duration::from_secs(5), monitor_entered.notified())
+        .await
+        .expect("the first resume reaches its monitor start");
+
+    // The cold-start data branch is in flight for the same Host (the window
+    // before `register_resume`). A second Resume must leave the first task
+    // alone: it is the only owner of the Host monitor right now.
+    let generation = controller.shared.begin_bootstrap();
+    let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+    let parked = tokio::spawn(async move {
+        let _ = hold_rx.await;
+    });
+    controller.shared.register_bootstrap_branch(
+        generation,
+        parked,
+        true,
+        Some("host-local".to_owned()),
+    );
+
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("second resume");
+    monitor_release.notify_one();
+
+    let monitor_running = |controller: &AppController| {
+        controller
+            .shared
+            .host_monitor
+            .lock()
+            .expect("host monitor")
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+    };
+    let mut running = false;
+    for _ in 0..200 {
+        if monitor_running(&controller) {
+            running = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(hold_tx);
+    assert!(
+        running,
+        "the second Resume abandoned the in-flight monitor start"
+    );
+    wait_until(&controller, |controller| {
+        conversation(controller).availability
+            == crate::app_state::snapshot::ConversationAvailability::Live
+    })
+    .await;
+}
+
+// A Host that keeps dropping the watch without an error must not be reattached
+// once per `Connected` snapshot: repeated same-state snapshots are not
+// transitions. Recovery uses the bounded retry scheduled by the watch end, so
+// one reattach happens even while the Host stays connected.
+#[tokio::test]
+async fn repeated_connected_snapshots_do_not_storm_the_conversation_reconnect() {
+    let mut backend = BarrierBackend::new();
+    backend.observe_live = true;
+    backend
+        .observe_flaps
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    backend.sessions = Some(cached_page("session-1", "/work"));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+    controller.update_state(|state| state.shell.apply(paired_host_shell("host-local")));
+
+    // Start the monitor and settle the Host on Connected before opening the
+    // conversation, so later snapshots are same-state, not transitions.
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("resume");
+    wait_until(&controller, |_| {
+        backend
+            .start_monitor_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    })
+    .await;
+    backend.push_connection_state("host-local", crate::api::ConnectionState::Connected);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let session = SessionRef::new("host-local", "session-1");
+    controller
+        .dispatch(AppAction::OpenConversation { session })
+        .await
+        .expect("open conversation");
+    // The watch ends without an error, leaving the conversation recoverable.
+    wait_until(&controller, |controller| {
+        conversation(controller).watch.ended
+    })
+    .await;
+    assert_eq!(
+        conversation(&controller).availability,
+        crate::app_state::snapshot::ConversationAvailability::HostOffline
+    );
+    let observed = backend
+        .observe_calls
+        .load(std::sync::atomic::Ordering::SeqCst);
+
+    // Five identical Connected snapshots are not reconnection transitions.
+    for _ in 0..5 {
+        backend.push_connection_state("host-local", crate::api::ConnectionState::Connected);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            <= observed + 1,
+        "repeated Connected snapshots reattached the conversation per snapshot"
+    );
+
+    // Once the Host stops closing the watch, the bounded retry recovers without
+    // any connection transition.
+    backend
+        .observe_flaps
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    wait_until(&controller, |controller| {
+        conversation(controller).availability
+            == crate::app_state::snapshot::ConversationAvailability::Live
+    })
+    .await;
+}
+
+// A Host that keeps closing the watch without an error must not be retried
+// forever at a fixed interval: retries back off and stop after a bounded number
+// of attempts, while a real connection transition still recovers.
+#[tokio::test]
+async fn repeated_bare_watch_ends_back_off_instead_of_storming() {
+    let mut backend = BarrierBackend::new();
+    backend.observe_live = true;
+    backend
+        .observe_flaps
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    backend.sessions = Some(cached_page("session-1", "/work"));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+    controller.update_state(|state| state.shell.apply(paired_host_shell("host-local")));
+
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("resume");
+    wait_until(&controller, |_| {
+        backend
+            .start_monitor_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    })
+    .await;
+    backend.push_connection_state("host-local", crate::api::ConnectionState::Connected);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let session = SessionRef::new("host-local", "session-1");
+    controller
+        .dispatch(AppAction::OpenConversation { session })
+        .await
+        .expect("open conversation");
+    wait_until(&controller, |controller| {
+        conversation(controller).watch.ended
+    })
+    .await;
+    assert_eq!(
+        conversation(&controller).availability,
+        crate::app_state::snapshot::ConversationAvailability::HostOffline
+    );
+
+    let base = backend.observe_times.lock().expect("observe times").len();
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    let times = backend.observe_times.lock().expect("observe times").clone();
+    let retries: Vec<std::time::Instant> = times.into_iter().skip(base).collect();
+    assert!(
+        retries.len() <= 3,
+        "an unbroken flapping watch retried {} times in 2.2 s: {:?}",
+        retries.len(),
+        retries
+    );
+    if retries.len() >= 2 {
+        let first_gap = retries[1].duration_since(retries[0]);
+        if retries.len() >= 3 {
+            let second_gap = retries[2].duration_since(retries[1]);
+            assert!(
+                second_gap > first_gap + Duration::from_millis(300),
+                "retries did not back off: first gap {first_gap:?}, second gap {second_gap:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_rebuilt_controller_has_no_paused_conversation_to_reattach() {
     let backend = Arc::new(BarrierBackend::new());
@@ -15694,6 +16167,80 @@ async fn a_rebuilt_controller_has_no_paused_conversation_to_reattach() {
             .load(std::sync::atomic::Ordering::SeqCst),
         0,
         "a Core without a paused conversation must not start an observation"
+    );
+}
+
+// A bare observation-stream end carries no error: it is a transient Host
+// restart or link blip, not a terminal state. It must stay recoverable so the
+// monitor's next `Connected` transition reattaches it without a manual
+// reconnect.
+#[tokio::test]
+async fn a_bare_watch_end_recovers_when_the_host_connection_returns() {
+    let mut backend = BarrierBackend::new();
+    backend.observe_live = true;
+    backend.sessions = Some(cached_page("session-1", "/work"));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+    controller.update_state(|state| {
+        state.shell.apply(paired_host_shell("host-local"));
+    });
+
+    // Resume starts the Host monitor that owns the recovery hook.
+    controller
+        .dispatch(AppAction::Resume)
+        .await
+        .expect("resume");
+    wait_until(&controller, |_| {
+        backend
+            .start_monitor_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    })
+    .await;
+
+    let session = SessionRef::new("host-local", "session-1");
+    controller
+        .dispatch(AppAction::OpenConversation { session })
+        .await
+        .expect("open conversation");
+    wait_until(&controller, |controller| {
+        conversation(controller).availability
+            == crate::app_state::snapshot::ConversationAvailability::Live
+    })
+    .await;
+    assert_eq!(
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    // The Host drops the watch while the monitor still sees it connected.
+    backend.end_observations();
+    wait_until(&controller, |controller| {
+        conversation(controller).watch.ended
+    })
+    .await;
+    assert_eq!(
+        conversation(&controller).availability,
+        crate::app_state::snapshot::ConversationAvailability::HostOffline,
+        "a bare watch end must stay recoverable instead of terminal"
+    );
+
+    // The transport blips and comes back: the Connected hook reattaches.
+    backend.push_connection_state("host-local", crate::api::ConnectionState::Disconnected);
+    backend.push_connection_state("host-local", crate::api::ConnectionState::Connected);
+    wait_until(&controller, |controller| {
+        conversation(controller).availability
+            == crate::app_state::snapshot::ConversationAvailability::Live
+    })
+    .await;
+    assert_eq!(
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the recovered connection must reattach the conversation exactly once"
     );
 }
 
@@ -16617,5 +17164,400 @@ async fn a_stale_generation_settle_releases_one_download_slot() {
     assert_eq!(
         running, 3,
         "one stale settle must release exactly one of the four dispatch slots"
+    );
+}
+
+#[tokio::test]
+async fn photo_send_keeps_session_running_across_close_and_reopen_while_in_flight() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let photo = dir.path().join("Camera-20261231.jpg");
+    std::fs::write(&photo, b"fake-jpeg-bytes").expect("write photo");
+
+    let backend = Arc::new(BarrierBackend::new());
+    let scenario =
+        crate::app_state::scenario::scenario_by_id("conversation.idle-ready").expect("scenario");
+    let controller = AppController::with_parts(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>,
+        Arc::new(FixedClock::new(scenario.now_unix_ms)),
+        Some("conversation.idle-ready".to_owned()),
+    );
+    controller.seed(&scenario);
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .dispatch(AppAction::StageLocalUpload {
+            staging_path: photo.to_string_lossy().to_string(),
+            name: "Camera-20261231.jpg".to_owned(),
+            media_type: "image/jpeg".to_owned(),
+            size_bytes: 15,
+            kind: crate::app_state::snapshot::AppDraftLocalUploadKind::Camera,
+        })
+        .await
+        .expect("stage photo");
+
+    let send_task = {
+        let controller = controller.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::SendMessage {
+                    text: String::new(),
+                    delivery: AppDeliveryChoice::Send,
+                })
+                .await
+        })
+    };
+    backend.send_entered.notified().await;
+
+    let StoreSnapshot::SessionList(list) = controller.snapshot(StoreScope::SessionList) else {
+        panic!("expected session list snapshot");
+    };
+    let list_row = list
+        .rows
+        .into_iter()
+        .find(|row| row.session_id == "session-idle")
+        .expect("session row");
+    assert!(
+        list_row.running,
+        "in-flight photo send must immediately mark session running"
+    );
+    assert_eq!(list_row.status, SessionStatus::Running);
+
+    // Exit the conversation page BEFORE the photo finishes sending.
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close conversation");
+    let StoreSnapshot::SessionList(list_after_close) = controller.snapshot(StoreScope::SessionList)
+    else {
+        panic!("expected session list snapshot");
+    };
+    let row_after_close = list_after_close
+        .rows
+        .into_iter()
+        .find(|row| row.session_id == "session-idle")
+        .expect("session row");
+    assert!(
+        row_after_close.running,
+        "closing conversation while photo upload is in flight must not lose Running status"
+    );
+    assert_eq!(row_after_close.status, SessionStatus::Running);
+
+    // Reopen the conversation while the photo is STILL uploading.
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("reopen conversation");
+    let reopened = conversation(&controller);
+    assert!(
+        reopened.running,
+        "reopened conversation must still project running while photo upload is in flight"
+    );
+    assert!(
+        reopened.timeline.iter().any(|item| {
+            item.state == ItemState::Pending
+                && item.blocks.iter().any(|block| {
+                    matches!(
+                        &block.payload,
+                        crate::app_state::snapshot::BlockPayload::Attachment { name, .. }
+                            if name == "Camera-20261231.jpg"
+                    )
+                })
+        }),
+        "reopened conversation must preserve the pending photo bubble"
+    );
+
+    // Complete the upload and verify receipt settles cleanly.
+    backend.send_release.notify_one();
+    send_task.await.expect("join").expect("send ok");
+    let settled = conversation(&controller);
+    assert_eq!(settled.command.status, AppCommandStatus::Settled);
+}
+
+#[tokio::test]
+async fn photo_send_failed_after_close_persists_retryable_bubble_and_clears_running() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let photo = dir.path().join("Camera-fail.jpg");
+    std::fs::write(&photo, b"fake-jpeg-bytes").expect("write photo");
+
+    let mut backend = BarrierBackend::new();
+    backend.send_failure = SendFailure::Timeout;
+    let backend = Arc::new(backend);
+    let scenario =
+        crate::app_state::scenario::scenario_by_id("conversation.idle-ready").expect("scenario");
+    let controller = AppController::with_parts(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>,
+        Arc::new(FixedClock::new(scenario.now_unix_ms)),
+        Some("conversation.idle-ready".to_owned()),
+    );
+    controller.seed(&scenario);
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .dispatch(AppAction::StageLocalUpload {
+            staging_path: photo.to_string_lossy().to_string(),
+            name: "Camera-fail.jpg".to_owned(),
+            media_type: "image/jpeg".to_owned(),
+            size_bytes: 15,
+            kind: crate::app_state::snapshot::AppDraftLocalUploadKind::Camera,
+        })
+        .await
+        .expect("stage photo");
+
+    let send_task = {
+        let controller = controller.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::SendMessage {
+                    text: String::new(),
+                    delivery: AppDeliveryChoice::Send,
+                })
+                .await
+        })
+    };
+    backend.send_entered.notified().await;
+
+    // Exit before the upload fails.
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close conversation");
+    backend.send_release.notify_one();
+    assert!(send_task.await.expect("join").is_err());
+
+    // Running status clears in session list once the send fails.
+    let StoreSnapshot::SessionList(list) = controller.snapshot(StoreScope::SessionList) else {
+        panic!("expected session list snapshot");
+    };
+    let list_row = list
+        .rows
+        .into_iter()
+        .find(|row| row.session_id == "session-idle")
+        .expect("session row");
+    assert!(!list_row.running);
+    assert!(
+        list_row.has_failed_send,
+        "failed photo send after closing conversation must surface has_failed_send in session list"
+    );
+
+    // Reopening the session surfaces the retryable Failed photo bubble intact.
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("reopen conversation");
+    let reopened = conversation(&controller);
+    assert!(
+        reopened.timeline.iter().any(|item| {
+            item.state == ItemState::Failed
+                && item.blocks.iter().any(|block| {
+                    matches!(
+                        &block.payload,
+                        crate::app_state::snapshot::BlockPayload::Attachment { name, .. }
+                            if name == "Camera-fail.jpg"
+                    )
+                })
+        }),
+        "reopened conversation must keep the failed photo bubble for retry"
+    );
+    assert!(
+        photo.is_file(),
+        "staging photo file must remain on disk until the retry succeeds or user discards it"
+    );
+}
+
+#[tokio::test]
+async fn clear_draft_after_close_preserves_staged_photo_attachments() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let photo = dir.path().join("Camera-draft.jpg");
+    std::fs::write(&photo, b"fake-jpeg-bytes").expect("write photo");
+
+    let backend = Arc::new(BarrierBackend::new());
+    let scenario =
+        crate::app_state::scenario::scenario_by_id("conversation.idle-ready").expect("scenario");
+    let controller = AppController::with_parts(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>,
+        Arc::new(FixedClock::new(scenario.now_unix_ms)),
+        Some("conversation.idle-ready".to_owned()),
+    );
+    controller.seed(&scenario);
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .dispatch(AppAction::StageLocalUpload {
+            staging_path: photo.to_string_lossy().to_string(),
+            name: "Camera-draft.jpg".to_owned(),
+            media_type: "image/jpeg".to_owned(),
+            size_bytes: 15,
+            kind: crate::app_state::snapshot::AppDraftLocalUploadKind::Camera,
+        })
+        .await
+        .expect("stage photo");
+
+    // Simulate a racing ClearDraft arriving after CloseConversation.
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close");
+    controller
+        .dispatch(AppAction::ClearDraft {
+            session: session.clone(),
+        })
+        .await
+        .expect("clear draft");
+
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("reopen");
+    controller
+        .dispatch(AppAction::LoadDraft {
+            session: session.clone(),
+        })
+        .await
+        .expect("load draft");
+    let conv = conversation(&controller);
+    assert_eq!(
+        conv.draft_local_uploads.len(),
+        1,
+        "ClearDraft after CloseConversation must not wipe persisted photo attachments"
+    );
+    assert_eq!(conv.draft_local_uploads[0].name, "Camera-draft.jpg");
+}
+
+#[tokio::test]
+async fn bootstrap_hydrates_persisted_outbox_and_projects_failed_send_badge() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let photo = dir.path().join("Camera-coldstart.jpg");
+    std::fs::write(&photo, b"fake-jpeg-bytes").expect("write photo");
+
+    let backend = Arc::new(BarrierBackend::new());
+    let session = SessionRef::new("host-local", "session-idle");
+    backend
+        .send_records
+        .lock()
+        .expect("send records")
+        .insert("0123456789abcdef0123456789abcdef".to_owned());
+    backend.saved_outbox.lock().expect("saved outbox").extend([
+        crate::app_state::stores::outbox::OutboxEntry {
+            client_id: "local-10".to_owned(),
+            sequence: 10,
+            operation_id: "fedcba9876543210fedcba9876543210".to_owned(),
+            session: session.clone(),
+            text: String::new(),
+            delivery: AppDeliveryChoice::Send,
+            attachments: crate::app_state::backend::SendAttachments {
+                local_uploads: vec![crate::app_state::snapshot::AppDraftLocalUpload {
+                    id: "u-cold".to_owned(),
+                    name: "Camera-coldstart.jpg".to_owned(),
+                    media_type: "image/jpeg".to_owned(),
+                    size_bytes: 15,
+                    kind: crate::app_state::snapshot::AppDraftLocalUploadKind::Camera,
+                    staging_path: photo.to_string_lossy().to_string(),
+                    thumbnail_path: None,
+                    upload_state: crate::app_state::snapshot::AppDraftUploadState::Staged,
+                    error: None,
+                }],
+                remote_refs: Vec::new(),
+            },
+            created_at_unix_ms: 1_000,
+            state: crate::app_state::stores::outbox::OutboxState::Sending,
+            interrupt_after_send: false,
+            stop_dispatched: false,
+            queued_behind_turn: false,
+            accepted_pending_host_sync: false,
+        },
+        crate::app_state::stores::outbox::OutboxEntry {
+            client_id: "local-11".to_owned(),
+            sequence: 11,
+            operation_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            session: session.clone(),
+            text: "interrupted on wire".to_owned(),
+            delivery: AppDeliveryChoice::Send,
+            attachments: crate::app_state::backend::SendAttachments::default(),
+            created_at_unix_ms: 1_001,
+            state: crate::app_state::stores::outbox::OutboxState::Sending,
+            interrupt_after_send: false,
+            stop_dispatched: false,
+            queued_behind_turn: false,
+            accepted_pending_host_sync: false,
+        },
+    ]);
+
+    let scenario =
+        crate::app_state::scenario::scenario_by_id("conversation.idle-ready").expect("scenario");
+    let controller = AppController::with_parts(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>,
+        Arc::new(FixedClock::new(scenario.now_unix_ms)),
+        Some("conversation.idle-ready".to_owned()),
+    );
+    controller
+        .dispatch(AppAction::Bootstrap)
+        .await
+        .expect("bootstrap");
+    controller.seed(&scenario);
+    controller.shared.update(|_| {});
+
+    let StoreSnapshot::SessionList(list) = controller.snapshot(StoreScope::SessionList) else {
+        panic!("expected session list snapshot");
+    };
+    let row = list
+        .rows
+        .into_iter()
+        .find(|row| row.session_id == "session-idle")
+        .expect("session row");
+    assert!(
+        row.has_failed_send,
+        "Bootstrap must project has_failed_send for interrupted persisted outbox entries"
+    );
+
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open conversation");
+    let conv = conversation(&controller);
+    assert!(
+        conv.timeline.iter().any(|item| {
+            item.client_id.as_deref() == Some("local-10") && item.state == ItemState::Failed
+        }),
+        "photo upload interrupted before wire must hydrate as Failed"
+    );
+    assert!(
+        conv.timeline.iter().any(|item| {
+            item.client_id.as_deref() == Some("local-11") && item.state == ItemState::Uncertain
+        }),
+        "send with durable SendRecord must hydrate as Uncertain"
+    );
+
+    // Discarding both entries clears has_failed_send on the session list.
+    controller
+        .dispatch(AppAction::DiscardLocalItem {
+            item_id: "local-10".to_owned(),
+            restore_to_draft: false,
+        })
+        .await
+        .expect("discard failed photo");
+    controller
+        .dispatch(AppAction::DiscardLocalItem {
+            item_id: "local-11".to_owned(),
+            restore_to_draft: false,
+        })
+        .await
+        .expect("discard uncertain");
+    let StoreSnapshot::SessionList(list_after) = controller.snapshot(StoreScope::SessionList)
+    else {
+        panic!("expected session list snapshot");
+    };
+    let row_after = list_after
+        .rows
+        .into_iter()
+        .find(|row| row.session_id == "session-idle")
+        .expect("session row");
+    assert!(
+        !row_after.has_failed_send,
+        "discarding all failed/uncertain entries must clear has_failed_send"
     );
 }

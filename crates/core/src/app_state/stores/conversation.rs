@@ -257,6 +257,8 @@ pub(crate) struct ConversationStore {
     completion_can_browse_host: bool,
     /// Staged local attachments of the composer draft.
     draft_local_uploads: Vec<AppDraftLocalUpload>,
+    /// Target UTF-16 caret offset after a Core-driven draft rewrite.
+    draft_cursor_utf16: Option<u32>,
     /// Remote Host references of the composer draft.
     draft_remote_refs: Vec<AppDraftRemoteRef>,
     /// Recently accepted local uploads awaiting committed user message arrival
@@ -335,6 +337,7 @@ impl Default for ConversationStore {
             completion_catalog: Vec::new(),
             completion_can_browse_host: false,
             draft_local_uploads: Vec::new(),
+            draft_cursor_utf16: None,
             draft_remote_refs: Vec::new(),
             pending_sent_uploads: Vec::new(),
             upload_counter: 0,
@@ -693,8 +696,20 @@ impl ConversationStore {
             timeline: self.timeline.clone(),
             preview: self.preview.clone(),
             draft: self.draft.clone(),
+            draft_cursor_utf16: self.draft_cursor_utf16,
             completion: self.completion.clone(),
             draft_local_uploads: self.draft_local_uploads.clone(),
+            remaining_image_slots: {
+                let used = self
+                    .draft_local_uploads
+                    .iter()
+                    .filter(|upload| {
+                        upload.kind.is_image()
+                            || crate::api::is_image_media_type(&upload.media_type)
+                    })
+                    .count();
+                crate::api::MAX_ATTACHMENT_IMAGES.saturating_sub(used) as u32
+            },
             draft_remote_refs: self.draft_remote_refs.clone(),
             draft_inline_tokens: self
                 .draft
@@ -961,6 +976,7 @@ impl ConversationStore {
         self.completion_catalog.clear();
         self.completion_can_browse_host = false;
         self.draft_local_uploads.clear();
+        self.draft_cursor_utf16 = None;
         self.draft_remote_refs.clear();
         self.pending_sent_uploads.clear();
         self.queue = None;
@@ -1131,6 +1147,9 @@ impl ConversationStore {
         } else {
             Some(text.clone())
         };
+        if changed_draft {
+            self.draft_cursor_utf16 = None;
+        }
         self.completion_can_browse_host = can_browse_host;
         let Some(detected) = detect_trigger(&text, cursor_utf16) else {
             let dismissed = self.completion.take().is_some();
@@ -1209,6 +1228,15 @@ impl ConversationStore {
         self.completion_can_browse_host
     }
 
+    /// Currently projected `@` completion items, if an `@` popup is open.
+    pub(crate) fn current_at_items(&self) -> Vec<AppCompletionItem> {
+        self.completion
+            .as_ref()
+            .filter(|completion| completion.trigger == AppCompletionTrigger::At)
+            .map(|completion| completion.items.clone())
+            .unwrap_or_default()
+    }
+
     /// Commit one completion item and project its draft transition.
     ///
     /// Returns the instant command to dispatch, if any. The popup is dismissed
@@ -1229,16 +1257,29 @@ impl ConversationStore {
         match &commit {
             Some(CompletionCommit::Skill { draft: next, .. }) => {
                 self.draft = projected_draft(next);
+                self.draft_cursor_utf16 =
+                    Some(next.chars().map(char::len_utf16).sum::<usize>() as u32);
             }
             Some(CompletionCommit::CommandArgs { draft: next, .. }) => {
                 self.draft = Some(next.clone());
+                self.draft_cursor_utf16 =
+                    Some(next.chars().map(char::len_utf16).sum::<usize>() as u32);
             }
             Some(CompletionCommit::Instant { draft: next, .. }) => {
                 self.draft = projected_draft(next);
+                self.draft_cursor_utf16 =
+                    Some(next.chars().map(char::len_utf16).sum::<usize>() as u32);
             }
-            Some(CompletionCommit::RemoteRef { draft: next })
-            | Some(CompletionCommit::DrillDirectory { draft: next, .. }) => {
+            Some(CompletionCommit::RemoteRef {
+                draft: next,
+                cursor_utf16,
+            })
+            | Some(CompletionCommit::DrillDirectory {
+                draft: next,
+                cursor_utf16,
+            }) => {
                 self.draft = projected_draft(next);
+                self.draft_cursor_utf16 = Some(*cursor_utf16);
             }
             None => {}
         }
@@ -1313,6 +1354,7 @@ impl ConversationStore {
     }
 
     /// Append remote references selected in the browser picker.
+    #[cfg(test)]
     pub(crate) fn apply_remote_refs(&mut self, refs: Vec<AppDraftRemoteRef>) -> usize {
         let appended = merge_remote_refs(&mut self.draft_remote_refs, refs);
         if appended > 0 {
@@ -1367,12 +1409,26 @@ impl ConversationStore {
                     &replacement,
                 ) {
                     self.draft = projected_draft(&next);
+                    self.draft_cursor_utf16 = Some(
+                        completion.replace_start_utf16
+                            + replacement.chars().map(char::len_utf16).sum::<usize>() as u32,
+                    );
                 }
             }
             self.bump();
             return true;
         }
-        self.apply_remote_refs(refs) > 0
+        // Opened from `+` -> Host Files: the browser's selection is the
+        // authoritative remote reference set for this draft, so unchecking
+        // previously attached items removes them cleanly.
+        let mut replaced = Vec::new();
+        merge_remote_refs(&mut replaced, refs);
+        if self.draft_remote_refs == replaced {
+            return false;
+        }
+        self.draft_remote_refs = replaced;
+        self.bump();
+        true
     }
 
     /// Project one attachment's upload progress.
@@ -1634,6 +1690,7 @@ impl ConversationStore {
     pub(crate) fn clear_draft_attachments(&mut self) {
         let changed = !self.draft_local_uploads.is_empty() || !self.draft_remote_refs.is_empty();
         self.draft_local_uploads.clear();
+        self.draft_cursor_utf16 = None;
         self.draft_remote_refs.clear();
         if changed {
             self.bump();
@@ -1768,7 +1825,17 @@ impl ConversationStore {
             self.availability,
             ConversationAvailability::Live | ConversationAvailability::Reconnecting
         ) {
-            self.availability = ConversationAvailability::Unavailable;
+            // A bare observation-stream end carries no error: the Host dropped
+            // or restarted the watch, so the loss is transient and the Host may
+            // already be back. Classify it recoverable so the monitor's next
+            // `Connected` transition, a foreground resume, or a network restore
+            // reattaches it. Only an explicit terminal error keeps the terminal
+            // `Unavailable` projection.
+            self.availability = if self.error.is_some() {
+                ConversationAvailability::Unavailable
+            } else {
+                ConversationAvailability::HostOffline
+            };
             if !self.timeline.is_empty() {
                 self.history.cached = true;
             }
@@ -1926,14 +1993,26 @@ impl ConversationStore {
                     state.run_phase,
                     RunPhase::Idle | RunPhase::SourceUnavailable | RunPhase::Unspecified
                 );
-                let approvals: Vec<ApprovalInfo> = state
-                    .approvals
-                    .iter()
-                    .filter(|approval| {
-                        !self.approval_resolved(&approval.approval_id, approval.version)
-                    })
-                    .map(approval_info)
-                    .collect();
+                let approvals_loaded = self.approvals_loaded || state.approvals_loaded;
+                let approvals: Vec<ApprovalInfo> =
+                    if state.approvals_loaded || !self.approvals_loaded {
+                        state
+                            .approvals
+                            .iter()
+                            .filter(|approval| {
+                                !self.approval_resolved(&approval.approval_id, approval.version)
+                            })
+                            .map(approval_info)
+                            .collect()
+                    } else {
+                        // An authoritative load already established the pending
+                        // set. A fresh or resumed observation attaches with an
+                        // empty approval cache while its bounded ApprovalList
+                        // read is in flight (or retrying); that baseline State
+                        // is not authoritative and must not silently clear a
+                        // known approval prompt.
+                        self.approvals.clone()
+                    };
                 let recovered_live = self.restore_live_on_event();
                 let before_running = self.running();
                 let before_working = self.working();
@@ -1957,7 +2036,6 @@ impl ConversationStore {
                 if cleared_preview {
                     self.preview = LivePreview::default();
                 }
-                let approvals_loaded = self.approvals_loaded || state.approvals_loaded;
                 let changed = before_running != effective_running
                     || before_working != effective_working
                     || self.approvals != approvals
@@ -2233,6 +2311,21 @@ impl ConversationStore {
     fn apply_questions(&mut self, mut view: QuestionView) {
         view.batches
             .retain(|batch| !self.question_resolved(&batch.batch_id, batch.version));
+        // Only `Current` may establish an empty pending collection. A fresh or
+        // resumed observation attaches with a non-authoritative `loading`
+        // baseline (and an outage can deliver `unavailable` with no accepted
+        // state) before the bounded question read returns; neither may erase a
+        // batch the user still has to answer. `Unsupported` is authoritative
+        // that the Agent cannot ask questions, so it does clear them.
+        if !matches!(
+            view.freshness,
+            CoreFreshness::Current | CoreFreshness::Unsupported
+        ) && view.batches.is_empty()
+            && !self.questions.batches.is_empty()
+        {
+            view.batches = std::mem::take(&mut self.questions.batches);
+            view.stamp = self.questions.stamp.clone();
+        }
         self.questions = view;
     }
 
@@ -3420,6 +3513,122 @@ impl ConversationStore {
         }
     }
 
+    pub(crate) fn sync_client_counter(&mut self, min_sequence: u64) {
+        self.client_counter = self.client_counter.max(min_sequence);
+    }
+
+    pub(crate) fn send_sequence(&self, client_id: &str) -> u64 {
+        self.send_index(client_id)
+            .map(|index| self.sends[index].sequence)
+            .unwrap_or(self.client_counter)
+    }
+
+    /// Re-project durable outbox entries belonging to the just-opened session
+    /// into this viewport's `sends`, `timeline`, and `command` state so closing
+    /// and reopening a conversation never loses in-flight or failed
+    /// submissions.
+    pub(crate) fn hydrate_outbox_entries(
+        &mut self,
+        entries: &[crate::app_state::stores::outbox::OutboxEntry],
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for entry in entries {
+            self.client_counter = self.client_counter.max(entry.sequence);
+            if self.sends.iter().any(|send| send.id == entry.client_id)
+                || self.carried_deferred_stops.iter().any(|carried| {
+                    carried.session == entry.session && carried.client_id == entry.client_id
+                })
+            {
+                continue;
+            }
+            let (state, receipt_pending, optimistic) = match &entry.state {
+                crate::app_state::stores::outbox::OutboxState::Sending => (
+                    SendState::Queued,
+                    true,
+                    entry.delivery != AppDeliveryChoice::Queue,
+                ),
+                crate::app_state::stores::outbox::OutboxState::Accepted { .. } => {
+                    (SendState::Accepted, false, false)
+                }
+                crate::app_state::stores::outbox::OutboxState::Uncertain { .. } => {
+                    (SendState::Queued, false, false)
+                }
+                crate::app_state::stores::outbox::OutboxState::Failed { .. } => {
+                    (SendState::Failed, false, false)
+                }
+            };
+            self.sends.push(Send {
+                id: entry.client_id.clone(),
+                sequence: entry.sequence,
+                operation_id: Some(entry.operation_id.clone()),
+                text: entry.text.clone(),
+                delivery: entry.delivery,
+                interrupt_after_send: entry.interrupt_after_send,
+                receipt_pending,
+                state,
+                optimistic,
+                owns_turn: false,
+                attachments: entry.attachments.clone(),
+            });
+            if entry.projects_timeline_bubble()
+                && !self
+                    .timeline
+                    .iter()
+                    .any(|item| item.client_id.as_deref() == Some(entry.client_id.as_str()))
+            {
+                let mut item = optimistic_user_item_with_attachments(
+                    &entry.client_id,
+                    &entry.text,
+                    &entry.attachments,
+                    entry.created_at_unix_ms,
+                );
+                item.state = entry.timeline_item_state();
+                item.operation_id = Some(entry.operation_id.clone());
+                self.timeline.push(item);
+            }
+            if matches!(
+                entry.state,
+                crate::app_state::stores::outbox::OutboxState::Accepted { .. }
+            ) && !entry.attachments.local_uploads.is_empty()
+            {
+                self.pending_sent_uploads
+                    .extend(entry.attachments.local_uploads.iter().cloned());
+            }
+            changed = true;
+        }
+        if let Some(newest) = entries.last() {
+            let (command_id, message_id, error) = match &newest.state {
+                crate::app_state::stores::outbox::OutboxState::Sending => (None, None, None),
+                crate::app_state::stores::outbox::OutboxState::Accepted {
+                    command_id,
+                    message_id,
+                } => (command_id.clone(), message_id.clone(), None),
+                crate::app_state::stores::outbox::OutboxState::Uncertain { command_id, error } => {
+                    (command_id.clone(), None, error.clone())
+                }
+                crate::app_state::stores::outbox::OutboxState::Failed { error } => {
+                    (None, None, Some(error.clone()))
+                }
+            };
+            self.command = AppCommandView {
+                status: newest.command_status(),
+                command_id,
+                request_id: Some(newest.operation_id.clone()),
+                message_id,
+                delivery: Some(newest.delivery),
+                error,
+                reply_error: None,
+            };
+        }
+        if changed {
+            crate::app_state::timeline::resort(&mut self.timeline);
+            self.bump();
+        }
+    }
+
     pub(crate) fn close(&mut self) {
         // A closed conversation owns no further interrupt target; pending
         // carried stops are dropped with the transient send rows.
@@ -3445,6 +3654,7 @@ impl ConversationStore {
         self.completion_catalog.clear();
         self.completion_can_browse_host = false;
         self.draft_local_uploads.clear();
+        self.draft_cursor_utf16 = None;
         self.draft_remote_refs.clear();
         self.pending_sent_uploads.clear();
         self.queue = None;
@@ -4370,6 +4580,82 @@ mod tests {
     }
 
     #[test]
+    fn a_loading_question_baseline_does_not_erase_an_accepted_batch() {
+        let mut store = opened();
+        store.status = LoadStatus::Ready;
+        let stamp = QuestionStamp {
+            observation_epoch: "observation".into(),
+            revision: 1,
+        };
+        store.apply_event(&event(SessionEventPayload::Questions(
+            QuestionView::current(
+                stamp,
+                vec![QuestionBatchInfo {
+                    session_id: "session".into(),
+                    batch_id: "batch".into(),
+                    source_epoch: "observation".into(),
+                    version: 1,
+                    digest: vec![0; 32],
+                    phase: "QUESTION_OPEN".into(),
+                    questions: vec![QuestionItemInfo {
+                        id: "q1".into(),
+                        question: "Continue?".into(),
+                        detail: None,
+                        header: None,
+                        options: Vec::new(),
+                        multi_select: false,
+                        intent: None,
+                    }],
+                    answerable: true,
+                    content_unavailable: false,
+                }],
+            ),
+        )));
+        assert_eq!(store.snapshot().questions.batches.len(), 1);
+        assert!(matches!(
+            store.activity_inputs(),
+            Some(ActivityInputs {
+                phase: SessionActivityPhase::AwaitingQuestion,
+                ..
+            })
+        ));
+
+        // A fresh observation attaches with a non-authoritative `loading`
+        // baseline before its bounded question read returns. Only `Current`
+        // may establish an empty pending collection, so the accepted batch
+        // and its attention state must survive.
+        store.apply_event(&event(SessionEventPayload::Questions(
+            QuestionView::loading(),
+        )));
+        assert_eq!(
+            store.snapshot().questions.batches.len(),
+            1,
+            "a non-authoritative question view must not erase an accepted batch"
+        );
+        assert!(matches!(
+            store.activity_inputs(),
+            Some(ActivityInputs {
+                phase: SessionActivityPhase::AwaitingQuestion,
+                ..
+            })
+        ));
+
+        // An unavailable re-attach that carries no accepted state must not
+        // wipe it either: the outage can outlast the re-attach attempt.
+        store.apply_event(&event(SessionEventPayload::Questions(
+            QuestionView::unavailable(None, Vec::new(), "host_offline"),
+        )));
+        assert_eq!(store.snapshot().questions.batches.len(), 1);
+
+        // An Agent that does not support questions cannot answer them: the
+        // stale batch must not remain actionable.
+        store.apply_event(&event(SessionEventPayload::Questions(
+            QuestionView::unsupported("unsupported"),
+        )));
+        assert!(store.snapshot().questions.batches.is_empty());
+    }
+
+    #[test]
     fn same_batch_id_with_a_changed_guard_gets_a_new_guard_token() {
         fn batch(version: u64, source_epoch: &str, digest_byte: u8) -> QuestionBatchInfo {
             QuestionBatchInfo {
@@ -4618,6 +4904,37 @@ mod tests {
             store.snapshot().approvals.is_empty(),
             "an older State snapshot must not resurrect a resolved approval"
         );
+    }
+
+    #[test]
+    fn an_unloaded_state_does_not_erase_a_known_pending_approval() {
+        let mut store = opened();
+        store.apply_event(&conversation(ViewUpdate::State(state(
+            true,
+            vec![approval()],
+        ))));
+        assert_eq!(store.snapshot().approvals.len(), 1);
+
+        // A fresh or resumed observation attaches with an empty approval cache
+        // and a bounded ApprovalList read that is still in flight (or being
+        // retried). Its baseline State is therefore not authoritative about the
+        // pending set and must not silently clear the known approval prompt.
+        let unloaded = SessionState {
+            approvals_loaded: false,
+            ..state(true, Vec::new())
+        };
+        let deltas = store.apply_event(&conversation(ViewUpdate::State(unloaded)));
+        assert_eq!(
+            store.snapshot().approvals.len(),
+            1,
+            "a retried approval read must not erase a known pending approval"
+        );
+        assert!(matches!(
+            deltas
+                .iter()
+                .find(|delta| matches!(delta, LiveDelta::ApprovalsChanged { .. })),
+            Some(LiveDelta::ApprovalsChanged { approvals, .. }) if approvals.len() == 1
+        ));
     }
 
     #[test]
@@ -5903,7 +6220,15 @@ mod tests {
         let snapshot = store.snapshot();
         assert!(snapshot.watch.ended);
         assert!(!snapshot.watch.live);
-        assert_eq!(snapshot.availability, ConversationAvailability::Unavailable);
+        // A bare stream end carries no error, so it is a transient watch loss:
+        // it stays recoverable and keeps the non-terminal offline projection.
+        assert_eq!(snapshot.availability, ConversationAvailability::HostOffline);
+        assert!(store.needs_auto_reconnect("host"));
+        assert!(store.needs_resume_reconnect("host"));
+        assert!(matches!(
+            store.connection_presentation(),
+            crate::app_state::snapshot::SessionConnectionPresentation::HostOffline { .. }
+        ));
         assert!(!snapshot.running);
         store.open_failed(AppError::from_code("host_offline"));
         assert_eq!(store.snapshot().status, LoadStatus::Failed);
@@ -8211,6 +8536,35 @@ mod tests {
         ));
         assert!(store.remove_draft_item(&id));
         assert!(!store.remove_draft_item(&id));
+        assert!(store.apply_remote_browser_refs(vec![
+            AppDraftRemoteRef {
+                id: "r1".to_owned(),
+                host_name: "Host".to_owned(),
+                display_path: "a.rs".to_owned(),
+                full_path: "/work/a.rs".to_owned(),
+                kind: crate::app_state::snapshot::AppRemoteEntryKind::File,
+            },
+            AppDraftRemoteRef {
+                id: "r2".to_owned(),
+                host_name: "Host".to_owned(),
+                display_path: "b.rs".to_owned(),
+                full_path: "/work/b.rs".to_owned(),
+                kind: crate::app_state::snapshot::AppRemoteEntryKind::File,
+            },
+        ]));
+        assert_eq!(store.snapshot().draft_remote_refs.len(), 2);
+        // Unchecking one item replaces the draft remote reference set.
+        assert!(store.apply_remote_browser_refs(vec![AppDraftRemoteRef {
+            id: "r1".to_owned(),
+            host_name: "Host".to_owned(),
+            display_path: "a.rs".to_owned(),
+            full_path: "/work/a.rs".to_owned(),
+            kind: crate::app_state::snapshot::AppRemoteEntryKind::File,
+        }]));
+        assert_eq!(store.snapshot().draft_remote_refs.len(), 1);
+        // Unchecking all items clears draft_remote_refs cleanly.
+        assert!(store.apply_remote_browser_refs(Vec::new()));
+        assert!(store.snapshot().draft_remote_refs.is_empty());
         assert!(store
             .stage_local_upload(
                 "/tmp/big.png".to_owned(),

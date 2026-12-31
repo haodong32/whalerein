@@ -58,6 +58,48 @@ struct NotificationSettingsState: Equatable, Sendable {
         alertsEnabled
             || (liveActivitiesEnabled && liveActivitySystem != .unsupported)
     }
+
+    /// Whether the alert preferences can take effect. A denied system
+    /// permission silently drops every alert before delivery, so the page
+    /// renders the stored preferences as off and locks their switches instead
+    /// of claiming they are on; the preference survives, so re-enabling
+    /// notifications in iOS Settings restores it. `.notDetermined` stays
+    /// interactive because the page offers the one-time enable action.
+    var notificationAlertsInEffect: Bool {
+        authorization != .denied
+    }
+
+    /// The value the master alert switch renders: the stored preference while
+    /// the OS delivers alerts, and off while the system gate would drop them.
+    var alertsSwitchOn: Bool {
+        alertsEnabled && notificationAlertsInEffect
+    }
+
+    /// The value the child alert switches render. Like the master switch, a
+    /// denied system permission projects them as off without clearing the
+    /// stored preference.
+    var approvalsSwitchOn: Bool {
+        approvalsEnabled && notificationAlertsInEffect
+    }
+
+    var completionSwitchOn: Bool {
+        completionEnabled && notificationAlertsInEffect
+    }
+
+    /// Whether the child alert rows can be changed: the master switch gates
+    /// them, and a denied system permission makes every alert preference
+    /// ineffective.
+    var childAlertSwitchesEnabled: Bool {
+        alertsEnabled && notificationAlertsInEffect
+    }
+
+    /// Whether the Live Activity switch can change its preference. An
+    /// unsupported platform and a system-disabled capability both render it
+    /// disabled (the preference survives either way and takes effect again
+    /// once iOS Settings allows Live Activities).
+    var liveActivitySwitchEnabled: Bool {
+        liveActivitySystem == .available
+    }
 }
 
 struct NotificationSettingsActions {

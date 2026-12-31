@@ -12,11 +12,11 @@ struct ComposerInputRowView: View {
     let hostId: String
     let sessionId: String
     @Binding var focused: Bool
+    @Binding var attachExpanded: Bool
     let intake: ComposerAttachmentIntake
     @Binding var previewingItem: ComposerDraftItem?
     @Binding var showsRemoteBrowser: Bool
 
-    @State private var attachExpanded = false
     @State private var feedback = 0
 
     private var conversation: ConversationSnapshot? {
@@ -68,7 +68,7 @@ struct ComposerInputRowView: View {
     }
 
     private var hasDraftTrayContent: Bool {
-        !bridge.composerDraftItems.isEmpty
+        !bridge.composerDraftItems.isEmpty || intake.isStaging
     }
 
     var body: some View {
@@ -95,6 +95,7 @@ struct ComposerInputRowView: View {
                 trigger: completion.trigger,
                 title: completion.title,
                 query: completion.query,
+                status: completion.status,
                 items: completion.items,
                 offlineMessage: completion.offlineMessage,
                 footerActionTitle: completion.footerActionTitle,
@@ -117,6 +118,7 @@ struct ComposerInputRowView: View {
             if hasDraftTrayContent {
                 ComposerDraftTrayView(
                     items: bridge.composerDraftItems,
+                    isStaging: intake.isStaging,
                     onPreview: { previewingItem = $0 },
                     onRemove: { bridge.removeDraftItem($0) }
                 )
@@ -133,27 +135,12 @@ struct ComposerInputRowView: View {
                 ComposerAttachAnchorView(
                     hostName: hostName,
                     isHostOnline: !isConfirmedOffline,
-                    hasClipboardImage: PlatformPasteboard.hasImages,
                     isCameraAvailable: intake.isCameraAvailable,
                     embedded: true,
-                    isExpanded: $attachExpanded,
-                    onSelectRemoteFiles: {
-                        bridge.openRemoteBrowserForSession(mode: .multiSelectReference)
-                        showsRemoteBrowser = true
-                    },
-                    onSelectPhotos: { intake.isShowingPhotos = true },
-                    onSelectCamera: {
-                        Task { await intake.requestCamera() }
-                    },
-                    onSelectLocalFiles: { intake.isShowingFiles = true },
-                    onPasteClipboardImage: {
-                        guard let image = PlatformPasteboard.image else { return }
-                        Task { await intake.stagePastedImage(image) }
-                    }
+                    isExpanded: $attachExpanded
                 )
                 .padding(.leading, 5)
                 .padding(.bottom, 5)
-                .zIndex(5)
 
                 ComposerTextView(
                     text: Binding(
@@ -180,7 +167,9 @@ struct ComposerInputRowView: View {
                     },
                     onSelectionChange: { text, cursorUTF16 in
                         bridge.updateComposerCursor(text: text, cursorUTF16: cursorUTF16)
-                    }
+                    },
+                    pendingCursorUTF16: bridge.pendingDraftCursorUTF16,
+                    onConsumeCursor: { bridge.pendingDraftCursorUTF16 = nil }
                 )
 
                 actionButton

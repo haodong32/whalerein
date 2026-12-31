@@ -19,6 +19,9 @@ struct ConversationView: View {
     var onFork: () -> Void = {}
 
     @State private var composerFocused = false
+    @State private var attachExpanded = false
+    @State private var showsRemoteBrowser = false
+    @State private var intake = ComposerAttachmentIntake()
     @State private var transcriptNearBottom = true
     @State private var hasUnreadBelow = false
     @State private var transcriptReady = false
@@ -62,7 +65,10 @@ struct ConversationView: View {
                         hostId: hostId,
                         sessionId: sessionId,
                         isCached: isCached,
-                        focused: $composerFocused
+                        focused: $composerFocused,
+                        attachExpanded: $attachExpanded,
+                        showsRemoteBrowser: $showsRemoteBrowser,
+                        intake: intake
                     )
                     .modifier(ComposerBackdropModifier())
                     .opacity(isEmpty || transcriptReady ? 1 : 0)
@@ -74,6 +80,16 @@ struct ConversationView: View {
                     }
                 }
             }
+            .modifier(ConversationAttachOverlayModifier(
+                bridge: bridge,
+                hostId: hostId,
+                isHostOnline: !isConfirmedOffline,
+                composerHeight: composerHeight,
+                attachExpanded: $attachExpanded,
+                composerFocused: $composerFocused,
+                showsRemoteBrowser: $showsRemoteBrowser,
+                intake: intake
+            ))
             .task { StreamMarkdownEngine.warmUp() }
             .onChange(of: sessionId) { _, _ in
                 syncingGracePending = false
@@ -112,6 +128,13 @@ struct ConversationView: View {
 
     private var canFork: Bool {
         conversation?.canFork == true
+    }
+
+    private var isConfirmedOffline: Bool {
+        switch conversation?.availability {
+        case .hostOffline, .agentOffline, .unavailable: true
+        default: false
+        }
     }
 
     // MARK: - Passive connection readout
@@ -258,41 +281,14 @@ struct ConversationView: View {
         return folder
     }
 
-    // MARK: - Jump to bottom
-    //
-    // The control floats on the transcript canvas itself, directly above the
-    // composer safe-area inset. Anchoring it inside the parent frame keeps its
-    // hit-test region reliable, makes it follow any composer height for free,
-    // and never changes `adjustedContentInset` when it appears or disappears.
-
     @ViewBuilder
     private var jumpToBottomControl: some View {
         if !transcriptNearBottom {
-            Button {
+            ConversationJumpToBottomButton(hasUnreadBelow: hasUnreadBelow) {
                 jumpNonce &+= 1
                 transcriptNearBottom = true
                 hasUnreadBelow = false
-            } label: {
-                Image(systemName: "arrow.down")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .frame(width: 40, height: 40)
-                    .liquidGlass(in: Circle())
-                    .overlay(alignment: .topTrailing) {
-                        if hasUnreadBelow {
-                            Circle()
-                                .fill(Color(.secondaryLabel))
-                                .frame(width: 9, height: 9)
-                                .offset(x: -1, y: 1)
-                                .accessibilityHidden(true)
-                        }
-                    }
-                    .contentShape(Circle())
             }
-            .buttonStyle(.plain)
-            .transition(.scale.combined(with: .opacity))
-            .accessibilityLabel(Text(L10n.conversationScrollToBottom.key))
-            .accessibilityIdentifier("conversation.jumpToBottom")
         }
     }
 }

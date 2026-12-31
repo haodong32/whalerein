@@ -614,6 +614,18 @@ where
             Err(error) => core_error_outcome(&command, error),
         };
     }
+    // `app scenarios` renders the compiled-in catalog and needs no profile,
+    // Core, secret store or network, so answer it before configuration
+    // resolution like completion and profile listing.
+    if matches!(
+        command,
+        Command::App {
+            action: AppCommand::Scenarios,
+            ..
+        }
+    ) {
+        return crate::app::scenarios_outcome(&command);
+    }
     if let Command::Send { operation_id, .. } = &mut command {
         operation_id.get_or_insert_with(Core::new_command_id);
     }

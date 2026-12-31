@@ -27,6 +27,7 @@ data class SessionSummary(
     val title: String? = null,
     val updatedAtMillis: Long = 0,
     val hasPendingInput: Boolean = false,
+    val hasFailedSend: Boolean = false,
 )
 
 data class SessionAgentChoice(val id: String, val name: String)

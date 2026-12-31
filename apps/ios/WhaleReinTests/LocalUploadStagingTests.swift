@@ -251,4 +251,23 @@ struct LocalUploadStagingTests {
     private static func imageData(width: Int, height: Int, quality: CGFloat) -> Data? {
         plainImage(width: width, height: height).jpegData(compressionQuality: quality)
     }
+
+    @Test func stageFileCompressesOversizedRasterImage() throws {
+        let harness = try Harness()
+        defer { harness.remove() }
+        let sourceURL = harness.directory.appendingPathComponent("big-photo.png")
+        let pngData = try #require(Self.plainImage(width: 600, height: 400).pngData())
+        try pngData.write(to: sourceURL, options: .atomic)
+
+        let staging = LocalUploadStaging(
+            rootDirectory: harness.directory.appendingPathComponent("staging", isDirectory: true),
+            maxImageBytes: max(1, pngData.count - 1),
+            maxFileBytes: 10 * 1024 * 1024,
+            encodeJPEG: { _, _, _ in Data(repeating: 0xAB, count: 128) }
+        )
+        let staged = try staging.stageFile(at: sourceURL)
+        #expect(staged.mediaType == "image/jpeg")
+        #expect(staged.name == "big-photo.jpg")
+        #expect(staged.sizeBytes == 128)
+    }
 }

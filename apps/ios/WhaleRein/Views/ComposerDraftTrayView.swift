@@ -7,44 +7,66 @@ import UIKit
 
 struct ComposerDraftTrayView: View {
     let items: [ComposerDraftItem]
+    var isStaging: Bool = false
     let onPreview: (ComposerDraftItem) -> Void
     let onRemove: (String) -> Void
 
     init(
         items: [ComposerDraftItem],
+        isStaging: Bool = false,
         onPreview: @escaping (ComposerDraftItem) -> Void = { _ in },
         onRemove: @escaping (String) -> Void
     ) {
         self.items = items
+        self.isStaging = isStaging
         self.onPreview = onPreview
         self.onRemove = onRemove
     }
 
     var body: some View {
-        if !items.isEmpty {
+        if !items.isEmpty || isStaging {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(items) { item in
                         itemChip(item)
                     }
+                    if isStaging {
+                        stagingChip
+                    }
                 }
-                .padding(.horizontal, 2)
+                .padding(.horizontal, 4)
                 .padding(.vertical, 2)
             }
             .accessibilityIdentifier("composer.draftTray")
         }
     }
 
+    private var stagingChip: some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.small)
+            Text(L10n.commonLoading.key)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .accessibilityIdentifier("composer.draftTray.staging")
+    }
+
     @ViewBuilder
     private func itemChip(_ item: ComposerDraftItem) -> some View {
         switch item {
-        case let .localUpload(id, name, sizeText, kind, thumbnailPath, _):
+        case let .localUpload(id, name, sizeText, kind, thumbnailPath, stagingPath):
+            let resolvedThumbnail = thumbnailPath ?? (kind != .file ? stagingPath : nil)
             HStack(spacing: 6) {
                 Button {
                     onPreview(item)
                 } label: {
                     HStack(spacing: 8) {
-                        localThumbnail(path: thumbnailPath, kind: kind)
+                        localThumbnail(path: resolvedThumbnail, kind: kind)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(verbatim: name)
                                 .font(.caption.weight(.medium))

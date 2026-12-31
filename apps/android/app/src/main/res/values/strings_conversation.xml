@@ -152,6 +152,7 @@
     <string name="conversation_sessions_cached">Showing cached sessions</string>
     <string name="conversation_sessions_selected">Selected</string>
     <string name="conversation_sessions_pending">Pending input</string>
+    <string name="conversation_sessions_send_failed">Send failed</string>
     <string name="conversation_sessions_empty">No sessions on this Host.</string>
     <string name="conversation_sessions_loading">Loading sessions…</string>
     <string name="conversation_sessions_unavailable">Sessions are unavailable right now.</string>

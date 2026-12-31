@@ -674,12 +674,21 @@ pub struct ConversationSnapshot {
     pub preview: LivePreview,
     /// Persisted composer draft for the open session.
     pub draft: Option<String>,
+    /// Target UTF-16 caret offset after Core rewrites `draft` (for example
+    /// committing a completion or drilling into a folder in the middle of a
+    /// sentence). `None` when the shell owns the caret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_cursor_utf16: Option<u32>,
     /// Unified `/` and `@` completion popup, when one is open.
     #[serde(default)]
     pub completion: Option<ComposerCompletionSnapshot>,
     /// Staged local attachments of the composer draft.
     #[serde(default)]
     pub draft_local_uploads: Vec<AppDraftLocalUpload>,
+    /// Remaining local image slots allowed for this draft (derived from Core's
+    /// attachment policy so shells never hardcode the image cap).
+    #[serde(default)]
+    pub remaining_image_slots: u32,
     /// Remote Host references of the composer draft.
     #[serde(default)]
     pub draft_remote_refs: Vec<AppDraftRemoteRef>,

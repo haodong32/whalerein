@@ -130,7 +130,7 @@ pub struct SyntheticInstanceSpec {
     pub wait_error: Option<fn() -> AdapterError>,
     #[cfg(test)]
     pub attach_error: Option<fn() -> AdapterError>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub approval_list_error: Option<fn() -> AdapterError>,
     #[cfg(test)]
     pub attachment_open_error: Option<fn() -> AdapterError>,
@@ -179,7 +179,7 @@ impl SyntheticInstanceSpec {
             wait_error: None,
             #[cfg(test)]
             attach_error: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             approval_list_error: None,
             #[cfg(test)]
             attachment_open_error: None,
@@ -341,7 +341,7 @@ impl SyntheticInstanceSpec {
         self
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_approval_list_error(mut self, error: fn() -> AdapterError) -> Self {
         self.approval_list_error = Some(error);
         self
@@ -451,7 +451,7 @@ struct Runtime {
     /// One-shot replacement for the fixed `approval_list_error` /
     /// `question_read_error` fixture, so a test can fail an inventory read
     /// after a baseline was already established and recover later.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     approval_list_failure: Mutex<Option<fn() -> AdapterError>>,
     #[cfg(test)]
     question_list_failure: Mutex<Option<fn() -> AdapterError>>,
@@ -477,7 +477,7 @@ impl Runtime {
         let pending_questions = spec.questions.clone();
         #[cfg(test)]
         let pending_question_inventory = spec.question_inventory.clone();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let approval_list_failure = spec.approval_list_error;
         let guards = spec
             .approvals
@@ -514,7 +514,7 @@ impl Runtime {
             questions: Mutex::new(pending_questions),
             #[cfg(test)]
             question_inventory: Mutex::new(pending_question_inventory),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             approval_list_failure: Mutex::new(approval_list_failure),
             #[cfg(test)]
             question_list_failure: Mutex::new(None),
@@ -632,8 +632,8 @@ impl SyntheticAdapter {
     }
 
     /// Replace the failure returned by subsequent approval inventory reads.
-    /// `None` restores a healthy read. Only available to unit tests.
-    #[cfg(test)]
+    /// `None` restores a healthy read. Available to unit and integration tests.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_approval_list_error(
         &self,
         registration: &str,
@@ -1193,7 +1193,7 @@ impl AgentConnection for SyntheticConnection {
         self.runtime
             .approval_list_reads
             .fetch_add(1, Ordering::SeqCst);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(error) = *self
             .runtime
             .approval_list_failure

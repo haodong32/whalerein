@@ -180,6 +180,9 @@ final class AppStateBridge {
     /// the user is editing rather than the lagging Core snapshot.
     var conversationRoute: SessionRef?
     var draftText: String = ""
+    /// One-shot UTF-16 caret position set when Core rewrites `draftText`
+    /// (completion commit or folder drill-down), consumed by `ComposerTextView`.
+    var pendingDraftCursorUTF16: Int? = nil
     var expandedBlockIds: Set<String> = []
     /// Sessions with an in-flight send. Keyed by session identity so one
     /// session's slow submit never disables another session's composer.
@@ -455,6 +458,21 @@ final class AppStateBridge {
     /// action's error state.
     func dispatchBestEffort(_ action: AppAction, in target: ScopedConversationTarget) async {
         try? await dispatchScopedRaw(action, in: target)
+    }
+
+    /// Scoped best-effort dispatch that reports whether Core accepted the
+    /// action against the captured open generation without mutating
+    /// `lastErrorCode` on a stale rejection.
+    func dispatchBestEffortAccepted(
+        _ action: AppAction,
+        in target: ScopedConversationTarget
+    ) async -> Bool {
+        do {
+            try await dispatchScopedRaw(action, in: target)
+            return true
+        } catch {
+            return false
+        }
     }
 
     private func dispatchRaw(_ action: AppAction) async throws {

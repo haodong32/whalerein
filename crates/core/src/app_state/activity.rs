@@ -208,7 +208,7 @@ impl AppState {
                 pending_count: 0,
             }),
             SessionStatus::Queued | SessionStatus::Unread | SessionStatus::Idle => {
-                if row.running {
+                if row.running || self.outbox.has_running_send(&tracked) {
                     Some(ActivityInputs {
                         phase: SessionActivityPhase::Running,
                         pending_count: 0,

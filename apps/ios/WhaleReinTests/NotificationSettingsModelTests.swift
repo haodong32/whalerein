@@ -127,6 +127,71 @@ final class NotificationSettingsModelTests: XCTestCase {
         XCTAssertFalse(model.showsPermissionPrompt)
     }
 
+    func testDeniedAuthorizationProjectsAlertSwitchesOffAndLocksThem() {
+        func state(
+            authorization: NotificationAuthorizationState,
+            alerts: Bool = true,
+            approvals: Bool = true,
+            completion: Bool = true,
+            liveActivities: Bool = true,
+            liveActivitySystem: LiveActivitySystemState = .available
+        ) -> NotificationSettingsState {
+            NotificationSettingsState(
+                alertsEnabled: alerts,
+                approvalsEnabled: approvals,
+                completionEnabled: completion,
+                liveActivitiesEnabled: liveActivities,
+                hidesTitleOnLockScreen: false,
+                authorization: authorization,
+                liveActivitySystem: liveActivitySystem
+            )
+        }
+
+        // Denied: the stored preferences stay on, but the page must not read
+        // "on" while the OS silently drops every alert. All alert switches
+        // render off and locked.
+        let denied = state(authorization: .denied)
+        XCTAssertTrue(denied.alertsEnabled, "the stored preference survives the projection")
+        XCTAssertFalse(denied.notificationAlertsInEffect)
+        XCTAssertFalse(denied.alertsSwitchOn)
+        XCTAssertFalse(denied.approvalsSwitchOn)
+        XCTAssertFalse(denied.completionSwitchOn)
+        XCTAssertFalse(denied.childAlertSwitchesEnabled)
+
+        // Authorized and not-determined keep the stored preferences visible and
+        // editable (notDetermined still offers the one-time enable action).
+        for authorization in [NotificationAuthorizationState.authorized, .notDetermined] {
+            let effective = state(authorization: authorization)
+            XCTAssertTrue(effective.notificationAlertsInEffect)
+            XCTAssertTrue(effective.alertsSwitchOn)
+            XCTAssertTrue(effective.approvalsSwitchOn)
+            XCTAssertTrue(effective.completionSwitchOn)
+            XCTAssertTrue(effective.childAlertSwitchesEnabled)
+        }
+
+        // A master switch the user turned off keeps its children locked while
+        // still showing their stored preference, as before.
+        let masterOff = state(authorization: .authorized, alerts: false)
+        XCTAssertFalse(masterOff.alertsSwitchOn)
+        XCTAssertTrue(masterOff.approvalsSwitchOn)
+        XCTAssertFalse(masterOff.childAlertSwitchesEnabled)
+
+        // Live Activity: only an available system capability is interactive;
+        // system-disabled and unsupported both render its switch disabled.
+        XCTAssertTrue(
+            state(authorization: .authorized, liveActivitySystem: .available)
+                .liveActivitySwitchEnabled
+        )
+        XCTAssertFalse(
+            state(authorization: .authorized, liveActivitySystem: .systemDisabled)
+                .liveActivitySwitchEnabled
+        )
+        XCTAssertFalse(
+            state(authorization: .authorized, liveActivitySystem: .unsupported)
+                .liveActivitySwitchEnabled
+        )
+    }
+
     func testPromptNeverAppearsForAlreadyRequestedAuthorization() {
         preferences.hasRequestedAuthorization = true
         model.actions.setAlertsEnabled(true)

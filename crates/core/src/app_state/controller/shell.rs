@@ -161,6 +161,7 @@ impl AppController {
             return Ok(());
         }
         let token = self.shared.identity_scope();
+        let monitor_hosts = hosts.clone();
         let mut subscription = self
             .shared
             .backend
@@ -168,6 +169,13 @@ impl AppController {
             .await
             .map_err(AppError::from)?;
         let shared = Arc::clone(&self.shared);
+        // A (re)started monitor is a deliberate retrigger for a conversation
+        // that turned recoverable while the Host stayed `Connected`: in that
+        // case no transition snapshot arrives, so a transition-only rule would
+        // leave it offline until a manual reconnect.
+        for host_id in monitor_hosts {
+            conversation::schedule_conversation_auto_reconnect(Arc::clone(&shared), host_id);
+        }
         let mut catalog_rx = subscription.catalog_changes;
         let mut last_catalog_version: std::collections::HashMap<String, u64> =
             std::collections::HashMap::new();
@@ -182,18 +190,22 @@ impl AppController {
                         let now_connected = snapshot.state == crate::api::ConnectionState::Connected;
                         let mut should_reconcile = false;
                         let mut authority_lost = false;
+                        let mut reconnected = false;
                         shared.commit(&token, |state| {
                             let was_authority_lost = state.shell.host_authority_lost(&host_id);
                             let prev = state.shell.apply_connection(snapshot);
                             if !was_authority_lost && state.shell.host_authority_lost(&host_id) {
                                 authority_lost = true;
                             }
-                            if now_connected && state.session_list.host_id() == host_id {
-                                let transitioned_to_connected =
-                                    prev.is_some_and(|p| p != crate::api::ConnectionState::Connected);
-                                if transitioned_to_connected || state.session_list.needs_reconcile() {
-                                    should_reconcile = true;
-                                }
+                            reconnected = now_connected
+                                && prev.is_some_and(|p| {
+                                    p != crate::api::ConnectionState::Connected
+                                });
+                            if now_connected
+                                && state.session_list.host_id() == host_id
+                                && (reconnected || state.session_list.needs_reconcile())
+                            {
+                                should_reconcile = true;
                             }
                         });
                         if authority_lost {
@@ -209,7 +221,11 @@ impl AppController {
                                 host_id.clone(),
                             );
                         }
-                        if now_connected {
+                        // Only a real Disconnected -> Connected transition
+                        // retries the conversation here. Repeated Connected
+                        // snapshots must not reattach once per snapshot; the
+                        // watch-end retry covers a still-connected Host.
+                        if reconnected {
                             conversation::schedule_conversation_auto_reconnect(
                                 Arc::clone(&shared),
                                 host_id,
@@ -237,6 +253,7 @@ impl AppController {
                                     host_id.clone(),
                                 );
                             }
+                            shared.reset_watch_retry(&host_id);
                             conversation::schedule_conversation_auto_reconnect(
                                 Arc::clone(&shared),
                                 host_id,
@@ -264,6 +281,24 @@ impl AppController {
         // Hydrate Core's verified attachment copies before the first
         // conversation read so inline images render from disk immediately.
         self.restore_cached_attachments();
+        // Hydrate the durable outbox before Phase 1 publishes so any
+        // interrupted or failed sends from a previous process are immediately
+        // visible when their session opens.
+        if let Ok(loaded_outbox) = self.shared.backend.load_outbox_entries().await {
+            if !loaded_outbox.is_empty() {
+                let (to_persist, to_delete) = self.shared.mutate_mut(|state| {
+                    state.outbox.hydrate_from_disk(loaded_outbox, |op_id| {
+                        self.shared.backend.has_send_record(op_id)
+                    })
+                });
+                for entry in to_persist {
+                    let _ = self.shared.backend.save_outbox_entry(&entry).await;
+                }
+                for client_id in to_delete {
+                    let _ = self.shared.backend.delete_outbox_entry(&client_id).await;
+                }
+            }
+        }
         let generation = self.shared.begin_bootstrap();
         // Fence captured BEFORE the local reads: a forget/revoke or a Cloud
         // account transition while those reads are in flight must discard this
@@ -623,10 +658,24 @@ impl AppController {
             return Ok(());
         }
         let target = target.expect("checked above");
-        // The cold-start data branch is already doing exactly this Host's monitor
-        // start and first page load; duplicating it would restart the monitor and
-        // issue a second page-one query for no new data.
+        // The cold-start data branch already owns this Host's monitor start and
+        // first page load. Decide that BEFORE begin_resume: begin_resume aborts
+        // the previous resume task, and that task may be parked in
+        // `start_host_monitor` after `stop_host_monitor_task`, i.e. the only
+        // monitor owner. Aborting it here would leave no monitor running. The
+        // deduped path still honours the Resume contract's backoff and paused
+        // conversation reconnect; only the monitor/page work is deduped.
         if self.shared.bootstrap_data_in_flight(&target) {
+            let weak = Arc::downgrade(&self.shared);
+            let target = target.clone();
+            let task = tokio::spawn(async move {
+                let Some(shared) = weak.upgrade() else {
+                    return;
+                };
+                let _ = shared.backend.reset_reconnect(&target).await;
+                conversation::schedule_resume_conversation_reconnect(shared, target);
+            });
+            self.shared.set_resume_dedupe_task(task);
             return Ok(());
         }
         let generation = self.shared.begin_resume();
@@ -775,7 +824,8 @@ impl AppController {
         let _ = self.shared.backend.stop_host_monitor().await;
         self.cancel_wait();
         self.clear_last_session().await;
-        self.shared.update(|state| state.reset_identity());
+        let dropped_uploads = self.shared.update(|state| state.reset_identity());
+        conversation::delete_staged_uploads(&dropped_uploads);
         self.refresh_shell().await
     }
 

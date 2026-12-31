@@ -89,6 +89,7 @@ impl SessionRow {
                 .is_some_and(|capabilities| capabilities.session_fork),
             status,
             pinned: status.is_pinned(),
+            has_failed_send: false,
         }
     }
 }

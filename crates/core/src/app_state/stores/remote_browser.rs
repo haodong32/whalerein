@@ -3,12 +3,14 @@
 //! The store owns no I/O. The controller performs the capability probe and the
 //! directory/search/mkdir calls, then applies a token-fenced result here.
 
+use std::collections::HashMap;
+
 use crate::app_state::backend::{DirectoryPage, RemoteDirEntry, WorkspaceSearchPage};
 use crate::app_state::error::{AppError, ErrorCode};
 use crate::app_state::snapshot::{
-    breadcrumbs_for, path_is_under, AppDraftRemoteRef, AppRemoteBrowserAnchor,
-    AppRemoteBrowserEntry, AppRemoteBrowserFilter, AppRemoteBrowserLoadState, AppRemoteBrowserMode,
-    AppRemoteEntryKind, RemoteBrowserSnapshot,
+    breadcrumbs_for, path_is_under, remote_path_display_name, AppDraftRemoteRef,
+    AppRemoteBrowserAnchor, AppRemoteBrowserEntry, AppRemoteBrowserFilter,
+    AppRemoteBrowserLoadState, AppRemoteBrowserMode, AppRemoteEntryKind, RemoteBrowserSnapshot,
 };
 use crate::app_state::stores::op_fence::{OpFence, OpToken};
 
@@ -29,6 +31,8 @@ pub(crate) struct RemoteBrowserStore {
     home_path: Option<String>,
     workspace_path: Option<String>,
     recent_paths: Vec<String>,
+    recent_paths_by_host: HashMap<String, Vec<String>>,
+    viewing_recent: bool,
     load_state: AppRemoteBrowserLoadState,
     /// Every entry the Host returned, before the local filter is applied.
     entries: Vec<AppRemoteBrowserEntry>,
@@ -39,6 +43,8 @@ pub(crate) struct RemoteBrowserStore {
     can_browse: bool,
     next_cursor: Option<String>,
     loading_more: bool,
+    refreshing: bool,
+    load_more_error: Option<ErrorCode>,
     fence: OpFence,
 }
 
@@ -75,17 +81,52 @@ impl RemoteBrowserStore {
         &self.search_query
     }
 
+    pub(crate) fn is_viewing_recent(&self) -> bool {
+        self.viewing_recent
+    }
+
     pub(crate) fn snapshot(&self) -> RemoteBrowserSnapshot {
-        let entries = self
-            .entries
-            .iter()
-            .filter(|entry| match self.filter {
-                AppRemoteBrowserFilter::All => true,
-                AppRemoteBrowserFilter::Images => entry.kind == AppRemoteEntryKind::Image,
-                AppRemoteBrowserFilter::Directories => entry.kind == AppRemoteEntryKind::Directory,
-            })
-            .cloned()
-            .collect();
+        let entries = if self.viewing_recent {
+            let query = self.search_query.trim().to_ascii_lowercase();
+            self.recent_paths
+                .iter()
+                .filter(|path| {
+                    if query.is_empty() {
+                        return true;
+                    }
+                    let name = remote_path_display_name(path).to_ascii_lowercase();
+                    name.contains(&query) || path.to_ascii_lowercase().contains(&query)
+                })
+                .map(|path| AppRemoteBrowserEntry {
+                    name: remote_path_display_name(path),
+                    full_path: path.clone(),
+                    relative_path: path.clone(),
+                    kind: AppRemoteEntryKind::Directory,
+                    is_hidden: false,
+                    size_bytes: 0,
+                })
+                .collect()
+        } else {
+            self.entries
+                .iter()
+                .filter(|entry| {
+                    if self.mode == AppRemoteBrowserMode::SingleDirectory
+                        && !self.search_query.trim().is_empty()
+                        && entry.kind != AppRemoteEntryKind::Directory
+                    {
+                        return false;
+                    }
+                    match self.filter {
+                        AppRemoteBrowserFilter::All => true,
+                        AppRemoteBrowserFilter::Images => entry.kind == AppRemoteEntryKind::Image,
+                        AppRemoteBrowserFilter::Directories => {
+                            entry.kind == AppRemoteEntryKind::Directory
+                        }
+                    }
+                })
+                .cloned()
+                .collect()
+        };
         RemoteBrowserSnapshot {
             revision: self.revision,
             host_id: self.host_id.clone(),
@@ -103,8 +144,12 @@ impl RemoteBrowserStore {
             search_query: self.search_query.clone(),
             filter: self.filter,
             can_create_folder: self.can_create_folder,
-            has_more: self.next_cursor.is_some() && self.search_query.is_empty(),
+            has_more: !self.viewing_recent
+                && self.next_cursor.is_some()
+                && self.search_query.is_empty(),
             loading_more: self.loading_more,
+            refreshing: self.refreshing,
+            load_more_error: self.load_more_error,
         }
     }
 
@@ -124,6 +169,7 @@ impl RemoteBrowserStore {
         workspace_path: Option<String>,
         initial_path: Option<String>,
         initial_selected_paths: Vec<String>,
+        seeded_recent_paths: Vec<String>,
         can_browse: bool,
         can_create_folder: bool,
     ) {
@@ -135,7 +181,23 @@ impl RemoteBrowserStore {
         self.home_path = None;
         self.current_path = initial_path.unwrap_or_default();
         self.anchor = AppRemoteBrowserAnchor::Workspace;
-        self.recent_paths.clear();
+        self.viewing_recent = false;
+        let mut remembered = self
+            .recent_paths_by_host
+            .get(host_id)
+            .cloned()
+            .unwrap_or_default();
+        for path in seeded_recent_paths {
+            if !path.is_empty() && !remembered.contains(&path) {
+                remembered.push(path);
+            }
+        }
+        remembered.truncate(MAX_RECENT_PATHS);
+        self.recent_paths = remembered.clone();
+        if !remembered.is_empty() {
+            self.recent_paths_by_host
+                .insert(host_id.to_owned(), remembered);
+        }
         self.load_state = AppRemoteBrowserLoadState::Idle;
         self.entries.clear();
         self.selected.clear();
@@ -151,6 +213,8 @@ impl RemoteBrowserStore {
         self.can_create_folder = can_create_folder;
         self.next_cursor = None;
         self.loading_more = false;
+        self.refreshing = false;
+        self.load_more_error = None;
         self.fence.invalidate();
         self.bump();
     }
@@ -176,8 +240,11 @@ impl RemoteBrowserStore {
         self.can_browse = false;
         self.home_path = None;
         self.workspace_path = None;
+        self.viewing_recent = false;
         self.next_cursor = None;
         self.loading_more = false;
+        self.refreshing = false;
+        self.load_more_error = None;
         self.fence.invalidate();
         self.bump();
     }
@@ -188,15 +255,20 @@ impl RemoteBrowserStore {
             && self.host_id.is_empty()
             && self.selected.is_empty()
             && self.current_path.is_empty()
+            && self.recent_paths_by_host.is_empty()
         {
             self.fence.invalidate();
             return;
         }
+        self.recent_paths_by_host.clear();
         self.clear_all();
     }
 
     /// Drop the projection when its Host was removed by an account change.
     pub(crate) fn clear_hosts(&mut self, removed_hosts: &[String]) {
+        for host in removed_hosts {
+            self.recent_paths_by_host.remove(host);
+        }
         if !self.host_id.is_empty() && removed_hosts.iter().any(|host| host == &self.host_id) {
             self.clear_all();
         }
@@ -212,6 +284,7 @@ impl RemoteBrowserStore {
         self.home_path = None;
         self.workspace_path = None;
         self.recent_paths.clear();
+        self.viewing_recent = false;
         self.load_state = AppRemoteBrowserLoadState::Idle;
         self.entries.clear();
         self.selected.clear();
@@ -221,6 +294,8 @@ impl RemoteBrowserStore {
         self.can_browse = false;
         self.next_cursor = None;
         self.loading_more = false;
+        self.refreshing = false;
+        self.load_more_error = None;
         self.fence.invalidate();
         self.bump();
     }
@@ -233,7 +308,27 @@ impl RemoteBrowserStore {
         let token = self.fence.begin();
         self.next_cursor = None;
         self.loading_more = false;
+        self.refreshing = false;
+        self.load_more_error = None;
         self.load_state = AppRemoteBrowserLoadState::Loading;
+        self.bump();
+        Some(token)
+    }
+
+    /// Begin an in-place refresh over an already loaded listing so the UI keeps
+    /// the scroll view mounted instead of flashing a full-screen spinner.
+    /// Falls back to `begin_load` when no listing is currently loaded.
+    pub(crate) fn begin_refresh(&mut self) -> Option<OpToken> {
+        if !self.open || !self.can_browse {
+            return None;
+        }
+        if !matches!(self.load_state, AppRemoteBrowserLoadState::Loaded { .. }) {
+            return self.begin_load();
+        }
+        let token = self.fence.begin();
+        self.refreshing = true;
+        self.loading_more = false;
+        self.load_more_error = None;
         self.bump();
         Some(token)
     }
@@ -259,6 +354,9 @@ impl RemoteBrowserStore {
         self.entries = page.entries.iter().map(project_entry).collect();
         self.next_cursor = page.next_cursor.clone();
         self.loading_more = false;
+        self.refreshing = false;
+        self.load_more_error = None;
+        self.viewing_recent = false;
         self.load_state = AppRemoteBrowserLoadState::Loaded {
             truncated_total: page.truncated.then_some(page.total_count),
         };
@@ -271,12 +369,18 @@ impl RemoteBrowserStore {
     /// Begin loading the next directory page. Returns `None` when no cursor is
     /// available, a search is active, or another page load is already in flight.
     pub(crate) fn begin_load_more(&mut self) -> Option<(OpToken, String)> {
-        if !self.open || !self.can_browse || self.loading_more || !self.search_query.is_empty() {
+        if !self.open
+            || !self.can_browse
+            || self.viewing_recent
+            || self.loading_more
+            || !self.search_query.is_empty()
+        {
             return None;
         }
         let cursor = self.next_cursor.clone()?;
         let token = self.fence.begin();
         self.loading_more = true;
+        self.load_more_error = None;
         self.bump();
         Some((token, cursor))
     }
@@ -297,6 +401,8 @@ impl RemoteBrowserStore {
         }
         self.next_cursor = page.next_cursor.clone();
         self.loading_more = false;
+        self.refreshing = false;
+        self.load_more_error = None;
         self.load_state = AppRemoteBrowserLoadState::Loaded {
             truncated_total: page.truncated.then_some(page.total_count),
         };
@@ -304,19 +410,21 @@ impl RemoteBrowserStore {
         true
     }
 
-    /// Clear `loading_more` when a continuation read fails without dropping the
-    /// already-loaded entries.
-    pub(crate) fn fail_load_more(&mut self, token: OpToken) -> bool {
+    /// Clear `loading_more` and record the failure code when a continuation
+    /// read fails without dropping the already-loaded entries.
+    pub(crate) fn fail_load_more(&mut self, token: OpToken, error: &AppError) -> bool {
         if !self.open || !self.fence.accepts(token) {
             return false;
         }
         self.loading_more = false;
+        self.load_more_error = Some(error.code);
         self.bump();
         true
     }
 
-    /// Begin one workspace search. Returns `None` when the browser is closed or
-    /// browsing is not advertised.
+    /// Begin one workspace/directory search. Keeps the existing listing mounted
+    /// via `refreshing` when a listing is already loaded so typing does not
+    /// flash a full-screen spinner on every keystroke.
     pub(crate) fn begin_search(&mut self) -> Option<OpToken> {
         if !self.open || !self.can_browse {
             return None;
@@ -324,22 +432,31 @@ impl RemoteBrowserStore {
         let token = self.fence.begin();
         self.next_cursor = None;
         self.loading_more = false;
-        self.load_state = AppRemoteBrowserLoadState::Loading;
+        self.load_more_error = None;
+        if matches!(self.load_state, AppRemoteBrowserLoadState::Loaded { .. }) {
+            self.refreshing = true;
+        } else {
+            self.refreshing = false;
+            self.load_state = AppRemoteBrowserLoadState::Loading;
+        }
         self.bump();
         Some(token)
     }
 
-    /// Apply one fenced workspace search response.
+    /// Apply one fenced search response without overwriting `current_path`, so
+    /// clearing the search query returns to the directory the user was browsing.
     pub(crate) fn apply_search(&mut self, token: OpToken, page: &WorkspaceSearchPage) -> bool {
         if !self.open || !self.fence.accepts(token) {
             return false;
         }
-        if !page.canonical_root.is_empty() {
+        if self.current_path.is_empty() && !page.canonical_root.is_empty() {
             self.current_path = page.canonical_root.clone();
         }
         self.entries = page.entries.iter().map(project_entry).collect();
         self.next_cursor = None;
         self.loading_more = false;
+        self.refreshing = false;
+        self.load_more_error = None;
         self.load_state = AppRemoteBrowserLoadState::Loaded {
             truncated_total: None,
         };
@@ -355,6 +472,8 @@ impl RemoteBrowserStore {
         }
         self.next_cursor = None;
         self.loading_more = false;
+        self.refreshing = false;
+        self.load_more_error = None;
         self.load_state = load_state_for_error(error);
         self.entries.clear();
         self.bump();
@@ -383,11 +502,14 @@ impl RemoteBrowserStore {
         if !self.open {
             return false;
         }
+        self.viewing_recent = false;
         self.current_path = path.to_owned();
         self.search_query.clear();
         self.entries.clear();
         self.next_cursor = None;
         self.loading_more = false;
+        self.refreshing = false;
+        self.load_more_error = None;
         self.fence.invalidate();
         self.anchor = self.derive_anchor();
         self.bump();
@@ -396,24 +518,41 @@ impl RemoteBrowserStore {
 
     /// Resolve the target path for one anchor.
     ///
-    /// An empty result means "let the Host resolve it" (`""` = Host `$HOME`).
+    /// Returns `Some(target)` when the controller should load a Host directory
+    /// (`""` = Host `$HOME`), or `None` when switching to the local `Recent`
+    /// directory list (which needs no Host round trip).
     pub(crate) fn select_anchor(&mut self, anchor: AppRemoteBrowserAnchor) -> Option<String> {
         if !self.open {
+            return None;
+        }
+        if anchor == AppRemoteBrowserAnchor::Recent {
+            self.anchor = AppRemoteBrowserAnchor::Recent;
+            self.viewing_recent = true;
+            self.search_query.clear();
+            self.next_cursor = None;
+            self.loading_more = false;
+            self.refreshing = false;
+            self.load_more_error = None;
+            self.load_state = AppRemoteBrowserLoadState::Loaded {
+                truncated_total: None,
+            };
+            self.fence.invalidate();
+            self.bump();
             return None;
         }
         let target = match anchor {
             AppRemoteBrowserAnchor::Workspace => self.workspace_path.clone().unwrap_or_default(),
             AppRemoteBrowserAnchor::Home => self.home_path.clone().unwrap_or_default(),
-            AppRemoteBrowserAnchor::Recent => self
-                .recent_paths
-                .first()
-                .cloned()
-                .or_else(|| self.workspace_path.clone())
-                .unwrap_or_default(),
+            AppRemoteBrowserAnchor::Recent => unreachable!(),
         };
+        self.viewing_recent = false;
         self.anchor = anchor;
         self.search_query.clear();
         self.entries.clear();
+        self.next_cursor = None;
+        self.loading_more = false;
+        self.refreshing = false;
+        self.load_more_error = None;
         self.fence.invalidate();
         self.current_path = target.clone();
         self.bump();
@@ -541,17 +680,27 @@ impl RemoteBrowserStore {
         self.recent_paths.retain(|recent| recent != path);
         self.recent_paths.insert(0, path.to_owned());
         self.recent_paths.truncate(MAX_RECENT_PATHS);
+        if !self.host_id.is_empty() {
+            self.recent_paths_by_host
+                .insert(self.host_id.clone(), self.recent_paths.clone());
+        }
     }
 
     fn derive_anchor(&self) -> AppRemoteBrowserAnchor {
-        if let Some(home) = &self.home_path {
-            if path_is_under(home, &self.current_path) {
-                return AppRemoteBrowserAnchor::Home;
-            }
+        if self.viewing_recent {
+            return AppRemoteBrowserAnchor::Recent;
         }
+        // Check workspace before home: workspaces almost always live inside
+        // `$HOME`, so checking home first would flip every workspace listing
+        // back to `Home`.
         if let Some(workspace) = &self.workspace_path {
             if path_is_under(workspace, &self.current_path) {
                 return AppRemoteBrowserAnchor::Workspace;
+            }
+        }
+        if let Some(home) = &self.home_path {
+            if path_is_under(home, &self.current_path) {
+                return AppRemoteBrowserAnchor::Home;
             }
         }
         self.anchor
@@ -602,6 +751,7 @@ impl RemoteBrowserStore {
             snapshot.workspace_path.clone(),
             Some(snapshot.current_path.clone()),
             Vec::new(),
+            snapshot.recent_paths.clone(),
             true,
             snapshot.can_create_folder,
         );
@@ -682,8 +832,9 @@ mod tests {
         assert_eq!(cursor, "offset:2");
         assert!(store.snapshot().loading_more);
         assert!(store.begin_load_more().is_none(), "single in-flight page");
-        assert!(store.fail_load_more(fail_token));
+        assert!(store.fail_load_more(fail_token, &AppError::new(ErrorCode::Timeout)));
         assert!(!store.snapshot().loading_more);
+        assert_eq!(store.snapshot().load_more_error, Some(ErrorCode::Timeout));
         assert!(store.snapshot().has_more);
         assert_eq!(store.snapshot().entries.len(), 2);
 
@@ -714,6 +865,7 @@ mod tests {
             AppRemoteBrowserMode::MultiSelectReference,
             Some("/work".to_owned()),
             None,
+            Vec::new(),
             Vec::new(),
             true,
             true,
@@ -906,14 +1058,20 @@ mod tests {
             None,
             None,
             Vec::new(),
+            vec!["/Users/me/proj-a".to_owned(), "/Users/me/proj-b".to_owned()],
             true,
             false,
         );
         assert_eq!(
             store.select_anchor(AppRemoteBrowserAnchor::Recent),
-            Some(String::new()),
-            "an unknown home falls back to letting the Host resolve it"
+            None,
+            "Recent projects remembered directories locally without a Host round trip"
         );
+        assert_eq!(store.snapshot().anchor, AppRemoteBrowserAnchor::Recent);
+        assert_eq!(store.snapshot().entries.len(), 2);
+        assert!(store.set_search_query("proj-b"));
+        assert_eq!(store.snapshot().entries.len(), 1);
+        assert_eq!(store.snapshot().entries[0].full_path, "/Users/me/proj-b");
     }
 
     #[test]
@@ -957,6 +1115,7 @@ mod tests {
             Some("/work".to_owned()),
             None,
             Vec::new(),
+            Vec::new(),
             true,
             false,
         );
@@ -982,6 +1141,7 @@ mod tests {
             AppRemoteBrowserMode::SingleDirectory,
             Some("/work".to_owned()),
             None,
+            Vec::new(),
             Vec::new(),
             true,
             false,
@@ -1092,5 +1252,78 @@ mod tests {
             },
         );
         assert_eq!(store.snapshot().anchor, AppRemoteBrowserAnchor::Home);
+    }
+
+    #[test]
+    fn workspace_inside_home_keeps_workspace_anchor() {
+        let mut store = RemoteBrowserStore::default();
+        store.open(
+            "host",
+            "Host",
+            AppRemoteBrowserMode::MultiSelectReference,
+            Some("/Users/me/workspace/app".to_owned()),
+            None,
+            Vec::new(),
+            Vec::new(),
+            true,
+            true,
+        );
+        let token = store.begin_load().expect("token");
+        store.apply_directory(
+            token,
+            &DirectoryPage {
+                canonical_path: "/Users/me/workspace/app/src".to_owned(),
+                home_path: "/Users/me".to_owned(),
+                ..page(Vec::new(), false)
+            },
+        );
+        assert_eq!(store.snapshot().anchor, AppRemoteBrowserAnchor::Workspace);
+    }
+
+    #[test]
+    fn begin_refresh_keeps_loaded_state_mounted_and_search_preserves_current_path() {
+        let mut store = open_store();
+        let token = store.begin_load().expect("token");
+        store.apply_directory(
+            token,
+            &DirectoryPage {
+                canonical_path: "/work/sub".to_owned(),
+                home_path: "/Users/me".to_owned(),
+                ..page(vec![entry("a.rs", AppRemoteEntryKind::File, false)], false)
+            },
+        );
+        let refresh_token = store.begin_refresh().expect("refresh token");
+        assert!(store.snapshot().refreshing);
+        assert!(matches!(
+            store.snapshot().load_state,
+            AppRemoteBrowserLoadState::Loaded { .. }
+        ));
+        assert_eq!(store.snapshot().entries.len(), 1);
+        assert!(store.apply_directory(
+            refresh_token,
+            &DirectoryPage {
+                canonical_path: "/work/sub".to_owned(),
+                home_path: "/Users/me".to_owned(),
+                ..page(vec![entry("b.rs", AppRemoteEntryKind::File, false)], false)
+            },
+        ));
+        assert!(!store.snapshot().refreshing);
+
+        assert!(store.set_search_query("readme"));
+        let search_token = store.begin_search().expect("search token");
+        assert!(store.snapshot().refreshing);
+        assert!(matches!(
+            store.snapshot().load_state,
+            AppRemoteBrowserLoadState::Loaded { .. }
+        ));
+        assert!(store.apply_search(
+            search_token,
+            &WorkspaceSearchPage {
+                canonical_root: "/work".to_owned(),
+                entries: vec![entry("readme.md", AppRemoteEntryKind::File, false)],
+                truncated: false,
+            }
+        ));
+        assert_eq!(store.snapshot().current_path, "/work/sub");
     }
 }

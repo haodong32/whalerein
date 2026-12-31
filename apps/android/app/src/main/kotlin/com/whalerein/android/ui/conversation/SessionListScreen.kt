@@ -201,6 +201,13 @@ private fun SessionRow(
                     style = MaterialTheme.typography.labelSmall,
                 )
             }
+            if (summary.hasFailedSend) {
+                Text(
+                    text = stringResource(R.string.conversation_sessions_send_failed),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
         }
     }
 }

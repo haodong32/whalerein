@@ -178,3 +178,33 @@ struct ConversationTitleMenuContent: View {
         }
     }
 }
+
+/// Floating jump-to-bottom button anchored above the composer safe-area inset.
+struct ConversationJumpToBottomButton: View {
+    let hasUnreadBelow: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "arrow.down")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+                .frame(width: 40, height: 40)
+                .liquidGlass(in: Circle())
+                .overlay(alignment: .topTrailing) {
+                    if hasUnreadBelow {
+                        Circle()
+                            .fill(Color(.secondaryLabel))
+                            .frame(width: 9, height: 9)
+                            .offset(x: -1, y: 1)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .transition(.scale.combined(with: .opacity))
+        .accessibilityLabel(Text(L10n.conversationScrollToBottom.key))
+        .accessibilityIdentifier("conversation.jumpToBottom")
+    }
+}
