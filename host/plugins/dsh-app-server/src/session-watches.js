@@ -23,7 +23,11 @@ const QUESTIONS_CHANGED = 'questions.changed'
  * history batches. This module only passes frames through in arrival order,
  * enforces the frame byte budget, and publishes the resulting notifications.
  */
-export function createSessionWatches(controller, previewTrace) {
+export function createSessionWatches(
+  controller,
+  previewTrace,
+  { workspaceImages = null, resolveSessionWorkspace = null } = {},
+) {
   const watchEpoch = randomUUID()
   const book = createWatchBook({ maxPerClient: MAX_WATCHES_PER_CLIENT })
 
@@ -57,6 +61,9 @@ export function createSessionWatches(controller, previewTrace) {
       }
       entry.setSnapshot(opening.value)
       let latestSeq = opening.value.cursor
+      const workspaceRoot = workspaceImages && resolveSessionWorkspace
+        ? await resolveSessionWorkspace(sessionId, signal).catch(() => null)
+        : null
       let settlementTimer
       const gap = reason => {
         if (signal.aborted) return
@@ -70,7 +77,17 @@ export function createSessionWatches(controller, previewTrace) {
       const write = (notifications, onWrite) => {
         if (signal.aborted) return
         for (let index = 0; index < notifications.length; index += 1) {
-          const note = notifications[index]
+          let note = notifications[index]
+          if (
+            workspaceImages && workspaceRoot &&
+            note.method === 'history.messages' &&
+            Array.isArray(note.params?.messages)
+          ) {
+            const promoted = workspaceImages.promoteMessages(note.params.messages, sessionId, workspaceRoot)
+            if (promoted !== note.params.messages) {
+              note = { ...note, params: { ...note.params, messages: promoted } }
+            }
+          }
           if (Buffer.byteLength(JSON.stringify({ method: note.method, params: note.params })) > PAGE_BUDGET) {
             gap('event_too_large')
             continue

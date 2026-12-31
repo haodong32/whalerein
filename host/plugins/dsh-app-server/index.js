@@ -4,6 +4,7 @@ import {
 
 import { createAttachments } from './src/attachments.js'
 import { createIdentity } from './src/identity.js'
+import { createWorkspaceImageRegistry } from './src/markdown-images.js'
 import { createPreviewTrace } from './src/preview-trace.js'
 import { DSH_PRODUCT } from './src/product.js'
 import { createSessions } from './src/sessions.js'
@@ -67,12 +68,14 @@ export function apply(ctx, config = {}) {
     const identity = await createIdentity(ctx.get('profileContext'))
     if (closed) return
     previewTrace = createPreviewTrace()
+    const workspaceImages = createWorkspaceImageRegistry()
     sessions = createSessions(ctx, {
       pendingQueueEnabled: config.pendingQueueEnabled,
       previewTrace,
       hasPendingApproval: approval ? sessionId => approval.hasPending(sessionId) : () => false,
+      workspaceImages,
     })
-    const attachments = createAttachments(ctx.get('attachments'))
+    const attachments = createAttachments(ctx.get('attachments'), { workspaceImages })
     const methods = { ...sessions.methods, ...attachments }
     const capabilities = new Set([...sessions.capabilities, ...Object.keys(methods)])
     const features = { ...sessions.features, attachments: 'attachment.open' in attachments }

@@ -50,8 +50,12 @@ async function readPart(entry, limit) {
   return output.subarray(0, length)
 }
 
-export function createAttachments(service, { imageBudget = 64 * 1024 * 1024, ttlMs = 60_000 } = {}) {
-  if (typeof service?.readImage !== 'function' || typeof service?.readFileStream !== 'function') return {}
+export function createAttachments(
+  service,
+  { imageBudget = 64 * 1024 * 1024, ttlMs = 60_000, workspaceImages = null } = {},
+) {
+  const hasNative = typeof service?.readImage === 'function' && typeof service?.readFileStream === 'function'
+  if (!hasNative && !workspaceImages) return {}
   const clients = new WeakMap()
   let reservedImages = 0
 
@@ -104,7 +108,23 @@ export function createAttachments(service, { imageBudget = 64 * 1024 * 1024, ttl
     entry.timer = setTimeout(() => { void close({ handle }, client).catch(() => {}) }, ttlMs).unref()
 
     async function load() {
-      if (isImage) {
+      const workspaceEntry = workspaceImages?.lookup?.(session_id, ref.attachmentId) ?? null
+      if (workspaceEntry) {
+        const size = workspaceEntry.bytes
+        if (size > imageBudget - reservedImages) throw rpcError(ERROR.LIMIT_EXCEEDED, 'limit_exceeded')
+        reservedImages += size
+        entry.reserved = size
+        const stored = await workspaceImages.readImage(session_id, ref.attachmentId, signal)
+        const data = stored?.data
+        if (!(data instanceof Uint8Array)) throw rpcError(ERROR.NOT_FOUND, 'not_found')
+        if (data.length > imageBudget - reservedImages + size) throw rpcError(ERROR.LIMIT_EXCEEDED, 'limit_exceeded')
+        reservedImages += data.length - size
+        entry.reserved = data.length
+        entry.data = data
+        entry.total = data.length
+      } else if (!hasNative) {
+        throw rpcError(ERROR.NOT_FOUND, 'not_found')
+      } else if (isImage) {
         const path = service.imageHostPath?.(ref)
         const size = path ? (await stat(path)).size : ref.bytes
         signal.throwIfAborted()

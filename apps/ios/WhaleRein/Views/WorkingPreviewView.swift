@@ -25,13 +25,14 @@ struct WorkingPreviewView: View {
         }
         return bridge.conversation?.preview.activeToolLabel
     }
-    /// Show the top status header only while thinking, running tools, or
-    /// interrupted. Once prose is streaming without an active tool, hide it so
-    /// committing the message does not cause a vertical jump.
+    /// Show the top status header only while interrupted, when reasoning needs
+    /// its disclosure header, or before any tool row or prose has appeared.
+    /// When `live.tools` already renders the active tool row, do not duplicate
+    /// its summary line beneath it.
     private var showsStatusHeader: Bool {
         if !isActivelyStreaming && live.incomplete { return true }
-        if runningTool != nil { return true }
-        return live.text.isEmpty
+        if !live.reasoning.isEmpty && live.text.isEmpty { return true }
+        return live.text.isEmpty && live.tools.isEmpty
     }
     private var status: String {
         if !isActivelyStreaming && live.incomplete {
@@ -104,7 +105,7 @@ struct WorkingPreviewView: View {
             }
 
             if !live.text.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 6) {
                     MarkdownView(
                         text: live.text,
                         messageId: "live",
@@ -112,7 +113,8 @@ struct WorkingPreviewView: View {
                         defaultWrapCodeLines: wrapCodeLines,
                         onInlineLayoutToggle: onInlineLayoutToggle
                     )
-                        .transaction { $0.animation = nil }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .transaction { $0.animation = nil }
                     if isActivelyStreaming {
                         HStack(spacing: 6) {
                             PulsingDot()

@@ -281,7 +281,7 @@ async function seedProjection(controller, sessionId, { events, reverse, hasMore,
 
 export function createSessions(ctx, {
   pendingQueueEnabled = true, previewTrace, preferredProbeTimeoutMs = PROBE_TIMEOUT_MS,
-  hasPendingApproval = () => false,
+  hasPendingApproval = () => false, workspaceImages = null,
 } = {}) {
   const controller = ctx.get?.('sessionController') ?? ctx.sessionController
   const modelController = optionalService(ctx, 'modelController')
@@ -307,7 +307,41 @@ export function createSessions(ctx, {
   const lifecycle = observeLifecycle(ctx)
   const waits = new WeakMap()
   const queueOperations = new Map()
+  const sessionCwds = new Map()
   const commands = createCommandCatalog(ctx, controller)
+
+  function rememberSessionCwd(sessionId, cwd) {
+    if (typeof sessionId === 'string' && sessionId && typeof cwd === 'string' && cwd) {
+      sessionCwds.set(sessionId, cwd)
+    }
+  }
+
+  async function resolveSessionWorkspace(sessionId, signal) {
+    const cached = sessionCwds.get(sessionId)
+    if (cached) return cached
+    try {
+      const workspaces = optionalService(ctx, 'workspaceRegistry')?.list?.()
+      if (Array.isArray(workspaces)) {
+        const match = workspaces.find(ws => Array.isArray(ws?.sessionIds) && ws.sessionIds.includes(sessionId))
+        const root = typeof match?.cwd === 'string' ? match.cwd : typeof match?.path === 'string' ? match.path : null
+        if (root) {
+          rememberSessionCwd(sessionId, root)
+          return root
+        }
+      }
+      if (typeof controller?.list === 'function') {
+        const rows = await controller.list(signal)
+        if (Array.isArray(rows)) {
+          for (const row of rows) rememberSessionCwd(String(row?.sessionId ?? ''), row?.cwd)
+          const found = sessionCwds.get(sessionId)
+          if (found) return found
+        }
+      }
+    } catch {
+      // Best-effort workspace lookup; never fail history or watch reads.
+    }
+    return null
+  }
 
   // Method presence also determines the advertised capabilities. Bind native
   // operations only when all of their dependencies are available in this profile.
@@ -586,6 +620,10 @@ export function createSessions(ctx, {
         previousCursor: null,
         reverse: false,
       })
+      if (workspaceImages) {
+        const cwd = await resolveSessionWorkspace(sessionId, client.signal)
+        if (cwd) result.messages = workspaceImages.promoteMessages(result.messages, sessionId, cwd)
+      }
       assertPageFits(result)
       return result
     }
@@ -682,6 +720,10 @@ export function createSessions(ctx, {
       previousCursor,
       reverse: true,
     })
+    if (workspaceImages) {
+      const cwd = await resolveSessionWorkspace(sessionId, client.signal)
+      if (cwd) page.messages = workspaceImages.promoteMessages(page.messages, sessionId, cwd)
+    }
     assertPageFits(page)
     return page
   }
@@ -879,7 +921,10 @@ export function createSessions(ctx, {
 
   let watchQuestionsChanged
   if (typeof controller?.follow === 'function') {
-    const watches = createSessionWatches(controller, previewTrace)
+    const watches = createSessionWatches(controller, previewTrace, {
+      workspaceImages,
+      resolveSessionWorkspace,
+    })
     watchQuestionsChanged = watches.notifyQuestionsChanged
     bind('session.watch', [], watches.watch)
     bind('session.unwatch', [], watches.unwatch)

@@ -490,7 +490,8 @@ struct MessageRowView: View {
 private enum MessageTimestampFormatter {
     private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
-        f.dateFormat = "HH:mm"
+        f.dateStyle = .none
+        f.timeStyle = .short
         return f
     }()
 
