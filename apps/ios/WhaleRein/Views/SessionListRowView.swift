@@ -37,7 +37,7 @@ struct SessionRowCell: View {
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
             }
-            if subtitle != nil || row.status != .idle || !row.agentAvailable {
+            if subtitle != nil || row.status != .idle || !row.agentAvailable || row.hasFailedSend {
                 HStack(alignment: .center, spacing: 8) {
                     if let subtitle {
                         Text(verbatim: subtitle)
@@ -50,6 +50,21 @@ struct SessionRowCell: View {
                         Text(L10nKey.sessionsAgentOffline.key)
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(.secondary)
+                    }
+                    if row.hasFailedSend {
+                        HStack(spacing: 4) {
+                            Image(systemName: "exclamationmark.circle.fill")
+                                .font(.system(size: 7))
+                            Text(L10nKey.sessionsReceiptFailed.key)
+                                .font(.caption2.weight(.medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(Color.red)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.red.opacity(0.12), in: Capsule())
+                        .fixedSize()
+                        .accessibilityIdentifier("session.status.sendFailed")
                     }
                     SessionStatusBadge(status: row.status)
                 }

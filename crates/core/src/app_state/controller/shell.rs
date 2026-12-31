@@ -281,6 +281,24 @@ impl AppController {
         // Hydrate Core's verified attachment copies before the first
         // conversation read so inline images render from disk immediately.
         self.restore_cached_attachments();
+        // Hydrate the durable outbox before Phase 1 publishes so any
+        // interrupted or failed sends from a previous process are immediately
+        // visible when their session opens.
+        if let Ok(loaded_outbox) = self.shared.backend.load_outbox_entries().await {
+            if !loaded_outbox.is_empty() {
+                let (to_persist, to_delete) = self.shared.mutate_mut(|state| {
+                    state.outbox.hydrate_from_disk(loaded_outbox, |op_id| {
+                        self.shared.backend.has_send_record(op_id)
+                    })
+                });
+                for entry in to_persist {
+                    let _ = self.shared.backend.save_outbox_entry(&entry).await;
+                }
+                for client_id in to_delete {
+                    let _ = self.shared.backend.delete_outbox_entry(&client_id).await;
+                }
+            }
+        }
         let generation = self.shared.begin_bootstrap();
         // Fence captured BEFORE the local reads: a forget/revoke or a Cloud
         // account transition while those reads are in flight must discard this
@@ -806,7 +824,8 @@ impl AppController {
         let _ = self.shared.backend.stop_host_monitor().await;
         self.cancel_wait();
         self.clear_last_session().await;
-        self.shared.update(|state| state.reset_identity());
+        let dropped_uploads = self.shared.update(|state| state.reset_identity());
+        conversation::delete_staged_uploads(&dropped_uploads);
         self.refresh_shell().await
     }
 

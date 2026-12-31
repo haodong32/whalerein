@@ -98,6 +98,76 @@ pub(crate) fn clear_host(cache: &Cache, host_id: &str) -> CoreResult<()> {
     Ok(())
 }
 
+fn outbox_aad(host_id: &str, session_id: &str, client_id: &str) -> Vec<u8> {
+    serde_json::to_vec(&["whalerein/v1/outbox", host_id, session_id, client_id])
+        .expect("string tuple")
+}
+
+pub(crate) fn save_outbox(
+    cache: &Cache,
+    key: &[u8; 32],
+    client_id: &str,
+    host_id: &str,
+    session_id: &str,
+    payload: &[u8],
+    created_at_unix_ms: i64,
+) -> CoreResult<()> {
+    validate_scope(host_id, session_id)?;
+    if client_id.trim().is_empty() {
+        return Err(CoreError::InvalidInput(
+            "Outbox client identity missing".into(),
+        ));
+    }
+    let (nonce, ciphertext) =
+        seal_with_key(key, &outbox_aad(host_id, session_id, client_id), payload)
+            .map_err(|_| CoreError::Internal("outbox encryption failed".into()))?;
+    let mut sealed = Vec::with_capacity(nonce.len() + ciphertext.len());
+    sealed.extend_from_slice(&nonce);
+    sealed.extend_from_slice(&ciphertext);
+    cache.put_outbox(client_id, host_id, session_id, &sealed, created_at_unix_ms)?;
+    Ok(())
+}
+
+pub(crate) fn delete_outbox(cache: &Cache, client_id: &str) -> CoreResult<()> {
+    if client_id.trim().is_empty() {
+        return Ok(());
+    }
+    cache.delete_outbox(client_id)?;
+    Ok(())
+}
+
+/// Load and decrypt all persisted outbox rows. Any corrupt row is skipped and
+/// removed rather than blocking cold start.
+pub(crate) fn load_outbox(
+    cache: &Cache,
+    key: &[u8; 32],
+) -> CoreResult<Vec<crate::cache::RawOutboxRow>> {
+    let rows = cache.list_outbox()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.payload.len() <= CACHE_NONCE_LEN {
+            let _ = cache.delete_outbox(&row.client_id);
+            continue;
+        }
+        let (nonce, ciphertext) = row.payload.split_at(CACHE_NONCE_LEN);
+        match open_with_key(
+            key,
+            &outbox_aad(&row.host_id, &row.session_id, &row.client_id),
+            nonce,
+            ciphertext,
+        ) {
+            Ok(plaintext) => out.push(crate::cache::RawOutboxRow {
+                payload: plaintext,
+                ..row
+            }),
+            Err(_) => {
+                let _ = cache.delete_outbox(&row.client_id);
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,5 +224,34 @@ mod tests {
             load(&cache, &key, "h", "s").unwrap().as_deref(),
             Some("marker")
         );
+    }
+
+    #[test]
+    fn outbox_seals_orders_deletes_and_sweeps_corrupt_rows() {
+        let cache = Cache::open_in_memory([7u8; 32]).unwrap();
+        let key = [7u8; 32];
+        save_outbox(&cache, &key, "local-2", "h1", "s1", b"second", 200).unwrap();
+        save_outbox(&cache, &key, "local-1", "h1", "s1", b"first", 100).unwrap();
+        save_outbox(&cache, &key, "local-3", "h2", "s2", b"other-host", 150).unwrap();
+        // Inject a corrupt row and ensure load_outbox skips and removes it.
+        cache.put_outbox("bad", "h1", "s1", b"short", 50).unwrap();
+
+        let rows = load_outbox(&cache, &key).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].client_id, "local-1");
+        assert_eq!(rows[0].payload, b"first");
+        assert_eq!(rows[1].client_id, "local-3");
+        assert_eq!(rows[2].client_id, "local-2");
+
+        // Deleting host h2 removes only h2's outbox rows.
+        cache.delete_host("h2").unwrap();
+        let remaining = load_outbox(&cache, &key).unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|row| row.host_id == "h1"));
+
+        delete_outbox(&cache, "local-1").unwrap();
+        let remaining = load_outbox(&cache, &key).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].client_id, "local-2");
     }
 }

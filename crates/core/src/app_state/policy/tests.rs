@@ -158,6 +158,7 @@ fn row(id: &str, cwd: &str, updated: i64, archived: bool) -> SessionRow {
         can_fork: true,
         status: SessionStatus::Idle,
         pinned: false,
+        has_failed_send: false,
     }
 }
 

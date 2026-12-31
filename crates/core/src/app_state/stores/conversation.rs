@@ -3456,6 +3456,122 @@ impl ConversationStore {
         }
     }
 
+    pub(crate) fn sync_client_counter(&mut self, min_sequence: u64) {
+        self.client_counter = self.client_counter.max(min_sequence);
+    }
+
+    pub(crate) fn send_sequence(&self, client_id: &str) -> u64 {
+        self.send_index(client_id)
+            .map(|index| self.sends[index].sequence)
+            .unwrap_or(self.client_counter)
+    }
+
+    /// Re-project durable outbox entries belonging to the just-opened session
+    /// into this viewport's `sends`, `timeline`, and `command` state so closing
+    /// and reopening a conversation never loses in-flight or failed
+    /// submissions.
+    pub(crate) fn hydrate_outbox_entries(
+        &mut self,
+        entries: &[crate::app_state::stores::outbox::OutboxEntry],
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for entry in entries {
+            self.client_counter = self.client_counter.max(entry.sequence);
+            if self.sends.iter().any(|send| send.id == entry.client_id)
+                || self.carried_deferred_stops.iter().any(|carried| {
+                    carried.session == entry.session && carried.client_id == entry.client_id
+                })
+            {
+                continue;
+            }
+            let (state, receipt_pending, optimistic) = match &entry.state {
+                crate::app_state::stores::outbox::OutboxState::Sending => (
+                    SendState::Queued,
+                    true,
+                    entry.delivery != AppDeliveryChoice::Queue,
+                ),
+                crate::app_state::stores::outbox::OutboxState::Accepted { .. } => {
+                    (SendState::Accepted, false, false)
+                }
+                crate::app_state::stores::outbox::OutboxState::Uncertain { .. } => {
+                    (SendState::Queued, false, false)
+                }
+                crate::app_state::stores::outbox::OutboxState::Failed { .. } => {
+                    (SendState::Failed, false, false)
+                }
+            };
+            self.sends.push(Send {
+                id: entry.client_id.clone(),
+                sequence: entry.sequence,
+                operation_id: Some(entry.operation_id.clone()),
+                text: entry.text.clone(),
+                delivery: entry.delivery,
+                interrupt_after_send: entry.interrupt_after_send,
+                receipt_pending,
+                state,
+                optimistic,
+                owns_turn: false,
+                attachments: entry.attachments.clone(),
+            });
+            if entry.projects_timeline_bubble()
+                && !self
+                    .timeline
+                    .iter()
+                    .any(|item| item.client_id.as_deref() == Some(entry.client_id.as_str()))
+            {
+                let mut item = optimistic_user_item_with_attachments(
+                    &entry.client_id,
+                    &entry.text,
+                    &entry.attachments,
+                    entry.created_at_unix_ms,
+                );
+                item.state = entry.timeline_item_state();
+                item.operation_id = Some(entry.operation_id.clone());
+                self.timeline.push(item);
+            }
+            if matches!(
+                entry.state,
+                crate::app_state::stores::outbox::OutboxState::Accepted { .. }
+            ) && !entry.attachments.local_uploads.is_empty()
+            {
+                self.pending_sent_uploads
+                    .extend(entry.attachments.local_uploads.iter().cloned());
+            }
+            changed = true;
+        }
+        if let Some(newest) = entries.last() {
+            let (command_id, message_id, error) = match &newest.state {
+                crate::app_state::stores::outbox::OutboxState::Sending => (None, None, None),
+                crate::app_state::stores::outbox::OutboxState::Accepted {
+                    command_id,
+                    message_id,
+                } => (command_id.clone(), message_id.clone(), None),
+                crate::app_state::stores::outbox::OutboxState::Uncertain { command_id, error } => {
+                    (command_id.clone(), None, error.clone())
+                }
+                crate::app_state::stores::outbox::OutboxState::Failed { error } => {
+                    (None, None, Some(error.clone()))
+                }
+            };
+            self.command = AppCommandView {
+                status: newest.command_status(),
+                command_id,
+                request_id: Some(newest.operation_id.clone()),
+                message_id,
+                delivery: Some(newest.delivery),
+                error,
+                reply_error: None,
+            };
+        }
+        if changed {
+            crate::app_state::timeline::resort(&mut self.timeline);
+            self.bump();
+        }
+    }
+
     pub(crate) fn close(&mut self) {
         // A closed conversation owns no further interrupt target; pending
         // carried stops are dropped with the transient send rows.

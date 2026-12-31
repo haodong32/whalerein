@@ -97,24 +97,54 @@ impl AppController {
 
     pub(super) async fn clear_draft(&self, session: &SessionRef) -> AppResult<()> {
         let generation = self.result_generation_for(session);
-        let has_attachments = self.shared.mutate_mut(|state| {
+        let current_has_attachments = self.shared.mutate_mut(|state| {
             if generation
                 .is_some_and(|generation| state.conversation.is_current(generation, session))
             {
                 state.conversation.clear_draft();
-                !state.conversation.draft_attachments().is_empty()
+                Some(!state.conversation.draft_attachments().is_empty())
             } else {
-                false
+                None
             }
         });
-        if has_attachments {
-            self.persist_draft_document(session).await;
-        } else {
-            self.shared
-                .backend
-                .clear_draft(&session.key())
-                .await
-                .map_err(AppError::from)?;
+        match current_has_attachments {
+            Some(true) => {
+                self.persist_draft_document(session).await;
+            }
+            Some(false) => {
+                self.shared
+                    .backend
+                    .clear_draft(&session.key())
+                    .await
+                    .map_err(AppError::from)?;
+            }
+            None => {
+                // If `ClearDraft` raced behind `CloseConversation`, never wipe
+                // persisted attachments — only clear the text field.
+                let existing = self
+                    .shared
+                    .backend
+                    .load_draft_document(&session.key())
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(mut document) = existing {
+                    if !document.local_uploads.is_empty() || !document.remote_refs.is_empty() {
+                        document.text.clear();
+                        let _ = self
+                            .shared
+                            .backend
+                            .save_draft_document(&session.key(), &document)
+                            .await;
+                        return Ok(());
+                    }
+                }
+                self.shared
+                    .backend
+                    .clear_draft(&session.key())
+                    .await
+                    .map_err(AppError::from)?;
+            }
         }
         Ok(())
     }
@@ -566,8 +596,18 @@ impl AppController {
         self.shared.stop_observation();
         self.cancel_wait();
         let (generation, dropped_uploads) = self.shared.mutate_mut(|state| {
-            let dropped = state.conversation.drain_pending_sent_uploads();
+            let dropped: Vec<_> = state
+                .conversation
+                .drain_pending_sent_uploads()
+                .into_iter()
+                .filter(|upload| !state.outbox.references_staging_path(&upload.staging_path))
+                .collect();
             state.conversation.open(session);
+            state
+                .conversation
+                .sync_client_counter(state.outbox.max_sequence());
+            let outbox_entries = state.outbox.entries_for_session(session);
+            state.conversation.hydrate_outbox_entries(&outbox_entries);
             state
                 .session_management
                 .set_scope(&session.host_id, Some(&session.session_id));
@@ -634,10 +674,30 @@ impl AppController {
         // observation starts. An offline Agent therefore opens instantly.
         if let Ok(Some(messages)) = self.shared.backend.load_cached_history(&key).await {
             if !messages.is_empty() {
-                self.shared
-                    .update_conversation_quiet(generation, session, |conv| {
-                        conv.apply_cached_history(&messages);
-                    });
+                let (retired_ids, retired_uploads) = self.shared.mutate_mut(|state| {
+                    if !state.conversation.is_current(generation, session) {
+                        return (Vec::new(), Vec::new());
+                    }
+                    state.conversation.apply_cached_history(&messages);
+                    let retired = state
+                        .outbox
+                        .retire_committed_for_session(session, &messages);
+                    let mut ids = Vec::with_capacity(retired.len());
+                    let mut uploads = Vec::new();
+                    for entry in retired {
+                        ids.push(entry.client_id);
+                        for upload in entry.attachments.local_uploads {
+                            if !state.outbox.references_staging_path(&upload.staging_path) {
+                                uploads.push(upload);
+                            }
+                        }
+                    }
+                    (ids, uploads)
+                });
+                for client_id in retired_ids {
+                    let _ = self.shared.backend.delete_outbox_entry(&client_id).await;
+                }
+                delete_staged_uploads(&retired_uploads);
                 self.claim_reopened_carried_stop(session, generation);
             }
         }
@@ -1032,7 +1092,12 @@ impl AppController {
         // command receipt is still unknown. A rejected receipt is
         // contradictory evidence, so it keeps the failed-send discard rule.
         let proved = accepted || (committed_reply && !rejected);
-        let (settled, snapshots) = self.shared.mutate(|state| {
+        let ((settled, outbox_save, outbox_removed), snapshots) = self.shared.mutate(|state| {
+            let (outbox_save, outbox_removed) = state.outbox.reconcile_recovery_by_operation(
+                &result.operation_id,
+                proved,
+                rejected,
+            );
             if !generation
                 .is_some_and(|generation| state.conversation.is_current(generation, session))
             {
@@ -1065,7 +1130,11 @@ impl AppController {
                     } else {
                         generation.unwrap_or_default()
                     };
-                    return Some(FollowProofOutcome::Carried { generation });
+                    return (
+                        Some(FollowProofOutcome::Carried { generation }),
+                        outbox_save,
+                        outbox_removed,
+                    );
                 }
                 // A recovery that is not itself proof must not discard a stop
                 // already dispatched from a live commit; its proof still owns
@@ -1077,7 +1146,7 @@ impl AppController {
                         Some(&result.operation_id),
                     );
                 }
-                return None;
+                return (None, outbox_save, outbox_removed);
             }
             if let Some(receipt) = result.receipt.as_ref() {
                 state
@@ -1112,14 +1181,29 @@ impl AppController {
                         None,
                         Some(&result.operation_id),
                     ));
-            Some(FollowProofOutcome::Applied {
-                status,
-                command_id: command.command_id,
-                message_id: command.message_id,
-                claimed,
-                generation: state.conversation.generation(),
-            })
+            (
+                Some(FollowProofOutcome::Applied {
+                    status,
+                    command_id: command.command_id,
+                    message_id: command.message_id,
+                    claimed,
+                    generation: state.conversation.generation(),
+                }),
+                outbox_save,
+                outbox_removed,
+            )
         });
+        if let Some(entry) = outbox_save {
+            let _ = self.shared.backend.save_outbox_entry(&entry).await;
+        }
+        if let Some(removed) = outbox_removed {
+            let _ = self
+                .shared
+                .backend
+                .delete_outbox_entry(&removed.client_id)
+                .await;
+            delete_staged_uploads(&removed.attachments.local_uploads);
+        }
         match settled {
             Some(FollowProofOutcome::Applied {
                 status,
@@ -1268,9 +1352,13 @@ impl AppController {
         let now = self.shared.clock.now_unix_ms();
         let operation_id = crate::api::Core::new_command_id();
         let resend_item = resend.as_ref().and_then(|resend| resend.item_id.clone());
-        let submitted = self
-            .shared
-            .mutate_mut(|state| -> AppResult<(String, SendAttachments)> {
+        let submitted = self.shared.mutate_mut(
+            |state| -> AppResult<(
+                String,
+                SendAttachments,
+                crate::app_state::stores::outbox::OutboxEntry,
+                bool,
+            )> {
                 if !state.conversation.is_current(generation, session) {
                     return Err(AppError::new(ErrorCode::NotOpen));
                 }
@@ -1293,24 +1381,48 @@ impl AppController {
                     state.conversation.clear_draft();
                     state.conversation.clear_draft_attachments();
                 }
+                let queued_behind_turn =
+                    delivery == AppDeliveryChoice::Queue && state.conversation.running();
+                state
+                    .conversation
+                    .sync_client_counter(state.outbox.max_sequence());
                 let client_id = state.conversation.begin_send_with_attachments(
                     text,
                     &attachments,
                     now,
                     delivery,
                 );
+                let sequence = state.conversation.send_sequence(&client_id);
                 state
                     .conversation
                     .set_send_operation_id(&client_id, operation_id.clone());
                 state
                     .conversation
                     .set_send_attachments(&client_id, attachments.clone());
-                Ok((client_id, attachments))
-            });
-        let (client_id, attachments) = match submitted {
+                let outbox_entry = crate::app_state::stores::outbox::OutboxEntry {
+                    client_id: client_id.clone(),
+                    sequence,
+                    operation_id: operation_id.clone(),
+                    session: session.clone(),
+                    text: text.to_owned(),
+                    delivery,
+                    attachments: attachments.clone(),
+                    created_at_unix_ms: now,
+                    state: crate::app_state::stores::outbox::OutboxState::Sending,
+                    interrupt_after_send: false,
+                    stop_dispatched: false,
+                    queued_behind_turn,
+                    accepted_pending_host_sync: false,
+                };
+                state.outbox.upsert(outbox_entry.clone());
+                Ok((client_id, attachments, outbox_entry, queued_behind_turn))
+            },
+        );
+        let (client_id, attachments, outbox_entry, queued_behind_turn) = match submitted {
             Ok(submitted) => submitted,
             Err(error) => return Err(error),
         };
+        let _ = self.shared.backend.save_outbox_entry(&outbox_entry).await;
         if explicit_send {
             let _ = self.shared.backend.clear_draft(&session.key()).await;
         }
@@ -1339,11 +1451,30 @@ impl AppController {
                         None
                     }
                 });
+                let receipt_status = command_status(handle.status);
                 let accepted = matches!(
-                    command_status(handle.status),
+                    receipt_status,
                     AppCommandStatus::Accepted | AppCommandStatus::Settled
                 );
-                let (result, snapshots) = self.shared.mutate(|state| {
+                let has_cache_dir = self.shared.backend.attachment_cache_dir().is_some();
+                let (
+                    (
+                        result,
+                        outbox_save,
+                        outbox_delete,
+                        extra_uploads_to_delete,
+                        restore_draft_doc,
+                    ),
+                    snapshots,
+                ) = self.shared.mutate(|state| {
+                    let mut outbox_save: Option<crate::app_state::stores::outbox::OutboxEntry> =
+                        None;
+                    let mut outbox_delete: Vec<String> = Vec::new();
+                    let mut extra_uploads_to_delete: Vec<
+                        crate::app_state::snapshot::AppDraftLocalUpload,
+                    > = Vec::new();
+                    let mut restore_draft_doc = false;
+
                     if state.conversation.session() == Some(session)
                         && state.conversation.accepts_send_receipt(&client_id)
                     {
@@ -1358,6 +1489,7 @@ impl AppController {
                                 &attachments,
                                 Some(ErrorCode::HostRejected.as_str()),
                             );
+                            restore_draft_doc = true;
                         }
                         if let Some(item_id) = discard_after_accept {
                             let status = state.conversation.command_status();
@@ -1367,6 +1499,9 @@ impl AppController {
                             ) && state.conversation.is_local_failed_item(item_id)
                             {
                                 state.conversation.discard_local_item(item_id);
+                                if state.outbox.remove(item_id).is_some() {
+                                    outbox_delete.push(item_id.to_owned());
+                                }
                             }
                         }
                         // Capture the receipt settlement before the claim, because
@@ -1375,12 +1510,53 @@ impl AppController {
                         let status = state.conversation.command_status();
                         // The accepted receipt is the proof; claim the deferred
                         // stop in the same transition as the receipt application.
-                        let claimed = state.conversation.claim_deferred_interrupt();
+                        let claimed = state.conversation.claim_deferred_interrupt()
+                            || (accepted && state.outbox.claim_interrupt(&client_id));
+                        // Update durable outbox entry.
+                        if accepted {
+                            if delivery == AppDeliveryChoice::Queue {
+                                if state.outbox.remove(&client_id).is_some() {
+                                    outbox_delete.push(client_id.clone());
+                                }
+                            } else {
+                                let (updated, evicted) = state.outbox.mark_accepted(
+                                    &client_id,
+                                    Some(handle.command_id.clone()).filter(|id| !id.is_empty()),
+                                    handle.message_id.clone(),
+                                );
+                                outbox_save = if !has_cache_dir {
+                                    state.outbox.clear_local_uploads(&client_id).or(updated)
+                                } else {
+                                    updated
+                                };
+                                for entry in evicted {
+                                    outbox_delete.push(entry.client_id);
+                                    extra_uploads_to_delete.extend(entry.attachments.local_uploads);
+                                }
+                            }
+                        } else if receipt_status == AppCommandStatus::Uncertain {
+                            outbox_save = state.outbox.mark_uncertain(
+                                &client_id,
+                                Some(handle.command_id.clone()).filter(|id| !id.is_empty()),
+                                None,
+                            );
+                        } else if receipt_status == AppCommandStatus::Rejected {
+                            if queued_behind_turn {
+                                if state.outbox.remove(&client_id).is_some() {
+                                    outbox_delete.push(client_id.clone());
+                                }
+                                restore_draft_doc = true;
+                            } else {
+                                outbox_save = state.outbox.mark_failed(
+                                    &client_id,
+                                    AppError::new(ErrorCode::HostRejected),
+                                );
+                            }
+                        }
                         // An accepted send hands its local staging files over
                         // so Core can seed the attachment cache once the Host
                         // echoes the committed user message with its cache key;
                         // in cacheless environments (CLI/tests) delete them now.
-                        let has_cache_dir = self.shared.backend.attachment_cache_dir().is_some();
                         let cleared_uploads = if accepted {
                             let uploads = state
                                 .conversation
@@ -1396,40 +1572,138 @@ impl AppController {
                         };
                         let conv = state.conversation.snapshot();
                         super::sync_session_list_from_conversation(state, session, &conv);
-                        return Some(SendProofOutcome::Applied {
-                            status,
-                            claimed,
-                            generation: state.conversation.generation(),
-                            cleared_uploads,
-                        });
+                        return (
+                            Some(SendProofOutcome::Applied {
+                                status,
+                                claimed,
+                                generation: state.conversation.generation(),
+                                cleared_uploads,
+                            }),
+                            outbox_save,
+                            outbox_delete,
+                            extra_uploads_to_delete,
+                            restore_draft_doc,
+                        );
                     }
-                    // The user switched conversations while this send was in
-                    // flight. The receipt cannot settle the newly open
-                    // conversation, but a stop armed for the submitting one
-                    // still owns this proof.
-                    if accepted
-                        && state.conversation.take_carried_deferred_stop(
+                    // The user exited or switched conversations while this send
+                    // was in flight. Update the durable outbox, keep the
+                    // session list accurate, and dispatch any armed stop.
+                    if accepted {
+                        if delivery == AppDeliveryChoice::Queue {
+                            if let Some(removed) = state.outbox.remove(&client_id) {
+                                outbox_delete.push(client_id.clone());
+                                extra_uploads_to_delete.extend(removed.attachments.local_uploads);
+                            }
+                        } else {
+                            let (updated, evicted) = state.outbox.mark_accepted(
+                                &client_id,
+                                Some(handle.command_id.clone()).filter(|id| !id.is_empty()),
+                                handle.message_id.clone(),
+                            );
+                            outbox_save = if !has_cache_dir {
+                                state.outbox.clear_local_uploads(&client_id).or(updated)
+                            } else {
+                                updated
+                            };
+                            for entry in evicted {
+                                outbox_delete.push(entry.client_id);
+                                extra_uploads_to_delete.extend(entry.attachments.local_uploads);
+                            }
+                            if !has_cache_dir {
+                                extra_uploads_to_delete.extend(attachments.local_uploads.clone());
+                            }
+                            if let Some(row) = state
+                                .session_list
+                                .row(&session.host_id, &session.session_id)
+                            {
+                                let needs_confirmation = row.status
+                                    == crate::app_state::snapshot::SessionStatus::NeedsConfirmation;
+                                state.session_list.sync_live_status(
+                                    &session.host_id,
+                                    &session.session_id,
+                                    needs_confirmation,
+                                    true,
+                                    None,
+                                );
+                            }
+                        }
+                        if state.conversation.take_carried_deferred_stop(
                             session,
                             Some(&client_id),
                             None,
-                        )
-                    {
-                        let generation = if state.conversation.session() == Some(session) {
-                            state.conversation.generation()
-                        } else {
-                            generation
-                        };
-                        return Some(SendProofOutcome::Carried { generation });
-                    }
-                    if !accepted {
+                        ) || state.outbox.claim_interrupt(&client_id)
+                        {
+                            let generation = if state.conversation.session() == Some(session) {
+                                state.conversation.generation()
+                            } else {
+                                generation
+                            };
+                            return (
+                                Some(SendProofOutcome::Carried { generation }),
+                                outbox_save,
+                                outbox_delete,
+                                extra_uploads_to_delete,
+                                restore_draft_doc,
+                            );
+                        }
+                    } else {
                         state.conversation.discard_carried_deferred_stop(
                             session,
                             Some(&client_id),
                             None,
                         );
+                        if receipt_status == AppCommandStatus::Uncertain {
+                            outbox_save = state.outbox.mark_uncertain(
+                                &client_id,
+                                Some(handle.command_id.clone()).filter(|id| !id.is_empty()),
+                                None,
+                            );
+                        } else if queued_behind_turn {
+                            if state.outbox.remove(&client_id).is_some() {
+                                outbox_delete.push(client_id.clone());
+                            }
+                            restore_draft_doc = true;
+                        } else {
+                            outbox_save = state
+                                .outbox
+                                .mark_failed(&client_id, AppError::new(ErrorCode::HostRejected));
+                        }
+                        if !state.outbox.has_running_send(session) {
+                            if let Some(row) = state
+                                .session_list
+                                .row(&session.host_id, &session.session_id)
+                            {
+                                let needs_confirmation = row.status
+                                    == crate::app_state::snapshot::SessionStatus::NeedsConfirmation;
+                                state.session_list.sync_live_status(
+                                    &session.host_id,
+                                    &session.session_id,
+                                    needs_confirmation,
+                                    false,
+                                    None,
+                                );
+                            }
+                        }
                     }
-                    None
+                    (
+                        None,
+                        outbox_save,
+                        outbox_delete,
+                        extra_uploads_to_delete,
+                        restore_draft_doc,
+                    )
                 });
+                if let Some(entry) = outbox_save {
+                    let _ = self.shared.backend.save_outbox_entry(&entry).await;
+                }
+                for id in outbox_delete {
+                    let _ = self.shared.backend.delete_outbox_entry(&id).await;
+                }
+                delete_staged_uploads(&extra_uploads_to_delete);
+                if restore_draft_doc {
+                    self.restore_persisted_draft_document(session, text, &attachments, false)
+                        .await;
+                }
                 match result {
                     Some(SendProofOutcome::Applied {
                         status,
@@ -1466,6 +1740,7 @@ impl AppController {
                             .await;
                     }
                     None => {
+                        self.shared.publish(snapshots, Vec::new());
                         if delivery == AppDeliveryChoice::Queue && can_read_queue {
                             let _ = self.refresh_queue().await;
                         }
@@ -1481,15 +1756,6 @@ impl AppController {
                 // command banner in Submitted forever.
                 let (converged, snapshots) = self.shared.mutate(|state| {
                     if state.conversation.session() != Some(session) {
-                        // The user switched while the command lane was in
-                        // flight. A live commit already proved this submission,
-                        // so a command-lane failure after that proof is not a
-                        // send failure: claim the carried stop and dispatch it
-                        // to the submitting conversation, not the newly open
-                        // one. A live commit seen on the reopened conversation
-                        // may already have dispatched the stop; converge that
-                        // proof too so the failure is not surfaced. Without a
-                        // live proof the failed send cannot consume the arming.
                         if let Some(dispatch) =
                             state.conversation.converge_live_committed_carried_stop(
                                 session,
@@ -1498,6 +1764,7 @@ impl AppController {
                                 true,
                             )
                         {
+                            let _ = state.outbox.remove(&client_id);
                             return Some((dispatch, generation));
                         }
                         state.conversation.discard_carried_deferred_stop(
@@ -1513,11 +1780,7 @@ impl AppController {
                     {
                         return None;
                     }
-                    // The live commit proves the send; claim any deferred stop
-                    // it carries in the same transition.
-                    // A conversation reopened while the send was in flight has
-                    // no transient send row left, so its carried stop is
-                    // matched by the client identity.
+                    let _ = state.outbox.remove(&client_id);
                     let claimed = state.conversation.claim_deferred_interrupt()
                         || state.conversation.take_carried_deferred_stop(
                             session,
@@ -1530,6 +1793,7 @@ impl AppController {
                     Some((claimed, generation))
                 });
                 if let Some((claimed, current_generation)) = converged {
+                    let _ = self.shared.backend.delete_outbox_entry(&client_id).await;
                     self.shared.publish(snapshots, Vec::new());
                     if claimed {
                         let _ = self
@@ -1552,7 +1816,7 @@ impl AppController {
                     _ => None,
                 };
                 let error = AppError::from(error);
-                let restore = self.shared.mutate_mut(|state| {
+                let (outbox_save, outbox_delete, restore) = self.shared.mutate_mut(|state| {
                     // A non-converged failure cannot consume a stop; drop any
                     // carried stop for this submission so a later proof cannot
                     // claim it.
@@ -1561,10 +1825,6 @@ impl AppController {
                         Some(&client_id),
                         None,
                     );
-                    // A pause bumps the open generation while keeping the same
-                    // conversation and its optimistic send; settle that send
-                    // against the same open session. A close/reopen resets
-                    // `sends`, so a stale receipt cannot settle the new opening.
                     let same_session = state.conversation.session() == Some(session);
                     let in_flight =
                         same_session && state.conversation.has_in_flight_send(&client_id);
@@ -1580,19 +1840,43 @@ impl AppController {
                         }
                         super::sync_conversation_session_list(state, session);
                     }
-                    // Decide whether the submission's text must also survive in
-                    // the composer draft. Both explicit sends and resends keep
-                    // the quota path's restore and otherwise restore the text
-                    // whenever no local bubble owns it on the current session
-                    // (for example a rejected Queue send or a failure after
-                    // navigating away), without overwriting an existing draft.
+                    let drop_from_outbox = quota_retry_at.is_some() || queued_behind_turn;
+                    let (outbox_save, outbox_delete) = if drop_from_outbox {
+                        let removed = state.outbox.remove(&client_id).is_some();
+                        (None, removed)
+                    } else {
+                        (state.outbox.mark_failed(&client_id, error.clone()), false)
+                    };
+                    if !same_session && !state.outbox.has_running_send(session) {
+                        if let Some(row) = state
+                            .session_list
+                            .row(&session.host_id, &session.session_id)
+                        {
+                            let needs_confirmation = row.status
+                                == crate::app_state::snapshot::SessionStatus::NeedsConfirmation;
+                            state.session_list.sync_live_status(
+                                &session.host_id,
+                                &session.session_id,
+                                needs_confirmation,
+                                false,
+                                None,
+                            );
+                        }
+                    }
+                    // Restore to the composer draft only when no local bubble
+                    // owns the failed submission (quota block or queued-behind-
+                    // turn send). Normal failures stay in the outbox as a
+                    // retryable failed bubble in the session timeline, even
+                    // after navigating away, so attachments are never dropped
+                    // and a new draft is never clobbered.
                     let wants_draft = (explicit_send && quota_retry_at.is_some())
-                        || !same_session
-                        || !state
-                            .conversation
-                            .has_local_bubble_owning_send(&client_id, text);
+                        || queued_behind_turn
+                        || (same_session
+                            && !state
+                                .conversation
+                                .has_local_bubble_owning_send(&client_id, text));
                     if !wants_draft {
-                        return None;
+                        return (outbox_save, outbox_delete, None);
                     }
                     if same_session && state.conversation.draft_is_empty() {
                         state.conversation.set_draft(Some(text.to_owned()));
@@ -1603,8 +1887,6 @@ impl AppController {
                             .restore_draft_attachments(&attachments, Some(error.code.as_str()));
                     }
                     let draft = if in_flight {
-                        // A user draft typed while the submission was in flight
-                        // wins over the submitted text, as before.
                         state
                             .conversation
                             .draft()
@@ -1614,27 +1896,70 @@ impl AppController {
                     } else {
                         text.to_owned()
                     };
-                    Some((draft, explicit_send && same_session && in_flight))
+                    (
+                        outbox_save,
+                        outbox_delete,
+                        Some((draft, explicit_send && same_session && in_flight)),
+                    )
                 });
+                if let Some(entry) = outbox_save {
+                    let _ = self.shared.backend.save_outbox_entry(&entry).await;
+                } else if outbox_delete {
+                    let _ = self.shared.backend.delete_outbox_entry(&client_id).await;
+                }
                 if let Some((draft, unconditional)) = restore {
-                    if unconditional {
-                        let _ = self.shared.backend.save_draft(&session.key(), &draft).await;
-                    } else {
-                        let existing = self
-                            .shared
-                            .backend
-                            .load_draft(&session.key())
-                            .await
-                            .ok()
-                            .flatten()
-                            .unwrap_or_default();
-                        if existing.is_empty() {
-                            let _ = self.shared.backend.save_draft(&session.key(), &draft).await;
-                        }
-                    }
+                    self.restore_persisted_draft_document(
+                        session,
+                        &draft,
+                        &attachments,
+                        unconditional,
+                    )
+                    .await;
                 }
                 Err(error)
             }
+        }
+    }
+
+    /// Persist a restored draft document (text + attachments) without losing
+    /// attachments or overwriting a newer non-empty draft when `unconditional`
+    /// is false.
+    async fn restore_persisted_draft_document(
+        &self,
+        session: &SessionRef,
+        text: &str,
+        attachments: &SendAttachments,
+        unconditional: bool,
+    ) {
+        let document = DraftDocument {
+            text: text.to_owned(),
+            remote_refs: attachments.remote_refs.clone(),
+            local_uploads: attachments.local_uploads.clone(),
+        };
+        if document.is_empty() {
+            return;
+        }
+        if unconditional {
+            let _ = self
+                .shared
+                .backend
+                .save_draft_document(&session.key(), &document)
+                .await;
+            return;
+        }
+        let existing = self
+            .shared
+            .backend
+            .load_draft_document(&session.key())
+            .await
+            .ok()
+            .flatten();
+        if existing.as_ref().is_none_or(DraftDocument::is_empty) {
+            let _ = self
+                .shared
+                .backend
+                .save_draft_document(&session.key(), &document)
+                .await;
         }
     }
 
@@ -1694,12 +2019,22 @@ impl AppController {
         session: &SessionRef,
         generation: u64,
     ) -> AppResult<()> {
-        let dispatch_now = self.shared.mutate_mut(|state| {
+        let (dispatch_now, armed_outbox) = self.shared.mutate_mut(|state| {
             if !state.conversation.is_current(generation, session) {
-                return false;
+                return (false, None);
             }
-            state.conversation.request_interrupt()
+            let dispatch_now = state.conversation.request_interrupt();
+            let armed = if dispatch_now {
+                state.outbox.mark_stop_dispatched_for_session(session);
+                None
+            } else {
+                state.outbox.arm_interrupt(session)
+            };
+            (dispatch_now, armed)
         });
+        if let Some(entry) = armed_outbox {
+            let _ = self.shared.backend.save_outbox_entry(&entry).await;
+        }
         if !dispatch_now {
             return Ok(());
         }
@@ -2225,6 +2560,12 @@ async fn finish_load_sessions_shared(
                     );
                 }
                 for summary in &list.sessions {
+                    if summary.running {
+                        state.outbox.clear_accepted_host_sync(&SessionRef::new(
+                            host_id,
+                            &summary.session_id,
+                        ));
+                    }
                     if !summary.instance_id.is_empty() {
                         state.session_management.record_session_agent(
                             host_id,

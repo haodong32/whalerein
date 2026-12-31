@@ -29,6 +29,7 @@ fn session_identity_helpers_are_stable() {
             can_fork: false,
             status: SessionStatus::Idle,
             pinned: false,
+            has_failed_send: false,
         }
         .scoped_id(),
         "host/session"
