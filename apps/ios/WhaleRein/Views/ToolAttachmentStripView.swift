@@ -15,7 +15,9 @@ struct ToolAttachmentStripView: View {
     let hostId: String
     let sessionId: String
 
+    @Namespace private var zoomNamespace
     @State private var presentation: ImageLightboxPresentation?
+    @State private var activeSourceIndex: Int = 0
     @State private var previewURL: URL?
     /// Stable keys whose ensure Core rejected before a transfer existed.
     @State private var failedKeys: Set<String> = []
@@ -42,8 +44,16 @@ struct ToolAttachmentStripView: View {
         .fullScreenCover(item: $presentation) { presentation in
             ImageLightboxView(
                 items: presentation.items,
-                initialIndex: presentation.index
+                initialIndex: presentation.index,
+                usesZoomTransition: true,
+                onPageChange: { newIndex in
+                    if presentation.items.indices.contains(newIndex),
+                       let source = presentation.items[newIndex].sourceIndex {
+                        activeSourceIndex = source
+                    }
+                }
             )
+            .navigationTransition(.zoom(sourceID: activeSourceIndex, in: zoomNamespace))
         }
         .accessibilityIdentifier("tool.attachments")
     }
@@ -66,6 +76,7 @@ struct ToolAttachmentStripView: View {
                 onDownload: { ensure(attachment, manual: true) },
                 onRetry: { ensure(attachment, manual: true) }
             )
+            .matchedTransitionSource(id: index, in: zoomNamespace)
             .onAppear { ensure(attachment, manual: false) }
             .onDisappear { cancelAuto(attachment) }
         } else {
@@ -225,10 +236,12 @@ struct ToolAttachmentStripView: View {
                 name: attachment.name,
                 byteSize: attachment.size,
                 pixelWidth: attachment.width > 0 ? Int(attachment.width) : nil,
-                pixelHeight: attachment.height > 0 ? Int(attachment.height) : nil
+                pixelHeight: attachment.height > 0 ? Int(attachment.height) : nil,
+                sourceIndex: index
             ))
         }
         guard !items.isEmpty else { return }
+        activeSourceIndex = cellIndex
         presentation = ImageLightboxPresentation(items: items, index: requestedIndex)
     }
 

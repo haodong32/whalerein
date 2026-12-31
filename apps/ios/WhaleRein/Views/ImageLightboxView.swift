@@ -15,6 +15,8 @@ struct ImageLightboxView: View {
     @State private var model: ImageLightboxModel
     @State private var dragTranslation: CGSize = .zero
     @State private var pinchStartScale: Double?
+    private let usesZoomTransition: Bool
+    private let onPageChange: ((Int) -> Void)?
 
     /// Debug-only fixed bitmaps so golden snapshots can capture the viewer
     /// chrome with a real image instead of the asynchronous decode spinner.
@@ -26,6 +28,8 @@ struct ImageLightboxView: View {
     /// Golden-snapshot constructor with fixed bitmaps for the pages.
     init(items: [ImageLightboxItem], initialIndex: Int = 0, debugImages: [String: UIImage]) {
         self.debugImages = debugImages
+        self.usesZoomTransition = false
+        self.onPageChange = nil
         _model = State(initialValue: ImageLightboxModel(
             items: items,
             initialIndex: initialIndex,
@@ -34,7 +38,14 @@ struct ImageLightboxView: View {
     }
     #endif
 
-    init(items: [ImageLightboxItem], initialIndex: Int = 0) {
+    init(
+        items: [ImageLightboxItem],
+        initialIndex: Int = 0,
+        usesZoomTransition: Bool = false,
+        onPageChange: ((Int) -> Void)? = nil
+    ) {
+        self.usesZoomTransition = usesZoomTransition
+        self.onPageChange = onPageChange
         _model = State(initialValue: ImageLightboxModel(
             items: items,
             initialIndex: initialIndex,
@@ -64,7 +75,10 @@ struct ImageLightboxView: View {
         }
         .statusBarHidden()
         .preferredColorScheme(.dark)
-        .simultaneousGesture(dismissGesture)
+        .simultaneousGesture(dismissGesture, isEnabled: !usesZoomTransition)
+        .onChange(of: model.index) { _, newIndex in
+            onPageChange?(newIndex)
+        }
     }
 
     // MARK: - Paging

@@ -17,6 +17,7 @@ struct InlineImageAttachmentView: View {
     let sessionId: String
     var cornerRadius: CGFloat = InlineImageAttachmentModel.cornerRadius
 
+    @Namespace private var zoomNamespace
     @State private var presentation: ImageLightboxPresentation?
     /// Set when Core rejects the ensure before any transfer exists, so the frame
     /// shows a retry capsule instead of a permanent loading ring.
@@ -54,6 +55,7 @@ struct InlineImageAttachmentView: View {
             onDownload: { retry(manual: true) },
             onRetry: { retry(manual: true) }
         )
+        .matchedTransitionSource(id: "inline-image", in: zoomNamespace)
         .onAppear { ensure(manual: false) }
         .onChange(of: transfer?.state) { _, _ in
             if transfer != nil { ensureFailed = false }
@@ -62,8 +64,10 @@ struct InlineImageAttachmentView: View {
         .fullScreenCover(item: $presentation) { presentation in
             ImageLightboxView(
                 items: presentation.items,
-                initialIndex: presentation.index
+                initialIndex: presentation.index,
+                usesZoomTransition: true
             )
+            .navigationTransition(.zoom(sourceID: "inline-image", in: zoomNamespace))
         }
     }
 
