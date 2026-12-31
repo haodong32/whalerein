@@ -1936,14 +1936,26 @@ impl ConversationStore {
                     state.run_phase,
                     RunPhase::Idle | RunPhase::SourceUnavailable | RunPhase::Unspecified
                 );
-                let approvals: Vec<ApprovalInfo> = state
-                    .approvals
-                    .iter()
-                    .filter(|approval| {
-                        !self.approval_resolved(&approval.approval_id, approval.version)
-                    })
-                    .map(approval_info)
-                    .collect();
+                let approvals_loaded = self.approvals_loaded || state.approvals_loaded;
+                let approvals: Vec<ApprovalInfo> =
+                    if state.approvals_loaded || !self.approvals_loaded {
+                        state
+                            .approvals
+                            .iter()
+                            .filter(|approval| {
+                                !self.approval_resolved(&approval.approval_id, approval.version)
+                            })
+                            .map(approval_info)
+                            .collect()
+                    } else {
+                        // An authoritative load already established the pending
+                        // set. A fresh or resumed observation attaches with an
+                        // empty approval cache while its bounded ApprovalList
+                        // read is in flight (or retrying); that baseline State
+                        // is not authoritative and must not silently clear a
+                        // known approval prompt.
+                        self.approvals.clone()
+                    };
                 let recovered_live = self.restore_live_on_event();
                 let before_running = self.running();
                 let before_working = self.working();
@@ -1967,7 +1979,6 @@ impl ConversationStore {
                 if cleared_preview {
                     self.preview = LivePreview::default();
                 }
-                let approvals_loaded = self.approvals_loaded || state.approvals_loaded;
                 let changed = before_running != effective_running
                     || before_working != effective_working
                     || self.approvals != approvals
@@ -4628,6 +4639,37 @@ mod tests {
             store.snapshot().approvals.is_empty(),
             "an older State snapshot must not resurrect a resolved approval"
         );
+    }
+
+    #[test]
+    fn an_unloaded_state_does_not_erase_a_known_pending_approval() {
+        let mut store = opened();
+        store.apply_event(&conversation(ViewUpdate::State(state(
+            true,
+            vec![approval()],
+        ))));
+        assert_eq!(store.snapshot().approvals.len(), 1);
+
+        // A fresh or resumed observation attaches with an empty approval cache
+        // and a bounded ApprovalList read that is still in flight (or being
+        // retried). Its baseline State is therefore not authoritative about the
+        // pending set and must not silently clear the known approval prompt.
+        let unloaded = SessionState {
+            approvals_loaded: false,
+            ..state(true, Vec::new())
+        };
+        let deltas = store.apply_event(&conversation(ViewUpdate::State(unloaded)));
+        assert_eq!(
+            store.snapshot().approvals.len(),
+            1,
+            "a retried approval read must not erase a known pending approval"
+        );
+        assert!(matches!(
+            deltas
+                .iter()
+                .find(|delta| matches!(delta, LiveDelta::ApprovalsChanged { .. })),
+            Some(LiveDelta::ApprovalsChanged { approvals, .. }) if approvals.len() == 1
+        ));
     }
 
     #[test]
