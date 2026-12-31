@@ -6662,8 +6662,11 @@ async fn approvals_are_listed_and_typed() {
     );
 }
 
-/// A definite source refusal keeps its wire class instead of collapsing into
-/// an internal failure; transient transport failures stay retryable internal.
+/// A scoped (session_id) read targets one Agent, so a definite source refusal
+/// keeps its wire class instead of collapsing into an internal failure and a
+/// transient transport failure stays retryable internal. An unscoped read is
+/// best-effort and degrades the failing Agent away instead of failing the
+/// whole inbox.
 #[tokio::test]
 async fn approval_list_preserves_definite_source_classes() {
     type ApprovalFailureCase = (fn() -> crate::AdapterError, ErrorCode, &'static str);
@@ -6701,6 +6704,21 @@ async fn approval_list_preserves_definite_source_classes() {
             .with_approval_list_error(error);
         let _ = attach_spec(&hub, spec).await;
         establish(&router, &mut device).await;
+        let sessions = query(
+            &router,
+            &mut device,
+            &format!("q-approval-sessions-{index}"),
+            RequestPayload {
+                payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                    instance_id: None,
+                    ..Default::default()
+                })),
+            },
+        )
+        .await;
+        let response_payload::Payload::SessionList(sessions) = sessions.payload.unwrap() else {
+            panic!("sessions");
+        };
         let result = query_host(
             &router,
             &mut device,
@@ -6708,7 +6726,7 @@ async fn approval_list_preserves_definite_source_classes() {
             RequestPayload {
                 payload: Some(request_payload::Payload::ListApprovals(
                     whalerein_proto::ListApprovals {
-                        session_id: String::new(),
+                        session_id: sessions.sessions[0].session_id.clone(),
                     },
                 )),
             },
@@ -6721,6 +6739,27 @@ async fn approval_list_preserves_definite_source_classes() {
         assert!(
             result.error_message.ends_with(expected_detail),
             "case {index}: {result:?}"
+        );
+        // The unscoped combined inbox must not inherit that failure.
+        let combined = query(
+            &router,
+            &mut device,
+            &format!("q-approval-combined-{index}"),
+            RequestPayload {
+                payload: Some(request_payload::Payload::ListApprovals(
+                    whalerein_proto::ListApprovals {
+                        session_id: String::new(),
+                    },
+                )),
+            },
+        )
+        .await;
+        let response_payload::Payload::ApprovalList(combined) = combined.payload.unwrap() else {
+            panic!("combined approvals");
+        };
+        assert!(
+            combined.approvals.is_empty(),
+            "case {index}: the failing Agent degrades out of the combined inbox"
         );
     }
 }
