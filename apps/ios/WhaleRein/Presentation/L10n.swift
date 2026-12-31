@@ -669,6 +669,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case composerAttachmentErrorCameraUnavailable = "composer.attachment.error.cameraUnavailable"
     case composerAttachmentErrorCameraDenied = "composer.attachment.error.cameraDenied"
     case composerPreviewTitle = "composer.preview.title"
+    case composerPreviewOpenQuickLook = "composer.preview.openQuickLook"
     case composerPreviewLocalTitle = "composer.preview.localTitle"
     case composerPreviewRemoteTitle = "composer.preview.remoteTitle"
     case composerPreviewFile = "composer.preview.file"

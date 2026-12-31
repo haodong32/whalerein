@@ -46,13 +46,10 @@ extension AppStateBridge {
         )
     }
 
-    /// Remaining local image slots (out of Core's 5-image prompt cap) so the
-    /// Photos picker never invites the user to pick more images than fit.
+    /// Remaining local image slots projected by Core so the Photos picker
+    /// never hardcodes or drifts from Core's attachment cap.
     var remainingLocalImageQuota: Int {
-        let existingImages = conversation?.draftLocalUploads.filter { upload in
-            upload.kind != .file || upload.mediaType.lowercased().hasPrefix("image/")
-        }.count ?? 0
-        return max(0, 5 - existingImages)
+        Int(conversation?.remainingImageSlots ?? 0)
     }
 
     /// Draft attachment chips: local uploads first, then remote references.

@@ -685,6 +685,10 @@ pub struct ConversationSnapshot {
     /// Staged local attachments of the composer draft.
     #[serde(default)]
     pub draft_local_uploads: Vec<AppDraftLocalUpload>,
+    /// Remaining local image slots allowed for this draft (derived from Core's
+    /// attachment policy so shells never hardcode the image cap).
+    #[serde(default)]
+    pub remaining_image_slots: u32,
     /// Remote Host references of the composer draft.
     #[serde(default)]
     pub draft_remote_refs: Vec<AppDraftRemoteRef>,

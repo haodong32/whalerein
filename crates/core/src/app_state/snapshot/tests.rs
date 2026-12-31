@@ -106,6 +106,7 @@ fn a_store_snapshot_reports_its_revision_and_scope() {
             draft_cursor_utf16: None,
             completion: None,
             draft_local_uploads: Vec::new(),
+            remaining_image_slots: 0,
             draft_remote_refs: Vec::new(),
             draft_inline_tokens: Vec::new(),
             composer: ComposerCapabilities::default(),

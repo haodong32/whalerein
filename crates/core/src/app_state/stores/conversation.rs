@@ -699,6 +699,17 @@ impl ConversationStore {
             draft_cursor_utf16: self.draft_cursor_utf16,
             completion: self.completion.clone(),
             draft_local_uploads: self.draft_local_uploads.clone(),
+            remaining_image_slots: {
+                let used = self
+                    .draft_local_uploads
+                    .iter()
+                    .filter(|upload| {
+                        upload.kind.is_image()
+                            || crate::api::is_image_media_type(&upload.media_type)
+                    })
+                    .count();
+                crate::api::MAX_ATTACHMENT_IMAGES.saturating_sub(used) as u32
+            },
             draft_remote_refs: self.draft_remote_refs.clone(),
             draft_inline_tokens: self
                 .draft

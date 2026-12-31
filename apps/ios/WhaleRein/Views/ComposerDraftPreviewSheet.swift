@@ -80,7 +80,10 @@ struct ComposerDraftPreviewSheet: View {
                     Button {
                         quickLookURL = fileURL
                     } label: {
-                        Label(L10nKey.composerPreviewTitle.string, systemImage: "doc.text.magnifyingglass")
+                        Label(
+                            L10nKey.composerPreviewOpenQuickLook.string,
+                            systemImage: "doc.text.magnifyingglass"
+                        )
                     }
                     .accessibilityIdentifier("composer.preview.quickLook")
                 }
