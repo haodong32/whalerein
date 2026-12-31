@@ -63,6 +63,25 @@ pub async fn run_live(
     execute(&controller, &host, action, command, json, output).await
 }
 
+/// Render the compiled-in deterministic scenario catalog.
+///
+/// The table needs no profile, Core, secret store or network, so the CLI
+/// answers `app scenarios` before configuration resolution instead of
+/// requiring a signed-in profile.
+pub fn scenarios_outcome(command: &Command) -> CliOutcome {
+    let scenarios: Vec<Value> = scenario_summaries()
+        .into_iter()
+        .map(|summary| json!({"id": summary.id, "description": summary.description}))
+        .collect();
+    let human = scenario_summaries()
+        .iter()
+        .map(|summary| format!("{}\t{}", summary.id, summary.description))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let data = json!({"schema": "whalerein/app-state/v1", "scenarios": scenarios});
+    CliOutcome::success(command, data, human)
+}
+
 async fn execute(
     controller: &AppController,
     host: &str,
@@ -72,19 +91,7 @@ async fn execute(
     output: &mut (impl Write + Send),
 ) -> CliOutcome {
     match action {
-        AppCommand::Scenarios => {
-            let scenarios: Vec<Value> = scenario_summaries()
-                .into_iter()
-                .map(|summary| json!({"id": summary.id, "description": summary.description}))
-                .collect();
-            let human = scenario_summaries()
-                .iter()
-                .map(|summary| format!("{}\t{}", summary.id, summary.description))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let data = json!({"schema": "whalerein/app-state/v1", "scenarios": scenarios});
-            CliOutcome::success(command, data, human)
-        }
+        AppCommand::Scenarios => scenarios_outcome(command),
         AppCommand::Snapshot { store } => {
             let snapshot = controller.snapshot(scope(*store));
             completed(command, &snapshot)
