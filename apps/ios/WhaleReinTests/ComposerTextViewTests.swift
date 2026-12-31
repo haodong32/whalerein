@@ -3,6 +3,7 @@
 
 import SwiftUI
 import UIKit
+import WhaleReinMobile
 import XCTest
 
 @testable import WhaleRein
@@ -310,5 +311,58 @@ final class ComposerTextViewTests: XCTestCase {
         textView.text = ""
         textView.applyHighlightedRanges([NSRange(location: 0, length: 7)])
         XCTAssertEqual(textView.typingAttributes[.foregroundColor] as? UIColor, .label)
+    }
+
+    func testApplyHighlightedRangesShortCircuitsWhenEmptyWithoutRewritingAttributedText() {
+        let textView = ComposerUITextView(textInsets: ComposerTextView.defaultInsets)
+        let customKey = NSAttributedString.Key("WhaleReinTestMarker")
+        textView.attributedText = NSAttributedString(string: "Hello", attributes: [customKey: "kept"])
+
+        // When both old and new ranges are empty, attributedText must not be rewritten.
+        textView.applyHighlightedRanges([])
+        XCTAssertEqual(textView.attributedText.attribute(customKey, at: 0, effectiveRange: nil) as? String, "kept")
+
+        // Applying a non-empty highlight rewrites attributedText, and clearing
+        // back to empty resets attributes once.
+        textView.applyHighlightedRanges([NSRange(location: 0, length: 5)])
+        XCTAssertNil(textView.attributedText.attribute(customKey, at: 0, effectiveRange: nil))
+        textView.applyHighlightedRanges([])
+        let cleared = textView.attributedText.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor
+        XCTAssertEqual(cleared, .label)
+    }
+
+    func testConversationAvailabilityPresentationCoversAllCases() {
+        let live = ConversationAvailabilityPresentation.project(
+            availability: .live, agentName: "DSH", error: nil
+        )
+        XCTAssertFalse(live.isConfirmedOffline)
+        XCTAssertFalse(live.isTerminalUnavailable)
+        XCTAssertTrue(live.isHostOnlineForPicker)
+
+        let reconnecting = ConversationAvailabilityPresentation.project(
+            availability: .reconnecting, agentName: "DSH", error: nil
+        )
+        XCTAssertFalse(reconnecting.isConfirmedOffline)
+        XCTAssertFalse(reconnecting.isTerminalUnavailable)
+        XCTAssertFalse(reconnecting.isHostOnlineForPicker)
+
+        let deleted = ConversationAvailabilityPresentation.project(
+            availability: .sessionDeleted, agentName: "DSH", error: nil
+        )
+        XCTAssertTrue(deleted.isConfirmedOffline)
+        XCTAssertTrue(deleted.isTerminalUnavailable)
+        XCTAssertFalse(deleted.isHostOnlineForPicker)
+
+        let agentOffline = ConversationAvailabilityPresentation.project(
+            availability: .agentOffline, agentName: "DSH", error: nil
+        )
+        XCTAssertTrue(agentOffline.isConfirmedOffline)
+        XCTAssertFalse(agentOffline.isTerminalUnavailable)
+        XCTAssertTrue(agentOffline.offlineLabel.contains("DSH"))
+
+        XCTAssertEqual(ConversationAvailabilityPresentation.errorSymbol(for: .hostOffline), "wifi.slash")
+        XCTAssertEqual(ConversationAvailabilityPresentation.errorSymbol(for: .unauthorized), "lock.slash")
+        XCTAssertEqual(ConversationAvailabilityPresentation.errorSymbol(for: .notFound), "doc.questionmark")
+        XCTAssertEqual(ConversationAvailabilityPresentation.errorSymbol(for: .internal), "exclamationmark.triangle")
     }
 }

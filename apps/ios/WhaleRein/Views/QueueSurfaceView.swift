@@ -11,6 +11,7 @@ struct PendingQueueStrip: View {
     @State private var expanded: Bool
     @State private var editingItem: QueueItemView?
     @State private var editingText = ""
+    @State private var isSavingEdit = false
 
     init(
         bridge: AppStateBridge,
@@ -24,8 +25,7 @@ struct PendingQueueStrip: View {
 
     private var items: [QueueItemView] { bridge.conversation?.queue?.items ?? [] }
     private var sessionKey: String {
-        guard let session = bridge.conversation?.session else { return "" }
-        return "\(session.hostId)/\(session.sessionId)"
+        bridge.conversation?.session.map { "\($0.hostId)/\($0.sessionId)" } ?? ""
     }
     private var title: String {
         String(format: L10n.conversationQueueTitle.string, Int64(items.count))
@@ -94,19 +94,22 @@ struct PendingQueueStrip: View {
         .sheet(item: $editingItem) { item in
             QueueEditSheet(
                 text: $editingText,
-                onCancel: { editingItem = nil },
-                onSave: { trimmed in
+                isSaving: isSavingEdit,
+                onCancel: {
+                    isSavingEdit = false
                     editingItem = nil
+                },
+                onSave: { trimmed in
+                    guard !isSavingEdit else { return }
+                    isSavingEdit = true
                     Task {
-                        await bridge.performQueueAction(
-                            itemId: item.itemId,
-                            action: .edit,
-                            text: trimmed
-                        )
+                        await bridge.performQueueAction(itemId: item.itemId, action: .edit, text: trimmed)
+                        isSavingEdit = false
+                        if bridge.conversationActionError == nil { editingItem = nil }
                     }
                 }
             )
-            .presentationDetents([.medium])
+            .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
     }
@@ -242,12 +245,15 @@ struct PendingQueuePill: View {
             }
         }
         .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .layoutPriority(1)
         .accessibilityIdentifier("queue.header")
     }
 }
 
 struct QueueEditSheet: View {
     @Binding var text: String
+    var isSaving: Bool = false
     let onCancel: () -> Void
     let onSave: (String) -> Void
     @FocusState private var isFocused: Bool
@@ -262,19 +268,25 @@ struct QueueEditSheet: View {
                 TextField(L10n.conversationDraftPlaceholder.key, text: $text, axis: .vertical)
                     .lineLimit(3...8)
                     .focused($isFocused)
+                    .disabled(isSaving)
             }
             .navigationTitle(L10nKey.queueEdit.key)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(L10n.commonCancel.key, action: onCancel)
+                        .disabled(isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(L10nKey.queueSaveEdit.key) {
-                        guard !trimmed.isEmpty else { return }
-                        onSave(trimmed)
+                    if isSaving {
+                        ProgressView()
+                    } else {
+                        Button(L10nKey.queueSaveEdit.key) {
+                            guard !trimmed.isEmpty else { return }
+                            onSave(trimmed)
+                        }
+                        .disabled(trimmed.isEmpty)
                     }
-                    .disabled(trimmed.isEmpty)
                 }
             }
             .onAppear { isFocused = true }

@@ -260,6 +260,10 @@ final class ComposerUITextView: UITextView {
         guard markedTextRange == nil else { return }
         let current = text ?? ""
         guard current != appliedHighlightText || ranges != appliedHighlightRanges else { return }
+        if ranges.isEmpty && appliedHighlightRanges.isEmpty {
+            appliedHighlightText = current
+            return
+        }
         appliedHighlightText = current
         appliedHighlightRanges = ranges
 

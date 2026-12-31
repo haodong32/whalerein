@@ -46,19 +46,12 @@ struct ComposerView: View {
         else { return nil }
         return current
     }
-    private var isOffline: Bool {
-        guard let availability = conversation?.availability else { return false }
-        return availability != .live
-    }
-    /// Confirmed offline only: the transient reconnect window is a passive
-    /// readout in the navigation subtitle, not a composer action.
-    private var isConfirmedOffline: Bool {
-        switch conversation?.availability {
-        case .hostOffline, .agentOffline, .unavailable:
-            return true
-        default:
-            return false
-        }
+    private var availabilityPresentation: ConversationAvailabilityPresentation {
+        ConversationAvailabilityPresentation.project(
+            availability: conversation?.availability,
+            agentName: conversation?.agentName,
+            error: conversation?.error
+        )
     }
     private var canLoadSessionModel: Bool {
         conversation?.availability == .live && conversation?.composer.canSelectModel == true
@@ -98,9 +91,9 @@ struct ComposerView: View {
             if conversation != nil {
                 ComposerStatusBanner(
                     actionError: bridge.conversationActionError,
-                    isConfirmedOffline: isConfirmedOffline,
-                    isUnavailable: conversation?.availability == .unavailable,
-                    offlineLabel: offlineLabel,
+                    isConfirmedOffline: availabilityPresentation.isConfirmedOffline,
+                    isUnavailable: availabilityPresentation.isTerminalUnavailable,
+                    offlineLabel: availabilityPresentation.offlineLabel,
                     canReconnect: conversation?.composer.canReconnect == true,
                     onDismissError: { bridge.conversationActionError = nil },
                     onReconnect: { Task { await bridge.reconnectConversation() } }
@@ -131,6 +124,18 @@ struct ComposerView: View {
         }
         .onChange(of: queueCount) { _, count in
             if count == 0 { queueExpanded = false }
+        }
+        .onChange(of: focused) { _, isFocused in
+            if isFocused && queueExpanded { queueExpanded = false }
+        }
+        .onChange(of: attachExpanded) { _, isExpanded in
+            if isExpanded && queueExpanded { queueExpanded = false }
+        }
+        .onChange(of: queueExpanded) { _, isExpanded in
+            if isExpanded && attachExpanded { attachExpanded = false }
+        }
+        .onChange(of: bridge.composerCompletionPresentation != nil) { _, hasCompletion in
+            if hasCompletion && queueExpanded { queueExpanded = false }
         }
         .onChange(of: conversation?.revision) { _, _ in
             bridge.clearStalePendingFocusIfSettled(hostId: hostId, sessionId: sessionId)
@@ -179,26 +184,5 @@ struct ComposerView: View {
         .padding(.horizontal, 16)
         .padding(.top, 6)
         .padding(.bottom, 10)
-    }
-
-    private var offlineLabel: String {
-        guard let conversation else { return L10nKey.conversationConnectionOffline.string }
-        switch conversation.availability {
-        case .agentOffline:
-            let name = conversation.agentName?.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let name, !name.isEmpty {
-                return "\(name) \(L10nKey.sessionsAgentOffline.string)"
-            }
-            return L10nKey.conversationOfflineAgent.string
-        case .hostOffline:
-            return L10nKey.conversationOfflineHost.string
-        case .unavailable:
-            guard let error = conversation.error else {
-                return L10nKey.conversationConnectionTerminal.string
-            }
-            return error.code.errorKey.string
-        default:
-            return L10nKey.conversationConnectionOffline.string
-        }
     }
 }

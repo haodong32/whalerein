@@ -86,7 +86,7 @@ struct ConversationView: View {
             .modifier(ConversationAttachOverlayModifier(
                 bridge: bridge,
                 hostId: hostId,
-                isHostOnline: !isConfirmedOffline,
+                isHostOnline: availabilityPresentation.isHostOnlineForPicker,
                 composerHeight: composerHeight,
                 attachExpanded: $attachExpanded,
                 composerFocused: $composerFocused,
@@ -133,11 +133,8 @@ struct ConversationView: View {
 
     private var canFork: Bool { conversation?.canFork == true }
 
-    private var isConfirmedOffline: Bool {
-        switch conversation?.availability {
-        case .hostOffline, .agentOffline, .unavailable: true
-        default: false
-        }
+    private var availabilityPresentation: ConversationAvailabilityPresentation {
+        .project(availability: conversation?.availability, agentName: conversation?.agentName, error: conversation?.error)
     }
 
     // MARK: - Passive connection readout
@@ -238,8 +235,9 @@ struct ConversationView: View {
 
     private var unavailable: some View {
         let code = conversation?.error.map { $0.code } ?? .internal
+        let symbol = ConversationAvailabilityPresentation.errorSymbol(for: code)
         return ContentUnavailableView {
-            Label(L10n.commonError.key, systemImage: "wifi.slash")
+            Label(L10n.commonError.key, systemImage: symbol)
         } description: {
             Text(L10nKey.errorKey(for: code).key)
         } actions: {
