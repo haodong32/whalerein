@@ -629,7 +629,7 @@ export function createSessions(ctx, {
         const cwd = await resolveSessionWorkspace(sessionId, client.signal)
         if (cwd) {
           result.messages = workspaceImages.promoteMessages(result.messages, sessionId, cwd, {
-            maxSerializedBytes: Math.min(PAGE_BUDGET, maxBytes) - 1024,
+            maxSerializedBytes: PAGE_BUDGET - 2048,
           })
         }
       }
@@ -733,7 +733,7 @@ export function createSessions(ctx, {
       const cwd = await resolveSessionWorkspace(sessionId, client.signal)
       if (cwd) {
         page.messages = workspaceImages.promoteMessages(page.messages, sessionId, cwd, {
-          maxSerializedBytes: Math.min(PAGE_BUDGET, maxBytes) - 1024,
+          maxSerializedBytes: PAGE_BUDGET - 2048,
         })
       }
     }
