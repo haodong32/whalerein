@@ -161,7 +161,7 @@ try {
 
     if (-not $SkipTests) {
         Invoke-Checked 'Running Windows pipe plugin tests' {
-            node --test host/plugins/dsh-app-server/test/windows-pipe.test.js
+            node --test host/plugins/app-server-kit/test/windows-pipe.test.js
         }
     }
 
