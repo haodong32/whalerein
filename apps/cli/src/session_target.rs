@@ -117,15 +117,18 @@ pub(crate) fn should_read_inventory_page(remaining: Option<Duration>) -> bool {
     remaining.is_none_or(|remaining| remaining > PAGE_MIN_BUDGET)
 }
 
-/// Whether `value` has the canonical 36-byte hyphenated UUID shape
-/// (`8-4-4-4-12` ASCII hex).
+/// Whether `value` is one complete Host public session id.
 ///
-/// Host-minted public session ids use canonical UUIDs, so a cold-cache
-/// invocation carrying a complete UUID can skip the extra recent-page lookup
-/// without assuming a magic length cutoff; truncated UUID prefixes and
-/// non-UUID opaque ids still resolve through the single bounded page.
-pub(crate) fn is_canonical_uuid(value: &str) -> bool {
+/// Hub mints `PublicSessionId` values as 32 lowercase hex characters; other
+/// generations (and the pairing-era fixtures) used a canonical 36-byte
+/// hyphenated UUID (`8-4-4-4-12`). Both are complete ids, so a cold-cache
+/// invocation can skip the extra recent-page lookup. Truncated ids and other
+/// opaque values remain prefixes and resolve through the single bounded page.
+pub(crate) fn is_complete_session_id(value: &str) -> bool {
     let bytes = value.as_bytes();
+    if bytes.len() == 32 {
+        return bytes.iter().all(u8::is_ascii_hexdigit);
+    }
     if bytes.len() != 36 {
         return false;
     }
@@ -144,7 +147,7 @@ pub(crate) fn is_canonical_uuid(value: &str) -> bool {
 /// on a cold local inventory too.
 pub(crate) fn needs_inventory_page(argument: &str, known_session_ids: &[String]) -> bool {
     !argument.is_empty()
-        && !is_canonical_uuid(argument)
+        && !is_complete_session_id(argument)
         && !known_session_ids.iter().any(|id| id == argument)
 }
 
@@ -330,13 +333,19 @@ mod tests {
         assert!(!needs_inventory_page("SESSION-Alpha", &known));
         // A canonical 36-char UUID skips the page even on a cold cache.
         let uuid = "0195a2c4-7f3b-7000-8000-123456789abc";
-        assert!(is_canonical_uuid(uuid));
-        assert!(is_canonical_uuid("0195A2C4-7F3B-7000-8000-123456789ABC"));
+        assert!(is_complete_session_id(uuid));
+        assert!(is_complete_session_id(
+            "0195A2C4-7F3B-7000-8000-123456789ABC"
+        ));
         assert!(!needs_inventory_page(uuid, &[]));
         // Truncated UUID prefixes and malformed 36-char strings still resolve via page.
-        assert!(!is_canonical_uuid(&uuid[..35]));
-        assert!(!is_canonical_uuid("0195a2c4-7f3b-7000-8000-123456789abg"));
-        assert!(!is_canonical_uuid("0195a2c4_7f3b-7000-8000-123456789abc"));
+        assert!(!is_complete_session_id(&uuid[..35]));
+        assert!(!is_complete_session_id(
+            "0195a2c4-7f3b-7000-8000-123456789abg"
+        ));
+        assert!(!is_complete_session_id(
+            "0195a2c4_7f3b-7000-8000-123456789abc"
+        ));
         assert!(needs_inventory_page(&uuid[..8], &[]));
         assert!(needs_inventory_page(&uuid[..35], &[]));
         // Unknown and short values read one page, warm or cold.
@@ -673,5 +682,22 @@ mod tests {
         assert!(message.contains("no recent session"), "{message}");
         assert!(message.contains("whalerein session list"), "{message}");
         assert!(!message.contains('\u{1b}'), "{message:?}");
+    }
+}
+
+#[cfg(test)]
+mod complete_session_id_tests {
+    use super::*;
+
+    #[test]
+    fn hub_public_session_ids_skip_the_inventory_page() {
+        // Hub mints 32 lowercase hex public session ids (PublicSessionId), not
+        // hyphenated UUIDs; a complete id must still take the zero-request path.
+        let id = "ab".repeat(16);
+        assert!(is_complete_session_id(&id));
+        assert!(!needs_inventory_page(&id, &[]));
+        assert!(!needs_inventory_page(&id.to_uppercase(), &[]));
+        // A truncated id is a prefix, never a complete id.
+        assert!(needs_inventory_page(&id[..31], &[]));
     }
 }

@@ -1381,9 +1381,13 @@ async fn dispatch(
                 .await?;
             retain_visible_sessions(&mut list, *all);
             if let Some(search) = search {
-                let search = search.to_lowercase();
-                list.sessions
-                    .retain(|session| session.title.to_lowercase().contains(&search));
+                // Defensive echo of the Host-side rule for a Host that ignored
+                // `query`: Core owns it (`matches_session_query`), so the
+                // working directory and multi-term AND semantics stay identical
+                // instead of shrinking matches to one title substring.
+                list.sessions.retain(|session| {
+                    whalerein_core::api::matches_session_query(&session.title, &session.cwd, search)
+                });
             }
             filter_sessions_by_state(&mut list, *active, *attention);
             // The working-directory filter runs before the display cap so a
@@ -1926,9 +1930,12 @@ async fn dispatch(
             // listing; the session-less, Host-less shape stays the same input
             // error it always was instead of listing every Host's approvals.
             let (host, session_id) = match session.as_deref() {
-                Some(session) => {
+                Some(_) => {
+                    // The positional is a selector (`-`, `@latest`, a unique
+                    // prefix): every session command forwards the resolved id,
+                    // never the raw argument.
                     let key = resolved_key(key)?;
-                    (key.host_id.clone(), session.to_owned())
+                    (key.host_id.clone(), key.session_id.clone())
                 }
                 None => match cli.host.as_deref() {
                     Some(_) => (

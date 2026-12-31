@@ -317,8 +317,8 @@ enum SessionArgs {
         /// Include archived sessions and remove the default display limit.
         #[arg(long)]
         all: bool,
-        /// Match a case-insensitive title substring.
-        #[arg(long, value_name = "TITLE")]
+        /// Match case-insensitive terms against the title or working directory.
+        #[arg(long, value_name = "QUERY")]
         search: Option<String>,
         /// Show only running sessions or sessions waiting for confirmation.
         #[arg(long, conflicts_with = "attention")]
@@ -855,6 +855,7 @@ pub enum AppStore {
     Management,
     Attachments,
     Diagnostics,
+    RemoteBrowser,
 }
 
 /// One headless-client journey.
