@@ -80,7 +80,11 @@ struct ImageLightboxView: View {
             }
         }
         .statusBarHidden()
-        .preferredColorScheme(.dark)
+        // Scope dark appearance to the lightbox subtree instead of
+        // `.preferredColorScheme(.dark)`, which mutates the presenting window's
+        // interface style mid-zoom and flashes the underlying conversation page
+        // black and back to white in Light Mode.
+        .environment(\.colorScheme, .dark)
         .presentationBackground(.black)
         .simultaneousGesture(dismissGesture, isEnabled: !usesZoomTransition)
         .onChange(of: model.index) { _, newIndex in
