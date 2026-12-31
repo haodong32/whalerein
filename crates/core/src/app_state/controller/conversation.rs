@@ -227,20 +227,48 @@ impl AppController {
                 .filter(|cwd| !cwd.is_empty());
             let known_can_browse = state.conversation.can_browse_host();
             let offline = is_confirmed_offline(&presentation);
-            let initial_searching = !offline && known_can_browse && is_at_trigger;
+            // Treat every live `@` trigger as loading until capability + search
+            // settle, even before `known_can_browse` has been probed once, so
+            // the popup never flashes "No matches" before results arrive.
+            let initial_searching = !offline && is_at_trigger;
             let initial_status = completion_status(&presentation, initial_searching);
+            let seed_at_items = if let Some(trigger) = detected
+                .as_ref()
+                .filter(|t| t.kind == AppCompletionTrigger::At)
+            {
+                let root_key = workspace_root.clone().unwrap_or_default();
+                let cached = self
+                    .shared
+                    .at_completion_cache
+                    .lock()
+                    .expect("at completion cache")
+                    .get(&(host_id.clone(), root_key))
+                    .filter(|entry| entry.fetched_at.elapsed() <= Duration::from_secs(30))
+                    .map(|entry| entry.items.clone());
+                let source = cached.unwrap_or_else(|| state.conversation.current_at_items());
+                crate::app_state::stores::completion::filter_at_items(&source, &trigger.query)
+            } else {
+                Vec::new()
+            };
             state.conversation.update_composer(
                 text.clone(),
                 cursor_utf16,
                 &catalog,
                 known_can_browse,
                 initial_status,
-                Vec::new(),
+                seed_at_items.clone(),
             );
-            Some((input_seq, presentation, catalog, workspace_root))
+            Some((
+                input_seq,
+                presentation,
+                catalog,
+                workspace_root,
+                seed_at_items,
+            ))
         });
         self.shared.publish(snapshots, Vec::new());
-        let Some((input_seq, presentation, catalog, workspace_root)) = applied else {
+        let Some((input_seq, presentation, catalog, workspace_root, seed_at_items)) = applied
+        else {
             return Err(AppError::new(ErrorCode::NotOpen));
         };
         if !is_at_trigger {
@@ -249,6 +277,19 @@ impl AppController {
         let Some(detected) = detected else {
             return Ok(());
         };
+        // Debounce subsequent non-empty `@` queries when we already have
+        // locally filtered candidates to show, avoiding an RPC storm per key.
+        if !detected.query.is_empty() && !seed_at_items.is_empty() {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            if self
+                .shared
+                .composer_input_seq
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != input_seq
+            {
+                return Ok(());
+            }
+        }
         // Only an `@` popup can browse the Host; probe capabilities and search
         // asynchronously, fencing every state write against `input_seq` inside
         // the state lock so a newer keystroke is never overwritten.
@@ -281,7 +322,7 @@ impl AppController {
                     &catalog,
                     can_browse,
                     status,
-                    Vec::new(),
+                    seed_at_items.clone(),
                 );
             });
         if !applied_caps || !still_current || !searching {
@@ -294,10 +335,27 @@ impl AppController {
             .search_workspace_files(&host_id, &root, &detected.query, 50)
             .await
         {
-            Ok(page) => (
-                AppCompletionStatus::Ready,
-                page.entries.iter().map(completion_item).collect(),
-            ),
+            Ok(page) => {
+                let items: Vec<_> = page.entries.iter().map(completion_item).collect();
+                if detected.query.is_empty() {
+                    let mut cache = self
+                        .shared
+                        .at_completion_cache
+                        .lock()
+                        .expect("at completion cache");
+                    if cache.len() >= 8 {
+                        cache.clear();
+                    }
+                    cache.insert(
+                        (host_id.clone(), root.clone()),
+                        CachedAtCompletion {
+                            items: items.clone(),
+                            fetched_at: std::time::Instant::now(),
+                        },
+                    );
+                }
+                (AppCompletionStatus::Ready, items)
+            }
             Err(error) => {
                 let code = AppError::from(error).code;
                 let status = if matches!(code, ErrorCode::HostOffline | ErrorCode::Unavailable) {
@@ -425,13 +483,15 @@ impl AppController {
             if !state.conversation.is_current(generation, &session) {
                 return Err(AppError::new(ErrorCode::NotOpen));
             }
+            let thumbnail_path = (kind.is_image() || crate::api::is_image_media_type(&media_type))
+                .then(|| staging_path.clone());
             state.conversation.stage_local_upload(
                 staging_path.clone(),
                 name.clone(),
                 media_type.clone(),
                 size_bytes,
                 kind,
-                None,
+                thumbnail_path,
             )
         });
         self.shared.publish(snapshots, Vec::new());

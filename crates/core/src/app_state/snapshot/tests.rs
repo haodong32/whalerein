@@ -103,6 +103,7 @@ fn a_store_snapshot_reports_its_revision_and_scope() {
             timeline: Vec::new(),
             preview: LivePreview::default(),
             draft: None,
+            draft_cursor_utf16: None,
             completion: None,
             draft_local_uploads: Vec::new(),
             draft_remote_refs: Vec::new(),

@@ -674,6 +674,11 @@ pub struct ConversationSnapshot {
     pub preview: LivePreview,
     /// Persisted composer draft for the open session.
     pub draft: Option<String>,
+    /// Target UTF-16 caret offset after Core rewrites `draft` (for example
+    /// committing a completion or drilling into a folder in the middle of a
+    /// sentence). `None` when the shell owns the caret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_cursor_utf16: Option<u32>,
     /// Unified `/` and `@` completion popup, when one is open.
     #[serde(default)]
     pub completion: Option<ComposerCompletionSnapshot>,
