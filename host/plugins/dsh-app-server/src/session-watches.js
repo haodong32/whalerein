@@ -83,7 +83,7 @@ export function createSessionWatches(
             let note = notifications[index]
             if (
               workspaceImages &&
-              note.method === 'history.messages' &&
+              note.method === 'history.batch' &&
               Array.isArray(note.params?.messages)
             ) {
               const promoted = await workspaceImages.promoteMessages(note.params.messages, sessionId, workspaceRoot, {

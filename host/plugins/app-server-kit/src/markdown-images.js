@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
 import { constants } from 'node:fs'
 import { open as openAsync, realpath } from 'node:fs/promises'
-import { basename, extname, isAbsolute, relative, resolve } from 'node:path'
+import { homedir } from 'node:os'
+import { basename, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const MAX_DEFAULT_ENTRIES = 256
@@ -66,14 +67,37 @@ export function detectRasterMediaType(header) {
   return null
 }
 
-function isTableRow(line) {
+const TABLE_SEPARATOR = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/
+const STANDALONE_HTML_IMG = /^<img\b([^>]*?)\/?>$/i
+const HTML_IMG_ATTR = /\b(src|alt)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi
+
+function isTableRow(line, nextLine = '') {
   const trimmed = line.trim()
-  return trimmed.startsWith('|') && trimmed.indexOf('|', 1) > 0
+  if (!trimmed) return false
+  if (trimmed.startsWith('|') && trimmed.indexOf('|', 1) > 0) return true
+  if (TABLE_SEPARATOR.test(trimmed)) return true
+  if (trimmed.includes('|') && TABLE_SEPARATOR.test(nextLine.trim())) return true
+  return false
+}
+
+function parseHtmlImgAttrs(attrText) {
+  let src = ''
+  let alt = ''
+  HTML_IMG_ATTR.lastIndex = 0
+  let match
+  while ((match = HTML_IMG_ATTR.exec(attrText)) !== null) {
+    const key = match[1].toLowerCase()
+    const val = match[2] ?? match[3] ?? match[4] ?? ''
+    if (key === 'src') src = val.trim()
+    else if (key === 'alt') alt = val.trim()
+  }
+  return src ? { alt, rawDest: src } : null
 }
 
 /**
- * Extracts inline Markdown image references `![alt](dest)` from a single line,
- * skipping inline backtick code spans so documentation examples are untouched.
+ * Extracts inline Markdown (`![alt](dest)`) and HTML (`<img src="...">`) image
+ * references from a single line, skipping inline backtick code spans so
+ * documentation examples are untouched.
  */
 function extractInlineImages(line) {
   const results = []
@@ -95,6 +119,15 @@ function extractInlineImages(line) {
     if (line[i] === '\\' && i + 1 < line.length) {
       i += 2
       continue
+    }
+    if (line[i] === '<' && /^<img\b/i.test(line.slice(i, i + 6))) {
+      const endTag = line.indexOf('>', i + 4)
+      if (endTag !== -1) {
+        const parsed = parseHtmlImgAttrs(line.slice(i + 4, endTag))
+        if (parsed) results.push(parsed)
+        i = endTag + 1
+        continue
+      }
     }
     if (line[i] === '!' && line[i + 1] === '[') {
       let depth = 0
@@ -157,6 +190,8 @@ function extractInlineImages(line) {
 
 function parseStandaloneImageLine(line) {
   const trimmed = line.trim()
+  const htmlMatch = STANDALONE_HTML_IMG.exec(trimmed)
+  if (htmlMatch) return parseHtmlImgAttrs(htmlMatch[1])
   if (!trimmed.startsWith('![') || !trimmed.endsWith(')')) return null
   let depth = 0
   let closeBracket = -1
@@ -210,6 +245,11 @@ function parseMarkdownImageTarget(rawDest) {
     } catch {
       decoded = target
     }
+  }
+  if (decoded.startsWith('~/')) {
+    const home = homedir()
+    if (!home) return null
+    return { path: join(home, decoded.slice(2)), isExplicitAbsolute: true }
   }
   return { path: decoded, isExplicitAbsolute: isAbsolute(decoded) }
 }
@@ -430,7 +470,7 @@ export function createWorkspaceImageRegistry({
   }
 
   async function splitTextBlock(text, sessionId, workspaceRoot, budget, signal) {
-    if (typeof text !== 'string' || !text.includes('![')) return null
+    if (typeof text !== 'string' || (!text.includes('![') && !/<img\b/i.test(text))) return null
     const lines = text.split('\n')
     const blocks = []
     let buffer = []
@@ -464,7 +504,9 @@ export function createWorkspaceImageRegistry({
       return true
     }
 
-    for (const line of lines) {
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const line = lines[idx]
+      const nextLine = idx + 1 < lines.length ? lines[idx + 1] : ''
       if (fenceChar === null) {
         const openMatch = line.match(FENCE_OPEN)
         if (openMatch) {
@@ -487,7 +529,7 @@ export function createWorkspaceImageRegistry({
         continue
       }
 
-      const tableRow = isTableRow(line)
+      const tableRow = isTableRow(line, nextLine) || (inTable && line.includes('|'))
       if (inTable && !tableRow) {
         inTable = false
         flushTableAttachments()
@@ -512,7 +554,7 @@ export function createWorkspaceImageRegistry({
 
       buffer.push(line)
 
-      if (!standalone && budget.remainingCount > 0 && line.includes('![')) {
+      if (!standalone && budget.remainingCount > 0 && (line.includes('![') || /<img\b/i.test(line))) {
         const inlineImages = extractInlineImages(line)
         const emitted = []
         for (const img of inlineImages) {

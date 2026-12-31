@@ -130,3 +130,46 @@ test('promotes Markdown table-cell images as a gallery after the table while ski
     rmSync(workspace, { recursive: true, force: true })
   }
 })
+
+test('supports ~/ paths, no-leading-pipe GFM tables, and HTML <img> tags while skipping code spans', async () => {
+  const { homedir } = await import('node:os')
+  const homeTmp = mkdtempSync(join(homedir(), '.wr-kit-home-img-'))
+  try {
+    const imgPath = join(homeTmp, 'shot.png')
+    writeFileSync(imgPath, PNG_BYTES)
+    const tildePath = `~/${homeTmp.slice(homedir().length + 1)}/shot.png`
+
+    const body = [
+      'A | B',
+      '--- | ---',
+      `![from-tilde](${tildePath}) | <img src="${imgPath}" alt="HtmlInTable" width="240" />`,
+      '',
+      `<img src="${imgPath}" alt="SoloHtml" width="320">`,
+      '示例：`<img src="' + imgPath + '" alt="InCode">` 不应被提升。',
+    ].join('\n')
+
+    const registry = createWorkspaceImageRegistry()
+    const [promoted] = await registry.promoteMessages([{
+      message_id: 'm-edge',
+      role: 'assistant',
+      text: body,
+      blocks: [{ type: 'text', text: body }],
+    }], 'sess-edge', null)
+
+    const attachments = promoted.blocks.filter(b => b.type === 'attachment')
+    assert.equal(attachments.length, 3)
+    assert.equal(attachments[0].name, 'from-tilde')
+    assert.equal(attachments[1].name, 'HtmlInTable')
+    assert.equal(attachments[2].name, 'SoloHtml')
+    // Table stays intact in block 0, followed immediately by the 2 table attachments.
+    assert.equal(promoted.blocks[0].type, 'text')
+    assert.match(promoted.blocks[0].text, /A \| B\n--- \| ---/)
+    assert.equal(promoted.blocks[1].type, 'attachment')
+    assert.equal(promoted.blocks[2].type, 'attachment')
+    assert.equal(promoted.blocks[3].type, 'attachment')
+    assert.equal(promoted.blocks[4].type, 'text')
+    assert.match(promoted.blocks[4].text, /InCode/)
+  } finally {
+    rmSync(homeTmp, { recursive: true, force: true })
+  }
+})

@@ -173,3 +173,64 @@ test('enforces cross-session isolation, content-hash integrity on mutation, and 
     rmSync(workspace, { recursive: true, force: true })
   }
 })
+
+test('session.watch promotes Markdown images inside live history.batch notifications', async () => {
+  const { createSessionWatches } = await import('../src/session-watches.js')
+  const workspace = mkdtempSync(join(tmpdir(), 'wr-dsh-watch-img-'))
+  try {
+    const imgPath = join(workspace, 'live.png')
+    writeFileSync(imgPath, PNG_BYTES)
+
+    const registry = createWorkspaceImageRegistry()
+    const controller = {
+      follow() {
+        return (async function* () {
+          yield { type: 'snapshot', cursor: 1, revision: 1, status: 'idle', records: [] }
+          yield {
+            type: 'event',
+            event: {
+              seq: 2,
+              type: 'assistant/message',
+              timestamp: 1000,
+              data: {
+                message: {
+                  id: 'msg-live-1',
+                  content: [{ type: 'text', text: `![实时截图](${imgPath})\n\n已生成。` }],
+                },
+              },
+            },
+          }
+        })()
+      },
+    }
+
+    const watches = createSessionWatches(controller, null, {
+      workspaceImages: registry,
+      resolveSessionWorkspace: async () => workspace,
+    })
+
+    const notices = []
+    const done = Promise.withResolvers()
+    const client = {
+      signal: new AbortController().signal,
+      cleanups: new Set(),
+      notify(method, params) {
+        notices.push({ method, params })
+        if (method === 'session.gap' && params.reason === 'native_watch_closed') done.resolve()
+      },
+    }
+
+    await watches.watch({ session_id: 'sess-live' }, client)
+    await done.promise
+
+    const batches = notices.filter(n => n.method === 'history.batch' && n.params.messages.length > 0)
+    assert.equal(batches.length, 1)
+    const msg = batches[0].params.messages[0]
+    assert.equal(msg.blocks[0].type, 'attachment')
+    assert.equal(msg.blocks[0].name, '实时截图')
+    assert.equal(msg.blocks[0].media_type, 'image/png')
+    assert.deepEqual(msg.blocks[1], { type: 'text', text: '已生成。' })
+  } finally {
+    rmSync(workspace, { recursive: true, force: true })
+  }
+})
