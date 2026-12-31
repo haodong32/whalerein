@@ -635,6 +635,10 @@ impl AppController {
             });
             return;
         };
+        // The attachment cache lives in OS-purgeable Caches and may also be
+        // swept on sign-out before a subsequent sign-in on the same controller.
+        // Self-heal the directory before handing it to `download_attachment`.
+        let _ = std::fs::create_dir_all(&cache_dir);
         let file_name = crate::api::attachment_cache_file_name(
             &dispatch.key,
             crate::attachments::attachment_extension(&dispatch.media_type),

@@ -326,10 +326,16 @@ final class ActivationCoordinator {
             // a signed-out identity must sweep it too instead of relying only on
             // Core's in-band reset. The instance id is the last path component
             // of the shell's per-instance directory.
+            let instanceId = shellInstanceDirectory.lastPathComponent
             let cache = AppStorageLocations.attachmentCacheDirectory(
-                instanceId: shellInstanceDirectory.lastPathComponent
+                instanceId: instanceId
             )
             try? FileManager.default.removeItem(at: cache)
+            // Keep the empty protected directory present so signing back in on
+            // the same live bridge never fails Core's `validate_destination`.
+            _ = try? AppStorageLocations.prepareAttachmentCacheDirectory(
+                instanceId: instanceId
+            )
             // Staged composer uploads are private user content scoped to this
             // instance. Forgetting/revoking/signing out clears only this
             // instance's staging directory without touching sibling instances.
