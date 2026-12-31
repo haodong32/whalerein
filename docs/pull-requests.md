@@ -4,7 +4,8 @@ These rules also apply to merge requests (MRs).
 
 ## Scope
 
-- Target `main` with a short-lived branch. One PR delivers one coherent change;
+- Target `main` with a short-lived `<type>/<slug>` branch following
+  [branch rules](branches.md). One PR delivers one coherent change;
   it can span projects when they implement the same behavior.
 - Include affected consumers, tests, generated bindings and lockfiles together.
   Separate unrelated cleanup and dependency updates.

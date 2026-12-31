@@ -722,7 +722,7 @@ Unix-only suite still gets checks and builds on Windows.
 | `reports/model.py` | Versioned facts, validation and atomic persistence. |
 | `reports/html.py` | Offline HTML presentation for test reports. |
 | `reports/snapshot_html.py` | Offline snapshot gallery: dedupe, relative or bundled images and daisyUI presentation. |
-| `doctor.py`, `proto.py`, `commits.py` | Independent repository workflows. |
+| `doctor.py`, `proto.py`, `commits.py`, `branches.py` | Independent repository workflows. |
 
 The CLI resolves a target once and delegates to its native runner.
 Linux integration uses a stable runtime image and compiles the selected product
@@ -740,5 +740,6 @@ cleanup independent of the execution deadline. See the
 ./repo test repo --coverage
 ```
 
-Read [commit rules](../../docs/commits.md) before committing. Git hooks invoke
-`repo.commits` internally; their installation instructions live in that guide.
+Read [branch rules](../../docs/branches.md) and [commit rules](../../docs/commits.md)
+before pushing or committing. Git hooks invoke `repo.branches` and `repo.commits`
+internally; their installation instructions live in those guides.
