@@ -148,11 +148,6 @@ extension AppStateBridge {
         sessionList?.agentChips ?? []
     }
 
-    /// Projects-mode sections projected by Core.
-    var sessionProjectSections: [SessionProjectSectionView] {
-        sessionList?.projectSections ?? []
-    }
-
     /// Core-projected default parent directory for creating a new session.
     var suggestedCreateCwd: String {
         sessionList?.suggestedCreateCwd ?? "/"
@@ -198,15 +193,6 @@ extension AppStateBridge {
 
     func loadSessions(hostId: String) async {
         await dispatchBestEffort(.loadSessions(hostId: hostId))
-        await refreshHiddenOpenSessionDetails()
-    }
-
-    /// Scope the list to one workspace and request its first page in one
-    /// transition. The project drill-down uses this instead of loading an
-    /// unfiltered page and immediately reloading it filtered.
-    func loadSessionsFor(hostId: String, cwd: String?) async {
-        let normalized = cwd?.isEmpty == true ? nil : cwd
-        await dispatchBestEffort(.loadSessionsFor(hostId: hostId, cwd: normalized))
         await refreshHiddenOpenSessionDetails()
     }
 

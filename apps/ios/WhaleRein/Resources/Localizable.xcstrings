@@ -7564,40 +7564,6 @@
         }
       }
     },
-    "sessions.emptyComputer" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "No sessions on this computer yet"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "这台电脑还没有会话"
-          }
-        }
-      }
-    },
-    "sessions.emptyNoProjects" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "No projects yet"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "还没有项目"
-          }
-        }
-      }
-    },
     "sessions.filtered.empty" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -7831,7 +7797,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "按项目"
+            "value" : "项目"
           }
         }
       }
@@ -7876,13 +7842,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "All Projects (%lld)"
+            "value" : "Other Projects · %lld"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "全部项目 (%lld)"
+            "value" : "其他项目 · %lld"
           }
         }
       }
@@ -7921,23 +7887,6 @@
         }
       }
     },
-    "sessions.mode.recent" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Recent"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "最近"
-          }
-        }
-      }
-    },
     "sessions.needsConfirmation" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -7972,23 +7921,6 @@
         }
       }
     },
-    "sessions.project.active" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Active"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "活跃"
-          }
-        }
-      }
-    },
     "sessions.project.count" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -8014,40 +7946,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%lld 个会话"
-          }
-        }
-      }
-    },
-    "sessions.project.empty" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "No sessions in this project."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "此项目没有会话。"
-          }
-        }
-      }
-    },
-    "sessions.project.stale" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "This project belongs to another computer."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "此项目属于另一台电脑。"
           }
         }
       }
@@ -11884,6 +11782,74 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "加载更多"
+          }
+        }
+      }
+    },
+    "sessions.projects.pin" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pin project"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "置顶项目"
+          }
+        }
+      }
+    },
+    "sessions.projects.unpin" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unpin project"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "取消置顶"
+          }
+        }
+      }
+    },
+    "sessions.projects.pinned" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pinned"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已置顶"
+          }
+        }
+      }
+    },
+    "hosts.loading" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Loading Hosts"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在加载电脑"
           }
         }
       }

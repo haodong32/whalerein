@@ -24,16 +24,19 @@ struct SessionListContentSectionsView: View {
     let onFork: (SessionRow) -> Void
     let onRefresh: () -> Void
 
+    @Environment(\.dismissSearch) private var dismissSearch
+
     @ViewBuilder
     var body: some View {
+        if isSearching, !matchingWorkspaces.isEmpty,
+           displayState == .content || displayState == .empty {
+            matchingProjectsSection
+        }
         if displayState == .content {
             if let error = AppStateBridge.inlineSessionListError(bridge.sessionList) {
                 Section {
                     SessionListInlineErrorRow(code: error.code, onRetry: onRefresh)
                 }
-            }
-            if isSearching, !matchingWorkspaces.isEmpty {
-                matchingProjectsSection
             }
             if !activeSessions.isEmpty {
                 Section {
@@ -68,20 +71,7 @@ struct SessionListContentSectionsView: View {
     }
 
     private var matchingWorkspaces: [WorkspaceSummaryView] {
-        let tokens = searchText
-            .lowercased()
-            .split(whereSeparator: \.isWhitespace)
-            .map(String.init)
-        guard !tokens.isEmpty else { return [] }
-        return Array(
-            WorkspaceAppearance.deduplicatedByCwd(bridge.sessionWorkspaces)
-                .filter { workspace in
-                    let name = workspace.name.lowercased()
-                    let cwd = workspace.cwd.lowercased()
-                    return tokens.allSatisfy { name.contains($0) || cwd.contains($0) }
-                }
-                .prefix(6)
-        )
+        WorkspaceAppearance.matching(bridge.sessionWorkspaces, query: searchText, limit: 6)
     }
 
     private var matchingProjectsSection: some View {
@@ -89,20 +79,27 @@ struct SessionListContentSectionsView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(matchingWorkspaces, id: \.cwd) { workspace in
+                        let countLabel = String.localizedStringWithFormat(
+                            NSLocalizedString(L10nKey.sessionsProjectCount.rawValue, comment: ""),
+                            Int64(workspace.sessionCount)
+                        )
                         Button {
+                            dismissSearch()
                             onSelectWorkspaceFromSearch(workspace.cwd)
                         } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: "folder")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
                                 Text(verbatim: workspace.name)
                                     .font(.subheadline.weight(.medium))
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
                                 Text(verbatim: "\(workspace.sessionCount)")
                                     .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.tertiary)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
                             }
                             .padding(.horizontal, 11)
                             .padding(.vertical, 7)
@@ -113,6 +110,8 @@ struct SessionListContentSectionsView: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        .accessibilityValue(Text(verbatim: countLabel))
+                        .accessibilityIdentifier("sessions.search.workspace.\(workspace.cwd)")
                     }
                 }
                 .padding(.vertical, 2)
@@ -131,7 +130,7 @@ struct SessionListContentSectionsView: View {
         SessionNavigationRow(
             row: session,
             multiAgent: multiAgent,
-            showsContext: !hidesWorkspaceName || multiAgent,
+            showsWorkspaceName: !hidesWorkspaceName,
             onSelect: onSelect,
             onDetails: onDetails,
             onFork: onFork
@@ -192,6 +191,7 @@ struct SessionListPaginationFooter: View {
             if isLoading {
                 ProgressView()
                     .controlSize(.small)
+                    .accessibilityLabel(Text(L10nKey.sessionsLoading.key))
             } else {
                 Color.clear
                     .frame(width: 1, height: 1)

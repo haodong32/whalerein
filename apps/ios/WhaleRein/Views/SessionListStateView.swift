@@ -68,7 +68,7 @@ struct SessionHostsOverlayView: View {
     }
 
     private var hostsLoadingState: some View {
-        ProgressView(L10nKey.sessionsLoading.key)
+        ProgressView(L10nKey.hostsLoading.key)
             .foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .accessibilityIdentifier("sessions.hostsLoading")
@@ -93,7 +93,7 @@ struct SessionHostsOverlayView: View {
 
 /// Single owner for session-level states rendered below the header section so
 /// empty/filtered/loading/error views never overlap or block taps on Agent
-/// chips or the Recent / Projects picker.
+/// chips or the Workspace Rail.
 struct SessionListStateSection: View {
     let bridge: AppStateBridge
     let host: HostRow?
@@ -230,38 +230,18 @@ struct SessionListStateSection: View {
     }
 }
 
-/// Archived-visibility toggle shown once the Host projects archived sessions or
-/// the user already revealed them.
-struct SessionListArchivedSection: View {
-    let showsArchived: Bool
-    let archivedCount: UInt32
-    let onToggle: () -> Void
+/// Conditionally attaches `.searchable` only when a Host is loaded so host-less
+/// overlay states never render a dead search bar.
+struct SessionListSearchableModifier: ViewModifier {
+    let isEnabled: Bool
+    @Binding var text: String
 
-    var body: some View {
-        Section {
-            Button {
-                onToggle()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "archivebox")
-                        .font(.footnote)
-                    Text(showsArchived ? L10nKey.sessionsHideArchived.key : L10nKey.sessionsShowArchived.key)
-                        .font(.footnote)
-                    Text(verbatim: "(\(archivedCount))")
-                        .font(.footnote.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    Spacer(minLength: 0)
-                    Image(systemName: showsArchived ? "chevron.up" : "chevron.down")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.tertiary)
-                }
-                .foregroundStyle(.secondary)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .listRowBackground(Color.clear)
-            .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4))
-            .accessibilityIdentifier("sessions.archivedToggle")
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content.searchable(text: $text, prompt: Text(L10nKey.sessionsSearch.key))
+        } else {
+            content
         }
     }
 }

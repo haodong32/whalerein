@@ -129,7 +129,8 @@ enum SessionBucketFixtures {
         showsArchived: Bool = false,
         agentFilter: String? = nil,
         cwdFilter: String? = nil,
-        hasMore: Bool = false
+        hasMore: Bool = false,
+        connectionPresentation: SessionConnectionPresentation? = nil
     ) {
         let revision = (bridge.sessionList?.revision ?? 0) &+ 1_000
         let host = bridge.hosts.first { $0.hostId == (hostId ?? self.hostId) }
@@ -173,13 +174,14 @@ enum SessionBucketFixtures {
                         workspaces: workspaces,
                         agents: agents
                     ),
-                    connectionPresentation: SessionProjectionFixtures.connectionPresentation(
-                        host: host,
-                        displayState: displayState,
-                        error: error,
-                        showingCached: false,
-                        agents: agents
-                    )
+                    connectionPresentation: connectionPresentation
+                        ?? SessionProjectionFixtures.connectionPresentation(
+                            host: host,
+                            displayState: displayState,
+                            error: error,
+                            showingCached: false,
+                            agents: agents
+                        )
                 )
             )
         )
@@ -326,7 +328,6 @@ enum SessionBucketFixtures {
                 bridge: bridge,
                 cloud: nil,
                 selectedId: .constant(nil),
-                currentSession: nil,
                 onRefresh: {},
                 onSelectHost: { _ in },
                 onSelect: { _ in },
@@ -396,9 +397,9 @@ enum SessionBucketFixtures {
             .background(Color(uiColor: .secondarySystemBackground))
     }
 
-    static func badgeSurface(_ status: SessionStatus) -> some View {
+    static func badgeSurface(_ status: SessionStatus, queuedPrompts: UInt32 = 0) -> some View {
         HStack {
-            SessionStatusBadge(status: status)
+            SessionStatusBadge(status: status, queuedPrompts: queuedPrompts)
             Spacer(minLength: 0)
         }
         .padding(16)

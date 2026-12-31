@@ -77,16 +77,38 @@ final class ScenarioSmokeUITests: XCTestCase {
             "Expected tapping session row to open conversation composer"
         )
 
-        // Navigate back to the session list and clear the workspace filter.
-        app.navigationBars.buttons.element(boundBy: 0).tap()
+        // Navigate back to the session list and clear the workspace filter by
+        // toggling the selected pill off.
+        let backButton = app.navigationBars.buttons.element(boundBy: 0)
+        XCTAssertTrue(backButton.waitForExistence(timeout: 5), "Expected navigation back button")
+        backButton.tap()
         XCTAssertTrue(allPill.waitForExistence(timeout: 10), "Expected workspace rail after returning")
         XCTAssertTrue(betaPill.exists, "Expected beta workspace pill after returning from conversation")
 
-        allPill.tap()
+        alphaPill.tap()
         XCTAssertTrue(
             rowBeta.waitForExistence(timeout: 5),
-            "Expected Beta port row to return after tapping All"
+            "Expected Beta port row to return after toggling alpha workspace off"
         )
+
+        // Open the overflow menu -> Projects sheet -> close cleanly.
+        let moreMenu = element("sessions.moreMenu")
+        XCTAssertTrue(moreMenu.waitForExistence(timeout: 5), "Expected overflow menu")
+        moreMenu.tap()
+        let projectsAction = app.descendants(matching: .any).matching(
+            NSPredicate(
+                format: "identifier == %@ OR label == %@ OR label == %@",
+                "sessions.moreMenu.projects",
+                "Projects",
+                "项目"
+            )
+        ).firstMatch
+        XCTAssertTrue(projectsAction.waitForExistence(timeout: 5), "Expected Projects item in overflow menu")
+        projectsAction.tap()
+        let closeProjects = element("projectsSheet.close")
+        XCTAssertTrue(closeProjects.waitForExistence(timeout: 5), "Expected Projects sheet close button")
+        closeProjects.tap()
+        XCTAssertTrue(closeProjects.waitForNonExistence(timeout: 5), "Expected Projects sheet to dismiss")
     }
 
     func testModelPickerScenarioLaunchesIntoConversation() {

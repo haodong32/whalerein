@@ -1,6 +1,6 @@
 // Attention-first session row rendering: subtle amber accent for
 // NeedsConfirmation, queued count on Running, Apple Mail-style unread dot,
-// deterministic project color dot, and chevron-free modern list layout.
+// and chevron-free modern list layout.
 
 import SwiftUI
 import WhaleReinMobile
@@ -16,23 +16,24 @@ enum SessionTimeLabel {
     }
 }
 
-/// One session row. `multiAgent` selects the `Agent · Folder` subtitle shape.
+/// One session row. `multiAgent` adds the Agent name alongside the folder;
+/// `showsWorkspaceName` hides the folder name when already scoped to one workspace.
 struct SessionRowCell: View {
     let row: SessionRow
     var multiAgent: Bool = false
-    var showsContext: Bool = true
+    var showsWorkspaceName: Bool = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(verbatim: title)
                     .font(.body.weight(titleWeight))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(row.archived ? .secondary : .primary)
                     .lineLimit(1)
                 Spacer(minLength: 8)
                 Text(verbatim: SessionTimeLabel.text(row.updatedAtUnixMs))
                     .font(.caption.monospacedDigit())
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
             .overlay(alignment: .leading) {
@@ -58,6 +59,7 @@ struct SessionRowCell: View {
                             Text(verbatim: "·")
                                 .font(.subheadline)
                                 .foregroundStyle(.tertiary)
+                                .accessibilityHidden(true)
                         }
                         Text(verbatim: agentLabel)
                             .font(.subheadline)
@@ -69,10 +71,11 @@ struct SessionRowCell: View {
                             Text(verbatim: "·")
                                 .font(.subheadline)
                                 .foregroundStyle(.tertiary)
+                                .accessibilityHidden(true)
                         }
                         Image(systemName: "archivebox")
                             .font(.caption2)
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(.secondary)
                             .accessibilityLabel(Text(L10nKey.sessionsArchivedOnly.key))
                     }
                     Spacer(minLength: 6)
@@ -100,7 +103,6 @@ struct SessionRowCell: View {
         }
         .padding(.vertical, 3)
         .opacity(row.agentAvailable ? 1 : 0.55)
-        .accessibilityIdentifier("session.row.\(row.sessionId)")
     }
 
     private var title: String {
@@ -117,12 +119,12 @@ struct SessionRowCell: View {
     }
 
     private var visibleWorkspaceName: String? {
-        guard showsContext, let folder = row.workspaceName, !folder.isEmpty else { return nil }
+        guard showsWorkspaceName, let folder = row.workspaceName, !folder.isEmpty else { return nil }
         return folder
     }
 
     private var visibleAgentLabel: String? {
-        guard showsContext, multiAgent, let agent = row.agentName, !agent.isEmpty else { return nil }
+        guard multiAgent, let agent = row.agentName, !agent.isEmpty else { return nil }
         return agent
     }
 
@@ -148,13 +150,13 @@ struct SessionRowCell: View {
 struct SessionNavigationRow: View {
     let row: SessionRow
     var multiAgent: Bool = false
-    var showsContext: Bool = true
+    var showsWorkspaceName: Bool = true
     let onSelect: (SessionRow) -> Void
     let onDetails: (SessionRow) -> Void
     let onFork: (SessionRow) -> Void
 
     var body: some View {
-        SessionRowCell(row: row, multiAgent: multiAgent, showsContext: showsContext)
+        SessionRowCell(row: row, multiAgent: multiAgent, showsWorkspaceName: showsWorkspaceName)
             .contentShape(Rectangle())
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isButton)
@@ -217,6 +219,7 @@ struct SessionStatusBadge: View {
                     Text(verbatim: "· \(queuedPrompts)")
                         .font(.caption2.weight(.semibold).monospacedDigit())
                         .lineLimit(1)
+                        .accessibilityHidden(true)
                 }
             }
             .foregroundStyle(Color.accentColor)
@@ -224,12 +227,18 @@ struct SessionStatusBadge: View {
             .padding(.vertical, 3)
             .background(Color.accentColor.opacity(0.12), in: Capsule())
             .fixedSize()
+            .accessibilityElement(children: .combine)
+            .accessibilityValue(
+                queuedPrompts > 0
+                    ? Text(verbatim: "\(queuedPrompts) \(L10nKey.sessionsQueued.string)")
+                    : Text("")
+            )
             .accessibilityIdentifier("session.status.running")
         case .queued:
             pill(
                 label: L10nKey.sessionsQueued.key,
                 symbol: "clock.fill",
-                tint: .orange,
+                tint: .indigo,
                 accessibilityId: "session.status.queued"
             )
         case .unread, .idle:
@@ -245,7 +254,8 @@ struct SessionStatusBadge: View {
     ) -> some View {
         HStack(spacing: 4) {
             Image(systemName: symbol)
-                .font(.system(size: 8))
+                .font(.caption2)
+                .accessibilityHidden(true)
             Text(label)
                 .font(.caption2.weight(.semibold))
                 .lineLimit(1)

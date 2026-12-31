@@ -20,11 +20,12 @@ struct SessionListHeaderSection: View {
     let workspaces: [WorkspaceSummaryView]
     let selectedCwd: String?
     let pinnedCwds: Set<String>
+    var needsConfirmationCwds: Set<String> = []
     let showsWorkspaceRail: Bool
+    let onOpenAgentsSheet: () -> Void
     let onClearAgent: () -> Void
     let onSelectCwd: (String?) -> Void
     let onOpenDirectory: () -> Void
-    @State private var showsAgentsSheet = false
 
     @ViewBuilder
     var body: some View {
@@ -33,13 +34,8 @@ struct SessionListHeaderSection: View {
                 VStack(alignment: .leading, spacing: 8) {
                     if showsAgentsAttention {
                         HStack {
-                            SessionAgentsSummaryPill(agents: agents) {
-                                showsAgentsSheet = true
-                            }
+                            SessionAgentsSummaryPill(agents: agents, onTap: onOpenAgentsSheet)
                             Spacer(minLength: 0)
-                        }
-                        .sheet(isPresented: $showsAgentsSheet) {
-                            HostAgentsSheetView(hostName: hostName, agents: agents)
                         }
                     }
                     if showsWorkspaceRail || activeAgentChip != nil {
@@ -52,6 +48,7 @@ struct SessionListHeaderSection: View {
                                     workspaces: workspaces,
                                     selectedCwd: selectedCwd,
                                     pinnedCwds: pinnedCwds,
+                                    needsConfirmationCwds: needsConfirmationCwds,
                                     onSelectCwd: onSelectCwd,
                                     onOpenDirectory: onOpenDirectory
                                 )
@@ -83,14 +80,16 @@ struct SessionListHeaderSection: View {
                 Image(systemName: "xmark")
                     .font(.caption2.weight(.bold))
                     .opacity(0.75)
+                    .accessibilityHidden(true)
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.vertical, 7)
             .foregroundStyle(Color.accentColor)
             .background(Color.accentColor.opacity(0.14), in: Capsule())
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(.isSelected)
         .accessibilityIdentifier("sessions.agentChips")
     }
 }

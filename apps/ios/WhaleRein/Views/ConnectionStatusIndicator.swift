@@ -22,6 +22,30 @@ extension SessionConnectionPresentation {
             return false
         }
     }
+
+    var accessibilityLabelText: String {
+        switch self {
+        case .healthy, .degraded:
+            return L10nKey.cloudHostOnline.string
+        case .connecting:
+            return L10nKey.sessionsStatusConnecting.string
+        case .reconnecting:
+            return L10n.conversationConnectionReconnecting.string
+        case .syncing:
+            return L10n.conversationConnectionSyncing.string
+        case .hostOffline(let cached):
+            return cached
+                ? L10nKey.sessionsStatusOfflineCached.string
+                : L10n.conversationConnectionOffline.string
+        case .agentOffline(let name):
+            if let name, !name.isEmpty {
+                return "\(name) \(L10n.sessionsAgentOffline.string)"
+            }
+            return L10n.conversationOfflineAgent.string
+        case .terminal(let code):
+            return L10nKey.hostConnectionErrorKey(for: code).string
+        }
+    }
 }
 
 struct ConnectionStatusIndicator: View {
@@ -138,26 +162,6 @@ struct ConnectionStatusIndicator: View {
     }
 
     private var label: String {
-        switch shown {
-        case .healthy, .degraded:
-            return L10nKey.cloudHostOnline.string
-        case .connecting:
-            return L10nKey.sessionsStatusConnecting.string
-        case .reconnecting:
-            return L10n.conversationConnectionReconnecting.string
-        case .syncing:
-            return L10n.conversationConnectionSyncing.string
-        case .hostOffline(let cached):
-            return cached
-                ? L10nKey.sessionsStatusOfflineCached.string
-                : L10n.conversationConnectionOffline.string
-        case .agentOffline(let name):
-            if let name, !name.isEmpty {
-                return "\(name) \(L10n.sessionsAgentOffline.string)"
-            }
-            return L10n.conversationOfflineAgent.string
-        case .terminal(let code):
-            return L10nKey.hostConnectionErrorKey(for: code).string
-        }
+        shown.accessibilityLabelText
     }
 }

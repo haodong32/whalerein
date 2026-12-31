@@ -1,5 +1,5 @@
 // Searchable & pinnable Projects Directory sheet opened from the fixed
-// trailing folder anchor on the Workspace Rail.
+// trailing folder anchor on the Workspace Rail or the overflow menu.
 
 import SwiftUI
 import WhaleReinMobile
@@ -43,9 +43,9 @@ struct SessionProjectsSheetView: View {
                                 NSLocalizedString(L10nKey.sessionsProjectsAllCount.rawValue, comment: ""),
                                 Int64(remainingWorkspaces.count)
                             ))
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                                .textCase(nil)
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .textCase(nil)
                         }
                     }
                 }
@@ -67,9 +67,10 @@ struct SessionProjectsSheetView: View {
                     Button {
                         dismiss()
                     } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
+                        Image(systemName: "xmark")
+                            .font(.body.weight(.semibold))
                     }
+                    .accessibilityLabel(Text(L10n.commonClose.key))
                     .accessibilityIdentifier("projectsSheet.close")
                 }
             }
@@ -83,23 +84,12 @@ struct SessionProjectsSheetView: View {
     }
 
     private var sortedWorkspaces: [WorkspaceSummaryView] {
-        WorkspaceAppearance.deduplicatedByCwd(workspaces).sorted { lhs, rhs in
-            let leftActive = lhs.activeCount > 0 ? 0 : (pinnedCwds.contains(lhs.cwd) ? 1 : 2)
-            let rightActive = rhs.activeCount > 0 ? 0 : (pinnedCwds.contains(rhs.cwd) ? 1 : 2)
-            if leftActive != rightActive { return leftActive < rightActive }
-            if lhs.latestUpdatedAtUnixMs != rhs.latestUpdatedAtUnixMs {
-                return lhs.latestUpdatedAtUnixMs > rhs.latestUpdatedAtUnixMs
-            }
-            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
-        }
+        WorkspaceAppearance.ranked(workspaces, pinnedCwds: pinnedCwds)
     }
 
     private var filteredWorkspaces: [WorkspaceSummaryView] {
-        let query = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !query.isEmpty else { return sortedWorkspaces }
-        return sortedWorkspaces.filter {
-            $0.name.lowercased().contains(query) || $0.cwd.lowercased().contains(query)
-        }
+        guard isFiltering else { return sortedWorkspaces }
+        return WorkspaceAppearance.matching(sortedWorkspaces, query: filterText)
     }
 
     private var priorityWorkspaces: [WorkspaceSummaryView] {
@@ -115,8 +105,12 @@ struct SessionProjectsSheetView: View {
         let isSelected = selectedCwd == workspace.cwd
         let isPinned = pinnedCwds.contains(workspace.cwd)
         let isActive = workspace.activeCount > 0
+        let countLabel = String.localizedStringWithFormat(
+            NSLocalizedString(L10nKey.sessionsProjectCount.rawValue, comment: ""),
+            Int64(workspace.sessionCount)
+        )
 
-        return HStack(spacing: 12) {
+        return HStack(spacing: 4) {
             Button {
                 onSelectCwd(isSelected ? nil : workspace.cwd)
                 dismiss()
@@ -140,17 +134,23 @@ struct SessionProjectsSheetView: View {
                                 .font(.body.weight(.medium))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
+                            if isSelected {
+                                Image(systemName: "checkmark")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(Color.accentColor)
+                                    .accessibilityHidden(true)
+                            }
                             if workspace.activeCount > 0 {
                                 Text(verbatim: String.localizedStringWithFormat(
                                     NSLocalizedString(L10nKey.sessionsProjectsActiveCount.rawValue, comment: ""),
                                     Int64(workspace.activeCount)
                                 ))
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.orange)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.orange.opacity(0.14), in: Capsule())
-                                    .fixedSize()
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                .fixedSize()
                             }
                         }
                         HStack(spacing: 4) {
@@ -162,9 +162,10 @@ struct SessionProjectsSheetView: View {
                             Text(verbatim: "·")
                                 .font(.caption)
                                 .foregroundStyle(.tertiary)
-                            Text(verbatim: "\(workspace.sessionCount)")
+                                .accessibilityHidden(true)
+                            Text(verbatim: countLabel)
                                 .font(.caption.monospacedDigit())
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -172,23 +173,25 @@ struct SessionProjectsSheetView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
 
-            HStack(spacing: 6) {
+            HStack(spacing: 0) {
                 Button {
                     onTogglePin(workspace.cwd)
                 } label: {
                     Image(systemName: isPinned ? "star.fill" : "star")
                         .font(.footnote)
                         .foregroundStyle(isPinned ? .orange : Color(.tertiaryLabel))
-                        .frame(width: 28, height: 28)
-                        .contentShape(Circle())
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(Text(isPinned ? L10n.sessionsProjectsUnpin.key : L10n.sessionsProjectsPin.key))
+                .accessibilityAddTraits(isPinned ? .isSelected : [])
                 .accessibilityIdentifier("projectsSheet.pin.\(workspace.cwd)")
 
                 if canCreate {
                     Button {
-                        dismiss()
                         onCreateInWorkspace(workspace)
                     } label: {
                         Image(systemName: "plus")
@@ -196,8 +199,12 @@ struct SessionProjectsSheetView: View {
                             .foregroundStyle(Color.accentColor)
                             .frame(width: 28, height: 28)
                             .background(Color(.secondarySystemFill), in: Circle())
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(Text(L10n.sessionsCreateTitle.key))
+                    .accessibilityValue(Text(verbatim: workspace.name))
                     .accessibilityIdentifier("projectsSheet.create.\(workspace.cwd)")
                 }
             }

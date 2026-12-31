@@ -14,9 +14,11 @@ struct SessionListToolbar: ToolbarContent {
     let bridge: AppStateBridge
     let cloud: CloudSignInModel?
     let host: HostRow?
+    let hostsPresentation: SessionListHostsPresentation
     let hostPresentation: SessionConnectionPresentation
     let cloudSwitcher: CloudHostSwitcherPresentation
     let selectedWorkspace: WorkspaceSummaryView?
+    let canCreate: Bool
     let showsArchivedControl: Bool
     let onSelectHost: (String) async -> Void
     let onSelectAgent: (SessionAgentChipView) -> Void
@@ -27,9 +29,18 @@ struct SessionListToolbar: ToolbarContent {
     let onSettings: () -> Void
     let onCreate: (HostRow, WorkspaceSummaryView?) -> Void
 
+    @ScaledMetric(relativeTo: .headline) private var maxHostTitleWidth: CGFloat = 180
+    @ScaledMetric(relativeTo: .caption) private var maxComposeWorkspaceWidth: CGFloat = 72
+
+    private var hasHiddenAgentAttention: Bool {
+        bridge.agentFilter != nil && bridge.sessionAgentChips.contains(where: \.needsAttention)
+    }
+
     var body: some ToolbarContent {
-        ToolbarItem(placement: .topBarLeading) {
-            hostSwitcherPill
+        if host != nil || hasHostSwitcherChoices {
+            ToolbarItem(placement: .topBarLeading) {
+                hostSwitcherPill
+            }
         }
 
         ToolbarItemGroup(placement: .topBarTrailing) {
@@ -77,16 +88,19 @@ struct SessionListToolbar: ToolbarContent {
                 } label: {
                     Image(systemName: "ellipsis")
                         .overlay(alignment: .topTrailing) {
-                            if bridge.sessionAgentChips.contains(where: \.needsAttention) {
+                            if hasHiddenAgentAttention {
                                 Circle()
                                     .fill(Color.orange)
                                     .frame(width: 6, height: 6)
                                     .offset(x: 3, y: -3)
-                                    .accessibilityLabel(Text(L10nKey.sessionsNeedsConfirmation.key))
+                                    .accessibilityHidden(true)
                             }
                         }
                 }
                 .accessibilityLabel(Text(L10n.sessionsMoreOptions.key))
+                .accessibilityValue(
+                    hasHiddenAgentAttention ? Text(L10nKey.sessionsNeedsConfirmation.key) : Text("")
+                )
                 .accessibilityIdentifier("sessions.moreMenu")
             }
 
@@ -98,7 +112,9 @@ struct SessionListToolbar: ToolbarContent {
         }
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            DefaultToolbarItem(kind: .search, placement: .bottomBar)
+            if hostsPresentation == .content {
+                DefaultToolbarItem(kind: .search, placement: .bottomBar)
+            }
             if let host {
                 ToolbarSpacer(.flexible, placement: .bottomBar)
                 ToolbarItem(placement: .bottomBar) {
@@ -129,6 +145,10 @@ struct SessionListToolbar: ToolbarContent {
         !bridge.hosts.isEmpty || !cloudSwitcher.eligibleHosts.isEmpty || onAddHost != nil
     }
 
+    private var hostTitleText: String {
+        host.map { SessionListPresentation.cleanHostName($0.displayName) } ?? L10n.hostsTitle.string
+    }
+
     @ViewBuilder
     private var hostSwitcherPill: some View {
         if hasHostSwitcherChoices {
@@ -139,25 +159,27 @@ struct SessionListToolbar: ToolbarContent {
                     if host != nil {
                         ConnectionStatusIndicator(presentation: hostPresentation, style: .iconOnly)
                     }
-                    Text(verbatim: SessionListPresentation.hostDisplayTitle(host))
+                    Text(verbatim: hostTitleText)
                         .font(.headline)
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .frame(maxWidth: 180, alignment: .leading)
+                        .frame(maxWidth: maxHostTitleWidth, alignment: .leading)
                     Image(systemName: "chevron.down")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
                 }
                 .padding(.horizontal, 6)
                 .padding(.vertical, 4)
                 .modifier(LegacyHostPillBackgroundModifier())
                 .contentShape(Capsule())
             }
-            .accessibilityLabel(Text(L10n.hostsTitle.key))
+            .accessibilityLabel(Text(verbatim: hostTitleText))
+            .accessibilityValue(host != nil ? Text(verbatim: hostPresentation.accessibilityLabelText) : Text(""))
             .accessibilityIdentifier("sessions.hostMenu")
         } else {
-            Text(verbatim: SessionListPresentation.hostDisplayTitle(host))
+            Text(verbatim: hostTitleText)
                 .font(.headline)
                 .foregroundStyle(.primary)
                 .lineLimit(1)
@@ -220,21 +242,19 @@ struct SessionListToolbar: ToolbarContent {
                 if let workspace = selectedWorkspace {
                     Text(verbatim: workspace.name)
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(canCreate ? Color.accentColor : Color.secondary)
                         .lineLimit(1)
-                        .frame(maxWidth: 72, alignment: .leading)
+                        .frame(maxWidth: maxComposeWorkspaceWidth, alignment: .leading)
                 }
             }
+            .opacity(canCreate ? 1 : 0.4)
         }
-        .disabled(!hostIsOnline(host) || !bridge.canCreateSession(hostId: host.hostId))
+        .disabled(!canCreate)
         // `⌘+N` is the standard "new item" shortcut on iPad and Mac Catalyst.
         .keyboardShortcut("n", modifiers: .command)
         .accessibilityLabel(Text(L10n.sessionsCreateTitle.key))
+        .accessibilityValue(selectedWorkspace.map { Text(verbatim: $0.name) } ?? Text(""))
         .accessibilityIdentifier("sessions.create")
-    }
-
-    private func hostIsOnline(_ host: HostRow) -> Bool {
-        bridge.hostStatus(for: host.hostId, fallbackOnline: host.online).isOnline
     }
 }
 

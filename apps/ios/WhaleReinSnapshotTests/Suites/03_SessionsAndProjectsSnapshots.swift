@@ -1,5 +1,5 @@
-// Golden snapshots for bucket `03-sessions`: the session list, the project
-// drill-down, the create/details sheets, rows/badges and mutation receipts.
+// Golden snapshots for bucket `03-sessions`: the session list, the projects
+// directory sheet, the create/details sheets, rows/badges and mutation receipts.
 //
 // Every screen is the production view. Core projections (SessionListSnapshot,
 // ShellSnapshot) are staged at a higher revision through `AppStateBridge.apply`
@@ -38,8 +38,12 @@ final class SessionsListSnapshots: XCTestCase {
         let bridge = try await SessionBucketFixtures.scenarioBridge()
         SessionBucketFixtures.applySessionList(
             bridge,
-            displayState: .loading,
-            rows: []
+            displayState: .content,
+            rows: SessionBucketFixtures.contentRows,
+            workspaces: SessionBucketFixtures.contentWorkspaces,
+            agents: SessionBucketFixtures.contentAgents,
+            archivedCount: 1,
+            connectionPresentation: .syncing
         )
         assertSnapshotView(
             screen(bridge),
@@ -176,6 +180,7 @@ final class SessionsListSnapshots: XCTestCase {
         SessionBucketFixtures.applySessionList(
             bridge,
             displayState: .empty,
+            workspaces: SessionBucketFixtures.contentWorkspaces,
             agents: SessionBucketFixtures.contentAgents,
             emptyReason: .filtered,
             agentFilter: "agent-1"
@@ -280,6 +285,52 @@ final class SessionsListSnapshots: XCTestCase {
         )
     }
 
+    func test_sessionContentWorkspaceFiltered() async throws {
+        let bridge = try await SessionBucketFixtures.scenarioBridge()
+        SessionBucketFixtures.applySessionList(
+            bridge,
+            displayState: .content,
+            rows: [SessionBucketFixtures.contentRows[0]],
+            workspaces: SessionBucketFixtures.contentWorkspaces,
+            agents: SessionBucketFixtures.contentAgents,
+            archivedCount: 1,
+            cwdFilter: "/work/alpha"
+        )
+        assertSnapshotView(
+            screen(bridge),
+            bucket: .sessions,
+            kind: .screen,
+            component: "session-list",
+            state: "workspace-filtered"
+        )
+    }
+
+    func test_sessionContentColdWorkspaceSelected() async throws {
+        let bridge = try await SessionBucketFixtures.scenarioBridge()
+        SessionBucketFixtures.applySessionList(
+            bridge,
+            displayState: .content,
+            rows: [
+                SessionBucketFixtures.sessionRow(
+                    sessionId: "session-ml",
+                    title: "Evaluate reward model calibration",
+                    cwd: "/work/ml-eval",
+                    workspaceName: "ml-eval"
+                ),
+            ],
+            workspaces: manyWorkspacesList(),
+            agents: SessionBucketFixtures.contentAgents,
+            cwdFilter: "/work/ml-eval"
+        )
+        assertSnapshotView(
+            screen(bridge),
+            bucket: .sessions,
+            kind: .screen,
+            component: "session-list",
+            state: "cold-workspace"
+        )
+    }
+
     func test_projectsDirectorySheet() async throws {
         let bridge = try await SessionBucketFixtures.scenarioBridge()
         let workspaces = manyWorkspacesList()
@@ -307,6 +358,37 @@ final class SessionsListSnapshots: XCTestCase {
             bucket: .sessions,
             component: "session-projects-sheet",
             state: "content"
+        )
+    }
+
+    func test_projectsDirectorySheetDark() async throws {
+        let bridge = try await SessionBucketFixtures.scenarioBridge()
+        let workspaces = manyWorkspacesList()
+        SessionBucketFixtures.applySessionList(
+            bridge,
+            displayState: .content,
+            rows: SessionBucketFixtures.contentRows,
+            workspaces: workspaces,
+            agents: SessionBucketFixtures.contentAgents,
+            archivedCount: 1
+        )
+        let sheet = SessionProjectsSheetView(
+            workspaces: workspaces,
+            selectedCwd: "/work/alpha",
+            pinnedCwds: ["/Volumes/dev/workspace/whalerein"],
+            canCreate: true,
+            onSelectCwd: { _ in },
+            onTogglePin: { _ in },
+            onCreateInWorkspace: { _ in }
+        )
+        assertSnapshotSheet(
+            background: screen(bridge),
+            sheet: sheet,
+            detent: .large,
+            bucket: .sessions,
+            component: "session-projects-sheet",
+            state: "content",
+            variant: .dark
         )
     }
 
@@ -664,6 +746,17 @@ final class SessionsStatusBadgeSnapshots: XCTestCase {
             kind: .component,
             component: "session-status-badge",
             state: "running",
+            canvas: Self.canvas
+        )
+    }
+
+    func test_runningWithQueued() {
+        assertSnapshotView(
+            SessionBucketFixtures.badgeSurface(.running, queuedPrompts: 2),
+            bucket: .sessions,
+            kind: .component,
+            component: "session-status-badge",
+            state: "running-queued",
             canvas: Self.canvas
         )
     }

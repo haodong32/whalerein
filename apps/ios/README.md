@@ -507,18 +507,20 @@ service for tests.
     `settings.standaloneHosts.detail.name`,
     `settings.standaloneHosts.detail.accessOrigin`,
     `settings.standaloneHosts.detail.fingerprint`.
-  - Sessions and switcher: `sessions.hostSwitcher`, `sessions.settings`,
-    `sessions.create`, `sessions.addHost`, `sessions.hostStatus`,
-    `sessions.modePicker`, `sessions.agentChips`, `sessions.hostMenu.<hostId>`,
-    `sessions.agent.<agentId>`, `sessions.agentChip.<chipId>`,
-    `sessions.archivedToggle`, `sessions.loadMore`, `sessions.clearFilters`,
+  - Sessions and switcher: `sessions.hostMenu`, `sessions.hostMenu.<hostId>`,
+    `sessions.moreMenu`, `sessions.moreMenu.projects`, `sessions.settings`,
+    `sessions.create`, `sessions.addHost`, `sessions.agentsPill`,
+    `sessions.agentChips`, `sessions.agentChip.<chipId>`,
+    `sessions.workspaceRail`, `sessions.workspace.all`,
+    `sessions.workspace.<cwd>`, `sessions.workspace.directory`,
+    `sessions.search.workspace.<cwd>`, `sessions.archivedToggle`,
+    `sessions.loadMore`, `sessions.clearFilters`,
+    `projectsSheet.close`, `projectsSheet.row.<cwd>`,
+    `projectsSheet.pin.<cwd>`, `projectsSheet.create.<cwd>`,
     `session.row.<sessionId>`, `session.status.running`,
-    `session.status.queued`, `session.status.unread`,
-    `session.status.needsConfirmation`, `project.create`, `project.loadMore`,
-    `project.clearFilters`, `sessions.project.<cwd>`,
-    `sessions.project.link.<cwd>`. The toolbar controls are
-    `sessions.hostSwitcher` and `sessions.settings`; there are no
-    `switcher.close`, `session.sidebar` or `host.row.<hostId>` identifiers.
+    `session.status.queued`, `session.status.needsConfirmation`.
+    There are no `switcher.close`, `session.sidebar`, `sessions.modePicker`,
+    or `host.row.<hostId>` identifiers.
   - Conversation, composer and pending input: `conversation.jumpToBottom`,
     `conversation.restoring`, `conversation.placeholder`, `conversation.connecting`,
     `conversation.empty`, `conversation.nextReview`,
