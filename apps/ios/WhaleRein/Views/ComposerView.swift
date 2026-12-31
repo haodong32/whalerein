@@ -10,12 +10,34 @@ struct ComposerView: View {
     let sessionId: String
     var isCached: Bool = false
     @Binding var focused: Bool
+    @Binding var attachExpanded: Bool
+    @Binding var showsRemoteBrowser: Bool
+    let intake: ComposerAttachmentIntake
 
     @State private var showsOptions = false
     @State private var queueExpanded = false
-    @State private var showsRemoteBrowser = false
     @State private var previewingItem: ComposerDraftItem?
-    @State private var intake = ComposerAttachmentIntake()
+
+    @MainActor
+    init(
+        bridge: AppStateBridge,
+        hostId: String,
+        sessionId: String,
+        isCached: Bool = false,
+        focused: Binding<Bool>,
+        attachExpanded: Binding<Bool> = .constant(false),
+        showsRemoteBrowser: Binding<Bool> = .constant(false),
+        intake: ComposerAttachmentIntake? = nil
+    ) {
+        self.bridge = bridge
+        self.hostId = hostId
+        self.sessionId = sessionId
+        self.isCached = isCached
+        self._focused = focused
+        self._attachExpanded = attachExpanded
+        self._showsRemoteBrowser = showsRemoteBrowser
+        self.intake = intake ?? ComposerAttachmentIntake()
+    }
 
     private var conversation: ConversationSnapshot? {
         guard let current = bridge.conversation,
@@ -101,6 +123,7 @@ struct ComposerView: View {
                 hostId: hostId,
                 sessionId: sessionId,
                 focused: $focused,
+                attachExpanded: $attachExpanded,
                 intake: intake,
                 previewingItem: $previewingItem,
                 showsRemoteBrowser: $showsRemoteBrowser
@@ -145,7 +168,10 @@ struct ComposerView: View {
         .sheet(isPresented: $showsRemoteBrowser) {
             RemoteBrowserSheetView(bridge: bridge, mode: .multiSelectReference)
         }
-        .composerAttachmentPickers(intake)
+        .composerAttachmentPickers(
+            intake,
+            maxPhotoSelectionCount: bridge.remainingLocalImageQuota
+        )
         .task(id: "\(hostId)/\(sessionId)/\(canLoadSessionModel)") {
             guard canLoadSessionModel else { return }
             await bridge.loadSessionModel(hostId: hostId, sessionId: sessionId, includeCatalog: false)

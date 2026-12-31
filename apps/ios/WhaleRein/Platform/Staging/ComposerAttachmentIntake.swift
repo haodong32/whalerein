@@ -240,7 +240,7 @@ final class ComposerAttachmentIntake {
     // Display names shown in the draft tray before Core renames nothing: the
     // staged file keeps the pick timestamp so two picks in a row stay distinct.
     nonisolated private static func photoName(index: Int) -> String {
-        "Photo-\(index + 1).jpg"
+        "Photo-\(timestamp())-\(index + 1).jpg"
     }
 
     nonisolated private static func cameraName() -> String {

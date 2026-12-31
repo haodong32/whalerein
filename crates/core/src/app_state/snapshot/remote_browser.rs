@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::app_state::error::ErrorCode;
+
 /// What the browser is picking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -137,6 +139,15 @@ pub struct RemoteBrowserSnapshot {
     /// True while `RemoteBrowserLoadMore` is in flight.
     #[serde(default)]
     pub loading_more: bool,
+    /// True while an in-place refresh or search is in flight over an already
+    /// loaded listing (keeps the list mounted instead of replacing it with a
+    /// full-screen loading state).
+    #[serde(default)]
+    pub refreshing: bool,
+    /// Typed error from the last failed `RemoteBrowserLoadMore` attempt, when
+    /// any. Cleared on the next load, refresh, or successful continuation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_more_error: Option<ErrorCode>,
 }
 
 /// Normalize a browsed or entered Host path for display by trimming surrounding

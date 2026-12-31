@@ -368,6 +368,31 @@ final class Composer05PickerCompletionSnapshots: XCTestCase {
             canvas: CGSize(width: 393, height: 180)
         )
     }
+
+    func test_completion_atLoading() {
+        assertSnapshotView(
+            ComposerSnapshotFixtures.surface(
+                ComposerCompletionPopupView(
+                    trigger: .at,
+                    title: "MacBook Pro · Workspace",
+                    query: "",
+                    status: .loading,
+                    items: [],
+                    offlineMessage: nil,
+                    footerActionTitle: "Browse MacBook Pro…",
+                    onSelect: { _ in },
+                    onFooterAction: {},
+                    onDismiss: {}
+                ),
+                padding: 14
+            ),
+            bucket: .composerControls,
+            kind: .component,
+            component: "composer-completion-popup",
+            state: "at-loading",
+            canvas: CGSize(width: 393, height: 190)
+        )
+    }
 }
 
 // MARK: - Remote file & directory browser sheets

@@ -9,6 +9,8 @@ import SwiftUI
 /// Renders the open browser page from Core's projection.
 struct RemoteBrowserContentView: View {
     let bridge: AppStateBridge
+    var allowEmptyConfirm: Bool = false
+    var onApplyOfflinePath: ((String) -> Void)? = nil
     let onConfirm: () -> Void
     let onCancel: (() -> Void)?
 
@@ -23,6 +25,9 @@ struct RemoteBrowserContentView: View {
                 entries: browser.entries,
                 hasMore: browser.hasMore,
                 isLoadingMore: browser.isLoadingMore,
+                isRefreshing: browser.isRefreshing,
+                loadMoreErrorKey: browser.loadMoreErrorKey,
+                allowEmptyConfirm: allowEmptyConfirm,
                 searchText: Binding(
                     get: { bridge.remoteBrowserPresentation?.searchQuery ?? "" },
                     set: { bridge.searchRemoteBrowser($0) }
@@ -37,6 +42,7 @@ struct RemoteBrowserContentView: View {
                 ),
                 onSelectAnchor: { bridge.selectRemoteBrowserAnchor($0) },
                 onNavigatePath: { bridge.navigateRemoteBrowser(to: $0) },
+                onApplyOfflinePath: onApplyOfflinePath,
                 onCreateFolder: browser.canCreateFolder
                     ? { bridge.createRemoteFolder(named: $0) }
                     : nil,
@@ -59,23 +65,35 @@ struct RemoteBrowserSheetView: View {
     let mode: RemoteBrowserMode
 
     @Environment(\.dismiss) private var dismiss
+    @State private var didConfirm = false
+    @State private var hadInitialSelection = false
 
     var body: some View {
         NavigationStack {
             RemoteBrowserContentView(
                 bridge: bridge,
+                allowEmptyConfirm: hadInitialSelection,
                 onConfirm: {
-                    bridge.applyRemoteBrowserSelection()
-                    dismiss()
+                    didConfirm = true
+                    Task {
+                        await bridge.applyRemoteBrowserSelection()
+                        dismiss()
+                    }
                 },
                 onCancel: {
+                    didConfirm = true
                     bridge.closeRemoteBrowser()
                     dismiss()
                 }
             )
         }
+        .onAppear {
+            hadInitialSelection = !(bridge.conversation?.draftRemoteRefs.isEmpty ?? true)
+        }
         .onDisappear {
-            bridge.closeRemoteBrowser()
+            if !didConfirm {
+                bridge.closeRemoteBrowser()
+            }
         }
     }
 }
@@ -89,19 +107,27 @@ struct SessionCreateRemoteBrowserView: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var didOpen = false
+    @State private var didConfirm = false
 
     var body: some View {
         RemoteBrowserContentView(
             bridge: bridge,
-            onConfirm: {
-                // Core projects the applied directory in `selected_paths`; capture
-                // the visible path before the dispatch closes the page.
-                let applied = bridge.remoteBrowserPresentation?.currentPath
-                bridge.applyRemoteBrowserSelection()
-                if let applied, !applied.isEmpty {
-                    onApply(applied)
-                }
+            onApplyOfflinePath: { path in
+                didConfirm = true
+                bridge.closeRemoteBrowser()
+                onApply(path)
                 dismiss()
+            },
+            onConfirm: {
+                didConfirm = true
+                let applied = bridge.remoteBrowserPresentation?.currentPath
+                Task {
+                    await bridge.applyRemoteBrowserSelection()
+                    if let applied, !applied.isEmpty {
+                        onApply(applied)
+                    }
+                    dismiss()
+                }
             },
             onCancel: nil
         )
@@ -115,7 +141,9 @@ struct SessionCreateRemoteBrowserView: View {
             )
         }
         .onDisappear {
-            bridge.closeRemoteBrowser()
+            if !didConfirm {
+                bridge.closeRemoteBrowser()
+            }
         }
     }
 }

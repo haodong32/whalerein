@@ -294,33 +294,37 @@ final class ImagePipeline: @unchecked Sendable {
     }
 
     private static func pixelEdge(of image: UIImage) -> Int? {
+        let width = Int((image.size.width * image.scale).rounded())
+        let height = Int((image.size.height * image.scale).rounded())
+        if width > 0 || height > 0 {
+            return max(width, height)
+        }
         if let cgImage = image.cgImage {
             return max(cgImage.width, cgImage.height)
         }
-        let width = Int((image.size.width * image.scale).rounded())
-        let height = Int((image.size.height * image.scale).rounded())
-        return max(width, height)
+        return nil
     }
 
     /// Draws the image into a scale-1 renderer so the encoded pixel size matches
-    /// `longestEdge` regardless of the source scale or EXIF orientation.
+    /// `longestEdge` and respects EXIF orientation (`image.size` already reflects
+    /// `imageOrientation`, whereas `cgImage.width/height` does not).
     private static func resized(_ image: UIImage, longestEdge: Int) -> UIImage {
         guard let sourceEdge = pixelEdge(of: image), sourceEdge > longestEdge else {
             return image
         }
         let ratio = CGFloat(longestEdge) / CGFloat(sourceEdge)
-        let sourceWidth = image.cgImage.map { CGFloat($0.width) }
-            ?? (image.size.width * image.scale)
-        let sourceHeight = image.cgImage.map { CGFloat($0.height) }
-            ?? (image.size.height * image.scale)
+        let sourceWidth = image.size.width * image.scale
+        let sourceHeight = image.size.height * image.scale
         let target = CGSize(
             width: max(1, (sourceWidth * ratio).rounded()),
             height: max(1, (sourceHeight * ratio).rounded())
         )
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
-        format.opaque = false
-        return UIGraphicsImageRenderer(size: target, format: format).image { _ in
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: target, format: format).image { context in
+            UIColor.white.setFill()
+            context.fill(CGRect(origin: .zero, size: target))
             image.draw(in: CGRect(origin: .zero, size: target))
         }
     }

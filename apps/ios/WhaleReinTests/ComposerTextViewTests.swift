@@ -247,6 +247,7 @@ final class ComposerTextViewTests: XCTestCase {
         coordinator.textViewDidChange(textView)
         coordinator.textViewDidChangeSelection(textView)
 
+        XCTAssertEqual(reported.count, 1, "identical text+caret must deduplicate across delegate callbacks")
         XCTAssertEqual(reported.last?.0, "héllo @fi")
         XCTAssertEqual(
             reported.last?.1,

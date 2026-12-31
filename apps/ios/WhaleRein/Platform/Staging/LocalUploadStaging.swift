@@ -211,9 +211,21 @@ final class LocalUploadStaging: @unchecked Sendable {
         guard size <= maxFileBytes else {
             throw LocalUploadStagingError.fileTooLarge(limitBytes: maxFileBytes)
         }
+        let name = Self.sanitizedName(url.lastPathComponent)
+        // Raster images picked from the Files app are subject to Core's image
+        // byte limit, so re-encode oversized ones through the image pipeline.
+        if size > maxImageBytes, Self.isCompressibleRasterImage(url: url) {
+            do {
+                let data = try Data(contentsOf: url)
+                return try stageImageData(data, name: name, kind: kind)
+            } catch let error as LocalUploadStagingError {
+                throw error
+            } catch {
+                throw LocalUploadStagingError.unreadableSource
+            }
+        }
         do {
             try prepare()
-            let name = Self.sanitizedName(url.lastPathComponent)
             let destination = uniqueDestination(for: name)
             try fileManager.copyItem(at: url, to: destination)
             applyPrivateAttributes(to: destination)
@@ -374,5 +386,10 @@ final class LocalUploadStaging: @unchecked Sendable {
               let mime = type.preferredMIMEType
         else { return "application/octet-stream" }
         return mime
+    }
+
+    private static func isCompressibleRasterImage(url: URL) -> Bool {
+        guard let type = UTType(filenameExtension: url.pathExtension) else { return false }
+        return type.conforms(to: .image) && !type.conforms(to: .svg)
     }
 }

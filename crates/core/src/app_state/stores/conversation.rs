@@ -257,6 +257,8 @@ pub(crate) struct ConversationStore {
     completion_can_browse_host: bool,
     /// Staged local attachments of the composer draft.
     draft_local_uploads: Vec<AppDraftLocalUpload>,
+    /// Target UTF-16 caret offset after a Core-driven draft rewrite.
+    draft_cursor_utf16: Option<u32>,
     /// Remote Host references of the composer draft.
     draft_remote_refs: Vec<AppDraftRemoteRef>,
     /// Recently accepted local uploads awaiting committed user message arrival
@@ -335,6 +337,7 @@ impl Default for ConversationStore {
             completion_catalog: Vec::new(),
             completion_can_browse_host: false,
             draft_local_uploads: Vec::new(),
+            draft_cursor_utf16: None,
             draft_remote_refs: Vec::new(),
             pending_sent_uploads: Vec::new(),
             upload_counter: 0,
@@ -693,8 +696,20 @@ impl ConversationStore {
             timeline: self.timeline.clone(),
             preview: self.preview.clone(),
             draft: self.draft.clone(),
+            draft_cursor_utf16: self.draft_cursor_utf16,
             completion: self.completion.clone(),
             draft_local_uploads: self.draft_local_uploads.clone(),
+            remaining_image_slots: {
+                let used = self
+                    .draft_local_uploads
+                    .iter()
+                    .filter(|upload| {
+                        upload.kind.is_image()
+                            || crate::api::is_image_media_type(&upload.media_type)
+                    })
+                    .count();
+                crate::api::MAX_ATTACHMENT_IMAGES.saturating_sub(used) as u32
+            },
             draft_remote_refs: self.draft_remote_refs.clone(),
             draft_inline_tokens: self
                 .draft
@@ -961,6 +976,7 @@ impl ConversationStore {
         self.completion_catalog.clear();
         self.completion_can_browse_host = false;
         self.draft_local_uploads.clear();
+        self.draft_cursor_utf16 = None;
         self.draft_remote_refs.clear();
         self.pending_sent_uploads.clear();
         self.queue = None;
@@ -1131,6 +1147,9 @@ impl ConversationStore {
         } else {
             Some(text.clone())
         };
+        if changed_draft {
+            self.draft_cursor_utf16 = None;
+        }
         self.completion_can_browse_host = can_browse_host;
         let Some(detected) = detect_trigger(&text, cursor_utf16) else {
             let dismissed = self.completion.take().is_some();
@@ -1209,6 +1228,15 @@ impl ConversationStore {
         self.completion_can_browse_host
     }
 
+    /// Currently projected `@` completion items, if an `@` popup is open.
+    pub(crate) fn current_at_items(&self) -> Vec<AppCompletionItem> {
+        self.completion
+            .as_ref()
+            .filter(|completion| completion.trigger == AppCompletionTrigger::At)
+            .map(|completion| completion.items.clone())
+            .unwrap_or_default()
+    }
+
     /// Commit one completion item and project its draft transition.
     ///
     /// Returns the instant command to dispatch, if any. The popup is dismissed
@@ -1229,16 +1257,29 @@ impl ConversationStore {
         match &commit {
             Some(CompletionCommit::Skill { draft: next, .. }) => {
                 self.draft = projected_draft(next);
+                self.draft_cursor_utf16 =
+                    Some(next.chars().map(char::len_utf16).sum::<usize>() as u32);
             }
             Some(CompletionCommit::CommandArgs { draft: next, .. }) => {
                 self.draft = Some(next.clone());
+                self.draft_cursor_utf16 =
+                    Some(next.chars().map(char::len_utf16).sum::<usize>() as u32);
             }
             Some(CompletionCommit::Instant { draft: next, .. }) => {
                 self.draft = projected_draft(next);
+                self.draft_cursor_utf16 =
+                    Some(next.chars().map(char::len_utf16).sum::<usize>() as u32);
             }
-            Some(CompletionCommit::RemoteRef { draft: next })
-            | Some(CompletionCommit::DrillDirectory { draft: next, .. }) => {
+            Some(CompletionCommit::RemoteRef {
+                draft: next,
+                cursor_utf16,
+            })
+            | Some(CompletionCommit::DrillDirectory {
+                draft: next,
+                cursor_utf16,
+            }) => {
                 self.draft = projected_draft(next);
+                self.draft_cursor_utf16 = Some(*cursor_utf16);
             }
             None => {}
         }
@@ -1313,6 +1354,7 @@ impl ConversationStore {
     }
 
     /// Append remote references selected in the browser picker.
+    #[cfg(test)]
     pub(crate) fn apply_remote_refs(&mut self, refs: Vec<AppDraftRemoteRef>) -> usize {
         let appended = merge_remote_refs(&mut self.draft_remote_refs, refs);
         if appended > 0 {
@@ -1367,12 +1409,26 @@ impl ConversationStore {
                     &replacement,
                 ) {
                     self.draft = projected_draft(&next);
+                    self.draft_cursor_utf16 = Some(
+                        completion.replace_start_utf16
+                            + replacement.chars().map(char::len_utf16).sum::<usize>() as u32,
+                    );
                 }
             }
             self.bump();
             return true;
         }
-        self.apply_remote_refs(refs) > 0
+        // Opened from `+` -> Host Files: the browser's selection is the
+        // authoritative remote reference set for this draft, so unchecking
+        // previously attached items removes them cleanly.
+        let mut replaced = Vec::new();
+        merge_remote_refs(&mut replaced, refs);
+        if self.draft_remote_refs == replaced {
+            return false;
+        }
+        self.draft_remote_refs = replaced;
+        self.bump();
+        true
     }
 
     /// Project one attachment's upload progress.
@@ -1634,6 +1690,7 @@ impl ConversationStore {
     pub(crate) fn clear_draft_attachments(&mut self) {
         let changed = !self.draft_local_uploads.is_empty() || !self.draft_remote_refs.is_empty();
         self.draft_local_uploads.clear();
+        self.draft_cursor_utf16 = None;
         self.draft_remote_refs.clear();
         if changed {
             self.bump();
@@ -3597,6 +3654,7 @@ impl ConversationStore {
         self.completion_catalog.clear();
         self.completion_can_browse_host = false;
         self.draft_local_uploads.clear();
+        self.draft_cursor_utf16 = None;
         self.draft_remote_refs.clear();
         self.pending_sent_uploads.clear();
         self.queue = None;
@@ -8478,6 +8536,35 @@ mod tests {
         ));
         assert!(store.remove_draft_item(&id));
         assert!(!store.remove_draft_item(&id));
+        assert!(store.apply_remote_browser_refs(vec![
+            AppDraftRemoteRef {
+                id: "r1".to_owned(),
+                host_name: "Host".to_owned(),
+                display_path: "a.rs".to_owned(),
+                full_path: "/work/a.rs".to_owned(),
+                kind: crate::app_state::snapshot::AppRemoteEntryKind::File,
+            },
+            AppDraftRemoteRef {
+                id: "r2".to_owned(),
+                host_name: "Host".to_owned(),
+                display_path: "b.rs".to_owned(),
+                full_path: "/work/b.rs".to_owned(),
+                kind: crate::app_state::snapshot::AppRemoteEntryKind::File,
+            },
+        ]));
+        assert_eq!(store.snapshot().draft_remote_refs.len(), 2);
+        // Unchecking one item replaces the draft remote reference set.
+        assert!(store.apply_remote_browser_refs(vec![AppDraftRemoteRef {
+            id: "r1".to_owned(),
+            host_name: "Host".to_owned(),
+            display_path: "a.rs".to_owned(),
+            full_path: "/work/a.rs".to_owned(),
+            kind: crate::app_state::snapshot::AppRemoteEntryKind::File,
+        }]));
+        assert_eq!(store.snapshot().draft_remote_refs.len(), 1);
+        // Unchecking all items clears draft_remote_refs cleanly.
+        assert!(store.apply_remote_browser_refs(Vec::new()));
+        assert!(store.snapshot().draft_remote_refs.is_empty());
         assert!(store
             .stage_local_upload(
                 "/tmp/big.png".to_owned(),

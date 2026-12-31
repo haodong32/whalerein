@@ -34,6 +34,10 @@ struct ComposerTextView: UIViewRepresentable {
     /// Reports `(text, UTF-16 cursor offset)` after every edit and caret move so
     /// Core can own `/` and `@` trigger detection.
     var onSelectionChange: ((String, Int) -> Void)? = nil
+    /// Target UTF-16 caret offset after Core rewrites `text` (such as mid-text
+    /// completion or folder drill-down). Consumed once when applied.
+    var pendingCursorUTF16: Int? = nil
+    var onConsumeCursor: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -76,7 +80,18 @@ struct ComposerTextView: UIViewRepresentable {
         // Never overwrite text while IME composition (e.g. Pinyin) is active.
         if uiView.markedTextRange == nil {
             if uiView.text != text {
+                context.coordinator.suppressSelectionReporting = true
                 uiView.text = text
+                if let pendingCursorUTF16 {
+                    let length = (text as NSString).length
+                    let clamped = min(max(0, pendingCursorUTF16), length)
+                    uiView.selectedRange = NSRange(location: clamped, length: 0)
+                    context.coordinator.lastReported = (text, clamped)
+                    onConsumeCursor?()
+                } else {
+                    context.coordinator.lastReported = (text, uiView.selectedRange.location)
+                }
+                context.coordinator.suppressSelectionReporting = false
                 uiView.updatePlaceholderVisibility()
                 uiView.invalidateIntrinsicContentSize()
             }
@@ -121,6 +136,8 @@ struct ComposerTextView: UIViewRepresentable {
     final class Coordinator: NSObject, UITextViewDelegate {
         var parent: ComposerTextView
         weak var textView: ComposerUITextView?
+        var suppressSelectionReporting = false
+        var lastReported: (String, Int)?
 
         init(_ parent: ComposerTextView) {
             self.parent = parent
@@ -161,8 +178,17 @@ struct ComposerTextView: UIViewRepresentable {
         }
 
         private func reportSelection(_ textView: UITextView) {
-            guard let onSelectionChange = parent.onSelectionChange else { return }
-            onSelectionChange(textView.text ?? "", textView.selectedRange.location)
+            guard !suppressSelectionReporting,
+                  textView.markedTextRange == nil,
+                  let onSelectionChange = parent.onSelectionChange
+            else { return }
+            let currentText = textView.text ?? ""
+            let location = textView.selectedRange.location
+            if let last = lastReported, last.0 == currentText, last.1 == location {
+                return
+            }
+            lastReported = (currentText, location)
+            onSelectionChange(currentText, location)
         }
     }
 }

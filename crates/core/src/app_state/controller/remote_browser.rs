@@ -48,10 +48,18 @@ impl AppController {
     }
 
     /// Read one directory with a generation-fenced token.
-    async fn read_remote_directory(&self, host_id: &str, path: &str) {
-        let token = self
-            .shared
-            .update(|state| state.remote_browser.begin_load());
+    ///
+    /// When `in_place` is true and a listing is already loaded, keeps the
+    /// listing mounted (`refreshing = true`) instead of flashing a full-screen
+    /// loading state.
+    async fn read_remote_directory(&self, host_id: &str, path: &str, in_place: bool) {
+        let token = self.shared.update(|state| {
+            if in_place {
+                state.remote_browser.begin_refresh()
+            } else {
+                state.remote_browser.begin_load()
+            }
+        });
         let Some(token) = token else {
             return;
         };
@@ -109,6 +117,9 @@ impl AppController {
             if !state.remote_browser.is_open() {
                 return Ok(());
             }
+            if state.remote_browser.is_viewing_recent() {
+                return Ok(());
+            }
             (
                 state.remote_browser.host_id().to_owned(),
                 state.remote_browser.current_path().to_owned(),
@@ -144,9 +155,13 @@ impl AppController {
             return Ok(());
         }
         if query.is_empty() {
-            self.read_remote_directory(&host_id, &path).await;
+            self.read_remote_directory(&host_id, &path, true).await;
         } else {
-            let root = workspace.unwrap_or(path);
+            let root = if path.is_empty() {
+                workspace.unwrap_or_default()
+            } else {
+                path
+            };
             self.read_remote_search(&host_id, &root, &query).await;
         }
         Ok(())
@@ -175,9 +190,10 @@ impl AppController {
                     state.remote_browser.apply_directory_page(token, &page);
                 });
             }
-            Err(_) => {
+            Err(error) => {
+                let error = AppError::from(error);
                 self.shared.update(|state| {
-                    state.remote_browser.fail_load_more(token);
+                    state.remote_browser.fail_load_more(token, &error);
                 });
             }
         }
@@ -199,18 +215,44 @@ impl AppController {
         } else {
             RemoteFsCapabilities::default()
         };
+        let (resolved_workspace, seeded_recent_paths) = {
+            let state = self.shared.state.lock().expect("app state");
+            let explicit_workspace = workspace_path.filter(|cwd| !cwd.trim().is_empty());
+            let resolved_workspace = explicit_workspace.or_else(|| {
+                let session = state.conversation.snapshot().session?;
+                if session.host_id != host_id {
+                    return None;
+                }
+                state
+                    .session_list
+                    .visible_row(&session.host_id, &session.session_id)
+                    .map(|row| row.cwd.clone())
+                    .filter(|cwd| !cwd.trim().is_empty())
+            });
+            let mut seeded: Vec<String> = Vec::new();
+            for row in &state.session_list.snapshot().rows {
+                if row.host_id == host_id
+                    && !row.cwd.trim().is_empty()
+                    && !seeded.contains(&row.cwd)
+                {
+                    seeded.push(row.cwd.clone());
+                }
+            }
+            (resolved_workspace, seeded)
+        };
         let path = initial_path
             .clone()
-            .or_else(|| workspace_path.clone())
+            .or_else(|| resolved_workspace.clone())
             .unwrap_or_default();
         self.shared.update(|state| {
             state.remote_browser.open(
                 host_id,
                 &host_name,
                 mode,
-                workspace_path,
+                resolved_workspace,
                 initial_path,
                 initial_selected_paths,
+                seeded_recent_paths,
                 capabilities.browse,
                 capabilities.mkdir,
             );
@@ -235,20 +277,25 @@ impl AppController {
             });
             return Ok(());
         }
-        self.read_remote_directory(host_id, &path).await;
+        self.read_remote_directory(host_id, &path, false).await;
         Ok(())
     }
 
     pub(super) async fn remote_browser_navigate(&self, path: &str) -> AppResult<()> {
-        let Some(host_id) = self.shared.update(|state| {
-            state
-                .remote_browser
-                .navigate(path)
-                .then(|| state.remote_browser.host_id().to_owned())
+        let Some((host_id, can_browse)) = self.shared.update(|state| {
+            state.remote_browser.navigate(path).then(|| {
+                (
+                    state.remote_browser.host_id().to_owned(),
+                    state.remote_browser.can_browse(),
+                )
+            })
         }) else {
             return Err(AppError::new(ErrorCode::NotOpen));
         };
-        self.read_remote_directory(&host_id, path).await;
+        if !can_browse || !self.host_is_online(&host_id) {
+            return Ok(());
+        }
+        self.read_remote_directory(&host_id, path, false).await;
         Ok(())
     }
 
@@ -256,44 +303,71 @@ impl AppController {
         &self,
         anchor: crate::app_state::snapshot::AppRemoteBrowserAnchor,
     ) -> AppResult<()> {
-        let Some((host_id, target)) = self.shared.update(|state| {
-            state
+        let (is_open, target) = self.shared.update(|state| {
+            let open = state.remote_browser.is_open();
+            let target = state
                 .remote_browser
                 .select_anchor(anchor)
-                .map(|target| (state.remote_browser.host_id().to_owned(), target))
-        }) else {
+                .map(|target| (state.remote_browser.host_id().to_owned(), target));
+            (open, target)
+        });
+        if !is_open {
             return Err(AppError::new(ErrorCode::NotOpen));
-        };
-        self.read_remote_directory(&host_id, &target).await;
+        }
+        if let Some((host_id, target)) = target {
+            self.read_remote_directory(&host_id, &target, false).await;
+        }
         Ok(())
     }
 
     pub(super) async fn remote_browser_search(&self, query: &str) -> AppResult<()> {
-        let Some((host_id, root, query, can_browse)) = self.shared.update(|state| {
-            if !state.remote_browser.is_open() {
-                return None;
-            }
-            state.remote_browser.set_search_query(query);
-            let root = state
-                .remote_browser
-                .workspace_path()
-                .map(str::to_owned)
-                .unwrap_or_else(|| state.remote_browser.current_path().to_owned());
-            Some((
-                state.remote_browser.host_id().to_owned(),
-                root,
-                query.to_owned(),
-                state.remote_browser.can_browse(),
-            ))
-        }) else {
+        let Some((host_id, root, query, can_browse, viewing_recent)) =
+            self.shared.update(|state| {
+                if !state.remote_browser.is_open() {
+                    return None;
+                }
+                state.remote_browser.set_search_query(query);
+                let current = state.remote_browser.current_path().to_owned();
+                let root = if !current.is_empty() {
+                    current
+                } else {
+                    state
+                        .remote_browser
+                        .workspace_path()
+                        .map(str::to_owned)
+                        .unwrap_or_default()
+                };
+                Some((
+                    state.remote_browser.host_id().to_owned(),
+                    root,
+                    query.to_owned(),
+                    state.remote_browser.can_browse(),
+                    state.remote_browser.is_viewing_recent(),
+                ))
+            })
+        else {
             return Err(AppError::new(ErrorCode::NotOpen));
         };
-        if !can_browse {
+        if viewing_recent || !can_browse {
             return Ok(());
         }
+        let search_seq = self
+            .shared
+            .remote_browser_search_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
         if query.is_empty() {
-            self.read_remote_directory(&host_id, &root).await;
+            self.read_remote_directory(&host_id, &root, true).await;
         } else {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            if self
+                .shared
+                .remote_browser_search_seq
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != search_seq
+            {
+                return Ok(());
+            }
             self.read_remote_search(&host_id, &root, &query).await;
         }
         Ok(())
@@ -352,7 +426,7 @@ impl AppController {
             .create_directory(&host_id, &parent, name)
             .await
             .map_err(AppError::from)?;
-        self.read_remote_directory(&host_id, &parent).await;
+        self.read_remote_directory(&host_id, &parent, true).await;
         Ok(())
     }
 
@@ -362,7 +436,7 @@ impl AppController {
             let mode = state.remote_browser.snapshot().mode;
             (mode, state.remote_browser.apply_selection())
         });
-        if mode == AppRemoteBrowserMode::MultiSelectReference && !refs.is_empty() {
+        if mode == AppRemoteBrowserMode::MultiSelectReference {
             let (session, generation) = self.session_scope()?;
             self.shared
                 .update_conversation(generation, &session, |conv| {

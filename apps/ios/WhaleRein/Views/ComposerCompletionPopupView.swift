@@ -8,6 +8,7 @@ struct ComposerCompletionPopupView: View {
     let trigger: ComposerCompletionTrigger
     let title: String
     let query: String
+    var status: ComposerCompletionStatusPresentation = .ready
     let items: [ComposerCompletionItem]
     let offlineMessage: String?
     let footerActionTitle: String?
@@ -43,6 +44,11 @@ struct ComposerCompletionPopupView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
 
+            if status.isLoading && !items.isEmpty {
+                ProgressView()
+                    .controlSize(.mini)
+            }
+
             Spacer(minLength: 8)
 
             Button(L10n.commonDone.key, action: onDismiss)
@@ -61,6 +67,16 @@ struct ComposerCompletionPopupView: View {
                 Image(systemName: "wifi.slash")
                     .foregroundStyle(.red)
                 Text(verbatim: offlineMessage)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            }
+            .padding(14)
+        } else if status.isLoading && items.isEmpty {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(L10n.commonLoading.key)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 0)

@@ -236,13 +236,15 @@ struct RemoteBrowserEntry: Identifiable, Equatable, Hashable {
     let relativePath: String
     let kind: RemoteEntryKind
     let isHidden: Bool
+    let sizeBytes: UInt64
 
     init(
         name: String,
         fullPath: String,
         relativePath: String,
         kind: RemoteEntryKind,
-        isHidden: Bool = false
+        isHidden: Bool = false,
+        sizeBytes: UInt64 = 0
     ) {
         self.id = fullPath
         self.name = name
@@ -250,5 +252,6 @@ struct RemoteBrowserEntry: Identifiable, Equatable, Hashable {
         self.relativePath = relativePath
         self.kind = kind
         self.isHidden = isHidden
+        self.sizeBytes = sizeBytes
     }
 }

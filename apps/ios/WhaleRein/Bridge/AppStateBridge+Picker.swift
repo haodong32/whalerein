@@ -31,7 +31,8 @@ extension AppStateBridge {
                     fullPath: $0.fullPath,
                     relativePath: $0.relativePath,
                     kind: Self.presentation($0.kind),
-                    isHidden: $0.isHidden
+                    isHidden: $0.isHidden,
+                    sizeBytes: $0.sizeBytes
                 )
             },
             selectedPaths: browser.selectedPaths,
@@ -39,8 +40,16 @@ extension AppStateBridge {
             filter: Self.presentation(browser.filter),
             canCreateFolder: browser.canCreateFolder,
             hasMore: browser.hasMore,
-            isLoadingMore: browser.loadingMore
+            isLoadingMore: browser.loadingMore,
+            isRefreshing: browser.refreshing,
+            loadMoreErrorKey: browser.loadMoreError?.errorKey
         )
+    }
+
+    /// Remaining local image slots projected by Core so the Photos picker
+    /// never hardcodes or drifts from Core's attachment cap.
+    var remainingLocalImageQuota: Int {
+        Int(conversation?.remainingImageSlots ?? 0)
     }
 
     /// Draft attachment chips: local uploads first, then remote references.
@@ -220,8 +229,12 @@ extension AppStateBridge {
         dispatchIgnoringFailure(.remoteBrowser(action: .createFolder(name: name)))
     }
 
-    func applyRemoteBrowserSelection() {
-        dispatchIgnoringFailure(.remoteBrowser(action: .applySelection))
+    func applyRemoteBrowserSelection() async {
+        await dispatchBestEffort(.remoteBrowser(action: .applySelection))
+        if let projected = conversation?.draft, draftText != projected {
+            pendingDraftCursorUTF16 = conversation?.draftCursorUtf16.map(Int.init)
+            draftText = projected
+        }
     }
 
     func closeRemoteBrowser() {
@@ -246,6 +259,7 @@ extension AppStateBridge {
             guard let self else { return }
             await self.dispatchBestEffort(.applyComposerCompletion(itemId: itemID))
             if let projected = self.conversation?.draft, self.draftText != projected {
+                self.pendingDraftCursorUTF16 = self.conversation?.draftCursorUtf16.map(Int.init)
                 self.draftText = projected
             }
         }
@@ -338,11 +352,29 @@ extension AppStateBridge {
         case let .loaded(truncatedTotal):
             return .loaded(truncatedTotal: truncatedTotal.map(Int.init))
         case let .offline(message):
-            return .offline(message: message)
+            return .offline(message: localizedBrowserError(message))
         case let .permissionDenied(message):
-            return .permissionDenied(message: message)
+            return .permissionDenied(message: localizedBrowserError(message))
         case let .failed(message):
-            return .failed(message: message)
+            return .failed(message: localizedBrowserError(message))
+        }
+    }
+
+    /// Maps Core's snake_case `ErrorCode` strings to localized user copy while
+    /// preserving readable fixture sentences in Debug/Snapshot builds.
+    static func localizedBrowserError(_ raw: String) -> String {
+        switch raw {
+        case "host_offline": return ErrorCode.hostOffline.errorKey.string
+        case "unavailable": return ErrorCode.unavailable.errorKey.string
+        case "unauthorized": return ErrorCode.unauthorized.errorKey.string
+        case "revoked": return ErrorCode.revoked.errorKey.string
+        case "not_found": return ErrorCode.notFound.errorKey.string
+        case "unsupported": return ErrorCode.unsupported.errorKey.string
+        case "timeout": return ErrorCode.timeout.errorKey.string
+        case "invalid_input": return ErrorCode.invalidInput.errorKey.string
+        case "conflict": return ErrorCode.conflict.errorKey.string
+        case "internal": return ErrorCode.internal.errorKey.string
+        default: return raw
         }
     }
 

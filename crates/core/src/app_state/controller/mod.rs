@@ -236,8 +236,20 @@ struct Shared {
     /// the shell. A dispatch awaits Host capability/search reads before it can
     /// project the draft, so an older keystroke must not apply over a newer one.
     composer_input_seq: std::sync::atomic::AtomicU64,
+    /// Monotonic identity of the newest remote-browser search query so rapid
+    /// keystrokes debounce cleanly without sending redundant Host RPCs.
+    remote_browser_search_seq: std::sync::atomic::AtomicU64,
+    /// Short-TTL in-memory SWR cache of root `@` completion results keyed by
+    /// `(host_id, workspace_root)`. Cleared on identity reset or Host removal.
+    at_completion_cache: Mutex<HashMap<(String, String), CachedAtCompletion>>,
     wait_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     scenario: Option<String>,
+}
+
+#[derive(Clone)]
+pub(super) struct CachedAtCompletion {
+    pub(super) items: Vec<crate::app_state::snapshot::AppCompletionItem>,
+    pub(super) fetched_at: std::time::Instant,
 }
 
 impl Drop for Shared {
@@ -807,6 +819,10 @@ impl Shared {
     /// identity cancellation scope.
     fn reset_identity_scope(&self) {
         self.scopes.lock().expect("scope tokens").reset_identity();
+        self.at_completion_cache
+            .lock()
+            .expect("at completion cache")
+            .clear();
         self.abort_pairing();
         self.abort_bootstrap();
         self.abort_resume();
@@ -1169,6 +1185,8 @@ impl AppController {
                 attachments_restored: std::sync::atomic::AtomicBool::new(false),
                 attachment_changed: tokio::sync::Notify::new(),
                 composer_input_seq: std::sync::atomic::AtomicU64::new(0),
+                remote_browser_search_seq: std::sync::atomic::AtomicU64::new(0),
+                at_completion_cache: Mutex::new(HashMap::new()),
                 wait_task: Mutex::new(None),
                 scenario: self.shared.scenario.clone(),
             }),
@@ -1202,6 +1220,8 @@ impl AppController {
                 attachments_restored: std::sync::atomic::AtomicBool::new(false),
                 attachment_changed: tokio::sync::Notify::new(),
                 composer_input_seq: std::sync::atomic::AtomicU64::new(0),
+                remote_browser_search_seq: std::sync::atomic::AtomicU64::new(0),
+                at_completion_cache: Mutex::new(HashMap::new()),
                 wait_task: Mutex::new(None),
                 scenario,
             }),

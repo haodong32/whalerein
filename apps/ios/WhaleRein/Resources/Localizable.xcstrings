@@ -11259,6 +11259,23 @@
         }
       }
     },
+    "composer.preview.openQuickLook" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quick Look"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "查看文件"
+          }
+        }
+      }
+    },
     "composer.preview.path" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -11599,6 +11616,23 @@
         }
       }
     },
+    "remoteBrowser.menu.hideHidden" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hide Hidden Files"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不显示隐藏文件"
+          }
+        }
+      }
+    },
     "remoteBrowser.menu.newFolder" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -11629,6 +11663,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "路径选项"
+          }
+        }
+      }
+    },
+    "remoteBrowser.menu.showHidden" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Show Hidden Files"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "显示隐藏文件"
           }
         }
       }

@@ -35,7 +35,7 @@ pub(crate) enum CompletionCommit {
     /// Keep `/trigger ` ready for command arguments.
     CommandArgs { draft: String, trigger: String },
     /// Replace `@query` with an inline `@path ` mention inside the draft text.
-    RemoteRef { draft: String },
+    RemoteRef { draft: String, cursor_utf16: u32 },
     /// Drill into a remote directory: insert `@dir/` without a trailing space
     /// and keep the `@` popup open for its children.
     DrillDirectory { draft: String, cursor_utf16: u32 },
@@ -393,9 +393,35 @@ pub(crate) fn commit_item(
                 completion.replace_end_utf16,
                 &replacement,
             )?;
-            Some(CompletionCommit::RemoteRef { draft })
+            let cursor_utf16 = completion.replace_start_utf16
+                + replacement.chars().map(char::len_utf16).sum::<usize>() as u32;
+            Some(CompletionCommit::RemoteRef {
+                draft,
+                cursor_utf16,
+            })
         }
     }
+}
+
+/// Locally filter cached `@` items by the typed query so subsequent keystrokes
+/// never blank the popup while the authoritative Host search is in flight.
+pub(crate) fn filter_at_items(items: &[AppCompletionItem], query: &str) -> Vec<AppCompletionItem> {
+    let query = query.trim().to_ascii_lowercase();
+    if query.is_empty() {
+        return items.to_vec();
+    }
+    items
+        .iter()
+        .filter(|item| {
+            item.title.to_ascii_lowercase().contains(&query)
+                || item.subtitle.to_ascii_lowercase().contains(&query)
+                || item
+                    .path
+                    .as_deref()
+                    .is_some_and(|path| path.to_ascii_lowercase().contains(&query))
+        })
+        .cloned()
+        .collect()
 }
 
 /// Normalize one server trigger token to the leading-slash form.
@@ -642,6 +668,7 @@ mod tests {
             commit,
             CompletionCommit::RemoteRef {
                 draft: "see @relative/leaf ".to_owned(),
+                cursor_utf16: 19,
             }
         );
 
@@ -653,6 +680,7 @@ mod tests {
             commit_item(&at, &absolute_subtitle, "see @readme"),
             Some(CompletionCommit::RemoteRef {
                 draft: "see @README.md ".to_owned(),
+                cursor_utf16: 15,
             })
         );
 
@@ -676,6 +704,7 @@ mod tests {
             commit_item(&at, &spaced, "see @readme"),
             Some(CompletionCommit::RemoteRef {
                 draft: "see @\"docs/my doc.md\" ".to_owned(),
+                cursor_utf16: 22,
             })
         );
 
