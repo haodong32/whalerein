@@ -31,9 +31,21 @@ struct InlineImageAttachmentContent: View {
             .contentShape(shape)
             .onTapGesture { if case .loaded = state { onOpen?() } }
             .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(accessibilityPrimaryAction != nil ? .isButton : [])
             .accessibilityLabel(Text(verbatim: accessibilityLabel))
             .accessibilityValue(Text(verbatim: accessibilityValue))
+            .accessibilityAction { accessibilityPrimaryAction?() }
             .accessibilityIdentifier(accessibilityIdentifier)
+    }
+
+    private var accessibilityPrimaryAction: (() -> Void)? {
+        switch state {
+        case .loaded: onOpen
+        case .downloading: onCancel
+        case .needsManualDownload: onDownload
+        case .failed: onRetry
+        case .unavailable: nil
+        }
     }
 
     private var shape: RoundedRectangle {

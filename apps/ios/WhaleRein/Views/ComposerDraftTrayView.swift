@@ -11,6 +11,9 @@ struct ComposerDraftTrayView: View {
     let onPreview: (ComposerDraftItem) -> Void
     let onRemove: (String) -> Void
 
+    @ScaledMetric(relativeTo: .caption) private var localTitleMaxWidth: CGFloat = 112
+    @ScaledMetric(relativeTo: .caption) private var remoteTitleMaxWidth: CGFloat = 144
+
     init(
         items: [ComposerDraftItem],
         isStaging: Bool = false,
@@ -73,7 +76,7 @@ struct ComposerDraftTrayView: View {
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
-                                .frame(maxWidth: 112, alignment: .leading)
+                                .frame(maxWidth: localTitleMaxWidth, alignment: .leading)
                             Text(verbatim: String(
                                 format: L10nKey.composerDraftLocalSubtitle.string,
                                 UIDevice.current.localizedModel,
@@ -121,13 +124,13 @@ struct ComposerDraftTrayView: View {
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
-                                .frame(maxWidth: 144, alignment: .leading)
+                                .frame(maxWidth: remoteTitleMaxWidth, alignment: .leading)
                             Text(verbatim: subtitle)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
-                                .frame(maxWidth: 144, alignment: .leading)
+                                .frame(maxWidth: remoteTitleMaxWidth, alignment: .leading)
                         }
                     }
                     .contentShape(Rectangle())
@@ -170,7 +173,9 @@ struct ComposerDraftTrayView: View {
                 .foregroundStyle(.secondary)
                 .frame(width: 24, height: 24)
                 .background(Color(.tertiarySystemFill), in: Circle())
-                .contentShape(Circle())
+                .frame(width: 36, height: 36)
+                .contentShape(Rectangle())
+                .padding(-6)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)

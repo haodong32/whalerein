@@ -47,6 +47,9 @@ struct RemoteFileBrowserEntryRow: View {
                 .tint(.primary)
                 .disabled(!isDirectory && mode == .singleDirectory)
                 .opacity(rowOpacity)
+                .accessibilityAddTraits(
+                    mode == .multiSelectReference && isSelected ? .isSelected : []
+                )
             }
         }
         .listRowInsets(EdgeInsets(

@@ -141,10 +141,10 @@ struct ToolLine: View {
                         .foregroundStyle(copyFeedback.isCopied ? Color.green : Color.secondary)
                         .frame(width: 24, height: 24)
                         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .frame(width: 36, height: 36)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .padding(6)
                 .accessibilityLabel(L10n.conversationMessageCopy.key)
             }
             .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))

@@ -28,7 +28,12 @@ struct SessionListToolbar: ToolbarContent {
     let onSettings: () -> Void
     let onCreate: (HostRow, WorkspaceSummaryView?) -> Void
 
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @ScaledMetric(relativeTo: .headline) private var maxHostTitleWidth: CGFloat = 180
+
+    private var effectiveMaxHostTitleWidth: CGFloat {
+        horizontalSizeClass == .regular ? min(maxHostTitleWidth, 132) : maxHostTitleWidth
+    }
 
     var body: some ToolbarContent {
         if host != nil || hasHostSwitcherChoices {
@@ -129,7 +134,7 @@ struct SessionListToolbar: ToolbarContent {
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .frame(maxWidth: maxHostTitleWidth, alignment: .leading)
+                        .frame(maxWidth: effectiveMaxHostTitleWidth, alignment: .leading)
                     Image(systemName: "chevron.down")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.secondary)
