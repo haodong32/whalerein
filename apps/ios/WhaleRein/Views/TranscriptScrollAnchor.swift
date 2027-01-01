@@ -153,6 +153,7 @@ struct TranscriptScrollAnchor: Equatable {
             return .none
 
         case .rowsReady:
+            if settleInterruptedFling(metrics) { return .none }
             switch state {
             case .awaitingInitialLayout:
                 return anchorInitialLayoutIfReady(metrics)
@@ -183,6 +184,7 @@ struct TranscriptScrollAnchor: Equatable {
                 refreshReports(metrics)
                 return .none
             }
+            if settleInterruptedFling(metrics) { return .none }
             switch state {
             case .awaitingInitialLayout:
                 return anchorInitialLayoutIfReady(metrics)
@@ -205,6 +207,7 @@ struct TranscriptScrollAnchor: Equatable {
             }
 
         case .contentAppended:
+            if settleInterruptedFling(metrics) { return .none }
             switch state {
             case .awaitingInitialLayout:
                 return anchorInitialLayoutIfReady(metrics)
@@ -219,6 +222,10 @@ struct TranscriptScrollAnchor: Equatable {
             }
 
         case .jumpRequested:
+            // A programmatic jump owns the position; a fling that was still
+            // decelerating must not later be mistaken for an interrupted one
+            // when the animation's own frames arrive.
+            deceleratingToBottom = false
             isNearBottom = true
             hasUnreadBelow = false
             switch state {
@@ -313,6 +320,7 @@ struct TranscriptScrollAnchor: Equatable {
                     }
                 }
             } else {
+                if settleInterruptedFling(metrics) { return .none }
                 deceleratingToBottom = false
                 if state == .pinnedToBottom {
                     // Strict pinned invariant: a non-user scroll event must never
@@ -363,6 +371,26 @@ struct TranscriptScrollAnchor: Equatable {
         isNearBottom = true
         hasUnreadBelow = false
         return .convergeImmediately
+    }
+
+    /// Hand an interrupted downward fling to the reader.
+    ///
+    /// A fling that targeted the bottom pins the anchor while it decelerates so
+    /// intermediate frames are not mistaken for the reader leaving. When the
+    /// interaction ends above the pin threshold — the reader arrested the
+    /// momentum, the system interrupted it, or deceleration simply stopped
+    /// short — the position is the reader's now. Treating it as a pinned
+    /// geometry change would slide the rest of the way to the bottom and hide the
+    /// jump-to-bottom control while the reader is hundreds of points away.
+    private mutating func settleInterruptedFling(_ metrics: TranscriptScrollMetrics) -> Bool {
+        guard deceleratingToBottom, !metrics.isUserInteracting, state != .jumpingToBottom else {
+            return false
+        }
+        deceleratingToBottom = false
+        guard metrics.distanceFromBottom > Self.pinThreshold else { return false }
+        state = .readingHistory
+        refreshReports(metrics)
+        return true
     }
 
     private mutating func refreshReports(_ metrics: TranscriptScrollMetrics) {

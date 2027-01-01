@@ -4013,3 +4013,42 @@ async fn referenced_download_plan_integrity_failures_are_invalid_argument() {
     );
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn expired_attachment_handle_returns_expired_not_not_found() {
+    let fixture = attachment_fixture().await;
+    let scope = fixture
+        .router
+        .attachment_scope(
+            fixture.device_id.as_str(),
+            Some(&crate::PublicSessionId::from_hex(&fixture.session_id).unwrap()),
+            Some(fixture.instance.as_str()),
+        )
+        .unwrap();
+    let expired_handle = crate::transport::attachment_handle::seal(
+        &fixture.identity,
+        &scope,
+        &crate::NativeAttachmentRef {
+            attachment_id: "att-expired".into(),
+            media_type: "image/png".into(),
+            width: None,
+            height: None,
+            bytes: Some(42),
+            name: Some("old.png".into()),
+        },
+        crate::util::now_unix_ms() - 1_000,
+    );
+    let (code, _) = open_attachment_metadata(
+        &fixture.router,
+        &fixture.device_id,
+        &fixture.session_id,
+        &expired_handle,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        code,
+        whalerein_proto::ErrorCode::Expired,
+        "an expired attachment handle must report Expired so Core can re-seal it"
+    );
+}

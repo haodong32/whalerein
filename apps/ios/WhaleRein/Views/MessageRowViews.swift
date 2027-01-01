@@ -472,7 +472,11 @@ struct MessageRowView: View {
                 text: text,
                 messageId: item.itemId,
                 defaultWrapCodeLines: wrapCodeLines,
-                onInlineLayoutToggle: onInlineLayoutToggle
+                onInlineLayoutToggle: onInlineLayoutToggle,
+                // A workspace reference in the body cannot be opened by the
+                // client; the tap copies it and flashes this row's copy
+                // confirmation instead of silently doing nothing.
+                onPathCopied: { _ in copyFeedback.markCopied() }
             )
         case .notice(let category, let state, let summary, let count):
             if let text = L10nKey.noticeText(category: category, state: state, summary: summary, count: count) {

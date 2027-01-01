@@ -123,7 +123,10 @@ impl AttachmentStore {
         self.descriptors.clear();
         self.current_generation.clear();
         self.queue.clear();
-        self.running = 0;
+        // Dispatch slots are not reset here: an in-flight task owns its slot and
+        // releases it exactly once when it settles. Zeroing the counter behind
+        // its back would let the settle release another task's slot, raising the
+        // effective concurrency above the budget.
         self.cached.clear();
         self.latest_refs.clear();
         self.bump();
@@ -140,17 +143,11 @@ impl AttachmentStore {
         let transfers_before = self.transfers.len();
         let descriptors_before = self.descriptors.len();
         let generations_before = self.current_generation.len();
-        let running_before = self.running;
         let cached_before = self.cached.len();
-        // Count the running tasks that belong to removed Hosts so the local
-        // capacity accounting does not leak slots for them.
-        let cancelled_running = self
-            .transfers
-            .iter()
-            .filter(|transfer| {
-                removed(&transfer.session) && transfer.state == TransferState::Running
-            })
-            .count();
+        // Dispatch slots of tasks belonging to a removed Host are released by
+        // those tasks when they settle (they are cancelled and their `downloads`
+        // entry is dropped), never here: subtracting them would double-release
+        // and let the next pump exceed the concurrency budget.
         self.transfers
             .retain(|transfer| !removed(&transfer.session));
         self.descriptors
@@ -160,11 +157,9 @@ impl AttachmentStore {
         self.queue.retain(|(session, _)| !removed(session));
         self.cached.retain(|(session, _), _| !removed(session));
         self.latest_refs.retain(|(session, _), _| !removed(session));
-        self.running = self.running.saturating_sub(cancelled_running);
         if self.transfers.len() != transfers_before
             || self.descriptors.len() != descriptors_before
             || self.current_generation.len() != generations_before
-            || self.running != running_before
             || self.cached.len() != cached_before
         {
             self.bump();
@@ -1090,6 +1085,71 @@ mod tests {
                 TransferOrigin::Manual,
             )
             .is_none());
+    }
+
+    #[test]
+    fn a_removed_host_leaves_dispatch_slots_to_the_settling_tasks() {
+        let mut store = AttachmentStore::default();
+        let s = session();
+        for index in 0..2 {
+            let key = format!("key-{index}");
+            store
+                .begin_cached_download(
+                    &s,
+                    &key,
+                    &format!("ref-{index}"),
+                    "image.png",
+                    "image/png",
+                    TransferOrigin::Auto,
+                )
+                .expect("generation");
+            store.enqueue(&s, &key);
+        }
+        assert!(store.next_dispatch().is_some());
+        assert!(store.next_dispatch().is_some());
+        assert_eq!(store.running_count(), 2);
+
+        store.clear_hosts(&["host".to_owned()]);
+        assert_eq!(
+            store.running_count(),
+            2,
+            "a host removal must not retire slots its cancelled tasks still own"
+        );
+
+        // Each cancelled task releases exactly one slot when it settles; a
+        // second release per task would raise the effective concurrency above
+        // the budget.
+        store.release_slot();
+        store.release_slot();
+        assert_eq!(store.running_count(), 0);
+    }
+
+    #[test]
+    fn an_identity_reset_leaves_dispatch_slots_to_the_settling_tasks() {
+        let mut store = AttachmentStore::default();
+        let s = session();
+        store
+            .begin_cached_download(
+                &s,
+                "key",
+                "ref",
+                "image.png",
+                "image/png",
+                TransferOrigin::Auto,
+            )
+            .expect("generation");
+        store.enqueue(&s, "key");
+        assert!(store.next_dispatch().is_some());
+        assert_eq!(store.running_count(), 1);
+
+        store.reset_identity();
+        assert_eq!(
+            store.running_count(),
+            1,
+            "an identity reset must not zero slots the cancelled task still owns"
+        );
+        store.release_slot();
+        assert_eq!(store.running_count(), 0);
     }
 
     #[test]

@@ -1091,6 +1091,12 @@ impl AppController {
                     if !state.conversation.is_current(generation, &session) {
                         return (None, ());
                     }
+                    if state.conversation.older_history_in_flight() {
+                        // One older-page read at a time. The in-flight request
+                        // owns the window and the outcome; a second one would
+                        // drop the surviving page.
+                        return (None, ());
+                    }
                     if state.conversation.history_window_capped() {
                         // The window is at its memory budget; requesting another
                         // page would either be refused or splice a gap across the
@@ -1675,7 +1681,10 @@ impl AppController {
                 // retire this entry on content for messages that are new
                 // relative to this snapshot; an older same-text message (or an
                 // earlier attachment message) is never proof for this send.
-                let baseline_user_ids = state.conversation.baseline_user_messages();
+                let (baseline_user_ids, baseline_complete) = state
+                    .conversation
+                    .baseline_user_messages()
+                    .map_or((None, false), |(ids, complete)| (Some(ids), complete));
                 let client_id = state.conversation.begin_send_with_attachments(
                     text,
                     &attachments,
@@ -1704,6 +1713,7 @@ impl AppController {
                     queued_behind_turn,
                     accepted_pending_host_sync: false,
                     baseline_user_ids,
+                    baseline_complete,
                 };
                 state.outbox.upsert(outbox_entry.clone());
                 Ok((client_id, attachments, outbox_entry, queued_behind_turn))
@@ -2575,48 +2585,68 @@ impl AppController {
         text: Option<&str>,
     ) -> AppResult<()> {
         let (session, generation) = self.session_scope()?;
-        let command_token = {
-            let mut state = self.shared.state.lock().expect("app state");
-            if !state.conversation.queue_available() {
-                return Err(AppError::new(ErrorCode::Unsupported));
-            }
-            state.conversation.begin_auxiliary_command()
-        };
         let action = core_queue_action(action);
         if matches!(action, PendingQueueAction::Edit) && text.is_none() {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
+        let text = text.unwrap_or_default();
+        let (command_token, rollback) = self
+            .shared
+            .mutate_mut(|state| {
+                if !state.conversation.queue_available() {
+                    return None;
+                }
+                let token = state.conversation.begin_auxiliary_command();
+                let rollback = state
+                    .conversation
+                    .begin_queue_mutation(item_id, action, text);
+                // The projection is a state transition like any other: the
+                // session row's queued count must move with it instead of
+                // waiting for a later authoritative read.
+                super::sync_conversation_session_list(state, &session);
+                Some((token, rollback))
+            })
+            .ok_or_else(|| AppError::new(ErrorCode::Unsupported))?;
         match self
             .shared
             .backend
-            .mutate_queue(&session.key(), item_id, action, text.unwrap_or_default())
+            .mutate_queue(&session.key(), item_id, action, text)
             .await
         {
             Ok(handle) => {
                 let failure = command_handle_failure(&handle);
                 self.apply_command_for(generation, &session, &handle, command_token);
+                if let Some(error) = failure {
+                    // A refused mutation is newer information than the local
+                    // projection, so restore the row the shell stopped showing.
+                    self.shared
+                        .update_conversation(generation, &session, |conv| {
+                            conv.rollback_queue_mutation(rollback);
+                            conv.fail_auxiliary_command(command_token, &error);
+                        });
+                    return Err(error);
+                }
                 let still_open = {
                     let state = self.shared.state.lock().expect("app state");
                     state.conversation.is_current(generation, &session)
                 };
-                let refresh = if still_open {
-                    self.refresh_queue().await
-                } else {
-                    Ok(())
-                };
-                if let Some(error) = failure {
-                    return Err(error);
+                if still_open {
+                    // The accepted mutation is authoritative. Confirming it is
+                    // a follow-up read: when that read fails, the mutation did
+                    // not, and reporting the read error would resurface the
+                    // already-applied change as a failure the user retries.
+                    let _ = self.refresh_queue().await;
                 }
-                refresh
+                Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
                 self.shared
                     .update_conversation(generation, &session, |conv| {
-                        // A failed mutation is newer information than any
-                        // in-flight refresh, so supersede it before failing.
-                        let token = conv.begin_queue();
-                        conv.fail_queue(token, error.clone());
+                        // A failed mutation is newer information than the local
+                        // projection, so restore the exact previous observation
+                        // instead of leaving a phantom row.
+                        conv.rollback_queue_mutation(rollback);
                         conv.fail_auxiliary_command(command_token, &error);
                     });
                 Err(error)
@@ -2659,7 +2689,9 @@ impl AppController {
                         return None;
                     }
                     if resolved {
-                        state.conversation.remove_approval(approval_id);
+                        state
+                            .conversation
+                            .remove_approval(approval_id, approval.version);
                     }
                     state
                         .conversation
@@ -2727,6 +2759,13 @@ impl AppController {
         {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
+        // An answer set that names no question, repeats one, or selects a label
+        // the batch does not offer is malformed. Rejecting it here keeps the
+        // batch answerable instead of resolving it against a Host that cannot
+        // attribute the answer to anything.
+        if !Self::answers_match_the_batch(&batch, &answers) {
+            return Err(AppError::new(ErrorCode::InvalidInput));
+        }
         let answers: Vec<QuestionAnswer> = answers
             .into_iter()
             .map(|answer| QuestionAnswer {
@@ -2740,8 +2779,48 @@ impl AppController {
             .backend
             .answer_questions(&session.key(), &batch, answers)
             .await;
-        self.finish_question_mutation(generation, session, batch_id, result, command_token)
-            .await
+        self.finish_question_mutation(
+            generation,
+            session,
+            batch_id,
+            batch.version,
+            result,
+            command_token,
+        )
+        .await
+    }
+
+    /// Whether every submitted answer belongs to the batch and only selects labels
+    /// the batch offers.
+    ///
+    /// The shell (and the CLI) builds this list from what it displays, so a mismatch
+    /// means a stale or hand-written answer set. The Host cannot attribute it, and
+    /// resolving the batch would silently drop the user's intent.
+    fn answers_match_the_batch(
+        batch: &crate::api::QuestionBatchInfo,
+        answers: &[QuestionAnswerInput],
+    ) -> bool {
+        if answers.is_empty() {
+            return false;
+        }
+        let mut seen = std::collections::HashSet::with_capacity(answers.len());
+        answers.iter().all(|answer| {
+            if !seen.insert(answer.id.as_str()) {
+                return false;
+            }
+            let Some(question) = batch
+                .questions
+                .iter()
+                .find(|question| question.id == answer.id)
+            else {
+                return false;
+            };
+            question.options.is_empty()
+                || answer
+                    .selected
+                    .iter()
+                    .all(|label| question.options.iter().any(|option| &option.label == label))
+        })
     }
 
     pub(super) async fn cancel_question(&self, batch_id: &str) -> AppResult<()> {
@@ -2761,8 +2840,15 @@ impl AppController {
             .backend
             .cancel_question(&session.key(), &batch)
             .await;
-        self.finish_question_mutation(generation, session, batch_id, result, command_token)
-            .await
+        self.finish_question_mutation(
+            generation,
+            session,
+            batch_id,
+            batch.version,
+            result,
+            command_token,
+        )
+        .await
     }
 
     async fn finish_question_mutation(
@@ -2770,6 +2856,7 @@ impl AppController {
         generation: u64,
         session: SessionRef,
         batch_id: &str,
+        version: u64,
         result: Result<crate::api::CommandHandle, crate::CoreError>,
         command_token: u64,
     ) -> AppResult<()> {
@@ -2782,7 +2869,7 @@ impl AppController {
                         return None;
                     }
                     if resolved {
-                        state.conversation.remove_question(batch_id);
+                        state.conversation.remove_question(batch_id, version);
                     }
                     state
                         .conversation

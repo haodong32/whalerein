@@ -29,15 +29,26 @@ use super::Outbound;
 /// token.
 pub(crate) const LIVE_OUTBOUND_CAPACITY: usize = 64;
 
-/// Bounded FIFO of best-effort live previews shared by producers and the
-/// connection writer.
+struct LiveLaneEntry {
+    outbound: Outbound,
+    /// `true` for lossy preview deltas/resets that share the evictable
+    /// `capacity` budget; `false` for attempt lifecycle frames (`Started` /
+    /// `Ended`) that settle a streaming bubble and must not be displaced by
+    /// preview bursts.
+    evictable: bool,
+}
+
+/// Bounded FIFO of live frames shared by producers and the connection writer.
 ///
-/// Producers never block. When the lane is full the oldest pending preview is
-/// dropped to make room for the newest one. `wait_for_item` is cancel safe and
+/// Producers never block. Lossy previews share a `capacity`-sized evictable
+/// budget: when full, the oldest pending *evictable* preview is dropped so
+/// sustained preview pressure can never evict an attempt lifecycle frame
+/// (`Started` / `Ended`). Lifecycle frames are bounded separately so a stalled
+/// socket cannot grow memory without limit. `wait_for_item` is cancel safe and
 /// re-checks the queue before waiting so a wakeup that races with another
-/// ready writer branch cannot lose the last preview.
+/// ready writer branch cannot lose the last frame.
 pub(crate) struct LiveLane {
-    queue: Mutex<VecDeque<Outbound>>,
+    queue: Mutex<VecDeque<LiveLaneEntry>>,
     capacity: usize,
     wake: Notify,
     #[cfg(test)]
@@ -55,36 +66,61 @@ impl LiveLane {
         }
     }
 
-    /// Queue one preview without blocking.
+    /// Queue one lossy preview without blocking.
     ///
-    /// Returns `true` when the lane was full and its oldest pending preview was
-    /// dropped to make room for this one.
+    /// Returns `true` when the evictable budget was full and its oldest
+    /// pending preview was dropped to make room for this one.
     pub(crate) fn push(&self, outbound: Outbound) -> bool {
+        self.push_with_class(outbound, true)
+    }
+
+    /// Queue one attempt lifecycle frame (`Started` / `Ended`) without
+    /// counting it against the evictable preview budget.
+    ///
+    /// Preview bursts never evict lifecycle frames; only an excess of
+    /// un-drained lifecycle frames evicts the oldest lifecycle frame.
+    pub(crate) fn push_lifecycle(&self, outbound: Outbound) -> bool {
+        self.push_with_class(outbound, false)
+    }
+
+    fn push_with_class(&self, outbound: Outbound, evictable: bool) -> bool {
         let mut queue = self
             .queue
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let dropped = if queue.len() >= self.capacity {
-            queue.pop_front();
-            #[cfg(test)]
-            self.dropped
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            true
+        let same_class_count = queue
+            .iter()
+            .filter(|entry| entry.evictable == evictable)
+            .count();
+        let dropped = if same_class_count >= self.capacity {
+            if let Some(index) = queue.iter().position(|entry| entry.evictable == evictable) {
+                queue.remove(index);
+                #[cfg(test)]
+                self.dropped
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
         } else {
             false
         };
-        queue.push_back(outbound);
+        queue.push_back(LiveLaneEntry {
+            outbound,
+            evictable,
+        });
         drop(queue);
         self.wake.notify_one();
         dropped
     }
 
-    /// Take the oldest pending preview, if any.
+    /// Take the oldest pending live frame, if any.
     pub(crate) fn pop(&self) -> Option<Outbound> {
         self.queue
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .pop_front()
+            .map(|entry| entry.outbound)
     }
 
     /// Resolve when the lane has at least one pending preview.
@@ -189,5 +225,32 @@ mod tests {
             .expect("the push must wake the waiter")
             .unwrap();
         assert_eq!(observed.as_deref(), Some("device-1"));
+    }
+
+    #[test]
+    fn preview_burst_never_evicts_attempt_lifecycle_frames() {
+        let lane = LiveLane::new(2);
+        assert!(!lane.push_lifecycle(preview("started-1")));
+        assert!(!lane.push(preview("delta-1")));
+        assert!(!lane.push(preview("delta-2")));
+        assert!(
+            lane.push(preview("delta-3")),
+            "third preview evicts delta-1 rather than started-1"
+        );
+        assert!(!lane.push_lifecycle(preview("ended-1")));
+        assert!(
+            lane.push(preview("delta-4")),
+            "fourth preview evicts delta-2 rather than started-1 or ended-1"
+        );
+
+        let mut drained = Vec::new();
+        while let Some(Outbound::Live { device_id, .. }) = lane.pop() {
+            drained.push(device_id);
+        }
+        assert_eq!(
+            drained,
+            vec!["started-1", "delta-3", "ended-1", "delta-4"],
+            "lifecycle frames survive preview bursts in FIFO order"
+        );
     }
 }

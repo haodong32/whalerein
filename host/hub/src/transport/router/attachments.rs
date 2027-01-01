@@ -98,11 +98,11 @@ impl HostRouter {
             &scope,
             crate::util::now_unix_ms(),
         )
-        .map_err(|_| {
-            (
-                ErrorCode::NotFound,
-                "attachment handle is invalid or expired".into(),
-            )
+        .map_err(|error| match error {
+            crate::transport::attachment_handle::AttachmentHandleError::Expired => {
+                (ErrorCode::Expired, "attachment handle has expired".into())
+            }
+            _ => (ErrorCode::NotFound, "attachment handle is invalid".into()),
         })?;
 
         // A history entry that carries native byte metadata is enough to name

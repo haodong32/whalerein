@@ -310,6 +310,11 @@ final class AppStateBridge {
     @ObservationIgnored var draftSaveTask: Task<Void, Never>?
     @ObservationIgnored var conversationLifecycleTask: Task<Void, Never>?
     @ObservationIgnored var conversationGeneration: UInt64 = 0
+    /// Monotonic token for "which lifecycle action is the newest". Every open,
+    /// close, pause and reconnect bumps it, so a finishing open can tell whether
+    /// it still owns `conversationLifecycleTask` without confusing itself with
+    /// Core's open generation (which pause and reconnect deliberately keep).
+    @ObservationIgnored var lifecycleEpoch: UInt64 = 0
     @ObservationIgnored var hostMonitorTask: Task<Void, Never>?
     @ObservationIgnored var hostMonitorGeneration: UInt64 = 0
     /// Settled Core Host-probe state. Updated only after the ordered start or
@@ -743,6 +748,12 @@ final class AppStateBridge {
                   value.completion == nil,
                   value.draft != previous?.draft {
             draftText = value.draft ?? ""
+            // Core rewrites the draft and the caret together when a completion
+            // is committed. Apply the caret in the same pass as the text: the
+            // caller's post-dispatch sync runs after this snapshot already
+            // rewrote `draftText`, so its "text changed" guard never fires and
+            // the caret would be dropped, leaving the editor at the end.
+            pendingDraftCursorUTF16 = value.draftCursorUtf16.map(Int.init)
         }
         if becameLive { conversationActionError = nil }
         if !value.running

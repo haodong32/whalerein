@@ -502,8 +502,12 @@ impl AppController {
         }
         if self.shared.backend.attachment_cache_dir().is_none() {
             // Memory-only environment (CLI, single-shot consumers): there is no
-            // durable destination to own, so automatic caching stays off.
-            return Ok(());
+            // durable destination to own, so automatic caching stays off. The
+            // refusal is reported instead of returning success: a shell that
+            // cannot distinguish "started" from "did nothing" would otherwise
+            // render a loading placeholder that never resolves, and the
+            // documented fallback for this client class is a retry capsule.
+            return Err(AppError::new(ErrorCode::Unsupported));
         }
         if !manual && !network_tier.allows_automatic_download(size) {
             self.shared.mutate_mut(|state| {
@@ -698,11 +702,39 @@ impl AppController {
                 scope_cancellation.cancel();
             });
             let finish_cancellation = cancellation.clone();
-            let result = controller
+            let mut request = request;
+            let mut result = controller
                 .shared
                 .backend
-                .download_attachment(request, sender, cancellation)
+                .download_attachment(request.clone(), sender.clone(), cancellation.clone())
                 .await;
+            if !cancellation.is_cancelled()
+                && matches!(
+                    &result,
+                    Err(crate::api::CoreError::Api {
+                        code: Some(whalerein_proto::ErrorCode::Expired),
+                        ..
+                    })
+                )
+            {
+                if let Some(fresh_ref) = controller
+                    .refresh_expired_attachment_ref(
+                        &token,
+                        &session,
+                        &cache_key,
+                        &request.reference,
+                    )
+                    .await
+                {
+                    request.reference = fresh_ref;
+                    result = controller
+                        .shared
+                        .backend
+                        .download_attachment(request, sender.clone(), cancellation)
+                        .await;
+                }
+            }
+            drop(sender);
             scope_watcher.abort();
             forwarder.await.ok();
             controller.finish_cached_download(
@@ -716,6 +748,77 @@ impl AppController {
             );
             controller.pump_attachment_queue();
         });
+    }
+
+    /// Re-read the latest history page when a 30-minute sealed attachment
+    /// handle has expired, update all freshly sealed refs on that page, and
+    /// return the new handle for `cache_key` if it changed.
+    async fn refresh_expired_attachment_ref(
+        &self,
+        token: &ScopeToken,
+        session: &SessionRef,
+        cache_key: &str,
+        expired_ref: &str,
+    ) -> Option<String> {
+        let page = self
+            .shared
+            .backend
+            .load_history(&session.key(), None)
+            .await
+            .ok()?;
+        let mut fresh = std::collections::HashMap::<String, String>::new();
+        for message in &page.messages {
+            for block in &message.blocks {
+                match block.content.as_ref() {
+                    Some(crate::conversation::content_block::Content::Attachment(attachment)) => {
+                        if !attachment.attachment_ref.is_empty() {
+                            let key = crate::app_state::stores::attachments::stable_attachment_key(
+                                &attachment.cache_key,
+                                &attachment.attachment_ref,
+                            );
+                            fresh.insert(key, attachment.attachment_ref.clone());
+                        }
+                    }
+                    Some(crate::conversation::content_block::Content::ToolActivity(tool)) => {
+                        for part in &tool.result {
+                            if let crate::conversation::ToolResultPart::Attachment(attachment) =
+                                part
+                            {
+                                if !attachment.attachment_ref.is_empty() {
+                                    let key =
+                                        crate::app_state::stores::attachments::stable_attachment_key(
+                                            &attachment.cache_key,
+                                            &attachment.attachment_ref,
+                                        );
+                                    fresh.insert(key, attachment.attachment_ref.clone());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if fresh.is_empty() {
+            return None;
+        }
+        let refreshed = fresh
+            .get(cache_key)
+            .filter(|candidate| candidate.as_str() != expired_ref)
+            .cloned();
+        let fresh_for_commit = fresh;
+        let session_clone = session.clone();
+        self.shared.commit(token, |state| {
+            for (key, reference) in &fresh_for_commit {
+                state
+                    .attachments
+                    .remember_ref(&session_clone, key, reference);
+            }
+            if state.conversation.session() == Some(&session_clone) {
+                state.conversation.update_attachment_refs(&fresh_for_commit);
+            }
+        });
+        refreshed
     }
 
     /// Settle one scheduled cache download and persist its verified copy.
@@ -737,7 +840,19 @@ impl AppController {
                 Some(current) if current.same(cancellation) => {
                     downloads.remove(&key);
                 }
-                _ => return,
+                _ => {
+                    // This task no longer owns the tracked download: a retry for
+                    // the same stable key replaced it, or the Host removal path
+                    // dropped it. Its dispatch slot is still accounted to this
+                    // task, so it must be released here exactly once; otherwise
+                    // every cancel-and-retry permanently retires one slot until
+                    // the concurrency budget is exhausted and no image can ever
+                    // be downloaded again.
+                    drop(downloads);
+                    self.shared
+                        .mutate_mut(|state| state.attachments.release_slot());
+                    return;
+                }
             }
         }
         let mut persist: Option<crate::app_state::backend::CachedAttachment> = None;

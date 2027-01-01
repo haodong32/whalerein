@@ -2776,6 +2776,23 @@
         }
       }
     },
+    "conversation.attachment.tooLarge" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "File is too large to preview. Use Share to open it."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "文件过大，无法预览。请使用分享打开。"
+          }
+        }
+      }
+    },
     "conversation.attachment.unavailable" : {
       "extractionState" : "manual",
       "localizations" : {

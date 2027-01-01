@@ -159,9 +159,25 @@ extension AppStateBridge {
 
     @discardableResult
     func startOpeningConversation(hostId: String, sessionId: String, title: String) -> Task<Void, Never> {
+        let ref = SessionRef(hostId: hostId, sessionId: sessionId)
+        // One open per target at a time. A second request issued before Core's
+        // first push lands (a double tap, or the row's selection and its tap
+        // gesture both routing) would dispatch OpenConversation again: Core
+        // clears the timeline, the transcript flashes its loading state, the
+        // draft loads twice and a send racing the reopen is rejected `not_open`.
+        // The marker is cleared when the open settles, so a failed open can
+        // still be retried.
+        if conversationRoute == ref,
+           let inFlight = conversationLifecycleTask,
+           !inFlight.isCancelled {
+            // Re-selecting the in-flight target still refreshes the chrome a
+            // paused or reconnecting page may have left stale.
+            openSessionTitle = title
+            conversationActionError = nil
+            return inFlight
+        }
         draftSaveTask?.cancel()
         draftSaveTask = nil
-        let ref = SessionRef(hostId: hostId, sessionId: sessionId)
         let switchingSession = conversationRoute != ref
         flushCurrentDraftIfNeeded(nextHostId: hostId, nextSessionId: sessionId)
         if switchingSession {
@@ -173,10 +189,21 @@ extension AppStateBridge {
         expandedBlockIds.removeAll()
         conversationActionError = nil
         conversationGeneration &+= 1
+        lifecycleEpoch &+= 1
         let generation = conversationGeneration
+        let epoch = lifecycleEpoch
         let previous = conversationLifecycleTask
         previous?.cancel()
         let task = Task { [weak self] in
+            // Release the in-flight marker on every exit, including a failed
+            // open, so a later tap can retry it. A newer lifecycle action (a
+            // pause or reconnect, which keep Core's open generation) bumped the
+            // epoch and owns the marker, so it is left alone.
+            defer {
+                if let self, self.lifecycleEpoch == epoch {
+                    self.conversationLifecycleTask = nil
+                }
+            }
             // Let any in-flight close finish before opening the replacement so
             // a stale CloseConversation can never race ahead of or abort OpenConversation.
             await previous?.value
@@ -224,8 +251,18 @@ extension AppStateBridge {
         draftSaveTask?.cancel()
         draftSaveTask = nil
         resetLivePreview()
+        lifecycleEpoch &+= 1
+        let epoch = lifecycleEpoch
         let previous = conversationLifecycleTask
         let task = Task { [weak self] in
+            // The pause owns the marker only until it finishes; leaving a finished
+            // task in the slot would make the next open believe an open is still in
+            // flight and silently do nothing.
+            defer {
+                if let self, self.lifecycleEpoch == epoch {
+                    self.conversationLifecycleTask = nil
+                }
+            }
             // Wait for (never cancel) the in-flight lifecycle action: the pause
             // must observe its settled conversation before stopping the watch.
             await previous?.value
@@ -240,12 +277,19 @@ extension AppStateBridge {
 
     func reconnectConversation() async {
         conversationActionError = nil
+        lifecycleEpoch &+= 1
         let hostId = openHostId
         let sessionId = openSessionId
         let route = conversationRoute
         let generation = conversation?.generation
+        let epoch = lifecycleEpoch
         let previous = conversationLifecycleTask
         let task = Task { [weak self] in
+            defer {
+                if let self, self.lifecycleEpoch == epoch {
+                    self.conversationLifecycleTask = nil
+                }
+            }
             await previous?.value
             guard let self, !Task.isCancelled else { return }
             do {
@@ -272,14 +316,26 @@ extension AppStateBridge {
         pendingSessionFocus = nil
         draftText = ""
         conversationGeneration &+= 1
+        lifecycleEpoch &+= 1
         let generation = conversationGeneration
+        let epoch = lifecycleEpoch
         let previous = conversationLifecycleTask
         previous?.cancel()
         conversationLifecycleTask = Task { [weak self] in
+            defer {
+                if let self, self.lifecycleEpoch == epoch {
+                    self.conversationLifecycleTask = nil
+                }
+            }
             // Serialize behind any in-flight open so an already-launched
             // OpenConversation cannot run after CloseConversation and resurrect the session.
             await previous?.value
-            guard let self, self.conversationGeneration == generation else { return }
+            guard let self else { return }
+            // Persist the closing draft before the generation guard. The text
+            // belongs to the session being left, so a newer open that supersedes
+            // this close must not take the user's typing with it; the open path
+            // only flushes the route it can still see, and this close already
+            // cleared it.
             if let pendingDraft {
                 await self.dispatchBestEffort(pendingDraft)
             }

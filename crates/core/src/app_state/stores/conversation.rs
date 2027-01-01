@@ -115,6 +115,12 @@ struct Send {
     /// outcome and any deferred stop, so an event must not dispatch it early.
     receipt_pending: bool,
     state: SendState,
+    /// A hydrated `Uncertain` submission whose outcome this client can never
+    /// learn. It stays `Queued` so a recovered receipt can still settle it, but
+    /// it must not own the deferred-stop gate or arm a new deferred stop: no
+    /// receipt is coming to release it, so it would latch the gate closed for
+    /// the whole conversation.
+    outcome_unknown: bool,
     /// This submission alone projects a running turn until the Host answers.
     optimistic: bool,
     /// This submission already owned a turn; one submission starts at most one.
@@ -281,6 +287,10 @@ pub(crate) struct ConversationStore {
     queue_error: Option<AppError>,
     /// Scopes concurrent queue refreshes so only the newest response applies.
     queue_fence: OpFence,
+    /// Number of authoritative queue reads applied. A local projection's
+    /// rollback is only safe while no read has landed since it was applied: a
+    /// read is newer truth, while another projection is not.
+    queue_read_epoch: u64,
     approvals: Vec<ApprovalInfo>,
     approvals_loaded: bool,
     questions: QuestionView,
@@ -393,6 +403,7 @@ impl Default for ConversationStore {
             queue_status: LoadStatus::Idle,
             queue_error: None,
             queue_fence: OpFence::default(),
+            queue_read_epoch: 0,
             approvals: Vec::new(),
             approvals_loaded: false,
             questions: QuestionView::loading(),
@@ -427,6 +438,37 @@ impl Default for ConversationStore {
             hydration_item_visits: std::sync::atomic::AtomicUsize::new(0),
         }
     }
+}
+
+/// State captured when a queue mutation is projected locally, so a refused
+/// Host mutation can undo exactly its own delta.
+#[derive(Debug)]
+pub(crate) struct QueueMutationRollback {
+    read_epoch: u64,
+    undo: Option<QueueMutationUndo>,
+}
+
+/// The inverse of one locally projected queue mutation.
+#[derive(Debug)]
+enum QueueMutationUndo {
+    /// Put the removed item back where it sat in the captured order.
+    Removed(QueueItemView, Vec<String>),
+    /// Restore the item's previous text.
+    Edited { item_id: String, text: String },
+    /// Move the promoted item back to its place in the captured order.
+    Promoted { item_id: String, order: Vec<String> },
+}
+
+/// The position an item captured in `order` should return to, given the rows
+/// currently present. Inserting before the first still-present successor keeps
+/// two overlapping refusals order-independent: whichever rollback runs first,
+/// the later one finds the earlier row and slots back in front of it.
+fn restored_position(queue: &[QueueItemView], order: &[String], index: usize) -> usize {
+    order
+        .iter()
+        .skip(index + 1)
+        .find_map(|id| queue.iter().position(|item| &item.item_id == id))
+        .unwrap_or(queue.len())
 }
 
 impl ConversationStore {
@@ -1173,6 +1215,7 @@ impl ConversationStore {
         self.queue_status = LoadStatus::Idle;
         self.queue_error = None;
         self.queue_fence.invalidate();
+        self.queue_read_epoch = self.queue_read_epoch.wrapping_add(1);
         self.approvals.clear();
         self.approvals_loaded = false;
         self.questions = QuestionView::loading();
@@ -1776,6 +1819,56 @@ impl ConversationStore {
             .collect();
         self.draft_remote_refs = attachments.remote_refs.clone();
         self.bump();
+    }
+
+    /// Refresh sealed attachment handles on existing timeline items after a
+    /// history re-read yields freshly sealed handles for expired ones.
+    pub(crate) fn update_attachment_refs(
+        &mut self,
+        fresh: &std::collections::HashMap<String, String>,
+    ) -> bool {
+        if fresh.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for item in &mut self.timeline {
+            for block in &mut item.blocks {
+                match &mut block.payload {
+                    crate::app_state::snapshot::BlockPayload::Attachment {
+                        cache_key,
+                        reference,
+                        ..
+                    } => {
+                        let key = super::attachments::stable_attachment_key(cache_key, reference);
+                        if let Some(updated) = fresh.get(&key) {
+                            if !updated.is_empty() && reference != updated {
+                                *reference = updated.clone();
+                                changed = true;
+                            }
+                        }
+                    }
+                    crate::app_state::snapshot::BlockPayload::Tool { attachments, .. } => {
+                        for attachment in attachments.iter_mut() {
+                            let key = super::attachments::stable_attachment_key(
+                                &attachment.cache_key,
+                                &attachment.reference,
+                            );
+                            if let Some(updated) = fresh.get(&key) {
+                                if !updated.is_empty() && &attachment.reference != updated {
+                                    attachment.reference = updated.clone();
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if changed {
+            self.bump();
+        }
+        changed
     }
 
     /// Validate the current draft payload before a submission starts.
@@ -2738,6 +2831,7 @@ impl ConversationStore {
         if !self.queue_fence.accepts(token) {
             return;
         }
+        self.queue_read_epoch = self.queue_read_epoch.wrapping_add(1);
         if queue.available {
             if queue.running {
                 self.turn.host_running = true;
@@ -2764,6 +2858,123 @@ impl ConversationStore {
         token
     }
 
+    /// Project one queue mutation locally and return the state needed to roll
+    /// it back if the Host refuses it.
+    ///
+    /// A Host queue mutation costs a round trip per action, and this store is
+    /// the only thing the shell renders. Waiting for the authoritative read
+    /// before moving the row leaves a tapped row unchanged for the whole
+    /// waterfall, which reads as a dropped tap. The projection is fenced like a
+    /// refresh: a newer authoritative read supersedes it, and a refusal undoes
+    /// the inverse delta without disturbing another in-flight projection.
+    pub(crate) fn begin_queue_mutation(
+        &mut self,
+        item_id: &str,
+        action: PendingQueueAction,
+        text: &str,
+    ) -> QueueMutationRollback {
+        // A read started before this projection would carry pre-mutation state,
+        // so it is superseded; a read that completes later is authoritative and
+        // makes the rollback unnecessary.
+        self.queue_fence.begin();
+        let read_epoch = self.queue_read_epoch;
+        let mut undo = None;
+        if let Some(queue) = self.queue.as_mut() {
+            let order: Vec<String> = queue
+                .items
+                .iter()
+                .map(|item| item.item_id.clone())
+                .collect();
+            match action {
+                PendingQueueAction::Remove => {
+                    if let Some(index) = queue.items.iter().position(|item| item.item_id == item_id)
+                    {
+                        let item = queue.items.remove(index);
+                        undo = Some(QueueMutationUndo::Removed(item, order));
+                    }
+                }
+                PendingQueueAction::Edit => {
+                    if let Some(item) = queue.items.iter_mut().find(|item| item.item_id == item_id)
+                    {
+                        let previous = std::mem::replace(&mut item.text, text.to_owned());
+                        undo = Some(QueueMutationUndo::Edited {
+                            item_id: item_id.to_owned(),
+                            text: previous,
+                        });
+                    }
+                }
+                PendingQueueAction::Promote => {
+                    if let Some(index) = queue.items.iter().position(|item| item.item_id == item_id)
+                    {
+                        if index > 0 {
+                            let item = queue.items.remove(index);
+                            queue.items.insert(0, item);
+                            undo = Some(QueueMutationUndo::Promoted {
+                                item_id: item_id.to_owned(),
+                                order,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        self.bump();
+        QueueMutationRollback { read_epoch, undo }
+    }
+
+    /// Undo one local queue projection after the Host refused the mutation.
+    ///
+    /// The inverse is applied rather than a whole previous snapshot restored, so
+    /// two overlapping mutations cannot resurrect each other's row when their
+    /// refusals arrive out of order. A newer authoritative read is newer truth
+    /// and supersedes the whole rollback; another local projection does not.
+    pub(crate) fn rollback_queue_mutation(&mut self, rollback: QueueMutationRollback) -> bool {
+        if self.queue_read_epoch != rollback.read_epoch {
+            return false;
+        }
+        let Some(undo) = rollback.undo else {
+            return false;
+        };
+        let Some(queue) = self.queue.as_mut() else {
+            return false;
+        };
+        match undo {
+            QueueMutationUndo::Removed(item, order) => {
+                if !queue
+                    .items
+                    .iter()
+                    .any(|queued| queued.item_id == item.item_id)
+                {
+                    let index = order
+                        .iter()
+                        .position(|id| id == &item.item_id)
+                        .unwrap_or(order.len());
+                    let at = restored_position(&queue.items, &order, index);
+                    queue.items.insert(at, item);
+                }
+            }
+            QueueMutationUndo::Edited { item_id, text } => {
+                if let Some(item) = queue.items.iter_mut().find(|item| item.item_id == item_id) {
+                    item.text = text;
+                }
+            }
+            QueueMutationUndo::Promoted { item_id, order } => {
+                if let Some(position) = queue.items.iter().position(|item| item.item_id == item_id)
+                {
+                    let item = queue.items.remove(position);
+                    let index = order
+                        .iter()
+                        .position(|id| id == &item.item_id)
+                        .unwrap_or(order.len());
+                    let at = restored_position(&queue.items, &order, index);
+                    queue.items.insert(at, item);
+                }
+            }
+        }
+        self.bump();
+        true
+    }
+
     /// Record a refresh failure only while its token is still current.
     pub(crate) fn fail_queue(&mut self, token: OpToken, error: AppError) {
         if !self.queue_fence.accepts(token) {
@@ -2786,6 +2997,13 @@ impl ConversationStore {
     /// authoritative replacement, cached reload, or reopen/close invalidates it
     /// so a late response is dropped instead of being spliced onto a different
     /// window.
+    /// Whether an older-page read already owns the window. A second read would
+    /// overwrite its request slot: the first reply would clear the spinner and
+    /// the surviving page would be dropped without an error.
+    pub(crate) fn older_history_in_flight(&self) -> bool {
+        self.history.loading && self.older_history_request.is_some()
+    }
+
     pub(crate) fn begin_older_history(&mut self) -> u64 {
         self.history_epoch = self.history_epoch.wrapping_add(1);
         let token = self.history_epoch;
@@ -3002,6 +3220,7 @@ impl ConversationStore {
             interrupt_after_send: false,
             receipt_pending: true,
             state: SendState::Queued,
+            outcome_unknown: false,
             optimistic: delivery != AppDeliveryChoice::Queue,
             owns_turn: false,
             attachments: SendAttachments::default(),
@@ -3398,7 +3617,7 @@ impl ConversationStore {
             if send.delivery == AppDeliveryChoice::Queue {
                 continue;
             }
-            if send.state == SendState::Queued || send.receipt_pending {
+            if send.receipt_pending || (send.state == SendState::Queued && !send.outcome_unknown) {
                 return false;
             }
             if send.interrupt_after_send
@@ -3444,7 +3663,10 @@ impl ConversationStore {
         let mut deferred = false;
         if !carried_stop_armed {
             for send in &mut self.sends {
-                if send.state == SendState::Queued && send.delivery != AppDeliveryChoice::Queue {
+                if send.state == SendState::Queued
+                    && !send.outcome_unknown
+                    && send.delivery != AppDeliveryChoice::Queue
+                {
                     send.interrupt_after_send = true;
                     deferred = true;
                 }
@@ -3871,30 +4093,33 @@ impl ConversationStore {
             .find(|approval| approval.approval_id == approval_id)
     }
 
-    pub(crate) fn remove_approval(&mut self, approval_id: &str) -> bool {
-        let version = self
-            .approvals
-            .iter()
-            .find(|approval| approval.approval_id == approval_id)
-            .map(|approval| approval.version);
+    /// Retire the exact approval version that was just decided.
+    ///
+    /// The cached prompt may already be a newer re-ask carrying the same
+    /// `approval_id` with a bumped version. Retiring by id alone would delete
+    /// that newer prompt, and recording its version as resolved would filter
+    /// every later delivery: the agent would stay blocked on a card that can
+    /// never come back until the conversation is reopened.
+    pub(crate) fn remove_approval(&mut self, approval_id: &str, version: i64) -> bool {
         let before = self.approvals.len();
-        self.approvals
-            .retain(|approval| approval.approval_id != approval_id);
+        self.approvals.retain(|approval| {
+            !(approval.approval_id == approval_id && approval.version == version)
+        });
         let removed = before != self.approvals.len();
+        let newly_resolved = !self
+            .resolved_approvals
+            .iter()
+            .any(|(id, resolved)| id == approval_id && *resolved >= version);
+        if newly_resolved {
+            self.resolved_approvals
+                .push((approval_id.to_owned(), version));
+        }
         if removed {
-            if let Some(version) = version {
-                if !self
-                    .resolved_approvals
-                    .iter()
-                    .any(|(id, resolved)| id == approval_id && *resolved >= version)
-                {
-                    self.resolved_approvals
-                        .push((approval_id.to_owned(), version));
-                }
-            }
             self.bump();
         }
-        removed
+        // The answered version is resolved even when a newer re-ask had already
+        // replaced the cached prompt, so the caller's success path is still true.
+        removed || newly_resolved
     }
 
     pub(crate) fn question_batch(&self, batch_id: &str) -> Option<QuestionBatchInfo> {
@@ -3905,31 +4130,25 @@ impl ConversationStore {
             .cloned()
     }
 
-    pub(crate) fn remove_question(&mut self, batch_id: &str) -> bool {
-        let version = self
-            .questions
-            .batches
-            .iter()
-            .find(|batch| batch.batch_id == batch_id)
-            .map(|batch| batch.version);
+    /// Retire the exact question-batch version that was just answered or
+    /// cancelled. See [`Self::remove_approval`] for why the version is required.
+    pub(crate) fn remove_question(&mut self, batch_id: &str, version: u64) -> bool {
         let before = self.questions.batches.len();
         self.questions
             .batches
-            .retain(|batch| batch.batch_id != batch_id);
+            .retain(|batch| !(batch.batch_id == batch_id && batch.version == version));
         let removed = before != self.questions.batches.len();
+        let newly_resolved = !self
+            .resolved_questions
+            .iter()
+            .any(|(id, resolved)| id == batch_id && *resolved >= version);
+        if newly_resolved {
+            self.resolved_questions.push((batch_id.to_owned(), version));
+        }
         if removed {
-            if let Some(version) = version {
-                if !self
-                    .resolved_questions
-                    .iter()
-                    .any(|(id, resolved)| id == batch_id && *resolved >= version)
-                {
-                    self.resolved_questions.push((batch_id.to_owned(), version));
-                }
-            }
             self.bump();
         }
-        removed
+        removed || newly_resolved
     }
 
     fn approval_resolved(&self, approval_id: &str, version: i64) -> bool {
@@ -3986,7 +4205,7 @@ impl ConversationStore {
     /// baseline, bounded to the newest window. `None` while no baseline has
     /// installed yet, so a submission cannot mistake unknown older history for
     /// proof of its own commit.
-    pub(crate) fn baseline_user_messages(&self) -> Option<Vec<String>> {
+    pub(crate) fn baseline_user_messages(&self) -> Option<(Vec<String>, bool)> {
         if !self.baseline_established {
             return None;
         }
@@ -3998,7 +4217,7 @@ impl ConversationStore {
             .map(|item| item.item_id.clone())
             .collect();
         let start = ids.len().saturating_sub(BASELINE_USER_WINDOW);
-        Some(ids[start..].to_vec())
+        Some((ids[start..].to_vec(), start == 0))
     }
 
     /// Whether a live committed echo already settled this submission while its
@@ -4171,6 +4390,10 @@ impl ConversationStore {
                 interrupt_after_send: entry.interrupt_after_send && !carried_owned,
                 receipt_pending,
                 state,
+                outcome_unknown: matches!(
+                    entry.state,
+                    crate::app_state::stores::outbox::OutboxState::Uncertain { .. }
+                ),
                 optimistic,
                 owns_turn: false,
                 attachments: entry.attachments.clone(),
@@ -4267,6 +4490,7 @@ impl ConversationStore {
         self.queue_status = LoadStatus::Idle;
         self.queue_error = None;
         self.queue_fence.invalidate();
+        self.queue_read_epoch = self.queue_read_epoch.wrapping_add(1);
         self.approvals.clear();
         self.approvals_loaded = false;
         self.questions = QuestionView::loading();

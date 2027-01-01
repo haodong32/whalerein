@@ -1319,3 +1319,98 @@ async fn session_close_and_ttl_sweep_remove_staged_attachments() {
         .await;
     assert!(!staging_dir.exists());
 }
+
+#[tokio::test]
+async fn retried_send_with_expired_uploaded_file_recovers_journaled_receipt() {
+    let (hub, router, mut device) = fixture().await;
+    let adapter = attach_shared(&hub, "picker").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+
+    let (uploaded, ciphertext) = sealed_upload(b"delivered once", "report.txt", "text/plain");
+    // The mock relay server serves the object exactly once (simulating relay
+    // object expiry before a client retry arrives).
+    let (access, server) = serve_relay_object(200, ciphertext).await;
+    router.set_access(access);
+
+    let first = command_reply(
+        &router,
+        &mut device,
+        "q-retry-upload-1",
+        "cmd-retry-upload-1",
+        send_payload(
+            &session,
+            "see report",
+            vec![uploaded.clone()],
+            Vec::new(),
+            Vec::new(),
+        ),
+    )
+    .await;
+    server.await.unwrap();
+    let Some(response_payload::Payload::CommandAccepted(first_accepted)) = first.payload else {
+        panic!("expected initial CommandAccepted, got {first:?}");
+    };
+    assert_eq!(adapter.sent_inputs("picker").len(), 1);
+
+    // Retry the exact same command_id after the relay server is gone: the
+    // journal short-circuits before attachment resolution and returns the same
+    // receipt without re-delivering to the adapter.
+    let retry = command_reply(
+        &router,
+        &mut device,
+        "q-retry-upload-2",
+        "cmd-retry-upload-1",
+        send_payload(
+            &session,
+            "see report",
+            vec![uploaded.clone()],
+            Vec::new(),
+            Vec::new(),
+        ),
+    )
+    .await;
+    let Some(response_payload::Payload::CommandAccepted(retry_accepted)) = retry.payload else {
+        panic!("expected duplicate CommandAccepted, got {retry:?}");
+    };
+    assert_eq!(retry_accepted.delivery_id, first_accepted.delivery_id);
+    assert_eq!(retry_accepted.message_id, first_accepted.message_id);
+    assert_eq!(
+        adapter.sent_inputs("picker").len(),
+        1,
+        "retry must not deliver a duplicate prompt"
+    );
+
+    // Reusing the same command_id for a different payload must still fail with
+    // PayloadDigestMismatch before touching the relay store.
+    let expires = crate::util::now_unix_ms() + 30_000;
+    let aad = aad_for_kind(
+        &device,
+        RequestKind::Command,
+        "q-retry-upload-3",
+        "cmd-retry-upload-1",
+        expires,
+    );
+    let conflict_payload = send_payload(
+        &session,
+        "different prompt",
+        vec![uploaded],
+        Vec::new(),
+        Vec::new(),
+    );
+    let frame = device.seal(&aad, &conflict_payload);
+    let mut conflict_req = request(
+        "q-retry-upload-3",
+        RequestKind::Command,
+        &device,
+        frame.encode_to_vec(),
+    );
+    conflict_req.command_id = "cmd-retry-upload-1".to_owned();
+    conflict_req.expires_at_unix_ms = expires;
+    let conflict = router.handle(conflict_req).await.unwrap();
+    assert_eq!(
+        conflict.error_code,
+        whalerein_proto::ErrorCode::PayloadDigestMismatch as i32,
+        "mismatched retry must conflict, got {conflict:?}"
+    );
+}

@@ -1883,6 +1883,77 @@ struct TranscriptCoordinatorAnchoringTests {
         #expect(anchor.state == .pinnedToBottom)
     }
 
+    @Test("an interrupted downward fling above the bottom hands the position to the reader")
+    func interruptedFlingAboveBottomStopsFollowing() {
+        var anchor = TranscriptScrollAnchor()
+        let host = FakeTranscriptScrollHost()
+        host.viewportHeight = 600
+        host.contentHeight = 3_000
+        apply(anchor.handle(.rowsReady, metrics: host.metrics), to: host)
+        #expect(anchor.state == .pinnedToBottom)
+
+        // Fling toward the live tail from 900pt above it.
+        host.isUserInteracting = true
+        host.isDraggingOverride = false
+        host.isDecelerating = true
+        host.contentOffsetY = host.bottomOffsetY - 900
+        _ = anchor.handle(
+            .willEndDragging(velocityY: 2.5, targetOffsetY: host.bottomOffsetY),
+            metrics: host.metrics
+        )
+        #expect(anchor.state == .pinnedToBottom)
+        host.contentOffsetY = host.bottomOffsetY - 700
+        _ = anchor.handle(.didScroll, metrics: host.metrics)
+        #expect(anchor.state == .pinnedToBottom, "a decelerating frame keeps the pin")
+
+        // The reader arrests the momentum 700pt above the bottom; the fling never
+        // reached the tail, so proximity must not re-pin it.
+        host.isUserInteracting = false
+        host.isDecelerating = false
+        _ = anchor.handle(.didScroll, metrics: host.metrics)
+        #expect(anchor.state == .readingHistory)
+        #expect(!anchor.isNearBottom, "the jump-to-bottom control must stay available")
+
+        // A later streaming append must not drag the reader down either.
+        host.contentHeight = 3_400
+        _ = anchor.handle(.contentAppended, metrics: host.metrics)
+        #expect(anchor.state == .readingHistory)
+        #expect(anchor.hasUnreadBelow)
+    }
+
+    @Test("a jump started during a fling is not mistaken for an interrupted fling")
+    func jumpDuringFlingKeepsJumping() {
+        var anchor = TranscriptScrollAnchor()
+        let host = FakeTranscriptScrollHost()
+        host.viewportHeight = 600
+        host.contentHeight = 3_000
+        apply(anchor.handle(.rowsReady, metrics: host.metrics), to: host)
+        #expect(anchor.state == .pinnedToBottom)
+
+        // A fling toward the tail is still decelerating when the reader taps Send.
+        host.isUserInteracting = true
+        host.isDraggingOverride = false
+        host.contentOffsetY = host.bottomOffsetY - 900
+        _ = anchor.handle(
+            .willEndDragging(velocityY: 2.5, targetOffsetY: host.bottomOffsetY),
+            metrics: host.metrics
+        )
+        _ = anchor.handle(.jumpRequested, metrics: host.metrics)
+        #expect(anchor.state == .jumpingToBottom)
+
+        // The jump cancels the scroll, so its own frames report no interaction.
+        host.isUserInteracting = false
+        host.contentOffsetY = host.bottomOffsetY - 700
+        _ = anchor.handle(.contentAppended, metrics: host.metrics)
+        #expect(
+            anchor.state == .jumpingToBottom,
+            "an in-flight jump owns the position; it must not settle as a reader stop"
+        )
+
+        _ = anchor.handle(.animationEnded, metrics: host.metrics)
+        #expect(anchor.state == .pinnedToBottom)
+    }
+
     @Test("status bar tap scrolls to top and enters readingHistory; inline layout toggle releases bottom pin")
     func statusBarTapAndInlineToggle() throws {
         let bridge = try AppStateBridge.scenario("conversation.idle-ready")

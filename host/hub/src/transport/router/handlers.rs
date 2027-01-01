@@ -2174,34 +2174,12 @@ impl HostRouter {
             }
             _ => None,
         };
+        let operation_id = if request.command_id.is_empty() {
+            request.request_id.clone()
+        } else {
+            request.command_id.clone()
+        };
         let (kind, target, mut payload) = map_operation(payload)?;
-        if let Some(send) = attachments {
-            self.hub
-                .session_target_for_send(device, &send.session_id)
-                .map_err(hub_error)?;
-            let resolved = self.resolve_send_attachments(&send).await?;
-            let OperationPayload::Deliver {
-                files, remote_refs, ..
-            } = &mut payload
-            else {
-                return Err((ErrorCode::Internal, "send payload shape changed".into()));
-            };
-            *files = resolved.files;
-            *remote_refs = resolved.remote_refs;
-        }
-        if let Some(read) = &history {
-            if !read.snapshot && !read.after_cursor.is_empty() {
-                // Adapter history reads are recent/backward pages, not deltas.
-                // A guessed predecessor would silently bridge a missing range.
-                self.hub
-                    .session_instance(device.as_str(), &read.session_id)
-                    .map_err(hub_error)?;
-                return Err((
-                    ErrorCode::SnapshotRequired,
-                    "forward history requires a fresh snapshot".into(),
-                ));
-            }
-        }
         let metric_kind = kind.clone();
         let is_queue_list = kind == OperationKind::QueueList;
         let queue_session = match &target {
@@ -2214,34 +2192,92 @@ impl HostRouter {
         let is_model_selection = kind == OperationKind::SetModel;
         let is_create = kind == OperationKind::CreateSession;
         let is_fork = kind == OperationKind::Fork;
-        let operation = RoutedOperation {
-            operation_id: if request.command_id.is_empty() {
-                request.request_id.clone()
-            } else {
-                request.command_id.clone()
-            },
-            protocol_version: CURRENT_PROTOCOL_VERSION,
-            target,
-            kind,
-            payload,
-            deadline_ms: if is_answer {
-                let deadline = request
-                    .expires_at_unix_ms
-                    .saturating_sub(crate::util::now_unix_ms())
-                    .clamp(1, 30_000) as u64;
-                #[cfg(feature = "test-support")]
-                let deadline = deadline.min(self.fixture_answer_limit_ms.load(Ordering::Relaxed));
-                deadline
-            } else {
-                30_000
-            },
-        };
-        let receipt = match self.hub.dispatch(device, operation).await {
-            Ok(receipt) => receipt,
-            Err(error) => {
-                let mapped = hub_error(error);
-                self.record_operation_outcome(&metric_kind, outcome_for_error_code(mapped.0));
-                return Err(mapped);
+
+        let mut pre_resolution_digest: Option<String> = None;
+        let mut duplicate_receipt: Option<crate::OperationReceipt> = None;
+        if let Some(send) = attachments {
+            let digest = send_request_digest(&send);
+            // Check the journal before resolving attachments: a retried
+            // `session.send` whose relay object expired or whose referenced
+            // workspace file moved/changed after delivery must recover its
+            // committed receipt instead of failing and causing a duplicate send.
+            match self
+                .hub
+                .lookup_journal_duplicate(device, &operation_id, &digest)
+            {
+                Ok(Some(existing)) => {
+                    duplicate_receipt = Some(existing);
+                }
+                Ok(None) => {
+                    self.hub
+                        .session_target_for_send(device, &send.session_id)
+                        .map_err(hub_error)?;
+                    let resolved = self.resolve_send_attachments(&send).await?;
+                    let OperationPayload::Deliver {
+                        files, remote_refs, ..
+                    } = &mut payload
+                    else {
+                        return Err((ErrorCode::Internal, "send payload shape changed".into()));
+                    };
+                    *files = resolved.files;
+                    *remote_refs = resolved.remote_refs;
+                    pre_resolution_digest = Some(digest);
+                }
+                Err(error) => {
+                    let mapped = hub_error(error);
+                    self.record_operation_outcome(&metric_kind, outcome_for_error_code(mapped.0));
+                    return Err(mapped);
+                }
+            }
+        }
+        if duplicate_receipt.is_none() {
+            if let Some(read) = &history {
+                if !read.snapshot && !read.after_cursor.is_empty() {
+                    // Adapter history reads are recent/backward pages, not deltas.
+                    // A guessed predecessor would silently bridge a missing range.
+                    self.hub
+                        .session_instance(device.as_str(), &read.session_id)
+                        .map_err(hub_error)?;
+                    return Err((
+                        ErrorCode::SnapshotRequired,
+                        "forward history requires a fresh snapshot".into(),
+                    ));
+                }
+            }
+        }
+        let receipt = if let Some(receipt) = duplicate_receipt {
+            receipt
+        } else {
+            let operation = RoutedOperation {
+                operation_id,
+                protocol_version: CURRENT_PROTOCOL_VERSION,
+                target,
+                kind,
+                payload,
+                deadline_ms: if is_answer {
+                    let deadline = request
+                        .expires_at_unix_ms
+                        .saturating_sub(crate::util::now_unix_ms())
+                        .clamp(1, 30_000) as u64;
+                    #[cfg(feature = "test-support")]
+                    let deadline =
+                        deadline.min(self.fixture_answer_limit_ms.load(Ordering::Relaxed));
+                    deadline
+                } else {
+                    30_000
+                },
+            };
+            match self
+                .hub
+                .dispatch_with_digest(device, operation, pre_resolution_digest)
+                .await
+            {
+                Ok(receipt) => receipt,
+                Err(error) => {
+                    let mapped = hub_error(error);
+                    self.record_operation_outcome(&metric_kind, outcome_for_error_code(mapped.0));
+                    return Err(mapped);
+                }
             }
         };
         self.record_operation_outcome(&metric_kind, outcome_for_receipt_state(receipt.state));
@@ -2415,4 +2451,18 @@ impl HostRouter {
             }),
         }
     }
+}
+
+/// Deterministic pre-resolution idempotency digest for a `SendMessage` with
+/// attachments. Hashing the canonical wire request lets a retried send recover
+/// its journaled receipt even after an uploaded relay object expires or a
+/// referenced workspace file moves or changes.
+fn send_request_digest(send: &whalerein_proto::SendMessage) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"whalerein/hub-send-request/v1");
+    hasher.update([0u8]);
+    hasher.update(CURRENT_PROTOCOL_VERSION.to_le_bytes());
+    hasher.update(send.encode_to_vec());
+    hex::encode(hasher.finalize())
 }

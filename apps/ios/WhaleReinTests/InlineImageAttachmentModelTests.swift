@@ -271,4 +271,22 @@ struct InlineImageAttachmentModelTests {
         #expect(!InlineImageAttachment(file).isImage)
         #expect(InlineImageAttachment(file).pixelSize == nil)
     }
+
+    @Test("The download capsule never claims a zero-byte size")
+    func downloadCapsuleTitleFallsBackWhenTheSizeIsUnknown() {
+        let sizeLess = InlineImageAttachmentModel.downloadCapsuleTitle(
+            size: 0,
+            sizedFormat: "Download %@",
+            sizeLess: "Download"
+        )
+        #expect(sizeLess == "Download")
+
+        let sized = InlineImageAttachmentModel.downloadCapsuleTitle(
+            size: 2_048,
+            sizedFormat: "Download %@",
+            sizeLess: "Download"
+        )
+        #expect(sized.hasPrefix("Download "))
+        #expect(!sized.lowercased().contains("zero"))
+    }
 }

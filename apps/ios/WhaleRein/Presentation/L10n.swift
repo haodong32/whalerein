@@ -344,6 +344,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case conversationAttachmentVerified = "conversation.attachment.verified"
     case conversationAttachmentExport = "conversation.attachment.export"
     case conversationAttachmentShare = "conversation.attachment.share"
+    case conversationAttachmentTooLarge = "conversation.attachment.tooLarge"
     case conversationAttachmentUnavailable = "conversation.attachment.unavailable"
     case conversationAttachmentIntegrity = "conversation.attachment.integrity"
     case conversationAttachmentConflict = "conversation.attachment.conflict"
@@ -1077,6 +1078,7 @@ enum L10n {
     static let conversationAttachmentVerified = L10nKey.conversationAttachmentVerified
     static let conversationAttachmentExport = L10nKey.conversationAttachmentExport
     static let conversationAttachmentShare = L10nKey.conversationAttachmentShare
+    static let conversationAttachmentTooLarge = L10nKey.conversationAttachmentTooLarge
     static let conversationAttachmentUnavailable = L10nKey.conversationAttachmentUnavailable
     static let conversationAttachmentIntegrity = L10nKey.conversationAttachmentIntegrity
     static let conversationAttachmentConflict = L10nKey.conversationAttachmentConflict

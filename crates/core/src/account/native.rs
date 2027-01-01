@@ -532,7 +532,9 @@ impl AccountClient {
         match error {
             AccountError::Unauthorized => CoreError::AuthenticationRequired,
             AccountError::SessionExpired => CoreError::AuthenticationRequired,
-            AccountError::NotFound => CoreError::NotFound("Cloud client row".into()),
+            AccountError::NotFound | AccountError::DeviceNotRegistered => {
+                CoreError::NotFound("Cloud client row".into())
+            }
             AccountError::Protocol => CoreError::ProtocolIncompatible,
             AccountError::Timeout => CoreError::Timeout,
             AccountError::Unavailable => unavailable(),

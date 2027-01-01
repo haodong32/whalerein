@@ -549,6 +549,40 @@ final class RichContentInlineImageSnapshots: XCTestCase {
         )
     }
 
+    /// A Host that does not report a byte count leaves the size unknown, not
+    /// zero: the capsule keeps the size-less verb instead of "Download Zero KB".
+    func test_needsManualDownloadWithUnknownSize() {
+        let attachment = InlineImageFixtures.attachment(reference: "inline-manual-unknown")
+        assertSnapshotView(
+            InlineImageFixtures.inlineSurface(
+                state: .needsManualDownload(size: 0),
+                attachment: attachment
+            ),
+            bucket: .richContent,
+            kind: .component,
+            component: "inline-image",
+            state: "needs-manual-unknown-size",
+            canvas: singleCanvas
+        )
+    }
+
+    /// A verified transfer can still carry bytes the raster pipeline cannot
+    /// read. The frame must degrade to the unavailable surface instead of
+    /// keeping a spinner up forever.
+    func test_undecodableBytesDegradeToUnavailable() throws {
+        let url = try InlineImageFixtures.fileURL("inline-undecodable.png")
+        let attachment = InlineImageFixtures.attachment(reference: "inline-undecodable")
+        assertSnapshotView(
+            InlineImageFixtures.inlineSurface(state: .loaded(url), attachment: attachment),
+            bucket: .richContent,
+            kind: .component,
+            component: "inline-image",
+            state: "undecodable",
+            canvas: singleCanvas,
+            settle: .async(seconds: 0.6)
+        )
+    }
+
     func test_unavailablePlaceholder() {
         let attachment = InlineImageFixtures.attachment(
             reference: "inline-unavailable",

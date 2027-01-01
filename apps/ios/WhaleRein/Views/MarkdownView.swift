@@ -8,6 +8,9 @@
 // renumbers a copy identifier.
 
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// `UserDefaults` keys for Markdown reader preferences. The raw values are part
 /// of the settings contract (snapshot tests and @AppStorage agree on them), so
@@ -25,6 +28,9 @@ struct MarkdownView: View {
     /// stay hermetic.
     var defaultWrapCodeLines = false
     var onInlineLayoutToggle: (() -> Void)? = nil
+    /// Called after a workspace reference was copied, so the owning row can show
+    /// its confirmation. Opening and copying need no owner and always work.
+    var onPathCopied: ((String) -> Void)? = nil
 
     var body: some View {
         StreamMarkdownView(
@@ -43,6 +49,23 @@ struct MarkdownView: View {
         configuration.onCopyCode = { PlatformPasteboard.setString($0) }
         configuration.onCopyLatex = { PlatformPasteboard.setString($0) }
         configuration.onInlineLayoutToggle = onInlineLayoutToggle
+        configuration.onOpenLink = { url in
+            // The component hands every tappable link here. Without a handler it
+            // falls back to the environment's system action, which silently
+            // refuses a scheme-less URL: a workspace reference rendered as a
+            // link would then look tappable and do nothing.
+            switch MarkdownLinkPolicy.action(for: url) {
+            case .open(let target):
+                #if canImport(UIKit)
+                UIApplication.shared.open(target)
+                #endif
+            case .copyPath(let path):
+                PlatformPasteboard.setString(path)
+                onPathCopied?(path)
+            case .ignore:
+                break
+            }
+        }
         configuration.accessibilityIdentifier = { role, ordinal in
             switch role {
             case .codeHeader: return "code.header.\(messageId)-\(ordinal)"

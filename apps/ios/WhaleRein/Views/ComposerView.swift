@@ -17,6 +17,9 @@ struct ComposerView: View {
     @State private var showsOptions = false
     @State private var queueExpanded = false
     @State private var previewingItem: ComposerDraftItem?
+    @State private var editingQueueItem: QueueItemView?
+    @State private var editingQueueText = ""
+    @State private var savingQueueItemId: String?
 
     @MainActor
     init(
@@ -85,6 +88,10 @@ struct ComposerView: View {
                     initialExpanded: true,
                     onToggleExpanded: {
                         withAnimation(.snappy(duration: 0.2)) { queueExpanded = false }
+                    },
+                    onEdit: { item in
+                        editingQueueText = item.text
+                        editingQueueItem = item
                     }
                 )
             }
@@ -125,6 +132,10 @@ struct ComposerView: View {
         .onChange(of: queueCount) { _, count in
             if count == 0 { queueExpanded = false }
         }
+        .onChange(of: "\(hostId)/\(sessionId)") { _, _ in
+            editingQueueItem = nil
+            savingQueueItemId = nil
+        }
         .onChange(of: focused) { _, isFocused in
             if isFocused && queueExpanded { queueExpanded = false }
         }
@@ -163,6 +174,35 @@ struct ComposerView: View {
         }
         .sheet(item: $previewingItem) { item in
             ComposerDraftPreviewSheet(item: item)
+        }
+        .sheet(item: $editingQueueItem) { item in
+            // Hosted on the composer rather than the collapsible queue strip so
+            // consuming the last queued item mid-save does not tear down the
+            // presenter and discard the user's edit or error feedback.
+            let isSaving = savingQueueItemId == item.itemId
+            QueueEditSheet(
+                text: $editingQueueText,
+                isSaving: isSaving,
+                errorKey: bridge.conversationActionError,
+                onCancel: {
+                    if savingQueueItemId == item.itemId { savingQueueItemId = nil }
+                    editingQueueItem = nil
+                },
+                onSave: { trimmed in
+                    guard savingQueueItemId == nil else { return }
+                    savingQueueItemId = item.itemId
+                    Task {
+                        await bridge.performQueueAction(itemId: item.itemId, action: .edit, text: trimmed)
+                        if savingQueueItemId == item.itemId { savingQueueItemId = nil }
+                        if editingQueueItem?.itemId == item.itemId, bridge.conversationActionError == nil {
+                            editingQueueItem = nil
+                        }
+                    }
+                }
+            )
+            .interactiveDismissDisabled(isSaving)
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showsRemoteBrowser) {
             RemoteBrowserSheetView(

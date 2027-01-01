@@ -267,6 +267,18 @@ impl Outbox {
         }
     }
 
+    /// Send one attempt lifecycle live frame (`Started` / `Ended`). It travels
+    /// on the live lane to preserve ordering with preview frames, but sits
+    /// outside the evictable preview budget so sustained delta bursts cannot
+    /// displace it.
+    pub(crate) fn send_live_lifecycle(&self, outbound: Outbound) -> Result<bool, ()> {
+        if self.try_send_direct(&outbound) {
+            return Ok(true);
+        }
+        let dropped = self.live.push_lifecycle(outbound);
+        Ok(!dropped)
+    }
+
     /// Attempt one strictly non-blocking direct delivery.
     ///
     /// `true` means the frame was handed to a direct path; `false` means the
