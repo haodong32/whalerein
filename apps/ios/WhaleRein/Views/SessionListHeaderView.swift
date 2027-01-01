@@ -1,14 +1,14 @@
 // Workbench header and Cloud feedback banner for the session list.
 //
-// Renders the compact Scheme A Workspace Rail (smart Top-5 project pills +
-// fixed directory anchor) plus an Agents attention pill only when an Agent
-// needs attention.
+// Renders an optional top Scope bar (Multi-Agent dropdown switcher + Agents
+// attention pill when an Agent needs attention) above a full-width Scheme A
+// Workspace Rail (smart Top-N project pills + fixed directory anchor).
 
 import SwiftUI
 import WhaleReinMobile
 
-/// Lightweight scrollable first-row list header: optional Agents attention pill,
-/// active Agent filter badge (only when a specific Agent is filtered), and the
+/// Lightweight scrollable first-row list header: optional Scope row (Multi-Agent
+/// dropdown switcher and/or Agents attention pill) stacked above the full-width
 /// Scheme A Workspace Rail. Rendered as a real list row (not an empty-section
 /// header) so pull-to-refresh never settles behind the navigation bar and
 /// scrolling gives the full screen back to session cards.
@@ -17,43 +17,34 @@ struct SessionListHeaderSection: View {
     let hostName: String?
     let agents: [SessionListAgentSummary]
     let agentChips: [SessionAgentChipView]
+    let showsAgentSwitcher: Bool
     let workspaces: [WorkspaceSummaryView]
     let selectedCwd: String?
     let pinnedCwds: Set<String>
     var needsConfirmationCwds: Set<String> = []
     let showsWorkspaceRail: Bool
     let onOpenAgentsSheet: () -> Void
-    let onClearAgent: () -> Void
+    let onSelectAgent: (SessionAgentChipView) -> Void
     let onSelectCwd: (String?) -> Void
     let onOpenDirectory: () -> Void
 
     @ViewBuilder
     var body: some View {
-        if hasHost && (showsAgentsAttention || showsWorkspaceRail || activeAgentChip != nil) {
+        if hasHost && (showsScopeRow || showsWorkspaceRail) {
             Section {
                 VStack(alignment: .leading, spacing: 8) {
-                    if showsAgentsAttention {
-                        HStack {
-                            SessionAgentsSummaryPill(agents: agents, onTap: onOpenAgentsSheet)
-                            Spacer(minLength: 0)
-                        }
+                    if showsScopeRow {
+                        scopeRow
                     }
-                    if showsWorkspaceRail || activeAgentChip != nil {
-                        HStack(spacing: 6) {
-                            if let chip = activeAgentChip {
-                                activeAgentPill(chip)
-                            }
-                            if showsWorkspaceRail {
-                                SessionWorkspaceRailView(
-                                    workspaces: workspaces,
-                                    selectedCwd: selectedCwd,
-                                    pinnedCwds: pinnedCwds,
-                                    needsConfirmationCwds: needsConfirmationCwds,
-                                    onSelectCwd: onSelectCwd,
-                                    onOpenDirectory: onOpenDirectory
-                                )
-                            }
-                        }
+                    if showsWorkspaceRail {
+                        SessionWorkspaceRailView(
+                            workspaces: workspaces,
+                            selectedCwd: selectedCwd,
+                            pinnedCwds: pinnedCwds,
+                            needsConfirmationCwds: needsConfirmationCwds,
+                            onSelectCwd: onSelectCwd,
+                            onOpenDirectory: onOpenDirectory
+                        )
                     }
                 }
                 .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 2, trailing: 0))
@@ -67,30 +58,118 @@ struct SessionListHeaderSection: View {
         SessionAgentsSummaryPill.shouldShow(for: agents)
     }
 
+    private var showsScopeRow: Bool {
+        showsAgentSwitcher || showsAgentsAttention
+    }
+
     private var activeAgentChip: SessionAgentChipView? {
         agentChips.first { $0.isSelected && !$0.isAll }
     }
 
-    private func activeAgentPill(_ chip: SessionAgentChipView) -> some View {
-        Button(action: onClearAgent) {
-            HStack(spacing: 4) {
-                Text(verbatim: chip.title ?? "")
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                Image(systemName: "xmark")
-                    .font(.caption2.weight(.bold))
-                    .opacity(0.75)
+    private var hasHiddenAgentAttention: Bool {
+        activeAgentChip != nil && agentChips.contains { $0.needsAttention && !$0.isSelected }
+    }
+
+    private var scopeRow: some View {
+        HStack(spacing: 8) {
+            if showsAgentSwitcher {
+                agentSwitcherMenu
+                Spacer(minLength: 0)
+                if showsAgentsAttention {
+                    SessionAgentsSummaryPill(agents: agents, onTap: onOpenAgentsSheet)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            } else if showsAgentsAttention {
+                SessionAgentsSummaryPill(agents: agents, onTap: onOpenAgentsSheet)
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    private var agentSwitcherMenu: some View {
+        let active = activeAgentChip
+        return Menu {
+            ForEach(agentChips, id: \.id) { chip in
+                Button {
+                    onSelectAgent(chip)
+                } label: {
+                    Text(verbatim: chip.title ?? L10nKey.sessionsFilterAll.string)
+                    if chip.isSelected {
+                        Image(systemName: "checkmark")
+                    } else if chip.needsAttention {
+                        Image(systemName: "exclamationmark.circle.fill")
+                    }
+                }
+                .accessibilityIdentifier("sessions.agentChip.\(chip.id)")
+            }
+        } label: {
+            HStack(spacing: 5) {
+                if let active {
+                    Circle()
+                        .fill(active.isOnline ? Color.green : Color(.tertiaryLabel))
+                        .frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
+                    Text(verbatim: active.title ?? "")
+                        .font(.footnote.weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                } else {
+                    Image(systemName: "cpu")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                    Text(L10nKey.sessionsAgentsTitle.key)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Text(verbatim: "·")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                    Text(L10nKey.sessionsFilterAll.key)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
+                if hasHiddenAgentAttention {
+                    Circle()
+                        .fill(Color.orange)
+                        .frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
+                }
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(active != nil ? Color.accentColor.opacity(0.8) : Color.secondary)
                     .accessibilityHidden(true)
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .foregroundStyle(Color.accentColor)
-            .background(Color.accentColor.opacity(0.14), in: Capsule())
+            .padding(.vertical, 6)
+            .foregroundStyle(active != nil ? Color.accentColor : Color.primary)
+            .background(
+                active != nil
+                    ? Color.accentColor.opacity(0.14)
+                    : Color(.secondarySystemGroupedBackground),
+                in: Capsule()
+            )
+            .overlay {
+                if active == nil {
+                    Capsule()
+                        .strokeBorder(Color(.separator).opacity(0.45), lineWidth: 0.5)
+                }
+            }
             .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(.isSelected)
+        .accessibilityLabel(Text(L10nKey.sessionsAgentsTitle.key))
+        .accessibilityValue(Text(verbatim: agentSwitcherAccessibilityValue))
         .accessibilityIdentifier("sessions.agentChips")
+    }
+
+    private var agentSwitcherAccessibilityValue: String {
+        let current = activeAgentChip?.title ?? L10nKey.sessionsFilterAll.string
+        if hasHiddenAgentAttention {
+            return "\(current), \(L10nKey.sessionsNeedsConfirmation.string)"
+        }
+        return current
     }
 }
 

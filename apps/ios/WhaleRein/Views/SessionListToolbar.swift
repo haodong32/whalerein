@@ -1,5 +1,5 @@
-// Host switcher title pill, Multi-Agent selector, overflow actions, Settings
-// entry, and context-aware bottom compose bar for the session list.
+// Host switcher title pill, overflow actions, Settings entry, and
+// context-aware bottom compose bar for the session list.
 //
 // The toolbar receives the screen's Host/Cloud projections and actions; it
 // owns no state of its own.
@@ -8,8 +8,8 @@ import SwiftUI
 import WhaleReinMobile
 
 /// Navigation-bar controls for the session list: the leading clickable Host
-/// switcher pill (with optional Multi-Agent dropdown), trailing overflow +
-/// Settings, and the bottom-bar search + context-aware compose button.
+/// switcher pill, trailing overflow + Settings, and the bottom-bar search +
+/// context-aware compose button.
 struct SessionListToolbar: ToolbarContent {
     let bridge: AppStateBridge
     let cloud: CloudSignInModel?
@@ -21,7 +21,6 @@ struct SessionListToolbar: ToolbarContent {
     let canCreate: Bool
     let showsArchivedControl: Bool
     let onSelectHost: (String) async -> Void
-    let onSelectAgent: (SessionAgentChipView) -> Void
     let onOpenDirectory: () -> Void
     let onToggleArchived: () -> Void
     let onRefresh: () -> Void
@@ -29,11 +28,11 @@ struct SessionListToolbar: ToolbarContent {
     let onSettings: () -> Void
     let onCreate: (HostRow, WorkspaceSummaryView?) -> Void
 
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @ScaledMetric(relativeTo: .headline) private var maxHostTitleWidth: CGFloat = 180
-    @ScaledMetric(relativeTo: .caption) private var maxComposeWorkspaceWidth: CGFloat = 72
 
-    private var hasHiddenAgentAttention: Bool {
-        bridge.agentFilter != nil && bridge.sessionAgentChips.contains(where: \.needsAttention)
+    private var effectiveMaxHostTitleWidth: CGFloat {
+        horizontalSizeClass == .regular ? min(maxHostTitleWidth, 132) : maxHostTitleWidth
     }
 
     var body: some ToolbarContent {
@@ -46,23 +45,6 @@ struct SessionListToolbar: ToolbarContent {
         ToolbarItemGroup(placement: .topBarTrailing) {
             if host != nil {
                 Menu {
-                    if bridge.isMultiAgent, !bridge.sessionAgentChips.isEmpty {
-                        Section {
-                            ForEach(bridge.sessionAgentChips, id: \.id) { chip in
-                                Button {
-                                    onSelectAgent(chip)
-                                } label: {
-                                    Text(verbatim: chip.title ?? L10nKey.sessionsFilterAll.string)
-                                    if chip.isSelected {
-                                        Image(systemName: "checkmark")
-                                    } else if chip.needsAttention {
-                                        Image(systemName: "exclamationmark.circle.fill")
-                                    }
-                                }
-                                .accessibilityIdentifier("sessions.agentChip.\(chip.id)")
-                            }
-                        }
-                    }
                     Section {
                         if !bridge.sessionWorkspaces.isEmpty {
                             Button(action: onOpenDirectory) {
@@ -87,20 +69,8 @@ struct SessionListToolbar: ToolbarContent {
                     }
                 } label: {
                     Image(systemName: "ellipsis")
-                        .overlay(alignment: .topTrailing) {
-                            if hasHiddenAgentAttention {
-                                Circle()
-                                    .fill(Color.orange)
-                                    .frame(width: 6, height: 6)
-                                    .offset(x: 3, y: -3)
-                                    .accessibilityHidden(true)
-                            }
-                        }
                 }
                 .accessibilityLabel(Text(L10n.sessionsMoreOptions.key))
-                .accessibilityValue(
-                    hasHiddenAgentAttention ? Text(L10nKey.sessionsNeedsConfirmation.key) : Text("")
-                )
                 .accessibilityIdentifier("sessions.moreMenu")
             }
 
@@ -164,7 +134,7 @@ struct SessionListToolbar: ToolbarContent {
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .frame(maxWidth: maxHostTitleWidth, alignment: .leading)
+                        .frame(maxWidth: effectiveMaxHostTitleWidth, alignment: .leading)
                     Image(systemName: "chevron.down")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.secondary)
@@ -237,17 +207,8 @@ struct SessionListToolbar: ToolbarContent {
         Button {
             onCreate(host, selectedWorkspace)
         } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "square.and.pencil")
-                if let workspace = selectedWorkspace {
-                    Text(verbatim: workspace.name)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(canCreate ? Color.accentColor : Color.secondary)
-                        .lineLimit(1)
-                        .frame(maxWidth: maxComposeWorkspaceWidth, alignment: .leading)
-                }
-            }
-            .opacity(canCreate ? 1 : 0.4)
+            Image(systemName: "square.and.pencil")
+                .opacity(canCreate ? 1 : 0.4)
         }
         .disabled(!canCreate)
         // `⌘+N` is the standard "new item" shortcut on iPad and Mac Catalyst.

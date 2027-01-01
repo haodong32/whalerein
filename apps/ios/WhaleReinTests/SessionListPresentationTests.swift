@@ -375,16 +375,19 @@ struct SessionListPresentationTests {
         ])
     }
 
-    @Test("host display title trims .local suffix safely and clearance accounts for active agent chip")
+    @Test("host display title trims .local suffix safely and clearance accounts for scope row")
     func hostTitleAndOverlayClearance() {
         #expect(SessionListPresentation.cleanHostName("MacBook.local") == "MacBook")
         #expect(SessionListPresentation.cleanHostName(".local") == ".local")
         #expect(SessionListPresentation.cleanHostName("Prod Box") == "Prod Box")
 
-        #expect(SessionListPresentation.overlayTopClearance(showsAgentsAttention: false, showsWorkspaceRail: false, showsActiveAgentChip: false) == 0)
-        #expect(SessionListPresentation.overlayTopClearance(showsAgentsAttention: false, showsWorkspaceRail: false, showsActiveAgentChip: true) == 52)
-        #expect(SessionListPresentation.overlayTopClearance(showsAgentsAttention: true, showsWorkspaceRail: false, showsActiveAgentChip: true) == 88)
-        #expect(SessionListPresentation.overlayTopClearance(showsAgentsAttention: true, showsWorkspaceRail: false, showsActiveAgentChip: false) == 44)
+        #expect(SessionListPresentation.overlayTopClearance(showsAgentsAttention: false, showsWorkspaceRail: false, showsAgentSwitcher: false) == 0)
+        #expect(SessionListPresentation.overlayTopClearance(showsAgentsAttention: false, showsWorkspaceRail: false, showsAgentSwitcher: true) == 44)
+        #expect(SessionListPresentation.overlayTopClearance(showsAgentsAttention: true, showsWorkspaceRail: false, showsAgentSwitcher: true) == 44)
+        #expect(SessionListPresentation.overlayTopClearance(showsAgentsAttention: false, showsWorkspaceRail: true, showsAgentSwitcher: true) == 92)
+        #expect(SessionListPresentation.overlayTopClearance(showsAgentsAttention: true, showsWorkspaceRail: true, showsAgentSwitcher: true) == 92)
+        #expect(SessionListPresentation.overlayTopClearance(showsAgentsAttention: true, showsWorkspaceRail: false, showsAgentSwitcher: false) == 44)
+        #expect(SessionListPresentation.overlayTopClearance(showsAgentsAttention: false, showsWorkspaceRail: true, showsAgentSwitcher: false) == 52)
     }
 
     @Test("archived control stays reachable while showsArchived is active even with zero archived count")

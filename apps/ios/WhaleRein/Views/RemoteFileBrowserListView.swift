@@ -24,8 +24,8 @@ struct RemoteFileBrowserListView: View {
     let onDismissKeyboard: () -> Void
 
     var body: some View {
-        ScrollView {
-            if entries.isEmpty {
+        if entries.isEmpty {
+            ScrollView {
                 VStack(spacing: 12) {
                     ContentUnavailableView(
                         L10nKey.remoteBrowserEmptyTitle.string,
@@ -38,55 +38,67 @@ struct RemoteFileBrowserListView: View {
                 .frame(maxWidth: .infinity)
                 .contentShape(Rectangle())
                 .onTapGesture(perform: onDismissKeyboard)
-            } else {
-                VStack(spacing: 10) {
-                    LazyVStack(spacing: 0) {
-                        ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
-                            RemoteFileBrowserEntryRow(
-                                entry: entry,
-                                mode: mode,
-                                isSelected: selectedPaths.contains(entry.fullPath),
-                                showsRelativePath: selectedAnchor == .recent
-                                    || (mode == .multiSelectReference
-                                        && !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty),
-                                onToggleSelection: { onToggleSelection(entry.fullPath) },
-                                onNavigate: {
-                                    onDismissKeyboard()
-                                    onNavigatePath(entry.fullPath)
-                                }
-                            )
-                            if index < entries.count - 1 {
-                                Divider()
-                                    .padding(.leading, mode == .multiSelectReference ? 86 : 48)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .refreshable {
+                await onRefresh?()
+            }
+        } else {
+            List {
+                Section {
+                    ForEach(entries) { entry in
+                        RemoteFileBrowserEntryRow(
+                            entry: entry,
+                            mode: mode,
+                            isSelected: selectedPaths.contains(entry.fullPath),
+                            showsRelativePath: selectedAnchor == .recent
+                                || (mode == .multiSelectReference
+                                    && !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty),
+                            onToggleSelection: { onToggleSelection(entry.fullPath) },
+                            onNavigate: {
+                                onDismissKeyboard()
+                                onNavigatePath(entry.fullPath)
                             }
-                        }
+                        )
                     }
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-
-                    loadMoreSection
-
-                    if let truncatedTotal, !hasMore, filter == .all {
-                        HStack(spacing: 6) {
-                            Image(systemName: "info.circle")
-                                .font(.caption)
-                            Text(verbatim: String(
-                                format: L10nKey.remoteBrowserTruncated.string,
-                                totalEntryCount,
-                                truncatedTotal
-                            ))
-                                .font(.caption)
-                        }
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                    }
+                } footer: {
+                    listFooter
                 }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 24)
+            }
+            .listStyle(.insetGrouped)
+            .listSectionSpacing(.compact)
+            .scrollContentBackground(.hidden)
+            .contentMargins(.top, 0, for: .scrollContent)
+            .scrollDismissesKeyboard(.interactively)
+            .refreshable {
+                await onRefresh?()
             }
         }
-        .scrollDismissesKeyboard(.interactively)
-        .refreshable {
-            await onRefresh?()
+    }
+
+    @ViewBuilder
+    private var listFooter: some View {
+        if hasMore || (truncatedTotal != nil && filter == .all) {
+            VStack(spacing: 8) {
+                loadMoreSection
+                if let truncatedTotal, !hasMore, filter == .all {
+                    HStack(spacing: 6) {
+                        Image(systemName: "info.circle")
+                            .font(.caption)
+                        Text(verbatim: String(
+                            format: L10nKey.remoteBrowserTruncated.string,
+                            totalEntryCount,
+                            truncatedTotal
+                        ))
+                        .font(.caption)
+                    }
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, 8)
+            .textCase(nil)
         }
     }
 

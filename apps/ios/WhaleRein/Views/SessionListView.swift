@@ -106,12 +106,16 @@ struct SessionListView: View {
         host.map { SessionAgentsSummaryPill.shouldShow(for: bridge.sessionAgents(forHost: $0.hostId)) } ?? false
     }
 
-    private var showsActiveAgentChip: Bool { bridge.sessionAgentChips.contains { $0.isSelected && !$0.isAll } }
-
-    private var showsWorkspaceRail: Bool {
-        !isSearching && (effectiveDisplayState == .content || effectiveDisplayState == .empty)
-            && !bridge.sessionWorkspaces.isEmpty
+    private var showsListHeaderState: Bool {
+        effectiveDisplayState == .content || effectiveDisplayState == .empty
     }
+
+    private var showsAgentSwitcher: Bool {
+        showsListHeaderState && bridge.isMultiAgent && !bridge.sessionAgentChips.isEmpty
+            && (!isSearching || bridge.agentFilter != nil)
+    }
+
+    private var showsWorkspaceRail: Bool { !isSearching && showsListHeaderState && !bridge.sessionWorkspaces.isEmpty }
 
     private var hostPresentation: SessionConnectionPresentation {
         guard let host, bridge.sessionHostId == host.hostId else { return .connecting }
@@ -119,11 +123,7 @@ struct SessionListView: View {
     }
 
     private func openCreateSheet(for hostId: String, workspace: WorkspaceSummaryView?) {
-        createContext = SessionCreateContext(
-            hostId: hostId,
-            agentId: bridge.agentFilter ?? workspace?.instanceId,
-            cwd: workspace?.cwd
-        )
+        createContext = SessionCreateContext(hostId: hostId, agentId: bridge.agentFilter ?? workspace?.instanceId, cwd: workspace?.cwd)
     }
 
     var body: some View {
@@ -142,7 +142,6 @@ struct SessionListView: View {
                     canCreate: canCreateOnCurrentHost,
                     showsArchivedControl: hasArchivedControl,
                     onSelectHost: onSelectHost,
-                    onSelectAgent: { chip in Task { await bridge.setSessionAgentFilter(chip.isAll ? nil : chip.id) } },
                     onOpenDirectory: { showsProjectsSheet = true },
                     onToggleArchived: { bridge.setShowsArchived(!bridge.showsArchived) },
                     onRefresh: { Task { await refreshList() } },
@@ -199,13 +198,14 @@ struct SessionListView: View {
                 hostName: host?.displayName,
                 agents: host.map { bridge.sessionAgents(forHost: $0.hostId) } ?? [],
                 agentChips: bridge.sessionAgentChips,
+                showsAgentSwitcher: showsAgentSwitcher,
                 workspaces: bridge.sessionWorkspaces,
                 selectedCwd: bridge.cwdFilter,
                 pinnedCwds: pinnedCwds,
                 needsConfirmationCwds: needsConfirmationCwds,
                 showsWorkspaceRail: showsWorkspaceRail,
                 onOpenAgentsSheet: { showsAgentsSheet = true },
-                onClearAgent: { Task { await bridge.setSessionAgentFilter(nil) } },
+                onSelectAgent: { chip in Task { await bridge.setSessionAgentFilter(chip.isAll ? nil : chip.id) } },
                 onSelectCwd: { cwd in Task { await bridge.setSessionWorkspaceFilter(cwd) } },
                 onOpenDirectory: { showsProjectsSheet = true }
             )
@@ -254,7 +254,7 @@ struct SessionListView: View {
                 .padding(.top, SessionListPresentation.overlayTopClearance(
                     showsAgentsAttention: showsAgentsAttention,
                     showsWorkspaceRail: showsWorkspaceRail,
-                    showsActiveAgentChip: showsActiveAgentChip
+                    showsAgentSwitcher: showsAgentSwitcher
                 ) * max(1, clearanceScale))
 
                 SessionHostsOverlayView(

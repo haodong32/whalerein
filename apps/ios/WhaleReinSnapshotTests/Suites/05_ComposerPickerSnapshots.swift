@@ -15,24 +15,18 @@ private struct ComposerAttachSnapshotSurface: View {
     let isHostOnline: Bool
     let hasClipboardImage: Bool
     let isCameraAvailable: Bool
-    let isExpanded: Bool
     let draftItems: [ComposerDraftItem]
-
-    @State private var expanded: Bool
 
     init(
         isHostOnline: Bool = true,
         hasClipboardImage: Bool = false,
         isCameraAvailable: Bool = true,
-        isExpanded: Bool = true,
         draftItems: [ComposerDraftItem] = []
     ) {
         self.isHostOnline = isHostOnline
         self.hasClipboardImage = hasClipboardImage
         self.isCameraAvailable = isCameraAvailable
-        self.isExpanded = isExpanded
         self.draftItems = draftItems
-        self._expanded = State(initialValue: isExpanded)
     }
 
     var body: some View {
@@ -55,14 +49,12 @@ private struct ComposerAttachSnapshotSurface: View {
                         isHostOnline: isHostOnline,
                         hasClipboardImage: hasClipboardImage,
                         isCameraAvailable: isCameraAvailable,
-                        isExpanded: $expanded,
                         onSelectRemoteFiles: {},
                         onSelectPhotos: {},
                         onSelectCamera: {},
                         onSelectLocalFiles: {},
                         onPasteClipboardImage: hasClipboardImage ? {} : nil
                     )
-                    .zIndex(5)
 
                     HStack(alignment: .bottom, spacing: 8) {
                         Text("Message, / command, @ file…")
@@ -93,64 +85,27 @@ private struct ComposerAttachSnapshotSurface: View {
 
 @MainActor
 final class Composer05PickerAnchorSnapshots: XCTestCase {
-    private let canvas = CGSize(width: 393, height: 380)
+    private let canvas = CGSize(width: 393, height: 140)
 
-    func test_attachAnchor_anchoredPopoverExpanded() {
+    func test_attachAnchor_default() {
         assertSnapshotView(
-            ComposerAttachSnapshotSurface(isHostOnline: true, isExpanded: true),
+            ComposerAttachSnapshotSurface(isHostOnline: true),
             bucket: .composerControls,
             kind: .component,
             component: "composer-attach-anchor",
-            state: "anchored-popover-expanded",
+            state: "default",
             canvas: canvas
         )
     }
 
-    func test_attachAnchor_anchoredPopoverExpanded_dark() {
+    func test_attachAnchor_default_dark() {
         assertSnapshotView(
-            ComposerAttachSnapshotSurface(isHostOnline: true, isExpanded: true),
+            ComposerAttachSnapshotSurface(isHostOnline: true),
             bucket: .composerControls,
             kind: .component,
             component: "composer-attach-anchor",
-            state: "anchored-popover-expanded",
+            state: "default",
             variant: .dark,
-            canvas: canvas
-        )
-    }
-
-    func test_attachAnchor_clipboardImageReady() {
-        assertSnapshotView(
-            ComposerAttachSnapshotSurface(isHostOnline: true, hasClipboardImage: true, isExpanded: true),
-            bucket: .composerControls,
-            kind: .component,
-            component: "composer-attach-anchor",
-            state: "clipboard-image-ready",
-            canvas: canvas
-        )
-    }
-
-    func test_attachAnchor_cameraUnavailable() {
-        assertSnapshotView(
-            ComposerAttachSnapshotSurface(
-                isHostOnline: true,
-                isCameraAvailable: false,
-                isExpanded: true
-            ),
-            bucket: .composerControls,
-            kind: .component,
-            component: "composer-attach-anchor",
-            state: "camera-unavailable",
-            canvas: canvas
-        )
-    }
-
-    func test_attachAnchor_hostOffline() {
-        assertSnapshotView(
-            ComposerAttachSnapshotSurface(isHostOnline: false, isExpanded: true),
-            bucket: .composerControls,
-            kind: .component,
-            component: "composer-attach-anchor",
-            state: "host-offline",
             canvas: canvas
         )
     }

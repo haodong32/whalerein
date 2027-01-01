@@ -18,8 +18,8 @@ struct ConversationView: View {
     var onShowDetails: () -> Void = {}
     var onFork: () -> Void = {}
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var composerFocused = false
-    @State private var attachExpanded = false
     @State private var showsRemoteBrowser = false
     @State private var remoteBrowserSeedsDraftCards = false
     @State private var intake = ComposerAttachmentIntake()
@@ -54,12 +54,16 @@ struct ConversationView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(.systemBackground))
             .modifier(ConversationScrollEdgeModifier())
-            .overlay(alignment: .bottom) {
-                // Centered above the composer so the floating control never
-                // collides with right-aligned user bubbles.
+            .overlay(alignment: .bottomTrailing) {
+                // Anchored above the composer's trailing send button for
+                // one-handed thumb reach while keeping message text unobstructed.
                 jumpToBottomControl
+                    .padding(.trailing, 16)
                     .padding(.bottom, 10)
-                    .animation(.snappy(duration: 0.2), value: transcriptNearBottom)
+                    .animation(
+                        reduceMotion ? .easeInOut(duration: 0.15) : .snappy(duration: 0.2),
+                        value: transcriptNearBottom
+                    )
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if showsComposer {
@@ -69,11 +73,12 @@ struct ConversationView: View {
                         sessionId: sessionId,
                         isCached: isCached,
                         focused: $composerFocused,
-                        attachExpanded: $attachExpanded,
                         showsRemoteBrowser: $showsRemoteBrowser,
                         remoteBrowserSeedsDraftCards: $remoteBrowserSeedsDraftCards,
                         intake: intake
                     )
+                    .frame(maxWidth: 820)
+                    .frame(maxWidth: .infinity)
                     .modifier(ComposerBackdropModifier())
                     .opacity(isEmpty || isTranscriptReady ? 1 : 0)
                     .allowsHitTesting(isEmpty || isTranscriptReady)
@@ -84,17 +89,6 @@ struct ConversationView: View {
                     }
                 }
             }
-            .modifier(ConversationAttachOverlayModifier(
-                bridge: bridge,
-                hostId: hostId,
-                isHostOnline: availabilityPresentation.isHostOnlineForPicker,
-                composerHeight: composerHeight,
-                attachExpanded: $attachExpanded,
-                composerFocused: $composerFocused,
-                showsRemoteBrowser: $showsRemoteBrowser,
-                remoteBrowserSeedsDraftCards: $remoteBrowserSeedsDraftCards,
-                intake: intake
-            ))
             .task { StreamMarkdownEngine.warmUp() }
             .onChange(of: sessionKey) { _, _ in
                 syncingGracePending = false
@@ -274,7 +268,9 @@ struct ConversationView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
         .task(id: sessionKey) { markTranscriptReady(for: sessionKey) }
-        .onTapGesture { composerFocused.toggle() }
+        .onTapGesture {
+            if composerFocused { composerFocused = false }
+        }
         .accessibilityIdentifier("conversation.empty")
     }
 

@@ -12,13 +12,13 @@ struct ComposerInputRowView: View {
     let hostId: String
     let sessionId: String
     @Binding var focused: Bool
-    @Binding var attachExpanded: Bool
     let intake: ComposerAttachmentIntake
     @Binding var previewingItem: ComposerDraftItem?
     @Binding var showsRemoteBrowser: Bool
     @Binding var remoteBrowserSeedsDraftCards: Bool
 
     @State private var feedback = 0
+    @State private var hasClipboardImage = false
 
     private var conversation: ConversationSnapshot? {
         guard let current = bridge.conversation,
@@ -77,9 +77,9 @@ struct ComposerInputRowView: View {
             completionPopup
             inputRow
         }
-        .onChange(of: bridge.draftText) { _, text in
-            if !text.isEmpty, attachExpanded { attachExpanded = false }
-        }
+        .onAppear { hasClipboardImage = PlatformPasteboard.hasImages }
+        .onReceive(NotificationCenter.default.publisher(for: UIPasteboard.changedNotification)) { _ in hasClipboardImage = PlatformPasteboard.hasImages }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in hasClipboardImage = PlatformPasteboard.hasImages }
         .task(id: "\(hostId)/\(sessionId)/\(conversation?.availability == .live)") {
             guard conversation?.availability == .live else { return }
             bridge.loadComposerCommands(hostId: hostId, sessionId: sessionId)
@@ -140,9 +140,25 @@ struct ComposerInputRowView: View {
                 ComposerAttachAnchorView(
                     hostName: hostName,
                     isHostOnline: availabilityPresentation.isHostOnlineForPicker,
+                    hasClipboardImage: hasClipboardImage,
                     isCameraAvailable: intake.isCameraAvailable,
                     embedded: true,
-                    isExpanded: $attachExpanded
+                    onSelectRemoteFiles: {
+                        dismissComposerChrome()
+                        bridge.openRemoteBrowserForSession(mode: .multiSelectReference, seedFromDraftCards: true)
+                        remoteBrowserSeedsDraftCards = true
+                        showsRemoteBrowser = true
+                    },
+                    onSelectPhotos: {
+                        dismissComposerChrome()
+                        if bridge.remainingLocalImageQuota > 0 { intake.isShowingPhotos = true } else { intake.failure = .stagingFailed }
+                    },
+                    onSelectCamera: { dismissComposerChrome(); Task { await intake.requestCamera() } },
+                    onSelectLocalFiles: { dismissComposerChrome(); intake.isShowingFiles = true },
+                    onPasteClipboardImage: {
+                        dismissComposerChrome()
+                        if let image = PlatformPasteboard.image { Task { await intake.stagePastedImage(image) } }
+                    }
                 )
                 .padding(.leading, 5)
                 .padding(.bottom, 5)
@@ -254,6 +270,13 @@ struct ComposerInputRowView: View {
 
     /// Single submit path shared by the send button and the `⌘+Return`
     /// hardware-keyboard shortcut. Silent no-op when the composer cannot act.
+    private func dismissComposerChrome() {
+        if focused { focused = false }
+        if bridge.composerCompletionPresentation != nil {
+            bridge.dismissComposerCompletion()
+        }
+    }
+
     private func submit() {
         guard canAct else { return }
         feedback += 1

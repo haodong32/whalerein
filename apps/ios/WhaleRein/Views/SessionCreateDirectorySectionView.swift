@@ -91,7 +91,7 @@ struct SessionCreateDirectorySectionView: View {
                     title: L10nKey.sessionsCreateCustomPathTitle.key
                 )
             }
-            .buttonStyle(.plain)
+            .tint(Color(.label))
             .accessibilityIdentifier("create.customPath")
         }
     }
@@ -99,7 +99,7 @@ struct SessionCreateDirectorySectionView: View {
     private func browseActionLabel(icon: String, title: LocalizedStringKey) -> some View {
         HStack(spacing: 10) {
             Image(systemName: icon)
-                .foregroundStyle(.tint)
+                .foregroundStyle(Color.accentColor)
                 .frame(width: Self.leadingIconWidth, alignment: .center)
                 .accessibilityHidden(true)
             Text(title)
@@ -149,12 +149,12 @@ struct SessionCreateDirectorySectionView: View {
                 Spacer(minLength: 8)
                 if selected {
                     Image(systemName: "checkmark")
-                        .foregroundStyle(.tint)
+                        .foregroundStyle(Color.accentColor)
                 }
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .tint(Color(.label))
         .accessibilityIdentifier(accessibilityId)
     }
 }

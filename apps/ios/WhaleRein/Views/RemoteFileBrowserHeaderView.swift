@@ -31,6 +31,8 @@ struct RemoteFileBrowserHeaderView: View {
     let onSubmitManualPath: (String) -> Void
     let onCreateFolder: ((String) -> Void)?
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     private var sortedSelectedPaths: [String] {
         selectedPaths.sorted()
     }
@@ -101,7 +103,10 @@ struct RemoteFileBrowserHeaderView: View {
                     .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
             }
-            .animation(.snappy(duration: 0.18), value: focusedField.wrappedValue == .search)
+            .animation(
+                reduceMotion ? .easeInOut(duration: 0.14) : .snappy(duration: 0.18),
+                value: focusedField.wrappedValue == .search
+            )
 
             if showsManualPath {
                 HStack(spacing: 8) {
@@ -192,32 +197,33 @@ struct RemoteFileBrowserHeaderView: View {
             HStack(spacing: 6) {
                 ForEach(sortedSelectedPaths, id: \.self) { path in
                     let leaf = RemoteBrowserPath.leafName(of: path)
-                    HStack(spacing: 5) {
-                        Text(verbatim: leaf)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(Color.accentColor)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .frame(maxWidth: 160, alignment: .leading)
-                        Button {
-                            selectedPaths.remove(path)
-                        } label: {
+                    Button {
+                        selectedPaths.remove(path)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(verbatim: leaf)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Color.accentColor)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .frame(maxWidth: 160, alignment: .leading)
                             Image(systemName: "xmark")
                                 .font(.system(size: 9, weight: .bold))
                                 .foregroundStyle(Color.accentColor.opacity(0.8))
                                 .frame(width: 18, height: 18)
-                                .contentShape(Circle())
+                                .accessibilityHidden(true)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(String(
-                            format: L10nKey.remoteBrowserDeselect.string,
-                            leaf
-                        ))
+                        .padding(.leading, 9)
+                        .padding(.trailing, 5)
+                        .padding(.vertical, 4)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        .contentShape(Capsule())
                     }
-                    .padding(.leading, 9)
-                    .padding(.trailing, 5)
-                    .padding(.vertical, 4)
-                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(String(
+                        format: L10nKey.remoteBrowserDeselect.string,
+                        leaf
+                    ))
                 }
 
                 if sortedSelectedPaths.count >= 2 {
