@@ -427,8 +427,9 @@ struct MessageRowView: View {
                     Image(systemName: copyFeedback.isCopied ? "checkmark" : "doc.on.doc")
                         .font(.caption2)
                         .foregroundStyle(copyFeedback.isCopied ? Color.green : Color.secondary)
-                        .frame(width: 20, height: 20)
+                        .frame(width: 36, height: 36)
                         .contentShape(Rectangle())
+                        .padding(-8)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(L10n.conversationMessageCopy.key)

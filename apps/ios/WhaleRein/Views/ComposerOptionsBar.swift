@@ -109,7 +109,7 @@ struct ComposerOptionsBar: View {
                         .strokeBorder(Color(.separator).opacity(0.28), lineWidth: 0.5)
                 }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(CapsulePressButtonStyle())
             .disabled(!canSelect)
             .opacity(canSelect ? 1 : 0.65)
             .accessibilityIdentifier("composer.model")
@@ -160,5 +160,16 @@ struct ComposerOptionsBar: View {
                 .foregroundStyle(canSelect ? Color.accentColor : Color.secondary)
                 .accessibilityHidden(true)
         }
+    }
+}
+
+private struct CapsulePressButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.72 : 1)
+            .scaleEffect(!reduceMotion && configuration.isPressed ? 0.97 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }

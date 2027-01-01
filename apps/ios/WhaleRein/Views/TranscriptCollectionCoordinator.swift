@@ -133,6 +133,8 @@ extension TranscriptCollectionView {
                 cell.backgroundConfiguration = .clear()
                 cell.contentConfiguration = UIHostingConfiguration {
                     ConversationHistoryHeaderView(bridge: self.bridge)
+                        .frame(maxWidth: 820)
+                        .frame(maxWidth: .infinity)
                 }
                 .margins(.all, EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
             }
@@ -170,6 +172,8 @@ extension TranscriptCollectionView {
                     )
                     .id(row.item.id)
                     .transaction { $0.animation = nil }
+                    .frame(maxWidth: 820)
+                    .frame(maxWidth: .infinity)
                 }
                 .margins(.all, EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
             }
@@ -188,6 +192,8 @@ extension TranscriptCollectionView {
                             self?.handleInlineLayoutToggle()
                         }
                     )
+                    .frame(maxWidth: 820)
+                    .frame(maxWidth: .infinity)
                 }
                 .margins(.all, EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
             }

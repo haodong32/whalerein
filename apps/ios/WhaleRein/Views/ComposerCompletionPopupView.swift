@@ -33,7 +33,7 @@ struct ComposerCompletionPopupView: View {
     private var header: some View {
         HStack(spacing: 6) {
             Text(verbatim: trigger.rawValue)
-                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                .font(.caption2.weight(.bold).monospaced())
                 .foregroundStyle(Color.accentColor)
                 .frame(width: 17, height: 17)
                 .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
@@ -163,7 +163,7 @@ struct ComposerCompletionPopupView: View {
             .padding(.vertical, 9)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(CompletionRowButtonStyle())
     }
 
     private func footer(title: String, action: @escaping () -> Void) -> some View {
@@ -182,6 +182,16 @@ struct ComposerCompletionPopupView: View {
             .padding(.vertical, 10)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(CompletionRowButtonStyle())
+    }
+}
+
+private struct CompletionRowButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(configuration.isPressed ? Color(.quaternarySystemFill) : Color.clear)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }

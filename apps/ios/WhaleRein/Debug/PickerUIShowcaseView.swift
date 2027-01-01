@@ -215,7 +215,6 @@ struct PickerUIShowcaseView: View {
                     hostName: PickerUIShowcaseData.hostName,
                     isHostOnline: model.isHostOnline,
                     hasClipboardImage: model.hasClipboardImage,
-                    isExpanded: $model.isAttachExpanded,
                     onSelectRemoteFiles: openRemoteBrowser,
                     onSelectPhotos: { showsPhotosPicker = true },
                     onSelectCamera: model.addCameraMock,

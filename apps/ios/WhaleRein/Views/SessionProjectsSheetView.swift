@@ -175,7 +175,8 @@ struct SessionProjectsSheetView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
+            .tint(Color(.label))
             .accessibilityAddTraits(isSelected ? .isSelected : [])
 
             HStack(spacing: 0) {
@@ -188,7 +189,7 @@ struct SessionProjectsSheetView: View {
                         .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
                 .accessibilityLabel(Text(isPinned ? L10n.sessionsProjectsUnpin.key : L10n.sessionsProjectsPin.key))
                 .accessibilityAddTraits(isPinned ? .isSelected : [])
                 .accessibilityIdentifier("projectsSheet.pin.\(workspace.cwd)")
@@ -205,7 +206,7 @@ struct SessionProjectsSheetView: View {
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.borderless)
                     .accessibilityLabel(Text(L10n.sessionsCreateTitle.key))
                     .accessibilityValue(Text(verbatim: workspace.name))
                     .accessibilityIdentifier("projectsSheet.create.\(workspace.cwd)")

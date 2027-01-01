@@ -47,6 +47,7 @@ struct RootSessionPaneView: View {
                     }
                 )
                 .id(app.activationGeneration)
+                .navigationSplitViewColumnWidth(min: 310, ideal: 350, max: 420)
             }
         } detail: {
             conversationContent

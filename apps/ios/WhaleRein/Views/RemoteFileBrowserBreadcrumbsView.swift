@@ -142,6 +142,8 @@ struct RemoteFileBrowserBreadcrumbsView: View {
                 .foregroundStyle(.secondary)
                 .frame(width: 28, height: 24)
                 .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                .frame(minWidth: 36, minHeight: 32)
+                .contentShape(Rectangle())
         }
         .accessibilityLabel(L10nKey.remoteBrowserMenuPathOptions.string)
     }

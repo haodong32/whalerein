@@ -285,6 +285,112 @@ final class SessionsListSnapshots: XCTestCase {
         )
     }
 
+    func test_sessionContentMultiAgentAll() async throws {
+        let bridge = try await SessionBucketFixtures.scenarioBridge()
+        let agents = [
+            SessionBucketFixtures.agent(agentId: "claude", name: "Claude Code", origin: "claude"),
+            SessionBucketFixtures.agent(agentId: "codex", name: "Codex", origin: "codex"),
+            SessionBucketFixtures.agent(agentId: "gemini", name: "Gemini", origin: "gemini"),
+        ]
+        SessionBucketFixtures.applySessionList(
+            bridge,
+            displayState: .content,
+            rows: [
+                SessionBucketFixtures.sessionRow(
+                    sessionId: "session-alpha",
+                    title: "Refactor the session list",
+                    agentName: "Claude Code",
+                    status: .running,
+                    running: true,
+                    updatedOffset: 0
+                ),
+                SessionBucketFixtures.sessionRow(
+                    sessionId: "session-beta",
+                    title: "Port the settings screen",
+                    cwd: "/work/beta",
+                    workspaceName: "beta",
+                    agentName: "Codex",
+                    status: .unread,
+                    updatedOffset: 3_600_000
+                ),
+                SessionBucketFixtures.sessionRow(
+                    sessionId: "session-gamma",
+                    title: "Audit the fork flow",
+                    cwd: "/work/beta",
+                    workspaceName: "beta",
+                    agentName: "Gemini",
+                    status: .idle,
+                    updatedOffset: 7_200_000
+                ),
+            ],
+            workspaces: manyWorkspacesList(),
+            agents: agents,
+            isMultiAgent: true,
+            archivedCount: 1
+        )
+        assertSnapshotView(
+            screen(bridge),
+            bucket: .sessions,
+            kind: .screen,
+            component: "session-list",
+            state: "multi-agent-all"
+        )
+    }
+
+    func test_sessionContentMultiAgentFiltered() async throws {
+        let bridge = try await SessionBucketFixtures.scenarioBridge()
+        let agents = [
+            SessionBucketFixtures.agent(agentId: "claude", name: "Claude Code", origin: "claude"),
+            SessionBucketFixtures.agent(
+                agentId: "codex",
+                name: "Codex",
+                origin: "codex",
+                needsConfirmationCount: 1
+            ),
+            SessionBucketFixtures.agent(
+                agentId: "gemini",
+                name: "Gemini",
+                origin: "gemini",
+                isOnline: false
+            ),
+        ]
+        SessionBucketFixtures.applySessionList(
+            bridge,
+            displayState: .content,
+            rows: [
+                SessionBucketFixtures.sessionRow(
+                    sessionId: "session-alpha",
+                    title: "Refactor the session list",
+                    agentName: "Claude Code",
+                    status: .running,
+                    running: true,
+                    updatedOffset: 0
+                ),
+                SessionBucketFixtures.sessionRow(
+                    sessionId: "session-beta",
+                    title: "Update workspace rail tests",
+                    cwd: "/Volumes/dev/workspace/whalerein",
+                    workspaceName: "whalerein",
+                    agentName: "Claude Code",
+                    status: .idle,
+                    updatedOffset: 3_600_000
+                ),
+            ],
+            workspaces: manyWorkspacesList(),
+            agents: agents,
+            isMultiAgent: true,
+            archivedCount: 1,
+            agentFilter: "claude"
+        )
+        assertSnapshotView(
+            screen(bridge),
+            bucket: .sessions,
+            kind: .screen,
+            component: "session-list",
+            state: "multi-agent-filtered"
+        )
+    }
+
     func test_sessionContentWorkspaceFiltered() async throws {
         let bridge = try await SessionBucketFixtures.scenarioBridge()
         SessionBucketFixtures.applySessionList(
