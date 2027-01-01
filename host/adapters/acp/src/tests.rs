@@ -2019,7 +2019,10 @@ mod connection_tests {
             .read_state(&NativeSessionId("s-1".into()))
             .await
             .expect("state");
-        assert_eq!(state.selected_model.as_deref(), Some("fake-pro"));
+        assert_eq!(
+            state.selected_model.as_deref(),
+            Some("Antigravity/fake-pro")
+        );
         assert_eq!(state.selected_effort.as_deref(), Some("High"));
         assert!(!connection.is_closed());
         assert!(connection.probe_live().await);
@@ -3770,6 +3773,102 @@ mod connection_tests {
             .find(|message| message.role == "assistant")
             .expect("committed assistant message");
         assert_eq!(committed.text, "part one part two");
+    }
+    #[tokio::test]
+    async fn cancelling_a_turn_settles_pending_permissions_immediately() {
+        // ACP v1: a `session/cancel` client MUST answer every pending
+        // `session/request_permission` with `cancelled`. Waiting for the prompt
+        // to settle would deadlock an agent that is blocked on the reply.
+        let handler: Handler = Arc::new(|method: &str, _params: &Value| match method {
+            "session/new" => Script::Result(json!({ "sessionId": "s-40" })),
+            "session/prompt" => Script::Ignore,
+            _ => Script::Result(json!({})),
+        });
+        let (connection, scripted) = connect(init(false, false), handler).await;
+        let session = NativeSessionId("s-40".into());
+        connection
+            .create_session(CreateRequest {
+                request_id: "c".into(),
+                preferred_session: None,
+                cwd: None,
+                workspace: None,
+                preset: None,
+            })
+            .await
+            .expect("create");
+        let mut watch = connection
+            .watch(
+                &session,
+                Interests {
+                    conversation: true,
+                    questions: false,
+                    approvals: true,
+                },
+            )
+            .await
+            .expect("watch");
+        connection
+            .execute(NativeCommand::Send {
+                request_id: "r".into(),
+                session: session.clone(),
+                input: TurnInput::Text("run it".into()),
+            })
+            .await
+            .expect("send");
+        scripted.send(json!({
+            "jsonrpc": "2.0",
+            "id": 970,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "s-40",
+                "toolCall": { "toolCallId": "call-cancel", "title": "Risky tool" },
+                "options": [{ "optionId": "allow-once", "kind": "allow_once" }]
+            }
+        }));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while connection
+            .approvals(None)
+            .await
+            .expect("approvals")
+            .is_empty()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the permission never arrived"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let interrupt = connection
+            .execute(NativeCommand::Interrupt {
+                session: session.clone(),
+                turn: None,
+            })
+            .await
+            .expect("interrupt");
+        assert!(interrupt.is_confirmed());
+        assert!(
+            wait_for(&scripted, |frames| {
+                frames.iter().any(|frame| {
+                    frame["id"] == 970 && frame["result"]["outcome"]["outcome"] == "cancelled"
+                })
+            })
+            .await,
+            "the pending permission must be answered with cancelled"
+        );
+        assert!(connection
+            .approvals(None)
+            .await
+            .expect("approvals")
+            .is_empty());
+        assert!(
+            collect_approval_resolution(&mut watch.events).await,
+            "the loss of the approval must be announced"
+        );
+        assert_eq!(
+            connection.read_state(&session).await.expect("state").phase,
+            "cancelling"
+        );
     }
 }
 

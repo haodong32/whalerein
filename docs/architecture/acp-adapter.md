@@ -52,7 +52,11 @@ reports nothing on a device without `agy` or a custom entry.
 The extension has no setup, install or restart flow, does not require live
 discovery (the filesystem probe is enough to show a row), and keys the owner row
 by `acp-profile:<agent_key>` so the Antigravity row and a custom agent's row
-stay distinct. `host/desktop/Cargo.toml` depends on `whalerein-hub-acp`, and the
+stay distinct. Because an ACP agent keeps its own login state, the extension
+also turns the Hub's `SourceUnauthorized` attach failure into an actionable
+hint instead of a generic error: Antigravity names its CLI
+(`agy auth login` / `agy acp --login`), any other configured agent is named by
+its own label. `host/desktop/Cargo.toml` depends on `whalerein-hub-acp`, and the
 `hub-app` repo project depends on `hub-acp`.
 
 ## Discovery
@@ -207,7 +211,7 @@ or admission.
 | `list_sessions` | `session/list` | When the agent advertises `sessionCapabilities.list`: one page of at most 200 sessions, newest first, and the agent's own `nextCursor` is forwarded with `Completeness::Partial` so the Hub keeps paging until the page is complete. A `-32601` answer falls back to the local inventory; a closed transport is a `Transport` error, and an auth or other RPC error fails the read. Otherwise the local inventory of sessions this connection created or observed is returned, newest first. |
 | `create_session` | `session/new` | `{ cwd, mcpServers: [] }` with `cwd` from the request, then the configured default, then `$HOME` (`%USERPROFILE%`). A non-empty workspace or preset is `Rejected(Unsupported)`; `preferred_session` is `Unsupported`. The created session is marked loaded and created by this runtime, and its models/config options are cached. |
 | `read_history`, `read_history_at` | none | `ensure_session_loaded`, then the local bounded window and its cursor algebra. |
-| `read_state` | none | Cached phase (`idle`/`running`/`cancelling`), current turn, selected model and effort. |
+| `read_state` | none | Cached phase (`idle`/`running`/`cancelling`), current turn, and the selected model qualified as `<profile>/<model>` (the Hub projects a bare selection as `provider/model`, so the prefix keeps its fallback view consistent with the catalog) plus the effort. |
 | `watch` | none | `ensure_session_loaded`, then an opening empty `HistoryBatch` pinned at `seq:<head>` and a live forwarder over `SourceEvent`. |
 | `watch_activity` | none | Forwarder over the connection-wide `ActivityEvent` broadcast. |
 | `execute(Send)` | `session/prompt` | Lazily loads, rejects `Busy` while a turn runs, commits the user message, returns a receipt, and runs the prompt in the background. |
@@ -394,7 +398,9 @@ id. The native stage list is `Preparation` then `Execution`, and the outcome is
 
 `Interrupt` requires a running turn; on an idle session it is a definite
 `Rejected(Conflict)`. It sets the session cancelling and writes the
-`session/cancel` notification; the agent settles the outstanding
+`session/cancel` notification; pending permissions of that session are answered
+`cancelled` *immediately* (ACP v1 requires it, and waiting for the prompt would
+deadlock an agent blocked on the reply); the agent then settles the outstanding
 `session/prompt` request with `cancelled`, and the normal sealing path commits
 the partial turn as `committed: false`. A failure to write the notification is
 `Unknown`, because the native effect may or may not have begun.

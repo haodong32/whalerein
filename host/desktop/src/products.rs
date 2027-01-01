@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use whalerein_hub::{DiscoveredSource, InstallState};
+use whalerein_hub::{DiscoveredSource, HubError, InstallState};
 
 use crate::commands::{SourceState, SourceStatus, SourceView};
 
@@ -57,6 +57,18 @@ pub(crate) trait ProductExtension: Send + Sync {
     }
 
     fn detail_override(&self, _state: &SourceState, _source: &DiscoveredSource) -> Option<String> {
+        None
+    }
+
+    /// Owner-facing copy for an attach failure the product can explain.
+    ///
+    /// A generic "authorization failed" leaves the owner with nothing to do; a
+    /// product that knows its own sign-in flow should name the command.
+    fn attach_failure_detail(
+        &self,
+        _error: &HubError,
+        _source: &DiscoveredSource,
+    ) -> Option<String> {
         None
     }
 
@@ -413,6 +425,29 @@ impl ProductExtension for AcpProduct {
     // required before the row can be shown.
     fn requires_live_discovery(&self) -> bool {
         false
+    }
+
+    /// ACP agents keep their own login state, so the only thing the Hub can do
+    /// is tell the owner how to sign in. Antigravity names its CLI; any other
+    /// configured agent is named by its own label.
+    fn attach_failure_detail(&self, error: &HubError, source: &DiscoveredSource) -> Option<String> {
+        if !matches!(error, HubError::SourceUnauthorized) {
+            return None;
+        }
+        let label = source.candidate.label.trim();
+        let is_antigravity = [label, source.candidate.profile.as_str()]
+            .iter()
+            .any(|value| value.to_ascii_lowercase().contains("antigravity"));
+        Some(if is_antigravity {
+            "Sign in to Antigravity first (`agy auth login` or `agy acp --login`).".to_string()
+        } else {
+            let label = if label.is_empty() {
+                "this agent"
+            } else {
+                label
+            };
+            format!("Sign in to {label} first, then enable remote control again.")
+        })
     }
 }
 
@@ -799,6 +834,41 @@ mod tests {
         assert!(acp.detail_override(&off_state(), &candidate).is_none());
         candidate.candidate.agent_key.clear();
         assert_eq!(acp.owner_row_id(&candidate), "acp-registration");
+    }
+
+    #[test]
+    fn acp_explains_a_signed_out_agent_instead_of_a_generic_failure() {
+        let acp = AcpProduct;
+        let mut antigravity = source("acp", StoreKind::Isolated, InstallState::Installed, false);
+        antigravity.candidate.label = "Antigravity".to_string();
+        antigravity.candidate.profile = "Antigravity".to_string();
+        assert_eq!(
+            acp.attach_failure_detail(&HubError::SourceUnauthorized, &antigravity)
+                .as_deref(),
+            Some("Sign in to Antigravity first (`agy auth login` or `agy acp --login`).")
+        );
+
+        let mut custom = antigravity.clone();
+        custom.candidate.label = "Gemini CLI".to_string();
+        custom.candidate.profile = "Gemini CLI".to_string();
+        assert_eq!(
+            acp.attach_failure_detail(&HubError::SourceUnauthorized, &custom)
+                .as_deref(),
+            Some("Sign in to Gemini CLI first, then enable remote control again.")
+        );
+
+        // Every other failure keeps the Hub's own message: only a missing
+        // sign-in is something this product can explain.
+        for error in [
+            HubError::Adapter("transport".into()),
+            HubError::Unsupported,
+            HubError::SessionNotFound,
+        ] {
+            assert!(
+                acp.attach_failure_detail(&error, &antigravity).is_none(),
+                "{error:?}"
+            );
+        }
     }
 
     #[test]

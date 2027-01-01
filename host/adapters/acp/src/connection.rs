@@ -938,9 +938,33 @@ impl AcpConnection {
             .notify(method::SESSION_CANCEL, protocol::cancel_params(&session_id))
             .await
         {
-            Ok(()) => Ok(ExecutionOutcome::Confirmed(Receipt::new(format!(
-                "acp-cancel:{session_id}"
-            )))),
+            Ok(()) => {
+                // ACP v1 requires the client to answer every pending
+                // `session/request_permission` with `cancelled` when it cancels
+                // a turn. Waiting for the prompt to settle would deadlock an
+                // agent that is blocked on that reply.
+                let pending = self
+                    .state
+                    .approvals
+                    .drain_session(&NativeSessionId(session_id.clone()));
+                if !pending.is_empty() {
+                    for resolution in pending {
+                        let _ = self
+                            .rpc
+                            .respond(&resolution.upstream_id, resolution.outcome.to_wire())
+                            .await;
+                        self.publish(SourceEvent::ApprovalResolved {
+                            native_id: resolution.native_id,
+                        });
+                    }
+                    self.publish_activity(ActivityEvent::AttentionChanged {
+                        session: NativeSessionId(session_id.clone()),
+                    });
+                }
+                Ok(ExecutionOutcome::Confirmed(Receipt::new(format!(
+                    "acp-cancel:{session_id}"
+                ))))
+            }
             Err(failure) => Ok(ExecutionOutcome::Unknown {
                 detail: format!("session/cancel was not written: {}", failure.detail()),
             }),
@@ -1260,7 +1284,14 @@ impl whalerein_hub::AgentConnection for AcpConnection {
                 _ => "idle".into(),
             },
             turn: meta.and_then(|meta| meta.turn.clone()).map(NativeTurnId),
-            selected_model: meta.and_then(|meta| meta.selected_model.clone()),
+            // The Hub projects a bare selection as `provider/model`; qualify it
+            // with the profile so the fallback projection matches the catalog's
+            // provider instead of reporting an empty one.
+            selected_model: meta.and_then(|meta| {
+                meta.selected_model
+                    .as_ref()
+                    .map(|model| format!("{}/{model}", self.state.profile))
+            }),
             selected_effort: meta.and_then(|meta| meta.selected_effort.clone()),
             model_read: None,
         })

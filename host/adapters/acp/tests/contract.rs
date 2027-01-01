@@ -977,7 +977,10 @@ async fn path_9_models_apply_and_the_activity_stream_reports_every_phase() {
         .iter()
         .any(|call| call["configId"] == "thought_level" && call["value"] == "Medium"));
     let state = connection.read_state(&session).await.expect("state");
-    assert_eq!(state.selected_model.as_deref(), Some("fake-pro"));
+    assert_eq!(
+        state.selected_model.as_deref(),
+        Some("Antigravity/fake-pro")
+    );
     assert_eq!(state.selected_effort.as_deref(), Some("Medium"));
 
     confirmed_receipt(send(connection, &session, "please use a tool").await);
