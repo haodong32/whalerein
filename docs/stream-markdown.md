@@ -79,7 +79,13 @@ pub struct MarkdownBlock { pub stable_id: u64, pub kind: MarkdownBlockKind }
   block stays literal raw HTML in its container. The source pre-pass that
   extracts top-level details and rewrites math skips fenced, indented and inline
   code and raw HTML blocks (including code blocks nested in blockquotes and list
-  items). Extraction classifies those protected ranges across the whole
+  items). The LaTeX rewrite also leaves non-prose inline slots verbatim, where
+  `\(`/`\[` are CommonMark backslash escapes or literal HTML text rather than
+  math: link/image destinations and titles (`[x](…/a\(b\))` keeps the URL
+  `…/a(b)`), reference definitions, autolinks (`<https://…/a\(b\)>`), and inline
+  raw-HTML tags/attributes (`<a title="\(x\)">`); this includes incomplete
+  destinations/titles in streaming frames. Real math in link labels (`[a \(x\) b](u)`)
+  or outside a tag still rewrites. Extraction classifies those protected ranges across the whole
   document, so a summary or body sees the same boundaries as the CommonMark
   pass: a 4-space-indented `<summary>` directly after a lone `<details>` line
   remains the label rather than indented code, and a line whose text starts
@@ -113,10 +119,15 @@ does not keep a mutable parser state across appends. That is deliberate:
   the throttle.
 - Parsing is linear and cheap (see the performance model below); the expensive
   part would be re-running the lexer over already closed fences. The kernel
-  prevents that with a bounded LRU keyed by `(canonical language, xxh3_64(code))`,
-  so a closed fence is highlighted once and then served from cache on every
-  later append. The growing tail fence legitimately misses on every append
-  because its content hash changes.
+  prevents that with a bounded LRU keyed by `(canonical language, xxh3_64(code))`
+  with a 16 MiB byte budget (matching the math raster cache) in addition to its
+  256-entry cap, so a closed fence is highlighted once and then served from
+  cache on every later append. Entries are accounted for their retained span
+  buffer (`Vec::capacity()` × `size_of::<HighlightSpan>()`), both key strings
+  and fixed entry/map metadata; least-recently-used entries are evicted until
+  the budget fits, and a single entry larger than the budget is kept alone
+  until newer data needs room. The growing tail fence legitimately misses on
+  every append because its content hash changes.
 - Linearity also holds for hostile marker runs, not only ordinary prose: the
   builder derives the trailing-block flag once per event list, maintains the
   nesting depth incrementally, and classifies a line's thematic-break/setext
@@ -136,16 +147,28 @@ does not keep a mutable parser state across appends. That is deliberate:
   reference host; before the fix 8k took ~1.2 s, 32k took ~19 s and 80k was
   projected at ~2 minutes. Nested `<div>`/`<p>`/unmatched-close variants
   dropped from 9.8–14.2 s to 4–14 ms, and the cross-line inline-code case from
-  ~0.5 s at 64k to ~7.6 ms. Long backslash runs are handled by checking the
+  ~0.5 s at 64k to ~7.6 ms. The cross-line inline-code window is cached per
+  paragraph/block on the scanner and stops at the block-aware paragraph end
+  (blank line, heading, fence, HTML block, new container/list item), so the
+  `<details>` pre-pass no longer rebuilds it for every line of a long paragraph
+  (`` "`a <details>\n".repeat(n) `` was quadratic: ~2 s at 16k lines / 208 KB and
+  ~8.3 s at 32k lines / 416 KB). Inline-code pairing itself is bounded to the
+  same paragraph window: a literal stray backtick in one paragraph never pairs
+  with a literal stray backtick in another, so later `<details>` blocks, LaTeX
+  delimiters and a still-open streaming fence keep their structure. The details
+  close index protects inline-code spans per paragraph chunk for the same
+  reason. Long backslash runs are handled by checking the
   delimiter byte before counting the preceding run in the LaTeX rewrite and by
   testing for a standalone `$` before the parity check: 80k backslashes
   (~80 KB) parse in ~2 ms (previously ~1.1 s; 160 KB was ~4.5 s). The
   deterministic guard
   `parser::tests::hostile_html_and_backslash_prepasses_do_linear_work` asserts
-  linear work counters for the five details repros and backslash runs with
-  math on and off;
+  linear work counters for the six details repros (including the multi-line
+  cross-line window), backslash runs with math on and off, and the
+  cross-line inline-code window scan;
   `tests/adversarial_input.rs::html_details_and_backslash_runs_parse_without_quadratic_stall`
-  is the generous 32k/80k wall-clock backstop.
+  is the generous 32k/80k wall-clock backstop, including the 16k-line
+  multi-line cross-line window case.
 - `stable_id` keeps the already settled blocks identified between frames, which
   is what lets SwiftUI `ForEach` and Compose `key` avoid visual jumps.
 
@@ -156,14 +179,14 @@ native renderers own text layout. Plan section 8 defines the fixed suite.
 
 ### Acceptance budgets (AC-2)
 
+> Both tables below were recorded with the tree-sitter highlighter. The
+> rubricator swap only changes `code_heavy_30kb.md` cold parse (its 18 fences
+> highlight faster) and the per-language throughput figures below; chat,
+> streaming, adversarial and flattening rows are unaffected. A quiet-host
+> re-record is still pending.
+
 | Scenario | Budget |
 | --- | --- |
-> The table below was recorded with the tree-sitter highlighter. The rubricator
-> swap only changes `code_heavy_30kb.md` cold parse (its 18 fences highlight
-> faster) and the per-language throughput figures above; chat, streaming,
-> adversarial and flattening rows are unaffected. A quiet-host re-record is
-> still pending.
-
 | `chat_typical_10kb.md` cold parse | P95 ≤ 3 ms |
 | `streaming_session_8kb.md` single streaming step (cache hit for closed fences) | P95 ≤ 0.5 ms |
 | Closed-fence cache hit rate after first close (200-step session) | 100 % |
@@ -264,12 +287,6 @@ part of the JSON schema instead of being assumed.
 
 | Scenario | P50 | P95 | P99 | Budget |
 | --- | ---: | ---: | ---: | --- |
-> The table below was recorded with the tree-sitter highlighter. The rubricator
-> swap only changes `code_heavy_30kb.md` cold parse (its 18 fences highlight
-> faster) and the per-language throughput figures above; chat, streaming,
-> adversarial and flattening rows are unaffected. A quiet-host re-record is
-> still pending.
-
 | `chat_typical_10kb.md` cold parse | 0.350 ms | 0.388 ms | 0.426 ms | P95 ≤ 3 ms |
 | `streaming_session_8kb.md` single step | 0.017 ms | 0.164 ms | 0.201 ms | P95 ≤ 0.5 ms |
 | `streaming_session_8kb.md` cold parse | 0.262 ms | 0.290 ms | 0.319 ms | – |

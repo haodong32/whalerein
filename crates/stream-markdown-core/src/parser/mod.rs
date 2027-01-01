@@ -1315,6 +1315,52 @@ mod tests {
                 ParseOptions::default(),
             ),
             (
+                // Every line starts with an unmatched backtick run followed by
+                // a `<details` candidate inside one long paragraph. Rebuilding
+                // the cross-line inline-code window per line scanned the
+                // paragraph once per line; the window is now built once per
+                // paragraph.
+                "details-code-crossline-multiline",
+                "`a <details>\n".repeat(n),
+                1,
+                ParseOptions::default(),
+            ),
+            (
+                // Repeated unterminated inline HTML tags / autolinks /
+                // comments before real math. The protection scan must not
+                // rescan the rest of the line for every `<...` candidate.
+                "inline-protection-unterminated-quote-tag",
+                "<a title=\"".repeat(2_000) + "\\(x\\)",
+                1,
+                ParseOptions::default(),
+            ),
+            (
+                "inline-protection-unterminated-bare-tag",
+                "<a ".repeat(2_000) + "\\(x\\)",
+                1,
+                ParseOptions::default(),
+            ),
+            (
+                "inline-protection-unterminated-single-quote-tag",
+                "<b x='".repeat(2_000) + "\\(x\\)",
+                1,
+                ParseOptions::default(),
+            ),
+            (
+                "inline-protection-unterminated-autolink",
+                "<https://a ".repeat(2_000) + "\\(x\\)",
+                1,
+                ParseOptions::default(),
+            ),
+            (
+                "inline-protection-unterminated-comment",
+                // A leading `<!--` would be a raw HTML block; prefix prose so
+                // the inline-comment scanner is the code under test.
+                "a ".to_string() + &"<!-- ".repeat(2_000) + "\\(x\\)",
+                1,
+                ParseOptions::default(),
+            ),
+            (
                 "backslash-run-math",
                 "\\".repeat(n),
                 1,
@@ -1337,6 +1383,8 @@ mod tests {
             math::reset_marker_scan_work();
             math::reset_span_scan_work();
             math::reset_backslash_run_work();
+            math::reset_window_scan_work();
+            math::reset_protection_scan_work();
             details::reset_summary_scan_work();
             let document = engine.parse_markdown(&input, &options);
             let (event_work, frame_work) = take_builder_work();
@@ -1344,6 +1392,8 @@ mod tests {
             let marker_work = math::take_marker_scan_work();
             let span_work = math::take_span_scan_work();
             let backslash_work = math::take_backslash_run_work();
+            let window_work = math::take_window_scan_work();
+            let protection_work = math::take_protection_scan_work();
             let summary_work = details::take_summary_scan_work();
             assert_eq!(document.blocks.len(), expected_blocks, "{name}");
             // Nested `<details>` bodies recurse up to `MAX_DETAILS_DEPTH` (8),
@@ -1354,6 +1404,10 @@ mod tests {
             // input before the fix.
             let linear_budget = input.len() * 16;
             let per_level_budget = input.len() * 64;
+            // The inline-slot protection scan runs once per line cache plus once
+            // per prose region when closers are searched (up to ~2x per line),
+            // so its linear budget is 64x input bytes.
+            let protection_budget = input.len() * 64;
             let mut exceeded = Vec::new();
             for (label, work, budget) in [
                 ("event-suffix scan", event_work, per_level_budget),
@@ -1362,6 +1416,16 @@ mod tests {
                 ("thematic/setext scan", marker_work, per_level_budget),
                 ("inline-code span search", span_work, linear_budget),
                 ("backslash parity scan", backslash_work, linear_budget),
+                (
+                    "cross-line inline-code window scan",
+                    window_work,
+                    linear_budget,
+                ),
+                (
+                    "inline-slot protection scan",
+                    protection_work,
+                    protection_budget,
+                ),
                 ("details summary stack scan", summary_work, linear_budget),
             ] {
                 if work > budget {

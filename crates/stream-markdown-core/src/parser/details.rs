@@ -802,11 +802,16 @@ fn find_summary_close(
 
 /// Byte ranges that cannot contain structural `<details>` tags: fenced,
 /// indented and raw-text HTML blocks reported by the shared block scanner, plus
-/// inline code spans in the remaining prose segments.
+/// inline code spans in each paragraph/HTML chunk.
 ///
 /// A raw-text HTML block protects only through its end marker, so a
 /// `</details>` after a raw-text element that closes mid-line stays structural
 /// even when preceding code lines share the protected run.
+///
+/// Inline code spans are paired per paragraph/block chunk, not over the whole
+/// document: a literal stray backtick in one paragraph must never pair with a
+/// literal stray backtick in a later paragraph and mark a real
+/// `<details>...</details>` pair as code.
 fn protected_ranges(body: &str) -> Vec<Range<usize>> {
     #[cfg(test)]
     math::record_scan_work(body.len());
@@ -844,12 +849,9 @@ fn protected_ranges(body: &str) -> Vec<Range<usize>> {
     }
     code_ranges.retain(|range| range.start < range.end);
     let mut protected = code_ranges.clone();
-    let mut prose_start = 0usize;
-    for range in &code_ranges {
-        push_inline_code_spans(body, prose_start, range.start, &mut protected);
-        prose_start = range.end;
+    for chunk in math::inline_code_chunks(body) {
+        push_inline_code_spans(body, chunk.start, chunk.end, &mut protected);
     }
-    push_inline_code_spans(body, prose_start, body.len(), &mut protected);
     merge_ranges(protected)
 }
 

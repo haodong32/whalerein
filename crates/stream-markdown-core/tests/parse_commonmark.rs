@@ -1995,3 +1995,138 @@ fn summary_tag_inside_raw_html_attribute_is_not_structure() {
         "<div><summary>fake</summary></div>Body"
     );
 }
+
+#[test]
+fn stray_backticks_in_separate_paragraphs_do_not_hide_details() {
+    // A single literal backtick in one paragraph must not pair with a literal
+    // backtick in a later paragraph and make the `<details>` block between them
+    // look like inline code. CommonMark code spans never cross a blank line.
+    let source = "a ` b\n\n<details><summary>S</summary>Body</details>\n\nc ` d\n";
+    let document = parse(source);
+    assert_arena_integrity(&document);
+    assert_eq!(
+        document.root_ids.len(),
+        3,
+        "expected paragraph + details + paragraph, got {:?}",
+        roots(&document)
+            .iter()
+            .map(|block| &block.kind)
+            .collect::<Vec<_>>()
+    );
+    let first = root(&document, 0);
+    assert!(
+        matches!(first.kind, MarkdownBlockKind::Paragraph { .. }),
+        "first root: {:?}",
+        first.kind
+    );
+    assert_eq!(text(inlines(first)), "a ` b");
+    assert!(
+        !inlines(first)
+            .iter()
+            .any(|span| matches!(span.kind, InlineKind::Code { .. })),
+        "a lone backtick in its own paragraph is literal text: {:?}",
+        inlines(first)
+    );
+    let MarkdownBlockKind::Details {
+        summary,
+        child_block_ids,
+    } = &root(&document, 1).kind
+    else {
+        panic!(
+            "stray backticks in other paragraphs must not hide the details block, got {:?}",
+            root(&document, 1).kind
+        );
+    };
+    assert_eq!(text(summary), "S");
+    let body = children(&document, child_block_ids);
+    assert_eq!(body.len(), 1, "details body blocks: {body:?}");
+    assert_eq!(text(inlines(body[0])), "Body");
+    let last = root(&document, 2);
+    assert_eq!(text(inlines(last)), "c ` d");
+    assert!(
+        !inlines(last)
+            .iter()
+            .any(|span| matches!(span.kind, InlineKind::Code { .. })),
+        "the trailing lone backtick is literal text: {:?}",
+        inlines(last)
+    );
+}
+
+#[test]
+fn stray_backtick_before_a_details_block_does_not_pair_across_the_block_boundary() {
+    // No blank line separates the three lines, but a line that starts with a
+    // block-level `<details>` tag is an HTML block and interrupts the
+    // paragraph. The literal backtick on line 1 therefore cannot pair with the
+    // literal backtick on line 3, and the details block in between is real
+    // structure. A blank-line-only window would pair them and emit raw HTML.
+    let source = "a ` b\n<details><summary>S</summary>Body</details>\nclosing `\n";
+    let document = parse(source);
+    assert_arena_integrity(&document);
+    assert_eq!(
+        document.root_ids.len(),
+        3,
+        "expected paragraph + details + paragraph, got {:?}",
+        roots(&document)
+            .iter()
+            .map(|block| &block.kind)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(text(inlines(root(&document, 0))), "a ` b");
+    let MarkdownBlockKind::Details {
+        summary,
+        child_block_ids,
+    } = &root(&document, 1).kind
+    else {
+        panic!(
+            "details after a paragraph with a literal backtick must be extracted, got {:?}",
+            root(&document, 1).kind
+        );
+    };
+    assert_eq!(text(summary), "S");
+    let body = children(&document, child_block_ids);
+    assert_eq!(body.len(), 1, "details body blocks: {body:?}");
+    assert_eq!(text(inlines(body[0])), "Body");
+    assert_eq!(text(inlines(root(&document, 2))), "closing `");
+}
+
+#[test]
+fn details_tag_on_a_middle_line_of_a_multiline_code_span_stays_code() {
+    // A code span may span newlines inside one paragraph. A `<details>` tag on
+    // a middle line of the span (a line with no backticks of its own) is still
+    // literal code text and must not be hoisted into a details block.
+    let source = "a `code\nsee <details><summary>S</summary>Body</details> here\nmore` end\n";
+    let document = parse(source);
+    assert_arena_integrity(&document);
+    assert_eq!(
+        document.root_ids.len(),
+        1,
+        "one paragraph, got {:?}",
+        roots(&document)
+            .iter()
+            .map(|block| &block.kind)
+            .collect::<Vec<_>>()
+    );
+    let paragraph = root(&document, 0);
+    assert!(
+        matches!(paragraph.kind, MarkdownBlockKind::Paragraph { .. }),
+        "got {:?}",
+        paragraph.kind
+    );
+    assert!(
+        !document
+            .blocks
+            .iter()
+            .any(|block| matches!(block.kind, MarkdownBlockKind::Details { .. })),
+        "<details> inside a multi-line code span must stay code"
+    );
+    let spans = inlines(paragraph);
+    assert!(
+        spans.iter().any(|span| matches!(
+            &span.kind,
+            InlineKind::Code { value }
+                if value == "code see <details><summary>S</summary>Body</details> here more"
+        )),
+        "the multi-line code span must stay intact: {spans:?}"
+    );
+    assert!(!text(spans).contains("__smkd_details_"));
+}

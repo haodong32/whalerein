@@ -344,6 +344,19 @@ fn html_details_and_backslash_runs_parse_without_quadratic_stall() {
             5,
         ),
         (
+            // One long paragraph whose every line opens with a literal stray
+            // backtick followed by a `<details` candidate. Rebuilding the
+            // cross-line inline-code window per line was quadratic (~2 s at
+            // this size, ~8 s at 208 KB); the window is now built once per
+            // paragraph. The deterministic work-counter guard is
+            // `parser::tests::hostile_html_and_backslash_prepasses_do_linear_work`.
+            "details-code-crossline-multiline-16k",
+            "`a <details>\n".repeat(16_000),
+            1,
+            ParseOptions::default(),
+            2,
+        ),
+        (
             "backslash-run-80k",
             "\\".repeat(80_000),
             1,
@@ -370,6 +383,43 @@ fn html_details_and_backslash_runs_parse_without_quadratic_stall() {
         assert!(
             elapsed < std::time::Duration::from_secs(guard_secs),
             "{name}: {} bytes took {elapsed:?}; expected linear parsing under {guard_secs}s",
+            source.len()
+        );
+    }
+}
+
+/// Repeated unterminated inline HTML tags, autolinks and comments followed by
+/// real math used to rescan the rest of the line for every `<...` candidate in
+/// the BUG-126 inline-slot protection scan: `"<a title=\"".repeat(32000) +
+/// "\\(x\\)"` (320 KB) took ~3.0 s with math enabled vs ~3.9 ms with math off,
+/// and each doubling quadrupled the time. The deterministic work guard is
+/// `parser::tests::hostile_html_and_backslash_prepasses_do_linear_work`; this
+/// is the generous wall-clock backstop at full size.
+#[test]
+fn unterminated_inline_html_autolinks_and_comments_near_math_parse_linearly() {
+    let cases: Vec<(&str, String)> = vec![
+        ("tag-double-quote", "<a title=\"".repeat(32_000) + "\\(x\\)"),
+        ("tag-bare", "<a ".repeat(32_000) + "\\(x\\)"),
+        ("tag-single-quote", "<b x='".repeat(32_000) + "\\(x\\)"),
+        ("autolink", "<https://a ".repeat(32_000) + "\\(x\\)"),
+        (
+            "comment",
+            "a ".to_string() + &"<!-- ".repeat(32_000) + "\\(x\\)",
+        ),
+    ];
+    for (name, source) in cases {
+        let started = std::time::Instant::now();
+        let document = engine().parse_markdown(&source, &ParseOptions::default());
+        let elapsed = started.elapsed();
+        check_document(&source, &document);
+        assert_eq!(
+            document.blocks.len(),
+            1,
+            "{name}: hostile repetition must stay one paragraph"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "{name}: {} bytes took {elapsed:?}; expected near-linear parsing under 2s",
             source.len()
         );
     }

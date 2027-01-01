@@ -51,6 +51,85 @@ fn parses_latex_style_delimiters() {
 }
 
 #[test]
+fn stray_backticks_in_separate_paragraphs_do_not_hide_latex_math() {
+    // `next_backtick_closes` pairs runs document-wide, but CommonMark inline
+    // code never crosses a blank line. Two literal stray backticks in separate
+    // paragraphs must not make the `\(...\)` / `\[...\]` paragraph opaque to
+    // the LaTeX rewrite.
+    let source = "a ` b\n\n\\(x^2\\) and \\[y^2\\]\n\nc ` d\n";
+    let document = parse(source);
+    assert_arena_integrity(&document);
+    let kinds: Vec<&MarkdownBlockKind> = roots(&document).iter().map(|block| &block.kind).collect();
+    assert_eq!(
+        document.root_ids.len(),
+        4,
+        "expected paragraph + math paragraph + math block + paragraph, got {kinds:?}"
+    );
+    assert_eq!(text(inlines(root(&document, 0))), "a ` b");
+
+    let math_paragraph = root(&document, 1);
+    assert!(
+        matches!(math_paragraph.kind, MarkdownBlockKind::Paragraph { .. }),
+        "second root: {:?}",
+        math_paragraph.kind
+    );
+    let spans = inlines(math_paragraph);
+    assert_eq!(text(spans), "x^2 and ");
+    assert!(
+        spans
+            .iter()
+            .any(|span| matches!(&span.kind, InlineKind::Math { latex } if latex == "x^2")),
+        "inline \\(x^2\\) must be rewritten to math: {spans:?}"
+    );
+
+    assert_eq!(
+        root(&document, 2).kind,
+        math_block("y^2", true),
+        "\\[y^2\\] must become a closed display math block"
+    );
+    assert_eq!(text(inlines(root(&document, 3))), "c ` d");
+}
+
+#[test]
+fn stray_backticks_in_quoted_paragraphs_do_not_hide_latex_math() {
+    // Same class inside one blockquote: the quote's blank lines separate
+    // paragraphs, so the literal backticks in the first and last quoted
+    // paragraphs must not pair across the middle quoted formula paragraph.
+    let source = "> a ` b\n>\n> \\(x^2\\)\n>\n> c ` d\n";
+    let document = parse(source);
+    assert_arena_integrity(&document);
+    let math_paragraph = document
+        .blocks
+        .iter()
+        .find_map(|block| match &block.kind {
+            MarkdownBlockKind::Paragraph { inlines }
+                if inlines.iter().any(
+                    |span| matches!(&span.kind, InlineKind::Math { latex } if latex == "x^2"),
+                ) =>
+            {
+                Some(inlines)
+            }
+            _ => None,
+        })
+        .expect("the quoted \\(x^2\\) must be rewritten to inline math");
+    assert_eq!(text(math_paragraph), "x^2");
+    assert!(
+        document.blocks.iter().any(|block| matches!(
+            &block.kind,
+            MarkdownBlockKind::Paragraph { inlines } if text(inlines) == "a ` b"
+        )),
+        "first quoted paragraph keeps its literal backtick"
+    );
+    assert!(
+        document.blocks.iter().any(|block| matches!(
+            &block.kind,
+            MarkdownBlockKind::Paragraph { inlines } if text(inlines) == "c ` d"
+        )),
+        "last quoted paragraph keeps its literal backtick"
+    );
+}
+
+#[test]
 fn late_style_multiline_block_math() {
     let document = parse("\\[\nx+1\n\\]\n");
     assert_arena_integrity(&document);
@@ -838,4 +917,365 @@ fn details_after_inline_prefix_rewrites_the_prefix_math() {
         root(&document, 1).kind,
         MarkdownBlockKind::Details { .. }
     ));
+}
+
+// --- BUG-126: the LaTeX pre-pass must not rewrite `\(...\)`/`\[...\]` in
+// Markdown/HTML slots that are not math prose: link/image destinations and
+// titles, autolinks, reference definitions and inline raw HTML. In those slots
+// `\(`/`\[` are CommonMark backslash escapes (decoded by pulldown) or literal
+// raw-HTML text, so the rewrite corrupts URLs and emitted HTML.
+
+fn math_off(streaming: bool) -> ParseOptions {
+    ParseOptions {
+        enable_math: false,
+        streaming,
+        ..ParseOptions::default()
+    }
+}
+
+/// Every link destination and image URL in document order.
+fn urls(document: &stream_markdown_core::MarkdownDocument) -> Vec<String> {
+    let mut urls = Vec::new();
+    for block in &document.blocks {
+        if let MarkdownBlockKind::Paragraph { inlines } = &block.kind {
+            for span in inlines {
+                if let Some(link) = &span.link {
+                    urls.push(link.url.clone());
+                }
+                if let InlineKind::Image { url, .. } = &span.kind {
+                    urls.push(url.clone());
+                }
+            }
+        }
+    }
+    // A link carries its destination on every span of its text (bold, math,
+    // ...); keep one entry per adjacent link/image.
+    urls.dedup();
+    urls
+}
+
+/// Plain text of every paragraph block in arena order.
+fn paragraph_texts(document: &stream_markdown_core::MarkdownDocument) -> Vec<String> {
+    document
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.kind {
+            MarkdownBlockKind::Paragraph { inlines } => Some(text(inlines)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn link_and_image_destinations_do_not_rewrite_latex_delimiters() {
+    let cases = [
+        (
+            "[x](https://example.com/a\\(b\\))",
+            "https://example.com/a(b)",
+        ),
+        (
+            "[x](https://example.com/a\\[b\\])",
+            "https://example.com/a[b]",
+        ),
+        (
+            "[x](https://example.com/a\\(b\\) \"title \\(y\\) here\")",
+            "https://example.com/a(b)",
+        ),
+        (
+            "[x](https://example.com \"title \\(y\\) here\")",
+            "https://example.com",
+        ),
+        (
+            "![alt](https://example.com/a\\(b\\).png)",
+            "https://example.com/a(b).png",
+        ),
+        (
+            "![alt](https://example.com/a\\[b\\].png)",
+            "https://example.com/a[b].png",
+        ),
+        (
+            "![alt](https://example.com/a\\(b\\).png \"title \\(y\\)\")",
+            "https://example.com/a(b).png",
+        ),
+    ];
+    for (source, expected) in cases {
+        let control = parse_with(source, &math_off(false));
+        assert_eq!(
+            urls(&control),
+            vec![expected.to_string()],
+            "no-math control URL for {source:?}"
+        );
+        for (label, document) in [("settled", parse(source)), ("streaming", streaming(source))] {
+            assert_arena_integrity(&document);
+            assert_eq!(
+                urls(&document),
+                vec![expected.to_string()],
+                "{label}: destination corrupted for {source:?}"
+            );
+            assert!(
+                !document.blocks.iter().any(|block| matches!(
+                    &block.kind,
+                    MarkdownBlockKind::Paragraph { inlines }
+                        if inlines.iter().any(|span| matches!(span.kind, InlineKind::Math { .. }))
+                )),
+                "{label}: destination/title must not become math for {source:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn reference_definitions_do_not_rewrite_latex_delimiters() {
+    let cases = [
+        (
+            "[id]: https://example.com/a\\(b\\)\n\n[id]\n",
+            "https://example.com/a(b)",
+        ),
+        (
+            "[id]: https://example.com/a\\[b\\]\n\n[id]\n",
+            "https://example.com/a[b]",
+        ),
+        (
+            "[id]: https://example.com/a\\(b\\) \"title \\(y\\)\"\n\n[id]\n",
+            "https://example.com/a(b)",
+        ),
+        (
+            "[id]: <https://example.com/a\\(b\\)>\n\n[id]\n",
+            "https://example.com/a(b)",
+        ),
+    ];
+    for (source, expected) in cases {
+        let control = parse_with(source, &math_off(false));
+        assert_eq!(
+            urls(&control),
+            vec![expected.to_string()],
+            "no-math control for {source:?}"
+        );
+        for (label, document) in [("settled", parse(source)), ("streaming", streaming(source))] {
+            assert_arena_integrity(&document);
+            assert_eq!(
+                urls(&document),
+                vec![expected.to_string()],
+                "{label}: reference definition destination corrupted for {source:?}"
+            );
+            assert!(
+                !document.blocks.iter().any(|block| matches!(
+                    &block.kind,
+                    MarkdownBlockKind::Paragraph { inlines }
+                        if inlines.iter().any(|span| matches!(span.kind, InlineKind::Math { .. }))
+                )),
+                "{label}: reference definition must not contain math for {source:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn autolinks_do_not_rewrite_latex_delimiters() {
+    for source in [
+        "<https://example.com/a\\(b\\)>",
+        "<https://example.com/a\\[b\\]>",
+        "<mailto:a\\(b\\)@example.com>",
+    ] {
+        let control = parse_with(source, &math_off(false));
+        let control_urls = urls(&control);
+        assert!(
+            !control_urls.is_empty(),
+            "no-math control must parse an autolink for {source:?}"
+        );
+        let control_text = paragraph_texts(&control);
+        for (label, document) in [("settled", parse(source)), ("streaming", streaming(source))] {
+            assert_arena_integrity(&document);
+            assert_eq!(
+                urls(&document),
+                control_urls,
+                "{label}: autolink destination corrupted for {source:?}"
+            );
+            assert_eq!(
+                paragraph_texts(&document),
+                control_text,
+                "{label}: visible autolink text corrupted for {source:?}"
+            );
+            assert!(
+                !document.blocks.iter().any(|block| matches!(
+                    &block.kind,
+                    MarkdownBlockKind::Paragraph { inlines }
+                        if inlines.iter().any(|span| matches!(span.kind, InlineKind::Math { .. }))
+                )),
+                "{label}: autolink must not become math for {source:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn inline_raw_html_attributes_do_not_rewrite_latex_delimiters() {
+    let cases = [
+        "text <a title=\"\\(x\\)\" href=\"u\">link</a> tail",
+        "text <img alt=\"\\(x\\)\" src=\"u\"> tail",
+        "text <a title=\"\\[x\\]\" data-y='\\(z\\)'>link</a> tail",
+        "text <span data-math=\"\\(a+b\\)\">tail \\(y^2\\)</span>",
+    ];
+    for source in cases {
+        let control = parse_with(source, &math_off(false));
+        let control_text = paragraph_texts(&control);
+        for (label, document) in [("settled", parse(source)), ("streaming", streaming(source))] {
+            assert_arena_integrity(&document);
+            let result = paragraph_texts(&document);
+            if source.contains("tail \\(y^2\\)") {
+                // Real math between tags still rewrites; the attribute on the
+                // opening tag stays verbatim.
+                assert_eq!(result.len(), 1, "{label}: {source:?}");
+                assert_eq!(
+                    control_text[0], "text <span data-math=\"\\(a+b\\)\">tail (y^2)</span>",
+                    "{label}: no-math control text"
+                );
+                assert_eq!(
+                    result[0], "text <span data-math=\"\\(a+b\\)\">tail y^2</span>",
+                    "{label}: attribute mutated or math outside tags lost for {source:?}"
+                );
+                let has_math = document.blocks.iter().any(|block| matches!(
+                    &block.kind,
+                    MarkdownBlockKind::Paragraph { inlines }
+                        if inlines.iter().any(|span| matches!(&span.kind, InlineKind::Math { latex } if latex == "y^2"))
+                ));
+                assert!(has_math, "{label}: math outside the tag must still parse");
+            } else {
+                assert_eq!(
+                    result, control_text,
+                    "{label}: inline raw HTML attribute rewritten for {source:?}"
+                );
+                assert!(
+                    !document.blocks.iter().any(|block| matches!(
+                        &block.kind,
+                        MarkdownBlockKind::Paragraph { inlines }
+                            if inlines.iter().any(|span| matches!(span.kind, InlineKind::Math { .. }))
+                    )),
+                    "{label}: inline raw HTML must not become math for {source:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn math_outside_protected_slots_still_rewrites() {
+    // Math in link text stays math; the destination keeps its escapes.
+    let source = "[a \\(x\\) b](https://example.com/a\\(c\\)) and \\(y^2\\)";
+    for (label, document) in [("settled", parse(source)), ("streaming", streaming(source))] {
+        assert_arena_integrity(&document);
+        assert_eq!(
+            urls(&document),
+            vec!["https://example.com/a(c)".to_string()],
+            "{label}: destination corrupted"
+        );
+        let paragraph = root(&document, 0);
+        let spans = inlines(paragraph);
+        assert_eq!(text(spans), "a x b and y^2", "{label}: {spans:?}");
+        for latex in ["x", "y^2"] {
+            assert!(
+                spans
+                    .iter()
+                    .any(|span| matches!(&span.kind, InlineKind::Math { latex: actual } if actual == latex)),
+                "{label}: missing inline math {latex:?} in {spans:?}"
+            );
+        }
+    }
+
+    // Display math after a protected destination still becomes a math block.
+    let source = "[x](https://example.com/a\\(b\\))\n\n\\[z^2\\]\n";
+    for (label, document) in [("settled", parse(source)), ("streaming", streaming(source))] {
+        assert_arena_integrity(&document);
+        assert_eq!(
+            urls(&document),
+            vec!["https://example.com/a(b)".to_string()],
+            "{label}: destination corrupted"
+        );
+        assert_eq!(
+            root(&document, 1).kind,
+            math_block("z^2", true),
+            "{label}: display math after a link must still parse"
+        );
+    }
+}
+
+#[test]
+fn streaming_partial_destinations_and_titles_keep_escaped_delimiters() {
+    // Streaming frames cut while the destination/title or reference definition
+    // is still incomplete must not transiently rewrite `\(...\)`/`\[...\]`.
+    for source in [
+        "[x](https://example.com/a\\(b\\)",
+        "[x](https://example.com/a\\[b\\]",
+        "[x](https://example.com/a\\(b\\) \"title \\(y",
+        "[x](https://example.com/a\\(b\\) \"title \\[y",
+        "[id]: https://example.com/a\\(b\\) \"title \\(y",
+    ] {
+        let control = parse_with(source, &math_off(true));
+        let control_texts = paragraph_texts(&control);
+        assert!(
+            !control_texts.is_empty(),
+            "no-math streaming control must have paragraph text for {source:?}"
+        );
+        let document = streaming(source);
+        assert_arena_integrity(&document);
+        assert_eq!(
+            paragraph_texts(&document),
+            control_texts,
+            "streaming partial frame corrupted for {source:?}"
+        );
+        assert!(
+            !document.blocks.iter().any(|block| matches!(
+                &block.kind,
+                MarkdownBlockKind::Paragraph { inlines }
+                    if inlines.iter().any(|span| matches!(span.kind, InlineKind::Math { .. }))
+            )),
+            "an incomplete destination/title/definition must not become math for {source:?}"
+        );
+    }
+}
+
+#[test]
+fn unterminated_inline_slots_match_no_math_control_in_settled_and_streaming() {
+    // Streaming prefixes cut inside an inline autolink, raw-HTML tag,
+    // comment, CDATA, processing instruction or declaration must not rewrite
+    // `\(...\)`/`\[...\]` inside the still-open construct: the partial frame
+    // stays byte-identical to the no-math control until the construct closes.
+    for source in [
+        "<https://e/a\\(b\\)",
+        "<https://e/a\\[b\\]",
+        "text <a title=\"\\(x\\)",
+        "text <img alt='\\(x\\)'",
+        "a <!-- \\(x\\)",
+        "a <![CDATA[ \\(x\\)",
+        "a <? \\(x\\)",
+        "a <!DOCTYPE \\(x\\)",
+    ] {
+        for (label, streaming_mode) in [("settled", false), ("streaming", true)] {
+            let control = parse_with(source, &math_off(streaming_mode));
+            let control_texts = paragraph_texts(&control);
+            assert!(
+                !control_texts.is_empty(),
+                "{label}: no-math control must have paragraph text for {source:?}"
+            );
+            let options = ParseOptions {
+                streaming: streaming_mode,
+                ..ParseOptions::default()
+            };
+            let document = parse_with(source, &options);
+            assert_arena_integrity(&document);
+            assert_eq!(
+                paragraph_texts(&document),
+                control_texts,
+                "{label}: unterminated inline slot corrupted for {source:?}"
+            );
+            assert!(
+                !document.blocks.iter().any(|block| matches!(
+                    &block.kind,
+                    MarkdownBlockKind::Paragraph { inlines }
+                        if inlines.iter().any(|span| matches!(span.kind, InlineKind::Math { .. }))
+                )),
+                "{label}: an unterminated inline slot must not become math for {source:?}"
+            );
+        }
+    }
 }

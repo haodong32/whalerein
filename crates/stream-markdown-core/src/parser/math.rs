@@ -104,6 +104,56 @@ pub(crate) fn record_backslash_run_work(bytes: usize) {
     BACKSLASH_RUN_WORK.with(|work| work.set(work.get().saturating_add(bytes)));
 }
 
+// Test-only accounting for the cross-line inline-code window: the paragraph /
+// block boundary scan plus the inline-code span scan over the window. The
+// `<details>` pre-pass used to rebuild that window for every line of a
+// paragraph (quadratic); the regression asserts linear work instead of wall
+// time.
+#[cfg(test)]
+thread_local! {
+    static WINDOW_SCAN_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_window_scan_work() {
+    WINDOW_SCAN_WORK.with(|work| work.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn take_window_scan_work() -> usize {
+    WINDOW_SCAN_WORK.with(|work| work.replace(0))
+}
+
+#[cfg(test)]
+fn record_window_scan_work(bytes: usize) {
+    WINDOW_SCAN_WORK.with(|work| work.set(work.get().saturating_add(bytes)));
+}
+
+// Test-only accounting for the inline-slot protection scan (link/image tails,
+// reference definitions, autolinks and inline raw HTML). Repeated unterminated
+// `<` starts used to rescan the rest of the line per candidate, so an
+// adversarial line near a `\(`/`\[` opener was quadratic; the guard asserts
+// linear work instead of relying on wall time.
+#[cfg(test)]
+thread_local! {
+    static PROTECTION_SCAN_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_protection_scan_work() {
+    PROTECTION_SCAN_WORK.with(|work| work.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn take_protection_scan_work() -> usize {
+    PROTECTION_SCAN_WORK.with(|work| work.replace(0))
+}
+
+#[cfg(test)]
+fn record_protection_scan_work(bytes: usize) {
+    PROTECTION_SCAN_WORK.with(|work| work.set(work.get().saturating_add(bytes)));
+}
+
 /// Result of the source pre-pass.
 pub(crate) struct Preprocessed {
     /// Rewritten source handed to `pulldown-cmark`.
@@ -131,6 +181,8 @@ pub(crate) fn preprocess(source: &str, options: &ParseOptions, details_depth: u8
         line_start: 0,
         backtick_closes: next_backtick_closes(source),
         prose_region: None,
+        inline_window: None,
+        inline_protection: None,
         details_closer: DetailsCloser::default(),
     }
     .run()
@@ -736,6 +788,26 @@ struct ProseRegion {
     bracket_closers: Vec<usize>,
 }
 
+/// Inline-code window of one prose paragraph/block, shared by inline-code
+/// pairing and the `<details>` pre-pass.
+///
+/// A code span may continue onto following lines of the same paragraph but
+/// never across a blank line or another block boundary (heading, fence, HTML
+/// block, new container/list item). The window is computed once per paragraph
+/// and reused for every line and every `<details` candidate in it, so hostile
+/// prose with an unmatched backtick on every line stays linear instead of
+/// rescanning the rest of the paragraph per line.
+struct InlineCodeWindow {
+    /// Source offset of the first line of the window (the line where it was
+    /// first needed).
+    start: usize,
+    /// Exclusive end offset: start of the next blank line or interrupting
+    /// block, or the end of the source.
+    end: usize,
+    /// Inline-code spans in `source[start..end]`, relative to `start`.
+    spans: Vec<Range<usize>>,
+}
+
 struct Scanner<'a> {
     source: &'a str,
     bytes: &'a [u8],
@@ -752,6 +824,13 @@ struct Scanner<'a> {
     backtick_closes: HashMap<usize, usize>,
     /// Cached closer positions for the current prose paragraph/block.
     prose_region: Option<ProseRegion>,
+    /// Cached block-aware inline-code window for the current paragraph.
+    inline_window: Option<InlineCodeWindow>,
+    /// Lazily computed non-math inline slots on the current source line:
+    /// `(base, end, ranges)` in absolute offsets. LaTeX delimiters inside these
+    /// ranges are CommonMark backslash escapes or raw HTML text and must reach
+    /// pulldown-cmark verbatim.
+    inline_protection: Option<(usize, usize, Vec<Range<usize>>)>,
     /// Monotone memo over literal `</details` occurrences.
     details_closer: DetailsCloser,
 }
@@ -839,12 +918,14 @@ impl Scanner<'_> {
             }
             let byte = self.bytes[self.index];
             if byte == b'`' {
-                self.copy_inline_code(self.bytes.len());
+                let end = self.inline_code_limit();
+                self.copy_inline_code(end);
                 continue;
             }
             #[cfg(feature = "math")]
             if self.options.enable_math
                 && byte == b'\\'
+                && !self.in_protected_inline(self.index)
                 && self.rewrite_latex_delimiter(self.bytes.len(), true)
             {
                 continue;
@@ -878,7 +959,7 @@ impl Scanner<'_> {
         let line = &self.source[self.index..end_of_line];
         let details_offset =
             if self.options.enable_details && self.details_depth < MAX_DETAILS_DEPTH {
-                details_start(self.source, line, self.index)
+                self.details_start()
             } else {
                 None
             };
@@ -951,6 +1032,10 @@ impl Scanner<'_> {
                     self.out.push_str(&placeholder);
                     self.index = end;
                     self.line_start = usize::MAX;
+                    // The hoisted block ends the paragraph it was cut out of;
+                    // any cached window starting at or before it is stale for
+                    // the following lines.
+                    self.inline_window = None;
                     self.blocks.reset_for_hoisted_details();
                     return true;
                 }
@@ -1005,6 +1090,51 @@ impl Scanner<'_> {
         self.index = start + run;
     }
 
+    /// Largest offset an inline-code span starting at the cursor may close at.
+    ///
+    /// `backtick_closes` pairs runs document-wide, but a CommonMark code span
+    /// never crosses a blank line or block boundary. Tightening the forward
+    /// copy to the block-aware paragraph end keeps a literal stray backtick in
+    /// one paragraph from swallowing later paragraphs, details blocks, LaTeX
+    /// delimiters or a still-open fence. The window is computed once per
+    /// paragraph and shared with the `<details>` pre-pass.
+    fn inline_code_limit(&mut self) -> usize {
+        if self.line_start == usize::MAX {
+            // Trailing prose after a hoisted details placeholder on the same
+            // line is bounded to that line.
+            return self.line_end();
+        }
+        let reusable = self
+            .inline_window
+            .as_ref()
+            .is_some_and(|window| self.line_start >= window.start && self.line_start < window.end);
+        if !reusable {
+            let start = self.line_start;
+            let end = self.prose_region_end();
+            let spans = inline_code_spans(&self.source[start..end]);
+            self.inline_window = Some(InlineCodeWindow { start, end, spans });
+        }
+        self.inline_window
+            .as_ref()
+            .expect("inline-code window computed above")
+            .end
+    }
+
+    /// `<details` offset in the current line, using the cached cross-line
+    /// inline-code window for paragraph-continuation spans.
+    fn details_start(&mut self) -> Option<usize> {
+        let end_of_line = self.line_end();
+        let line_start = self.index;
+        let source = self.source;
+        details_start(
+            source,
+            &source[line_start..end_of_line],
+            line_start,
+            &self.blocks,
+            &mut self.inline_window,
+        )
+    }
+
     /// Copy `source[self.index..end]` as inline prose: inline code spans stay
     /// verbatim and LaTeX delimiters are rewritten. Every lookahead is bounded
     /// to `end` so a prefix cannot pair with source beyond the extracted block.
@@ -1016,7 +1146,10 @@ impl Scanner<'_> {
                 continue;
             }
             #[cfg(feature = "math")]
-            if self.options.enable_math && byte == b'\\' && self.rewrite_latex_delimiter(end, false)
+            if self.options.enable_math
+                && byte == b'\\'
+                && !self.in_protected_inline(self.index)
+                && self.rewrite_latex_delimiter(end, false)
             {
                 continue;
             }
@@ -1027,6 +1160,38 @@ impl Scanner<'_> {
             self.out.push(character);
             self.index += character.len_utf8();
         }
+    }
+
+    /// Whether `index` sits inside a non-math Markdown/HTML slot on the
+    /// current line: a link/image destination or title, a reference
+    /// definition, an autolink, or an inline raw-HTML tag/comment.
+    #[cfg(feature = "math")]
+    fn in_protected_inline(&mut self, index: usize) -> bool {
+        let covered = self
+            .inline_protection
+            .as_ref()
+            .is_some_and(|(base, end, _)| index >= *base && index < *end);
+        if !covered {
+            let base = if self.line_start == usize::MAX {
+                self.source[..index].rfind('\n').map_or(0, |pos| pos + 1)
+            } else {
+                self.line_start
+            };
+            let end = self.line_end();
+            let ranges = protected_inline_ranges(&self.source[base..end])
+                .into_iter()
+                .map(|range| base + range.start..base + range.end)
+                .collect();
+            self.inline_protection = Some((base, end, ranges));
+        }
+        let (_, _, ranges) = self
+            .inline_protection
+            .as_ref()
+            .expect("inline protection computed above");
+        let position = ranges.partition_point(|range| range.end <= index);
+        ranges
+            .get(position)
+            .is_some_and(|range| range.start <= index)
     }
 
     #[cfg(feature = "math")]
@@ -1111,7 +1276,11 @@ impl Scanner<'_> {
             } else {
                 self.prose_region_end()
             };
-            let (paren_closers, bracket_closers) = self.scan_safe_closers(from, region_end);
+            // Closers inside link destinations/titles, reference definitions,
+            // autolinks or inline raw HTML are not prose math delimiters.
+            let protected = protected_inline_in_range(self.source, from, region_end);
+            let (paren_closers, bracket_closers) =
+                self.scan_safe_closers(from, region_end, &protected);
             self.prose_region = Some(ProseRegion {
                 end_limit: end,
                 region_end,
@@ -1130,11 +1299,30 @@ impl Scanner<'_> {
     }
 
     #[cfg(feature = "math")]
-    fn scan_safe_closers(&self, from: usize, end: usize) -> (Vec<usize>, Vec<usize>) {
+    fn scan_safe_closers(
+        &self,
+        from: usize,
+        end: usize,
+        protected: &[Range<usize>],
+    ) -> (Vec<usize>, Vec<usize>) {
         let mut paren = Vec::new();
         let mut bracket = Vec::new();
         let mut index = from;
+        let mut protected_index = protected.partition_point(|range| range.end <= from);
         while index < end {
+            while protected_index < protected.len() && protected[protected_index].end <= index {
+                protected_index += 1;
+            }
+            if let Some(range) = protected.get(protected_index) {
+                if range.start <= index {
+                    let skip_to = range.end.min(end);
+                    #[cfg(test)]
+                    record_scan_work(skip_to - index);
+                    index = skip_to;
+                    protected_index += 1;
+                    continue;
+                }
+            }
             #[cfg(test)]
             record_scan_work(1);
             match self.bytes[index] {
@@ -1285,10 +1473,19 @@ fn next_backtick_closes(source: &str) -> HashMap<usize, usize> {
 
 /// Offset of a block-level `<details` opening tag in `line`, if any.
 ///
-/// `line` starts at `line_start` in `source`; that context lets the inline-code
-/// check follow a span that opens on this line and closes on a later one.
-fn details_start(source: &str, line: &str, line_start: usize) -> Option<usize> {
-    let offset = find_open_tag_outside_inline_code(source, line, line_start)?;
+/// `line` starts at `line_start` in `source`; `blocks_before` is the block
+/// state before that line and `window` the shared paragraph window cache. The
+/// window context lets the inline-code check follow a span that opens on this
+/// line (or an earlier line of the paragraph) and closes on a later one.
+fn details_start(
+    source: &str,
+    line: &str,
+    line_start: usize,
+    blocks_before: &BlockState,
+    window: &mut Option<InlineCodeWindow>,
+) -> Option<usize> {
+    let offset =
+        find_open_tag_outside_inline_code(source, line, line_start, blocks_before, window)?;
     let prefix = &line[..offset];
     let mut indent = 0usize;
     for byte in prefix.bytes() {
@@ -1338,26 +1535,41 @@ fn span_contains(spans: &[Range<usize>], position: usize) -> bool {
 ///
 /// Inline code is literal text for pulldown-cmark, so a tag that only appears
 /// inside backticks must never hoist that code's content into a block.
-fn find_open_tag_outside_inline_code(source: &str, line: &str, line_start: usize) -> Option<usize> {
+///
+/// Spans that stay on the line are checked locally; a candidate that may be
+/// covered by a span crossing a line break is resolved against the
+/// block-aware paragraph window, which is built once per paragraph. That also
+/// covers a tag on a middle line of a multi-line span (a line with no backtick
+/// of its own), which is still literal code text per CommonMark.
+fn find_open_tag_outside_inline_code(
+    source: &str,
+    line: &str,
+    line_start: usize,
+    blocks_before: &BlockState,
+    window: &mut Option<InlineCodeWindow>,
+) -> Option<usize> {
     details::find_open_tag(line)?;
     let (line_spans, cross_line_open) = scan_inline_code(line);
-    let mut window_spans: Option<Vec<Range<usize>>> = None;
     let mut from = 0usize;
     while let Some(found) = details::find_open_tag(&line[from..]) {
         let position = from + found;
         let inside = if span_contains(&line_spans, position) {
             true
-        } else if cross_line_open.is_some_and(|start| start < position) {
-            // The tag follows an opener that no run on this line closes, so the
-            // span may continue on the next lines. Inline code never crosses a
-            // blank line, so the paragraph window resolves it.
-            let spans = window_spans.get_or_insert_with(|| {
-                let window = &source[line_start..paragraph_end(source, line_start)];
-                inline_code_spans(window)
-            });
-            span_contains(spans, position)
         } else {
-            false
+            // The tag follows an opener that no run on this line closes, or
+            // this line is a continuation of a paragraph whose cached window
+            // may hold a span covering the tag. Resolve it in the block-aware
+            // paragraph window.
+            let covers_line = window
+                .as_ref()
+                .is_some_and(|window| line_start >= window.start && line_start < window.end);
+            if cross_line_open.is_some_and(|start| start < position) || covers_line {
+                let window = inline_code_window(source, line_start, blocks_before, window);
+                let absolute = line_start + position;
+                span_contains(&window.spans, absolute - window.start)
+            } else {
+                false
+            }
         };
         if !inside {
             return Some(position);
@@ -1367,11 +1579,895 @@ fn find_open_tag_outside_inline_code(source: &str, line: &str, line_start: usize
     None
 }
 
+/// Return the cached inline-code window when it already covers the line at
+/// `line_start`; otherwise build it once from that line to the block-aware end
+/// of its paragraph.
+fn inline_code_window<'a>(
+    source: &str,
+    line_start: usize,
+    blocks_before: &BlockState,
+    slot: &'a mut Option<InlineCodeWindow>,
+) -> &'a InlineCodeWindow {
+    let reusable = slot
+        .as_ref()
+        .is_some_and(|window| line_start >= window.start && line_start < window.end);
+    if !reusable {
+        let end = inline_window_end(blocks_before, source, line_start);
+        let spans = inline_code_spans(&source[line_start..end]);
+        *slot = Some(InlineCodeWindow {
+            start: line_start,
+            end,
+            spans,
+        });
+    }
+    slot.as_ref().expect("inline-code window computed above")
+}
+
+/// Block-aware exclusive end offset of the inline-code window starting on the
+/// line at `line_start`.
+///
+/// `blocks_before` is the block state before that line is analysed. The window
+/// covers the paragraph the line belongs to: a code span may continue onto
+/// following lines of the same paragraph, but never past a blank line, a
+/// heading or thematic break, a fenced/indented/HTML block, or a new container
+/// or list item. A first line that is not paragraph prose (a fence, heading,
+/// HTML block, ...) is its own window, so an unmatched run there can never pair
+/// with a later line.
+fn inline_window_end(blocks_before: &BlockState, source: &str, line_start: usize) -> usize {
+    let mut blocks = blocks_before.clone();
+    let mut cursor = line_start;
+    let mut first = true;
+    loop {
+        let line_end = source[cursor..]
+            .find('\n')
+            .map_or(source.len(), |offset| cursor + offset);
+        let line = &source[cursor..line_end];
+        #[cfg(test)]
+        record_window_scan_work(line.len());
+        let before_containers = blocks.containers.len();
+        let analysis = blocks.analyze_line(line, HtmlStart::All);
+        let prose_line = analysis.action != LineAction::Code && blocks.paragraph_open;
+        if !prose_line {
+            // A blank line, code line, heading or other non-paragraph line ends
+            // the paragraph before it. A non-prose first line is its own window
+            // (without its trailing newline, so no span can cross it).
+            return if first { line_end } else { cursor };
+        }
+        if !first {
+            let continues = blocks.containers.len() == before_containers
+                && (analysis.lazy_continuation || analysis.matched_containers == before_containers);
+            if !continues {
+                return cursor;
+            }
+        }
+        if line_end == source.len() {
+            return source.len();
+        }
+        cursor = line_end + 1;
+        first = false;
+    }
+}
+
+/// Byte ranges of prose/HTML segments over which inline code may pair backtick
+/// runs.
+///
+/// The details close index protects tags inside inline code with these ranges
+/// so a literal stray backtick in one paragraph can never pair with a literal
+/// backtick in another paragraph (or across a heading, fence, new container or
+/// HTML block) and hide a real `<details>...</details>` pair. Within a
+/// paragraph (and within a multi-line HTML block, such as the body of a
+/// hoisted details block) spans may cross newlines per CommonMark, so those
+/// lines stay in one chunk.
+///
+/// Fenced, indented and raw-text HTML code lines are omitted: the details
+/// pre-pass protects them separately through its block scanner, which uses the
+/// same rules as `details_protected_end`.
+pub(crate) fn inline_code_chunks(source: &str) -> Vec<Range<usize>> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ChunkKind {
+        Prose,
+        Html,
+        Single,
+    }
+
+    // `protect` mirrors the RawTextOnly classification used for code ranges;
+    // `blocks` classifies paragraph/HTML boundaries for inline code pairing.
+    let mut blocks = BlockState::default();
+    let mut protect = BlockState::default();
+    let mut chunks = Vec::new();
+    let mut current: Option<(usize, ChunkKind)> = None;
+    let mut cursor = 0usize;
+    while cursor < source.len() {
+        let line_end = source[cursor..]
+            .find('\n')
+            .map_or(source.len(), |offset| cursor + offset);
+        let line = &source[cursor..line_end];
+        let raw_protected = protect.details_protected_end(line).is_some();
+        let before_containers = blocks.containers.len();
+        let analysis = blocks.analyze_line(line, HtmlStart::All);
+        let prose_line = analysis.action != LineAction::Code && blocks.paragraph_open;
+        let in_html_block = blocks.html_block.is_some();
+        let kind = if raw_protected {
+            None
+        } else if prose_line {
+            Some(ChunkKind::Prose)
+        } else if in_html_block {
+            Some(ChunkKind::Html)
+        } else {
+            // A single non-prose line: heading, thematic break, blank line, ...
+            Some(ChunkKind::Single)
+        };
+        let continues = match (current, kind) {
+            (Some((_, ChunkKind::Prose)), Some(ChunkKind::Prose)) => {
+                blocks.containers.len() == before_containers
+                    && (analysis.lazy_continuation
+                        || analysis.matched_containers == before_containers)
+            }
+            (Some((_, ChunkKind::Html)), Some(ChunkKind::Html)) => true,
+            _ => false,
+        };
+        if !continues {
+            if let Some((start, _)) = current.take() {
+                if cursor > start {
+                    chunks.push(start..cursor);
+                }
+            }
+            if let Some(kind) = kind {
+                current = Some((cursor, kind));
+            }
+        }
+        cursor = if line_end < source.len() {
+            line_end + 1
+        } else {
+            source.len()
+        };
+    }
+    if let Some((start, _)) = current {
+        if source.len() > start {
+            chunks.push(start..source.len());
+        }
+    }
+    chunks
+}
+
+/// Byte ranges on one prose line whose contents are Markdown/HTML slots rather
+/// than math prose: inline link/image destinations and titles (`](...)`),
+/// reference definitions (`[label]: dest "title"`), autolinks
+/// (`<https://...>`) and inline raw-HTML tags/comments.
+///
+/// In those slots `\(`/`\[` are either CommonMark backslash escapes that
+/// pulldown-cmark decodes to literal `(`/`[` (destinations, titles, reference
+/// definitions) or literal raw-HTML/autolink text; rewriting them to `$`/`$$`
+/// corrupts URLs, visible autolink text and emitted HTML. Inline code spans are
+/// skipped here because the scanner copies them verbatim separately.
+#[cfg(feature = "math")]
+fn protected_inline_ranges(line: &str) -> Vec<Range<usize>> {
+    #[cfg(test)]
+    record_scan_work(line.len());
+    #[cfg(test)]
+    record_protection_scan_work(line.len());
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if reference_definition_end(line).is_some() {
+        // A reference definition is never rendered itself; pulldown only uses
+        // its destination/title to resolve references. Protect the whole line
+        // so neither the label nor the destination/title can be rewritten.
+        return std::iter::once(0..line.len()).collect();
+    }
+    let (code_spans, _) = scan_inline_code(line);
+    let bytes = line.as_bytes();
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut open_brackets: Vec<usize> = Vec::new();
+    let mut code_index = 0usize;
+    let mut index = 0usize;
+    // Built lazily on the first `<`; O(line) once, so unterminated tag,
+    // autolink and comment candidates never rescan the rest of the line.
+    let mut scan_info: Option<LineScanInfo> = None;
+    // Overlapping invalid link tails could rescan the same suffix; cap their
+    // total work per line and conservatively protect the remainder.
+    let mut tail_work = 0usize;
+    while index < bytes.len() {
+        while code_index < code_spans.len() && code_spans[code_index].end <= index {
+            code_index += 1;
+        }
+        if let Some(span) = code_spans.get(code_index) {
+            if span.start <= index && index < span.end {
+                index = span.end;
+                continue;
+            }
+        }
+        match bytes[index] {
+            // CommonMark backslash escape: the next byte is literal text and
+            // cannot open a bracket, tag or destination.
+            b'\\' => index = (index + 2).min(bytes.len()),
+            b'[' => {
+                open_brackets.push(index);
+                index += 1;
+            }
+            b']' => {
+                let opened = open_brackets.pop().is_some();
+                if opened && bytes.get(index + 1) == Some(&b'(') {
+                    #[cfg(test)]
+                    let before_tail = tail_work;
+                    let tail = inline_link_tail_end(line, index + 2, &mut tail_work);
+                    #[cfg(test)]
+                    record_protection_scan_work(tail_work - before_tail);
+                    if tail_work > line.len().saturating_mul(8) {
+                        ranges.push(index + 1..line.len());
+                        break;
+                    }
+                    match tail {
+                        LinkTail::Complete(end) => {
+                            ranges.push(index + 1..end);
+                            index = end;
+                            continue;
+                        }
+                        LinkTail::Incomplete => {
+                            // Streaming frame cut inside an open destination or
+                            // title: protect the rest of the line so the
+                            // partial frame does not transiently rewrite it.
+                            ranges.push(index + 1..line.len());
+                            break;
+                        }
+                        LinkTail::Invalid => {}
+                    }
+                }
+                index += 1;
+            }
+            b'<' => {
+                let scan_info = scan_info.get_or_insert_with(|| LineScanInfo::new(line));
+                match inline_html_or_autolink_end(line, index, scan_info) {
+                    Some(InlineHtmlEnd::Complete(end)) => {
+                        ranges.push(index..end);
+                        index = end;
+                    }
+                    Some(InlineHtmlEnd::Incomplete) => {
+                        // Streaming frame cut inside an open tag, comment or
+                        // autolink: protect through end of line so the partial
+                        // frame stays byte-identical to the no-math control.
+                        ranges.push(index..line.len());
+                        break;
+                    }
+                    None => index += 1,
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    ranges
+}
+
+/// Absolute protected inline ranges overlapping the source slice
+/// `[from, to)`, sorted by start and non-overlapping.
+#[cfg(feature = "math")]
+fn protected_inline_in_range(source: &str, from: usize, to: usize) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    if from >= to {
+        return ranges;
+    }
+    let mut line_start = source[..from].rfind('\n').map_or(0, |pos| pos + 1);
+    while line_start < to && line_start < source.len() {
+        let line_end = source[line_start..]
+            .find('\n')
+            .map_or(source.len(), |offset| line_start + offset);
+        for range in protected_inline_ranges(&source[line_start..line_end]) {
+            let absolute = line_start + range.start..line_start + range.end;
+            if absolute.end > from && absolute.start < to {
+                ranges.push(absolute.start.max(from)..absolute.end.min(to));
+            }
+        }
+        if line_end >= to || line_end == source.len() {
+            break;
+        }
+        line_start = line_end + 1;
+    }
+    ranges
+}
+
+/// Result of parsing the `(...)` tail of an inline link or image.
+#[cfg(feature = "math")]
+enum LinkTail {
+    /// A complete `destination [title])` tail ending one past the closing `)`.
+    Complete(usize),
+    /// A syntactically plausible destination/title cut off by the end of the
+    /// line (streaming frame); protect through the end of the line.
+    Incomplete,
+    /// Not an inline destination/title; the surrounding text is prose.
+    Invalid,
+}
+
+/// Parse the inline link/image tail starting at `start` (just after `](`).
+///
+/// Mirrors CommonMark's inline link destination and optional title forms:
+/// `<...>` or a bare destination with balanced unescaped parentheses and
+/// backslash escapes, then an optional `"..."`, `'...'` or `(...)` title, then
+/// the closing `)`. `\(`/`\[` are escapes inside these slots and stay
+/// untouched for pulldown-cmark to decode.
+#[cfg(feature = "math")]
+fn inline_link_tail_end(line: &str, start: usize, work: &mut usize) -> LinkTail {
+    let bytes = line.as_bytes();
+    let mut index = start;
+    // Optional whitespace before the destination.
+    while matches!(bytes.get(index), Some(b' ' | b'\t')) {
+        *work = work.saturating_add(1);
+        index += 1;
+    }
+    // Destination.
+    if bytes.get(index) == Some(&b'<') {
+        index += 1;
+        let mut closed = false;
+        while index < bytes.len() {
+            *work = work.saturating_add(1);
+            match bytes[index] {
+                b'<' => return LinkTail::Invalid,
+                b'>' => {
+                    index += 1;
+                    closed = true;
+                    break;
+                }
+                b'\\' => index = (index + 2).min(bytes.len()),
+                _ => index += 1,
+            }
+        }
+        if !closed {
+            return LinkTail::Incomplete;
+        }
+    } else {
+        let dest_start = index;
+        let mut depth = 0usize;
+        while index < bytes.len() {
+            *work = work.saturating_add(1);
+            match bytes[index] {
+                b'\\' => index = (index + 2).min(bytes.len()),
+                b' ' | b'\t' => break,
+                b'(' => {
+                    depth += 1;
+                    index += 1;
+                }
+                b')' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                    index += 1;
+                }
+                byte if byte < 0x20 || byte == 0x7f => return LinkTail::Invalid,
+                _ => index += 1,
+            }
+        }
+        if index == bytes.len() {
+            // Cut off inside the destination (balanced or still nested).
+            return LinkTail::Incomplete;
+        }
+        if depth != 0 {
+            return LinkTail::Invalid;
+        }
+        let _ = dest_start;
+    }
+    // Optional whitespace before an optional title.
+    while matches!(bytes.get(index), Some(b' ' | b'\t')) {
+        *work = work.saturating_add(1);
+        index += 1;
+    }
+    if index == bytes.len() {
+        return LinkTail::Incomplete;
+    }
+    // Optional title.
+    let close = match bytes[index] {
+        b'"' => Some(b'"'),
+        b'\'' => Some(b'\''),
+        b'(' => Some(b')'),
+        _ => None,
+    };
+    if let Some(close) = close {
+        index += 1;
+        let mut closed = false;
+        while index < bytes.len() {
+            *work = work.saturating_add(1);
+            match bytes[index] {
+                b'\\' => index = (index + 2).min(bytes.len()),
+                byte if byte == close => {
+                    index += 1;
+                    closed = true;
+                    break;
+                }
+                _ => index += 1,
+            }
+        }
+        if !closed {
+            return LinkTail::Incomplete;
+        }
+        while matches!(bytes.get(index), Some(b' ' | b'\t')) {
+            *work = work.saturating_add(1);
+            index += 1;
+        }
+        if index == bytes.len() {
+            return LinkTail::Incomplete;
+        }
+    }
+    if bytes.get(index) == Some(&b')') {
+        LinkTail::Complete(index + 1)
+    } else {
+        LinkTail::Invalid
+    }
+}
+
+/// End offset (one past the final `>`) of an autolink or inline raw-HTML
+/// construct starting at `<` at `start`, or `None` when the `<` is ordinary
+/// prose (for example a comparison operator).
+///
+/// Covers URI/email autolinks, inline open/closing HTML tags with quoted
+/// attribute values containing `>`, comments, CDATA sections, declarations
+/// and processing instructions. LaTeX delimiters inside these are literal
+/// text and must not be rewritten.
+/// One-past-end position for a completed autolink or inline raw-HTML
+/// construct, or a streaming-prefix marker: an unterminated tag/comment/
+/// autolink that runs to the end of the line and must be protected verbatim.
+#[cfg(feature = "math")]
+enum InlineHtmlEnd {
+    Complete(usize),
+    Incomplete,
+}
+
+/// Near-`<` lookup tables for one line, built in a single reverse pass so
+/// every unterminated `<` candidate is resolved in O(1) instead of rescanning
+/// the remainder of the line.
+///
+/// Without this, a line like `"<a title=\"".repeat(n)` (or the bare-tag,
+/// single-quote, autolink and comment variants) rescanned the whole suffix per
+/// `<`, making the LaTeX protection scan O(line²) and stalling the parse for
+/// seconds at ~320 KB. Entries are absolute byte offsets; `SCAN_NONE` means
+/// "not present at or after this position". `tag_end[pos]` is the quote-aware
+/// result of scanning an open-tag body from `pos` to its unquoted `>`.
+#[cfg(feature = "math")]
+struct LineScanInfo {
+    next_gt: Vec<u32>,
+    next_email_bad: Vec<u32>,
+    next_at: Vec<u32>,
+    next_comment: Vec<u32>,
+    next_cdata: Vec<u32>,
+    next_pi: Vec<u32>,
+    next_attr_hint: Vec<u32>,
+    tag_end: Vec<u32>,
+}
+
+#[cfg(feature = "math")]
+const SCAN_NONE: u32 = u32::MAX;
+
+#[cfg(feature = "math")]
+impl LineScanInfo {
+    fn new(line: &str) -> Self {
+        let bytes = line.as_bytes();
+        let n = bytes.len();
+        #[cfg(test)]
+        record_protection_scan_work(n.saturating_mul(8));
+        let mut next_gt = vec![SCAN_NONE; n + 1];
+        let mut next_email_bad = vec![SCAN_NONE; n + 1];
+        let mut next_at = vec![SCAN_NONE; n + 1];
+        let mut next_comment = vec![SCAN_NONE; n + 1];
+        let mut next_cdata = vec![SCAN_NONE; n + 1];
+        let mut next_pi = vec![SCAN_NONE; n + 1];
+        let mut next_attr_hint = vec![SCAN_NONE; n + 1];
+        let mut tag_end = vec![SCAN_NONE; n + 1];
+        let mut last_quote: Option<(u8, u32)> = None;
+        let mut last_single = SCAN_NONE;
+        for pos in (0..n).rev() {
+            let byte = bytes[pos];
+            let cur = pos as u32;
+            next_gt[pos] = if byte == b'>' { cur } else { next_gt[pos + 1] };
+            next_email_bad[pos] = if byte <= b' ' || byte == b'<' || byte == b'>' || byte == 0x7f {
+                cur
+            } else {
+                next_email_bad[pos + 1]
+            };
+            next_at[pos] = if byte == b'@' { cur } else { next_at[pos + 1] };
+            next_comment[pos] = if bytes[pos..].starts_with(b"-->") {
+                cur
+            } else {
+                next_comment[pos + 1]
+            };
+            next_cdata[pos] = if bytes[pos..].starts_with(b"]]>") {
+                cur
+            } else {
+                next_cdata[pos + 1]
+            };
+            next_pi[pos] = if bytes[pos..].starts_with(b"?>") {
+                cur
+            } else {
+                next_pi[pos + 1]
+            };
+            next_attr_hint[pos] = if matches!(byte, b'=' | b'"' | b'\'') {
+                cur
+            } else {
+                next_attr_hint[pos + 1]
+            };
+            let next_double = match last_quote {
+                Some((b'"', at)) => at,
+                _ => SCAN_NONE,
+            };
+            let next_single = last_single;
+            if byte == b'"' {
+                last_quote = Some((b'"', cur));
+            }
+            if byte == b'\'' {
+                last_single = cur;
+            }
+            tag_end[pos] = match byte {
+                b'>' => cur + 1,
+                b'"' => {
+                    if next_double != SCAN_NONE {
+                        tag_end[next_double as usize + 1]
+                    } else {
+                        SCAN_NONE
+                    }
+                }
+                b'\'' => {
+                    if next_single != SCAN_NONE {
+                        tag_end[next_single as usize + 1]
+                    } else {
+                        SCAN_NONE
+                    }
+                }
+                _ => tag_end[pos + 1],
+            };
+        }
+        Self {
+            next_gt,
+            next_email_bad,
+            next_at,
+            next_comment,
+            next_cdata,
+            next_pi,
+            next_attr_hint,
+            tag_end,
+        }
+    }
+
+    fn at(&self, table: &[u32], position: usize) -> u32 {
+        table.get(position).copied().unwrap_or(SCAN_NONE)
+    }
+
+    fn next_gt(&self, from: usize) -> Option<usize> {
+        match self.at(&self.next_gt, from) {
+            SCAN_NONE => None,
+            value => Some(value as usize),
+        }
+    }
+}
+
+/// End of an autolink or inline raw-HTML construct starting at `<` at `start`,
+/// or `None` when the `<` is ordinary prose (for example a comparison
+/// operator).
+///
+/// Covers URI/email autolinks, inline open/closing HTML tags with quoted
+/// attribute values containing `>`, comments, CDATA sections, declarations
+/// and processing instructions. LaTeX delimiters inside these are literal
+/// text and must not be rewritten. Unterminated open tags with attribute-like
+/// syntax (`=`/quotes), comments, CDATA/PI/declarations and URI/email autolink
+/// prefixes that run to the end of the line are reported as `Incomplete` so
+/// streaming frames stay verbatim until the construct closes.
+///
+/// All suffix lookups go through `LineScanInfo`: work per `<` is O(tag name /
+/// autolink scheme) plus O(1), never a rescan of the remaining line.
+#[cfg(feature = "math")]
+fn inline_html_or_autolink_end(
+    line: &str,
+    start: usize,
+    info: &LineScanInfo,
+) -> Option<InlineHtmlEnd> {
+    let bytes = line.as_bytes();
+    debug_assert_eq!(bytes.get(start), Some(&b'<'));
+    let rest = &line[start + 1..];
+    let rb = rest.as_bytes();
+    let first = *rb.first()?;
+    match first {
+        b'!' => {
+            if rest.starts_with("!--") {
+                let marker = info.at(&info.next_comment, start + 4);
+                return if marker == SCAN_NONE {
+                    Some(InlineHtmlEnd::Incomplete)
+                } else {
+                    #[cfg(test)]
+                    record_protection_scan_work(1);
+                    Some(InlineHtmlEnd::Complete(marker as usize + 3))
+                };
+            }
+            if rest.starts_with("![CDATA[") {
+                let marker = info.at(&info.next_cdata, start + 9);
+                return if marker == SCAN_NONE {
+                    Some(InlineHtmlEnd::Incomplete)
+                } else {
+                    #[cfg(test)]
+                    record_protection_scan_work(1);
+                    Some(InlineHtmlEnd::Complete(marker as usize + 3))
+                };
+            }
+            if rb.get(1).is_some_and(|byte| byte.is_ascii_alphabetic()) {
+                return match info.next_gt(start + 1) {
+                    Some(gt) => {
+                        #[cfg(test)]
+                        record_protection_scan_work(1);
+                        Some(InlineHtmlEnd::Complete(gt + 1))
+                    }
+                    None => Some(InlineHtmlEnd::Incomplete),
+                };
+            }
+            None
+        }
+        b'?' => {
+            let marker = info.at(&info.next_pi, start + 2);
+            if marker == SCAN_NONE {
+                Some(InlineHtmlEnd::Incomplete)
+            } else {
+                #[cfg(test)]
+                record_protection_scan_work(1);
+                Some(InlineHtmlEnd::Complete(marker as usize + 2))
+            }
+        }
+        b'/' => {
+            let mut index = 1usize;
+            if !rb.get(index).is_some_and(|byte| byte.is_ascii_alphabetic()) {
+                return None;
+            }
+            index += 1;
+            while rb
+                .get(index)
+                .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+            {
+                index += 1;
+            }
+            let name_end = index;
+            while matches!(rb.get(index), Some(b' ' | b'\t')) {
+                index += 1;
+            }
+            #[cfg(test)]
+            record_protection_scan_work(index + 1);
+            if rb.get(index) == Some(&b'>') {
+                return Some(InlineHtmlEnd::Complete(start + 1 + index + 1));
+            }
+            // Closing tag cut off at end of line: `</a` / `</a ` is a
+            // streaming prefix when no other `<` begins before EOL.
+            if rb.get(name_end).is_some_and(|b| *b == b' ' || *b == b'\t')
+                && !rb[name_end..].contains(&b'<')
+            {
+                return Some(InlineHtmlEnd::Incomplete);
+            }
+            None
+        }
+        byte if byte.is_ascii_alphabetic() => {
+            // URI autolink: a 2-32 byte scheme followed by ':' and non-space,
+            // non-'<' characters up to '>'.
+            let mut scheme_end = 0usize;
+            while rb.get(scheme_end).is_some_and(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'.' | b'-')
+            }) {
+                scheme_end += 1;
+            }
+            #[cfg(test)]
+            record_protection_scan_work(scheme_end);
+            if (2..=32).contains(&scheme_end) && rb.get(scheme_end) == Some(&b':') {
+                let mut cursor = scheme_end + 1;
+                loop {
+                    match rb.get(cursor) {
+                        Some(&b'>') => {
+                            #[cfg(test)]
+                            record_protection_scan_work(cursor - scheme_end);
+                            return Some(InlineHtmlEnd::Complete(start + 1 + cursor + 1));
+                        }
+                        Some(&byte) if byte <= b' ' || byte == b'<' || byte == 0x7f => {
+                            #[cfg(test)]
+                            record_protection_scan_work(cursor - scheme_end);
+                            break;
+                        }
+                        Some(_) => cursor += 1,
+                        None => {
+                            #[cfg(test)]
+                            record_protection_scan_work(cursor - scheme_end);
+                            return Some(InlineHtmlEnd::Incomplete);
+                        }
+                    }
+                }
+            }
+            // Email autolink `<local@domain>`: the inner text must contain '@'
+            // and no whitespace/control/'<' before the first '>'. Resolved in
+            // O(1) from the lookup tables.
+            if let Some(gt) = info.next_gt(start + 1) {
+                let bad = info.at(&info.next_email_bad, start + 1) as usize;
+                let at = info.at(&info.next_at, start + 1);
+                if gt > start + 1 && bad == gt && at != SCAN_NONE && (at as usize) < gt {
+                    #[cfg(test)]
+                    record_protection_scan_work(1);
+                    return Some(InlineHtmlEnd::Complete(gt + 1));
+                }
+            } else {
+                // Unterminated autolink prefix: `local@domain` running to EOL
+                // with no whitespace or '<'.
+                let bad = info.at(&info.next_email_bad, start + 1);
+                let at = info.at(&info.next_at, start + 1);
+                if bad == SCAN_NONE && at != SCAN_NONE && (at as usize) > start + 1 {
+                    #[cfg(test)]
+                    record_protection_scan_work(1);
+                    return Some(InlineHtmlEnd::Incomplete);
+                }
+            }
+            // Inline HTML open tag: name, boundary, then quoted attributes up
+            // to the matching unquoted '>' (or an unterminated streaming tag).
+            let mut name_end = 0usize;
+            while rb
+                .get(name_end)
+                .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+            {
+                name_end += 1;
+            }
+            #[cfg(test)]
+            record_protection_scan_work(name_end);
+            if !matches!(rb.get(name_end), Some(b' ' | b'\t' | b'/' | b'>')) {
+                return None;
+            }
+            let boundary = start + 1 + name_end;
+            let end = info.at(&info.tag_end, boundary);
+            if end != SCAN_NONE {
+                return Some(InlineHtmlEnd::Complete(end as usize));
+            }
+            // Only treat an unterminated tag as a streaming prefix when its
+            // attribute area looks like attributes (`=`, quotes); bare prose
+            // such as `Compare <a and \(x\)` keeps its math.
+            if info.at(&info.next_attr_hint, boundary) != SCAN_NONE {
+                return Some(InlineHtmlEnd::Incomplete);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Length of a valid link reference definition at the start of `line`.
+#[cfg(feature = "math")]
+fn reference_definition_end(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut index = 0usize;
+    let mut indent = 0usize;
+    while index < bytes.len() && bytes[index] == b' ' && indent < 4 {
+        index += 1;
+        indent += 1;
+    }
+    if indent > 3 || bytes.get(index) != Some(&b'[') {
+        return None;
+    }
+    // Label: non-empty, up to 999 chars, no unescaped '[' or ']'.
+    index += 1;
+    let label_start = index;
+    let mut label_chars = 0usize;
+    let mut label_closed = false;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => {
+                index = (index + 2).min(bytes.len());
+                label_chars += 1;
+            }
+            b'[' => return None,
+            b']' => {
+                label_closed = true;
+                break;
+            }
+            _ => {
+                index += 1;
+                label_chars += 1;
+            }
+        }
+        if label_chars > 999 {
+            return None;
+        }
+    }
+    if !label_closed || index == label_start || label_chars == 0 {
+        return None;
+    }
+    index += 1;
+    if bytes.get(index) != Some(&b':') {
+        return None;
+    }
+    index += 1;
+    while matches!(bytes.get(index), Some(b' ' | b'\t')) {
+        index += 1;
+    }
+    // Destination.
+    if bytes.get(index) == Some(&b'<') {
+        index += 1;
+        let mut closed = false;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'<' => return None,
+                b'>' => {
+                    index += 1;
+                    closed = true;
+                    break;
+                }
+                b'\\' => index = (index + 2).min(bytes.len()),
+                _ => index += 1,
+            }
+        }
+        if !closed {
+            return Some(line.len());
+        }
+    } else {
+        let dest_start = index;
+        let mut depth = 0usize;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'\\' => index = (index + 2).min(bytes.len()),
+                b' ' | b'\t' => break,
+                b'(' => {
+                    depth += 1;
+                    index += 1;
+                }
+                b')' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                    index += 1;
+                }
+                b'<' => return None,
+                byte if byte < 0x20 || byte == 0x7f => return None,
+                _ => index += 1,
+            }
+        }
+        if index == dest_start {
+            // `[label]:` with no destination on this line.
+            return None;
+        }
+        if index == bytes.len() {
+            return (depth == 0).then_some(line.len());
+        }
+        if depth != 0 {
+            return None;
+        }
+    }
+    // Optional title after whitespace; nothing else may follow.
+    while matches!(bytes.get(index), Some(b' ' | b'\t')) {
+        index += 1;
+    }
+    if index == bytes.len() {
+        return Some(line.len());
+    }
+    let close = match bytes[index] {
+        b'"' => Some(b'"'),
+        b'\'' => Some(b'\''),
+        b'(' => Some(b')'),
+        _ => None,
+    };
+    let close = close?;
+    index += 1;
+    let mut closed = false;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index = (index + 2).min(bytes.len()),
+            byte if byte == close => {
+                index += 1;
+                closed = true;
+                break;
+            }
+            _ => index += 1,
+        }
+    }
+    if !closed {
+        // Streaming frame cut inside an open reference title: the line is not
+        // rendered as prose, so protect it until the frame completes.
+        return Some(line.len());
+    }
+    while matches!(bytes.get(index), Some(b' ' | b'\t')) {
+        index += 1;
+    }
+    (index == bytes.len()).then_some(line.len())
+}
+
 /// End of the paragraph that starts at `start`: the offset of the next blank
 /// line, or the end of the source.
+#[cfg(test)]
 fn paragraph_end(source: &str, start: usize) -> usize {
     let mut cursor = start;
     while let Some(offset) = source[cursor..].find('\n') {
+        #[cfg(test)]
+        record_window_scan_work(offset + 1);
         let next = cursor + offset + 1;
         if next >= source.len() {
             return source.len();
@@ -1398,6 +2494,8 @@ pub(crate) fn inline_code_spans(text: &str) -> Vec<Range<usize>> {
 /// A backtick run opens a code span only when a later run of exactly the same
 /// length closes it (CommonMark); an unmatched run is literal text.
 fn scan_inline_code(text: &str) -> (Vec<Range<usize>>, Option<usize>) {
+    #[cfg(test)]
+    record_window_scan_work(text.len());
     let bytes = text.as_bytes();
     let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut index = 0usize;
@@ -1799,7 +2897,7 @@ fn latex_text(span: &InlineSpan) -> String {
 mod tests {
     use super::{
         details_start, fence_closes, fence_opens, inline_code_spans, paragraph_end, preprocess,
-        scan_inline_code, span_contains,
+        scan_inline_code, span_contains, BlockState,
     };
     #[cfg(feature = "math")]
     use crate::ir::{InlineKind, InlineSpan, InlineStyle};
@@ -1973,17 +3071,29 @@ mod tests {
     fn details_start_skips_inline_code_occurrences() {
         // A tag after a closed code span still opens a details block.
         let source = "a `x` <details>";
-        assert_eq!(details_start(source, source, 0), Some(6));
+        assert_eq!(
+            details_start(source, source, 0, &BlockState::default(), &mut None),
+            Some(6)
+        );
         // A tag inside a same-line code span never does.
         let source = "`<details><summary>S</summary>b</details>`";
-        assert_eq!(details_start(source, source, 0), None);
+        assert_eq!(
+            details_start(source, source, 0, &BlockState::default(), &mut None),
+            None
+        );
         // A span may continue on the next line and still cover the tag.
         let source = "`a <details><summary>S</summary>b</details>\nc`\n";
         let line = &source[..source.find('\n').expect("first line")];
-        assert_eq!(details_start(source, line, 0), None);
+        assert_eq!(
+            details_start(source, line, 0, &BlockState::default(), &mut None),
+            None
+        );
         // A tag in a later code span is skipped in favour of a real one.
         let source = "`<details>` and <details><summary>S</summary>b</details>";
-        assert_eq!(details_start(source, source, 0), Some(16));
+        assert_eq!(
+            details_start(source, source, 0, &BlockState::default(), &mut None),
+            Some(16)
+        );
     }
 
     /// `find_open_tag_outside_inline_code` resolves span membership by binary
