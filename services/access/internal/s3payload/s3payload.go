@@ -13,6 +13,7 @@
 package s3payload
 
 import (
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -230,6 +231,7 @@ type Stats struct {
 }
 
 type verifiedContentEntry struct {
+	key    string
 	etag   string
 	length int64
 	digest []byte
@@ -249,7 +251,8 @@ type Service struct {
 	sweepMu         sync.Mutex
 	lastUploadSweep time.Time
 	verifiedMu      sync.Mutex
-	verified        map[string]verifiedContentEntry
+	verified        map[string]*list.Element
+	verifiedOrder   *list.List
 }
 
 // New validates the configuration and builds the SigV4 client. It deliberately
@@ -287,14 +290,15 @@ func New(ctx context.Context, cfg Config, st *store.Store, logger *slog.Logger) 
 	}
 	client := s3.New(options)
 	return &Service{
-		store:       st,
-		client:      client,
-		presigner:   s3.NewPresignClient(client),
-		logger:      logger,
-		config:      normalized,
-		now:         normalized.Now,
-		destination: destinationOf(normalized),
-		verified:    make(map[string]verifiedContentEntry),
+		store:         st,
+		client:        client,
+		presigner:     s3.NewPresignClient(client),
+		logger:        logger,
+		config:        normalized,
+		now:           normalized.Now,
+		destination:   destinationOf(normalized),
+		verified:      make(map[string]*list.Element),
+		verifiedOrder: list.New(),
 	}, nil
 }
 
@@ -305,19 +309,28 @@ func (s *Service) rememberVerifiedContent(key, etag string, length int64, digest
 	s.verifiedMu.Lock()
 	defer s.verifiedMu.Unlock()
 	if s.verified == nil {
-		s.verified = make(map[string]verifiedContentEntry)
+		s.verified = make(map[string]*list.Element)
+		s.verifiedOrder = list.New()
 	}
-	if _, exists := s.verified[key]; !exists && len(s.verified) >= maxVerifiedContentCache {
-		for victim := range s.verified {
-			delete(s.verified, victim)
-			break
-		}
-	}
-	s.verified[key] = verifiedContentEntry{
+	entry := verifiedContentEntry{
+		key:    key,
 		etag:   etag,
 		length: length,
 		digest: append([]byte(nil), digest...),
 	}
+	if elem, exists := s.verified[key]; exists {
+		elem.Value = entry
+		s.verifiedOrder.MoveToFront(elem)
+		return
+	}
+	if len(s.verified) >= maxVerifiedContentCache {
+		if oldest := s.verifiedOrder.Back(); oldest != nil {
+			victim := oldest.Value.(verifiedContentEntry)
+			delete(s.verified, victim.key)
+			s.verifiedOrder.Remove(oldest)
+		}
+	}
+	s.verified[key] = s.verifiedOrder.PushFront(entry)
 }
 
 func (s *Service) lookupVerifiedContent(key, etag string, length int64) ([]byte, bool) {
@@ -326,10 +339,15 @@ func (s *Service) lookupVerifiedContent(key, etag string, length int64) ([]byte,
 	}
 	s.verifiedMu.Lock()
 	defer s.verifiedMu.Unlock()
-	entry, ok := s.verified[key]
-	if !ok || entry.etag != etag || entry.length != length {
+	elem, ok := s.verified[key]
+	if !ok {
 		return nil, false
 	}
+	entry := elem.Value.(verifiedContentEntry)
+	if entry.etag != etag || entry.length != length {
+		return nil, false
+	}
+	s.verifiedOrder.MoveToFront(elem)
 	return append([]byte(nil), entry.digest...), true
 }
 
@@ -338,7 +356,10 @@ func (s *Service) forgetVerifiedContent(key string) {
 		return
 	}
 	s.verifiedMu.Lock()
-	delete(s.verified, key)
+	if elem, ok := s.verified[key]; ok {
+		delete(s.verified, key)
+		s.verifiedOrder.Remove(elem)
+	}
 	s.verifiedMu.Unlock()
 }
 

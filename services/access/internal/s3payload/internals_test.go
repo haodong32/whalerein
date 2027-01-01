@@ -361,13 +361,28 @@ func TestVerifiedContentCacheGuardsAndEviction(t *testing.T) {
 		t.Fatal("empty key returned hit")
 	}
 
-	// Fill to capacity + 1 to exercise bounded eviction.
-	for i := 0; i <= maxVerifiedContentCache; i++ {
-		service.rememberVerifiedContent("key-"+string(rune(i/256+1))+"-"+string(rune(i%256+1)), `"e"`, 4, digest)
+	// Fill to capacity + 1 to exercise bounded LRU eviction: touch key-0 so
+	// key-1 becomes least-recently-used and is evicted first.
+	keyAt := func(i int) string {
+		return "key-" + string(rune(i/256+1)) + "-" + string(rune(i%256+1))
 	}
-	if len(service.verified) > maxVerifiedContentCache {
-		t.Fatalf("verified cache grew past cap: %d > %d", len(service.verified), maxVerifiedContentCache)
+	for i := 0; i < maxVerifiedContentCache; i++ {
+		service.rememberVerifiedContent(keyAt(i), `"e"`, 4, digest)
 	}
+	if _, ok := service.lookupVerifiedContent(keyAt(0), `"e"`, 4); !ok {
+		t.Fatal("expected key-0 hit before eviction")
+	}
+	service.rememberVerifiedContent(keyAt(maxVerifiedContentCache), `"e"`, 4, digest)
+	if len(service.verified) != maxVerifiedContentCache {
+		t.Fatalf("verified cache size = %d, want %d", len(service.verified), maxVerifiedContentCache)
+	}
+	if _, ok := service.lookupVerifiedContent(keyAt(0), `"e"`, 4); !ok {
+		t.Fatal("recently touched key-0 was evicted")
+	}
+	if _, ok := service.lookupVerifiedContent(keyAt(1), `"e"`, 4); ok {
+		t.Fatal("least-recently-used key-1 was not evicted")
+	}
+	service.rememberVerifiedContent("target", `"e1"`, 4, digest)
 	service.rememberVerifiedContent("target", `"e1"`, 4, digest)
 	if _, ok := service.lookupVerifiedContent("target", `"e2"`, 4); ok {
 		t.Fatal("mismatched etag returned hit")
