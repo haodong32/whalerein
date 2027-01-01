@@ -147,7 +147,7 @@ func (s *Service) verifyStoredObject(ctx context.Context, object store.PayloadOb
 	if head.Length != object.Length {
 		return fmt.Errorf("%w: %w", ErrFailed, ErrLengthMismatch)
 	}
-	length, digest, err := s.storedObjectDigest(ctx, object.UploadKey, object.Length)
+	length, digest, etag, err := s.storedObjectDigest(ctx, object.UploadKey, object.Length)
 	if err != nil {
 		if classifyProviderError(err) == providerNotFound {
 			return fmt.Errorf("%w: provider object disappeared during content verification", ErrUnavailable)
@@ -157,7 +157,7 @@ func (s *Service) verifyStoredObject(ctx context.Context, object store.PayloadOb
 	if err := matchStoredContent(object, head, length, digest); err != nil {
 		return err
 	}
-	s.rememberVerifiedContent(object.UploadKey, head.ETag, length, digest)
+	s.rememberVerifiedContent(object.UploadKey, etag, length, digest)
 	return nil
 }
 

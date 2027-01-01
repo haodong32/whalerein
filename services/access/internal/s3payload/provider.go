@@ -218,24 +218,26 @@ func (s *Service) headObject(ctx context.Context, key string) (providerHead, boo
 }
 
 // storedObjectDigest streams the actual stored bytes of one provider object and
-// returns their exact byte length (bounded to one byte past expectedLength) and
-// SHA-256 digest. It is the only content evidence Access accepts: the digest
-// metadata written at CreateMultipartUpload is self-attested and never proves
-// what bytes the provider actually stored. A body read failure is returned to
-// the caller so an unreachable provider stays pending rather than being
-// published or deleted on a guess.
-func (s *Service) storedObjectDigest(ctx context.Context, key string, expectedLength int64) (int64, []byte, error) {
-	callCtx, cancel := s.providerContext(ctx, s.config.ReadTimeout)
+// returns their exact byte length (bounded to one byte past expectedLength),
+// SHA-256 digest, and the response ETag of the exact version hashed. It uses
+// the larger of ReadTimeout and UploadTimeout so large ciphertext bodies do
+// not time out under the short metadata-read budget.
+func (s *Service) storedObjectDigest(ctx context.Context, key string, expectedLength int64) (int64, []byte, string, error) {
+	timeout := s.config.ReadTimeout
+	if s.config.UploadTimeout > timeout {
+		timeout = s.config.UploadTimeout
+	}
+	callCtx, cancel := s.providerContext(ctx, timeout)
 	defer cancel()
 	out, err := s.client.GetObject(callCtx, &s3.GetObjectInput{
 		Bucket: aws.String(s.config.Bucket),
 		Key:    aws.String(key),
 	})
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, "", err
 	}
 	if out.Body == nil {
-		return 0, nil, fmt.Errorf("%w: get object returned no body", ErrUnavailable)
+		return 0, nil, "", fmt.Errorf("%w: get object returned no body", ErrUnavailable)
 	}
 	defer func() { _ = out.Body.Close() }()
 	limit := expectedLength + 1
@@ -245,9 +247,9 @@ func (s *Service) storedObjectDigest(ctx context.Context, key string, expectedLe
 	hasher := sha256.New()
 	length, err := io.Copy(hasher, io.LimitReader(out.Body, limit))
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, "", err
 	}
-	return length, hasher.Sum(nil), nil
+	return length, hasher.Sum(nil), strings.TrimSpace(aws.ToString(out.ETag)), nil
 }
 
 // metadataDigest decodes the ciphertext digest from provider metadata. It

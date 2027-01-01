@@ -620,12 +620,16 @@ func (f *fakeS3) getObject(w http.ResponseWriter, r *http.Request, key string) {
 	}
 	f.mu.Lock()
 	body, ok := f.objects[key]
+	etag := f.etags[key]
 	f.mu.Unlock()
 	if !ok {
 		writeS3Error(w, http.StatusNotFound, "NoSuchKey")
 		return
 	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	if etag != "" {
+		w.Header().Set("ETag", etag)
+	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)

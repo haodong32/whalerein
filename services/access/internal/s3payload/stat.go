@@ -52,7 +52,7 @@ func (s *Service) Stat(ctx context.Context, objectID string, now time.Time) (Obj
 	if digest, ok := s.lookupVerifiedContent(object.UploadKey, head.ETag, head.Length); ok {
 		return ObjectStat{Length: head.Length, Found: true, SHA256: digest}, nil
 	}
-	length, digest, err := s.storedObjectDigest(ctx, object.UploadKey, object.Length)
+	length, digest, etag, err := s.storedObjectDigest(ctx, object.UploadKey, object.Length)
 	if err != nil {
 		if classifyProviderError(err) == providerNotFound {
 			s.forgetVerifiedContent(object.UploadKey)
@@ -61,7 +61,7 @@ func (s *Service) Stat(ctx context.Context, objectID string, now time.Time) (Obj
 		return ObjectStat{}, unavailableError("read stored object", err)
 	}
 	if length == head.Length {
-		s.rememberVerifiedContent(object.UploadKey, head.ETag, length, digest)
+		s.rememberVerifiedContent(object.UploadKey, etag, length, digest)
 	}
 	return ObjectStat{Length: length, Found: true, SHA256: digest}, nil
 }
