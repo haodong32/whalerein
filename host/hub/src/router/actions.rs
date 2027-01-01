@@ -1549,8 +1549,12 @@ impl Hub {
             .transpose()?;
         let instances = if let Some(scoped) = &scoped {
             let instance = self.instance_for_session(&binding.authority, scoped)?;
-            if scoped.stale
-                || scoped.incarnation != instance.incarnation
+            // Partial inventory crawls keep unobserved tail rows active but
+            // mark them stale until the next complete crawl; they stay visible
+            // in the session list and may still have pending approvals. A
+            // genuinely removed/inactive or unauthorized row is rejected by
+            // `is_visible`, and a re-attached Agent by the incarnation check.
+            if scoped.incarnation != instance.incarnation
                 || !self.inventory.is_visible(authority, &instance, scoped)?
             {
                 return Err(HubError::ScopeDenied);
@@ -1575,17 +1579,25 @@ impl Hub {
                 instance.visibility_generation,
             ) {
                 Ok(attached) => attached.connection.clone(),
-                Err(HubError::Offline | HubError::AgentConflict) if scoped.is_none() => continue,
+                // Unscoped aggregation is best-effort per instance: a fence
+                // failure for one Agent (offline, conflicted, unchecked or
+                // stale generation) must not hide healthy siblings' approvals.
+                Err(_) if scoped.is_none() => continue,
                 Err(error) => return Err(error),
             };
-            let _permit = self.isolation.try_begin_operation(&instance.public_id)?;
+            let _permit = match self.isolation.try_begin_operation(&instance.public_id) {
+                Ok(permit) => permit,
+                Err(HubError::Busy) if scoped.is_none() => continue,
+                Err(error) => return Err(error),
+            };
             // An unscoped read aggregates every shared Agent, so it is
-            // best-effort per instance: one hung or broken adapter must not
-            // hide the other Agents' pending approvals (the phone would show an
-            // empty "Host offline" inbox until that Agent recovers). Bound each
-            // instance by the inventory deadline under the request's total
-            // deadline and skip the offender. A scoped read targets exactly one
-            // Agent and keeps its fatal semantics.
+            // best-effort per instance: one hung, broken, or operation-saturated
+            // adapter must not hide the other Agents' pending approvals (the
+            // phone would show an empty "Host offline" inbox until that Agent
+            // recovers). Bound each instance by the inventory deadline under the
+            // request's total deadline and skip the offender. A scoped read
+            // targets exactly one Agent and keeps its fatal semantics,
+            // including a saturated operation budget.
             let instance_deadline = if scoped.is_some() {
                 deadline
             } else {
@@ -1602,15 +1614,25 @@ impl Hub {
                 Ok(Err(error)) => return Err(approval_list_error(error)),
                 Err(_) => return Err(HubError::Offline),
             };
+            // Authority/grant changes invalidate the whole request. An
+            // instance that became unpublishable while its approvals RPC was
+            // in flight (unchecked, re-attached or generation-changed) is a
+            // per-instance fence failure: skip it in the unscoped aggregate,
+            // but keep scoped reads fatal so the caller retries that Agent.
             if self.authority.require()? != binding
                 || self.grants.authenticate(&binding, device)?.grant_id != grant.grant_id
-                || !self.registry.is_publishable(
-                    authority,
-                    &instance.public_id,
-                    &instance.incarnation,
-                    instance.visibility_generation,
-                )
             {
+                return Err(HubError::StaleTarget);
+            }
+            if !self.registry.is_publishable(
+                authority,
+                &instance.public_id,
+                &instance.incarnation,
+                instance.visibility_generation,
+            ) {
+                if scoped.is_none() {
+                    continue;
+                }
                 return Err(HubError::StaleTarget);
             }
             for request in pending {
@@ -1627,8 +1649,11 @@ impl Hub {
                 else {
                     continue;
                 };
-                if row.stale
-                    || row.incarnation != instance.incarnation
+                // The unobserved tail of a partial crawl is stale but still
+                // active/authorized; its pending approvals remain materialized.
+                // Removed (inactive), re-attached or unauthorized rows still
+                // fail visibility/incarnation and are skipped.
+                if row.incarnation != instance.incarnation
                     || !self.inventory.is_visible(authority, &instance, &row)?
                 {
                     continue;

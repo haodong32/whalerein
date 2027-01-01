@@ -3,7 +3,7 @@ mod common;
 use std::time::Duration;
 
 use whalerein_hub::{
-    Decision, PublicSessionId, QuestionAnswer, ReceiptState, Rights, SourceEvent,
+    Decision, IsolationConfig, PublicSessionId, QuestionAnswer, ReceiptState, Rights, SourceEvent,
     SyntheticInstanceSpec,
 };
 
@@ -135,6 +135,115 @@ async fn ac26_unscoped_approvals_skip_a_failing_agent() {
         approvals.iter().any(|row| row.session == session_a),
         "the healthy Agent's pending approval must survive a failing sibling: {:?}",
         approvals
+    );
+}
+
+// The same best-effort aggregation must hold when a sibling cannot even be
+// asked: with one operation slot per instance, a gated read on A holds A's
+// only permit, so A is Busy. The unscoped inbox must still return healthy B's
+// pending approval, while a scoped read of A stays a typed Busy for retry.
+#[tokio::test]
+async fn ac26_unscoped_approvals_skip_a_busy_agent_and_keep_scoped_busy_fatal() {
+    let limits = IsolationConfig {
+        max_operations_per_instance: 1,
+        ..IsolationConfig::default()
+    };
+    let read_gate = Gate::new();
+    let approval_b_request = approval_fixture("approval-1", "native-shared", "guard-1");
+    let fixture = fixture_with(
+        vec![
+            SyntheticInstanceSpec::new("reg-a", "reg-a", "fp-a", isolated_store())
+                .with_send()
+                .with_session(session("native-a", "Session", true, true, None))
+                .with_read_gate(read_gate.clone()),
+            SyntheticInstanceSpec::new("reg-b", "reg-b", "fp-b", isolated_store())
+                .with_send()
+                .with_session(session("native-shared", "Session", true, true, None))
+                .with_approval(approval_b_request.clone()),
+        ],
+        limits,
+    )
+    .await;
+    let a = attach_shared(&fixture, "reg-a").await;
+    let b = attach_shared(&fixture, "reg-b").await;
+    let session_a = session_id(
+        &fixture
+            .hub
+            .sessions(&device(PHONE), &a.public_id)
+            .expect("a"),
+    );
+    let session_b = session_id(
+        &fixture
+            .hub
+            .sessions(&device(PHONE), &b.public_id)
+            .expect("b"),
+    );
+
+    let hub = fixture.hub.clone();
+    let stalled_session = session_a.clone();
+    let stalled = tokio::spawn(async move {
+        hub.dispatch(
+            &device(PHONE),
+            read_op(&stalled_session, "op-a-stalled-read"),
+        )
+        .await
+    });
+    read_gate.wait_entered().await;
+
+    let mut events = watch_session(&fixture.hub, &device(PHONE), &session_b).await;
+    fixture
+        .adapter
+        .emit("reg-b", SourceEvent::ApprovalRequested(approval_b_request));
+    let approval_b = next_approval(&mut events).await;
+    assert_eq!(approval_b.session, session_b);
+
+    let busy = fixture
+        .hub
+        .dispatch(&device(PHONE), interrupt_op(&session_a, "op-a-interrupt"))
+        .await;
+    assert!(
+        matches!(busy, Err(whalerein_hub::HubError::Busy)),
+        "A's only operation permit is held by the gated read: {busy:?}"
+    );
+
+    let approvals = fixture
+        .hub
+        .approvals(&device(PHONE), None)
+        .await
+        .expect("an unscoped inbox must skip a Busy Agent instead of hiding healthy siblings");
+    assert!(
+        approvals
+            .iter()
+            .any(|row| row.session == session_b),
+        "healthy B's pending approval must survive Busy sibling A: session_b={session_b} approval_b={approval_b:?} rows={approvals:?}"
+    );
+    assert!(
+        approvals.iter().any(|row| row.approval_id == approval_b.approval_id),
+        "the unscoped inbox must expose the same approval alias B reported on watch: approval_b={approval_b:?} rows={approvals:?}"
+    );
+    assert!(
+        approvals.iter().all(|row| row.instance == b.public_id),
+        "only healthy B's rows belong in this inbox: b={} rows={approvals:?}",
+        b.public_id
+    );
+    assert!(
+        approvals.iter().all(|row| row.session != session_a),
+        "saturated A has no pending approval to report: {approvals:?}"
+    );
+
+    let scoped = fixture
+        .hub
+        .approvals(&device(PHONE), Some(&session_a))
+        .await;
+    assert!(
+        matches!(scoped, Err(whalerein_hub::HubError::Busy)),
+        "a scoped read of the saturated Agent must keep its fatal Busy: {scoped:?}"
+    );
+
+    read_gate.release();
+    assert_eq!(
+        stalled.await.expect("join").expect("read").state,
+        ReceiptState::Confirmed
     );
 }
 
@@ -974,5 +1083,178 @@ async fn ac26_natively_resolved_approval_rejects_a_stale_decision() {
         fixture.adapter.resolve_count("reg-a"),
         0,
         "a stale decision must not reach the adapter after a native resolution"
+    );
+}
+
+// An unscoped inbox aggregates every shared Agent. If one Agent is unchecked
+// (or re-attached to a new generation/incarnation) while its approvals read is
+// in flight, the post-RPC publishability revalidation fails for that instance.
+// It must only skip that one Agent, like a fenced/busy/failing sibling; the
+// healthy B approval must survive. A scoped read of the changed Agent stays a
+// typed fatal error.
+#[tokio::test]
+async fn ac26_unscoped_approvals_skip_agent_unchecked_during_read_and_keep_scoped_fatal() {
+    let gate = Gate::new();
+    let fixture = fixture(vec![
+        SyntheticInstanceSpec::new("reg-a", "reg-a", "fp-a", isolated_store())
+            .with_send()
+            .with_session(session("native-a", "Session A", true, true, None))
+            .with_approval_list_gate(gate.clone()),
+        approval_spec("reg-b", "fp-b"),
+    ])
+    .await;
+    let a = attach_shared(&fixture, "reg-a").await;
+    let b = attach_shared(&fixture, "reg-b").await;
+    let phone = device(PHONE);
+    let session_a = session_id(
+        &fixture
+            .hub
+            .sessions(&phone, &a.public_id)
+            .expect("sessions a"),
+    );
+    let session_b = session_id(
+        &fixture
+            .hub
+            .sessions(&phone, &b.public_id)
+            .expect("sessions b"),
+    );
+
+    let hub = fixture.hub.clone();
+    let reader = tokio::spawn({
+        let hub = hub.clone();
+        let phone = phone.clone();
+        async move { hub.approvals(&phone, None).await }
+    });
+    gate.wait_entered().await;
+    // Uncheck A while it holds the in-flight unscoped approvals RPC.
+    hub.set_checked(&a.public_id, false).expect("uncheck a");
+    gate.release();
+    let rows = reader
+        .await
+        .expect("join")
+        .expect("unscoped approvals must skip the Agent whose publishability changed mid-read");
+    assert!(
+        rows.iter()
+            .any(|row| row.session == session_b && row.instance == b.public_id),
+        "healthy B's pending approval must survive A's fence failure: session_b={session_b} rows={rows:?}"
+    );
+    assert!(
+        rows.iter().all(|row| row.instance == b.public_id),
+        "only B's rows belong in this inbox: b={} rows={rows:?}",
+        b.public_id
+    );
+    assert!(!rows.is_empty());
+
+    let scoped = hub.approvals(&phone, Some(&session_a)).await;
+    assert!(
+        matches!(scoped, Err(whalerein_hub::HubError::ScopeDenied)),
+        "a scoped read of the unchecked Agent keeps its typed fatal denial: {scoped:?}"
+    );
+}
+
+// A partial inventory crawl marks the unobserved tail stale while those rows
+// remain active and device-visible (the session list and alert monitor treat
+// online-or-stale as live). Pending approvals materialized from the adapter's
+// inventory must not disappear for those stale sessions during the up-to-300 s
+// window before the next complete crawl; scoped reads must work too. Once a
+// complete crawl removes the session from membership, the denial returns.
+#[tokio::test]
+async fn ac26_pending_approvals_for_stale_sessions_stay_listed_until_removed() {
+    let fixture = fixture(vec![SyntheticInstanceSpec::new(
+        "reg-a",
+        "reg-a",
+        "fp-a",
+        isolated_store(),
+    )
+    .with_send()
+    .with_session(session("native-s1", "S1", true, true, None))
+    .with_session(session("native-s2", "S2", true, true, None))
+    .with_approval(approval_fixture("approval-s2", "native-s2", "guard-s2"))])
+    .await;
+    let instance = attach_shared(&fixture, "reg-a").await;
+    let phone = device(PHONE);
+    let sessions = fixture
+        .hub
+        .sessions(&phone, &instance.public_id)
+        .expect("sessions");
+    let s2 = sessions
+        .sessions
+        .iter()
+        .find(|row| row.title == "S2")
+        .expect("S2 listed")
+        .session_id
+        .clone();
+
+    // Partial crawl observes only S1; S2 remains active but marked stale.
+    fixture
+        .adapter
+        .set_inventory_mode("reg-a", InventoryMode::Partial);
+    fixture
+        .adapter
+        .set_inventory("reg-a", vec![session("native-s1", "S1", true, true, None)]);
+    let apply = fixture
+        .hub
+        .refresh_inventory(&instance.public_id)
+        .await
+        .expect("partial refresh");
+    assert!(!apply.replaced_membership);
+    assert_eq!(apply.reason, "partial");
+    let listed = fixture
+        .hub
+        .sessions(&phone, &instance.public_id)
+        .expect("sessions after partial");
+    let row_s2 = listed
+        .sessions
+        .iter()
+        .find(|row| row.title == "S2")
+        .expect("S2 remains in the visible session list");
+    assert!(row_s2.stale, "S2 is the unobserved partial-crawl tail");
+
+    let rows = fixture
+        .hub
+        .approvals(&phone, None)
+        .await
+        .expect("stale-tail pending approval must stay in the unscoped inbox");
+    assert!(
+        rows.iter()
+            .any(|row| row.session == s2 && row.instance == instance.public_id),
+        "stale S2's pending approval must be listed: s2={s2} rows={rows:?}"
+    );
+    assert_eq!(rows.len(), 1);
+    let scoped = fixture
+        .hub
+        .approvals(&phone, Some(&s2))
+        .await
+        .expect("a stale session's scoped pending approvals must be readable");
+    assert_eq!(scoped.len(), 1);
+    assert_eq!(scoped[0].session, s2);
+    assert_eq!(scoped[0].instance, instance.public_id);
+
+    // A complete crawl without S2 removes its membership. Denial stays for
+    // genuinely removed (or unauthorized) sessions.
+    fixture
+        .adapter
+        .set_inventory_mode("reg-a", InventoryMode::Complete);
+    fixture
+        .adapter
+        .set_inventory("reg-a", vec![session("native-s1", "S1", true, true, None)]);
+    fixture
+        .hub
+        .refresh_inventory(&instance.public_id)
+        .await
+        .expect("complete refresh");
+    let rows = fixture
+        .hub
+        .approvals(&phone, None)
+        .await
+        .expect("unscoped after removal");
+    assert!(
+        rows.iter().all(|row| row.session != s2),
+        "a removed S2 must not be listed: {rows:?}"
+    );
+    let scoped = fixture.hub.approvals(&phone, Some(&s2)).await;
+    assert!(
+        matches!(scoped, Err(whalerein_hub::HubError::ScopeDenied)),
+        "a removed session's scoped approval read stays denied: {scoped:?}"
     );
 }

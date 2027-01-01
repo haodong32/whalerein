@@ -174,7 +174,12 @@
 <main class="hub-window">
   <h1 class="sr-only">Advanced</h1>
   <div class="hub-content">
-    {#if error}<Notice tone="danger" live>{error}</Notice>{/if}
+    {#if error}
+      <Notice tone="danger" live>{error}</Notice>
+      {#if !settings}
+        <Button size="sm" variant="secondary" onclick={refresh}>Retry</Button>
+      {/if}
+    {/if}
     {#if settings}
       <section aria-labelledby="connection-heading">
         <h2 id="connection-heading" class="group-heading">Connection</h2>

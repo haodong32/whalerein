@@ -36,6 +36,13 @@ The UI is embedded in the binary, so re-run `pnpm hub` after changing Svelte
 sources. Extra arguments are forwarded to the binary: `pnpm hub -- --autostart`
 starts the tray without opening a window.
 
+Debug (`dev`) builds do not offer **Launch at login** and do not register the
+autostart plugin, so a `pnpm hub` run can never replace the installed Hub's
+login item or be started later without the isolated state directory. `preview`
+keeps its own `WhaleRein Hub Preview` login item and `prod` keeps
+`WhaleRein Hub`; both still launch with `--autostart` (which stays in the tray,
+including when a second instance receives the forwarded arguments).
+
 `pnpm hub:ui` runs Vite in development mode, where the bridge falls back to the
 mock fixtures. Useful query parameters: `?debug=1` (dev environment switch),
 `?channel=preview` (preview environment switch),

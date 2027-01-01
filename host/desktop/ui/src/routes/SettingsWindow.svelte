@@ -61,6 +61,22 @@
     standaloneUnbound ? 'Paused until server connected' : 'Paused until signed in'
   );
 
+  // A per-row action error describes the attempt that failed. Once a later
+  // successful refresh proves the service reachable and that row healthy, the
+  // stale error must clear with the global connectivity notice. Keep it while
+  // sharing is paused or the row is not ready (the action was rejected for a
+  // current reason, or the row still needs attention).
+  function clearRecoveredSourceErrors(freshAgents: Agent[]) {
+    if (sharingPaused || Object.keys(sourceErrors).length === 0) return;
+    const recovered = new Set(
+      freshAgents.filter((agent) => agent.status === 'ready').map((agent) => agent.id)
+    );
+    if (recovered.size === 0) return;
+    sourceErrors = Object.fromEntries(
+      Object.entries(sourceErrors).filter(([id]) => !recovered.has(id))
+    );
+  }
+
   async function refresh() {
     const request = ++revision;
     const sourceRequest = agentRevision;
@@ -100,6 +116,9 @@
         if (runtime.status === 'fulfilled') snapshot = runtime.value;
         if (sources.status === 'fulfilled') {
           controls = sources.value;
+          if (runtime.status === 'fulfilled') {
+            clearRecoveredSourceErrors(mergeAgents(runtime.value, sources.value));
+          }
         }
         // Surface an initial/background read failure without replacing the
         // account and standalone shell that loaded independently. A successful

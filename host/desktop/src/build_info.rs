@@ -77,6 +77,21 @@ impl BuildChannel {
     pub const fn allows_environment_selection_by_default(self) -> bool {
         matches!(self, Self::Dev | Self::Preview)
     }
+
+    /// OS login-item app name for this channel.
+    ///
+    /// Dev builds deliberately have no autostart registration: they share the
+    /// production product name and identity, and a debug binary launched at
+    /// login would run without the isolated `WHALEREIN_HUB_STATE_DIR` against
+    /// the installed Hub's state. Preview and Prod keep explicit, distinct
+    /// names so a login item only ever replaces its own channel's entry.
+    pub const fn autostart_app_name(self) -> Option<&'static str> {
+        match self {
+            Self::Dev => None,
+            Self::Preview => Some("WhaleRein Hub Preview"),
+            Self::Prod => Some("WhaleRein Hub"),
+        }
+    }
 }
 
 pub const fn channel() -> BuildChannel {
@@ -101,6 +116,10 @@ pub const fn quit_dialog_title() -> &'static str {
 
 pub const fn environment_menu_label() -> &'static str {
     channel().environment_menu_label()
+}
+
+pub const fn autostart_app_name() -> Option<&'static str> {
+    channel().autostart_app_name()
 }
 
 #[cfg(test)]
@@ -156,6 +175,27 @@ mod tests {
         assert_eq!(BuildChannel::Dev.display_name(), "WhaleRein Hub");
         assert_eq!(BuildChannel::Dev.keyring_service(), "com.whalerein.hub");
         assert!(BuildChannel::Dev.allows_environment_selection_by_default());
+    }
+
+    #[test]
+    fn autostart_labels_keep_prod_and_preview_isolated_and_disable_dev() {
+        assert_eq!(
+            BuildChannel::Dev.autostart_app_name(),
+            None,
+            "dev must never register a login item against prod identity"
+        );
+        assert_eq!(
+            BuildChannel::Prod.autostart_app_name(),
+            Some(BuildChannel::Prod.display_name())
+        );
+        assert_eq!(
+            BuildChannel::Preview.autostart_app_name(),
+            Some(BuildChannel::Preview.display_name())
+        );
+        assert_ne!(
+            BuildChannel::Prod.autostart_app_name(),
+            BuildChannel::Preview.autostart_app_name()
+        );
     }
 
     #[test]

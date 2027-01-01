@@ -332,13 +332,21 @@ pub(crate) fn history_change(
     message: crate::HistoryMessage,
     projection: &AttachmentProjection<'_>,
 ) -> whalerein_proto::MessageUpsert {
+    // RFC v1 delivery identity is projected only for user messages (Core
+    // reconciles optimistic/carried sends from `ConversationMessage.delivery_id`
+    // and ignores it on other roles).
+    let delivery_id = if message.role == "user" {
+        message.delivery_id.unwrap_or_default()
+    } else {
+        String::new()
+    };
     whalerein_proto::MessageUpsert {
         message: Some(whalerein_proto::ConversationMessage {
             message_id: message.message_id,
             role: role_code(&message.role),
             blocks: history_blocks(message.text, message.blocks, projection),
             authored_at_unix_ms: message.authored_at_unix_ms,
-            delivery_id: String::new(),
+            delivery_id,
         }),
         origin: None,
     }

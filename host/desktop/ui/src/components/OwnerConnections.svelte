@@ -14,6 +14,16 @@
   let busy = $state(false);
   let error = $state('');
 
+  // The parent replaces `owner` after each successful refresh. An action error
+  // belongs to the previous owner snapshot; once a fresh snapshot arrives,
+  // clear it instead of leaving a stale alert beside current device rows.
+  // While the service is unreachable the parent keeps the old snapshot, so
+  // the error stays visible until recovery.
+  $effect(() => {
+    void owner;
+    error = '';
+  });
+
   const devices = $derived([
     ...owner.clients.map((client) => ({
       id: client.deviceId,

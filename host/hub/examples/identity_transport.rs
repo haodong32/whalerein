@@ -99,6 +99,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         origin_attempt: None,
                         authored_at_unix_ms: 0,
                         message_id: "transport-message".into(),
+                        delivery_id: None,
                         role: "assistant".into(),
                         text: "x".repeat(512 * 1024),
                         blocks: Vec::new(),

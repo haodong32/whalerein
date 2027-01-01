@@ -26,6 +26,7 @@ fn content_spec() -> SyntheticInstanceSpec {
             origin_attempt: None,
             authored_at_unix_ms: 0,
             message_id: "message-1".into(),
+            delivery_id: None,
             role: "assistant".into(),
             text: format!("history content {HISTORY_TOKEN}"),
             blocks: Vec::new(),

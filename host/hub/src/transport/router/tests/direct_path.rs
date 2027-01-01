@@ -233,6 +233,8 @@ async fn direct_inbound_query_is_dispatched_with_the_hub_binding() {
         connection_ref: "anchor-conn".into(),
         grant_generation: 10,
         enrollment_generation: 7,
+        device_session_id: "".into(),
+        proof_expected: false,
     };
     let direct =
         InMemoryDirectPath::with_generations(PHONE, &device.channel_id, "anchor-conn", 10, 7, 4096);
@@ -262,6 +264,10 @@ async fn direct_inbound_query_is_dispatched_with_the_hub_binding() {
     incoming.connection_ref = "peer-conn".into();
     incoming.grant_generation = 0;
     incoming.enrollment_generation = 999;
+    // The peer also forges the managed-session/proof fields; the standalone
+    // Hub binding must clear both.
+    incoming.device_session_id = "evil-session".into();
+    incoming.proof_expected = true;
 
     let result = router
         .handle_direct_request(&binding, incoming)
@@ -294,6 +300,8 @@ async fn direct_inbound_rejects_non_query_kinds_before_router_dispatch() {
         connection_ref: "anchor-conn".into(),
         grant_generation: 0,
         enrollment_generation: 0,
+        device_session_id: "".into(),
+        proof_expected: false,
     };
     for kind in [
         RequestKind::Handshake,
@@ -333,6 +341,8 @@ async fn direct_inbound_rejects_a_revoked_grant_generation() {
         connection_ref: "conn-revoked".into(),
         grant_generation: 5,
         enrollment_generation: 0,
+        device_session_id: "".into(),
+        proof_expected: false,
     };
     let direct = InMemoryDirectPath::new(PHONE, "chan-revoked", "conn-revoked", 4096);
     assert!(
@@ -443,6 +453,8 @@ async fn an_invalid_binding_device_id_cannot_register_or_dispatch() {
         connection_ref: "conn-1".into(),
         grant_generation: 0,
         enrollment_generation: 0,
+        device_session_id: "".into(),
+        proof_expected: false,
     };
     let incoming = request("q-invalid", RequestKind::Query, &device, Vec::new());
     let result = router
@@ -457,4 +469,250 @@ async fn an_invalid_binding_device_id_cannot_register_or_dispatch() {
         result.error_code,
         whalerein_proto::ErrorCode::InvalidArgument as i32
     );
+}
+
+/// Seal one Ping query as the Device, without any forged routing/session fields.
+fn direct_ping_request(device: &mut Device, id: &str) -> HostRequest {
+    let expires_at_unix_ms = crate::util::now_unix_ms() + 30_000;
+    let aad_bytes = aad(device, id, expires_at_unix_ms);
+    let frame = device.seal(
+        &aad_bytes,
+        &RequestPayload {
+            payload: Some(request_payload::Payload::Ping(Ping {
+                client_time_unix_ms: 1,
+            })),
+        },
+    );
+    let mut incoming = request(id, RequestKind::Query, device, frame.encode_to_vec());
+    incoming.expires_at_unix_ms = expires_at_unix_ms;
+    incoming
+}
+
+/// BUG-092/SEC-1 same-class: a direct peer must not be able to downgrade the
+/// trusted App-session proof policy or redirect the session id. The binding
+/// says proof-bound `session-1`; the peer supplies `forged-session` and
+/// `proof_expected=false`. Even if a valid authority exists for the forged
+/// session, the request stays Unauthorized until the exact trusted session's
+/// authority is staged; then the same forged request succeeds through the gate.
+#[tokio::test]
+async fn direct_inbound_proof_bound_binding_overrides_forged_peer_session_and_proof() {
+    use ed25519_dalek::SigningKey;
+
+    let (_hub, router, mut device) = fixture().await;
+    establish(&router, &mut device).await;
+    let route = authority_fixture_route();
+    let signing = SigningKey::from_bytes(&[7u8; 32]);
+    router.set_authority_public_key(signing.verifying_key().to_bytes());
+    router.set_cloud_route(route.clone());
+    let now = crate::util::now_unix_ms();
+
+    // Stage a permit only for the session the peer claims. Trusting the peer's
+    // session id would let proof_expected=false bypass the gate entirely, or
+    // let a proof=true request match this authority. The Hub binding wins, so
+    // the request must remain Unauthorized.
+    let forged_permit = signed_authority_parts(
+        &route,
+        &signing,
+        "ws-1",
+        "forged-session",
+        "authority-forged",
+        PHONE,
+        [3u8; 32],
+        now,
+        now + 30_000,
+    );
+    let staged = router
+        .handle(request(
+            "authority-forged",
+            RequestKind::Authority,
+            &device,
+            forged_permit.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        staged.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{staged:?}"
+    );
+
+    let binding = DirectPeerBinding {
+        device_id: PHONE.into(),
+        channel_id: device.channel_id.clone(),
+        connection_ref: "anchor-conn".into(),
+        grant_generation: 10,
+        enrollment_generation: 7,
+        device_session_id: "session-1".into(),
+        proof_expected: true,
+    };
+    let direct = InMemoryDirectPath::with_binding(
+        PHONE,
+        &device.channel_id,
+        "anchor-conn",
+        10,
+        7,
+        "session-1",
+        true,
+        4096,
+    );
+    register(&router, &direct);
+
+    let mut incoming = direct_ping_request(&mut device, "q-direct-proof-forged");
+    incoming.device_session_id = "forged-session".into();
+    incoming.proof_expected = false;
+    let rejected = router
+        .handle_direct_request(&binding, incoming)
+        .await
+        .expect("a proof-bound direct query gets a typed rejection");
+    assert_eq!(
+        rejected.status,
+        whalerein_proto::OnlineStatus::Rejected as i32,
+        "peer-forged session/proof cannot match the staged forged-session permit: {rejected:?}"
+    );
+    assert_eq!(
+        rejected.error_code,
+        whalerein_proto::ErrorCode::Unauthorized as i32,
+        "{rejected:?}"
+    );
+    assert_eq!(rejected.error_message, "session authority required");
+
+    // Stage the exact-scope permit for the trusted binding session. The peer
+    // still sends the same forged values; the binding wins and the gate admits.
+    let exact_permit = signed_authority_parts(
+        &route,
+        &signing,
+        "ws-1",
+        "session-1",
+        "authority-exact",
+        PHONE,
+        [3u8; 32],
+        now,
+        now + 30_000,
+    );
+    let staged = router
+        .handle(request(
+            "authority-exact",
+            RequestKind::Authority,
+            &device,
+            exact_permit.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        staged.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{staged:?}"
+    );
+    let mut allowed = direct_ping_request(&mut device, "q-direct-proof-allowed");
+    allowed.device_session_id = "forged-session".into();
+    allowed.proof_expected = false;
+    let result = router
+        .handle_direct_request(&binding, allowed)
+        .await
+        .expect("an authorized direct query is answered");
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{result:?}"
+    );
+    assert_eq!(result.error_code, 0);
+}
+
+/// Standalone (`""`/false) and legacy proof-less managed (`<session>`/false)
+/// bindings must clear a peer's forged `proof_expected=true` and session id so
+/// the Host does not require a Cloud authority on those legitimate paths.
+#[tokio::test]
+async fn direct_inbound_standalone_and_legacy_bindings_clear_forged_peer_proof_policy() {
+    for (label, binding_session) in [("standalone", ""), ("legacy", "legacy-session")] {
+        let (_hub, router, mut device) = fixture().await;
+        establish(&router, &mut device).await;
+        let binding = DirectPeerBinding {
+            device_id: PHONE.into(),
+            channel_id: device.channel_id.clone(),
+            connection_ref: "anchor-conn".into(),
+            grant_generation: 10,
+            enrollment_generation: 7,
+            device_session_id: binding_session.into(),
+            proof_expected: false,
+        };
+        let direct = InMemoryDirectPath::with_binding(
+            PHONE,
+            &device.channel_id,
+            "anchor-conn",
+            10,
+            7,
+            binding_session,
+            false,
+            4096,
+        );
+        register(&router, &direct);
+        let mut incoming = direct_ping_request(&mut device, &format!("q-{label}-forged"));
+        incoming.device_session_id = "forged-session".into();
+        incoming.proof_expected = true;
+        let result = router
+            .handle_direct_request(&binding, incoming)
+            .await
+            .expect("a standalone/legacy direct query is answered");
+        assert_eq!(
+            result.status,
+            whalerein_proto::OnlineStatus::Succeeded as i32,
+            "{label} binding must clear forged proof_expected/session without an authority: {result:?}"
+        );
+        assert_eq!(result.error_code, 0);
+    }
+}
+
+/// Fail closed: a proof-bound binding that cannot name its managed session is
+/// rejected at registration and can never dispatch, even when the peer supplies
+/// a non-empty session id and proof flag of its own.
+#[tokio::test]
+async fn direct_inbound_proof_bound_binding_without_session_cannot_dispatch() {
+    let (_hub, router, mut device) = fixture().await;
+    establish(&router, &mut device).await;
+    let binding = DirectPeerBinding {
+        device_id: PHONE.into(),
+        channel_id: device.channel_id.clone(),
+        connection_ref: "anchor-conn".into(),
+        grant_generation: 10,
+        enrollment_generation: 7,
+        device_session_id: "".into(),
+        proof_expected: true,
+    };
+    let direct = InMemoryDirectPath::with_binding(
+        PHONE,
+        &device.channel_id,
+        "anchor-conn",
+        10,
+        7,
+        "",
+        true,
+        4096,
+    );
+    assert!(
+        router.register_direct_path(direct.as_path()).is_err(),
+        "a proof-bound direct path must name its managed App session at registration"
+    );
+    for (id, peer_proof, peer_session) in [
+        ("q-direct-unnamed-proof-false", false, "forged-session"),
+        ("q-direct-unnamed-proof-true", true, "forged-session"),
+    ] {
+        let mut incoming = direct_ping_request(&mut device, id);
+        incoming.device_session_id = peer_session.into();
+        incoming.proof_expected = peer_proof;
+        let result = router
+            .handle_direct_request(&binding, incoming)
+            .await
+            .expect("an unsatisfiable proof policy is rejected, never dispatched");
+        assert_eq!(
+            result.status,
+            whalerein_proto::OnlineStatus::Rejected as i32,
+            "peer session/proof {peer_session}/{peer_proof} must not satisfy an unnamed binding: {result:?}"
+        );
+        assert_eq!(
+            result.error_code,
+            whalerein_proto::ErrorCode::Unauthorized as i32,
+            "{result:?}"
+        );
+        assert_eq!(result.error_message, "session authority required");
+    }
 }

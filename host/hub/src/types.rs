@@ -421,6 +421,12 @@ pub struct HistoryMessage {
     /// Native live attempt proven to have committed this exact message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_attempt: Option<String>,
+    /// RFC v1 submission identity that produced this committed message.
+    /// Adapters preserve it from the wire; only user messages project it to
+    /// clients as `ConversationMessage.delivery_id` (Core reconciles optimistic
+    /// and carried sends by it). Optional and additive for stored/old rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_id: Option<String>,
     pub role: String,
     /// The source's durable authoring time. Older records can omit it.
     #[serde(default)]

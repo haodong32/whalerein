@@ -31,18 +31,21 @@ use tauri::Manager;
 pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     let mut builder = builder;
     if single_instance_enabled() {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            let _ = windows::open(app, windows::WindowKind::Settings);
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            handle_second_instance(app, &args);
         }));
+    }
+    if let Some(app_name) = build_info::autostart_app_name() {
+        builder = builder.plugin(
+            tauri_plugin_autostart::Builder::new()
+                .app_name(app_name)
+                .args(["--autostart"])
+                .build(),
+        );
     }
     builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
-        .plugin(
-            tauri_plugin_autostart::Builder::new()
-                .args(["--autostart"])
-                .build(),
-        )
         .manage(state::AppState::new())
         .invoke_handler(tauri::generate_handler![
             commands::runtime_snapshot,
@@ -159,6 +162,21 @@ fn should_open_at_launch(
     !autostart && (startup_error || (mode == "cloud" && !signed_in))
 }
 
+/// A second launch only raises Settings unless it is the silent login-item
+/// launch. `--autostart` must never pop or focus a window, even when another
+/// Hub instance is already running and receives the forwarded arguments.
+fn second_instance_opens_settings(args: &[String]) -> bool {
+    !args.iter().any(|argument| argument == "--autostart")
+}
+
+/// Single-instance callback body, separated from the Tauri closure so the
+/// forwarded-argument decision can be tested without opening the OS socket.
+fn handle_second_instance<R: tauri::Runtime>(app: &tauri::AppHandle<R>, args: &[String]) {
+    if second_instance_opens_settings(args) {
+        let _ = windows::open(app, windows::WindowKind::Settings);
+    }
+}
+
 #[cfg(test)]
 mod harness_tests {
     use super::*;
@@ -212,6 +230,25 @@ mod harness_tests {
             "an interactive startup failure must open the window that explains it"
         );
     }
+
+    #[test]
+    fn second_instance_autostart_stays_silent_while_normal_relaunch_opens_settings() {
+        let app = MockApp::new();
+        let handle = app.handle();
+        handle_second_instance(
+            &handle,
+            &["whalerein-hub-app".to_string(), "--autostart".to_string()],
+        );
+        assert!(
+            handle.get_webview_window("settings").is_none(),
+            "a second launch carrying --autostart must not pop Settings"
+        );
+        handle_second_instance(&handle, &["whalerein-hub-app".to_string()]);
+        assert!(
+            handle.get_webview_window("settings").is_some(),
+            "a normal second launch still opens Settings"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -238,5 +275,20 @@ mod tests {
                 "autostart must never pop a window"
             );
         }
+    }
+
+    #[test]
+    fn second_instance_opens_settings_unless_the_launch_is_autostart() {
+        assert!(!second_instance_opens_settings(&[
+            "whalerein-hub-app".to_string(),
+            "--autostart".to_string()
+        ]));
+        assert!(second_instance_opens_settings(&[
+            "whalerein-hub-app".to_string()
+        ]));
+        assert!(second_instance_opens_settings(&[
+            "whalerein-hub-app".to_string(),
+            "--unknown".to_string()
+        ]));
     }
 }

@@ -370,6 +370,71 @@ fn agent_migration_requires_a_backup_from_the_same_schema_version() {
 }
 
 #[test]
+fn agent_migration_recovers_from_an_interrupted_backup_creation() {
+    // A previous migration attempt may have died after creating the final
+    // `.pre-agent-identity` sidecar but before `VACUUM INTO` finished writing
+    // it (crash / ENOSPC), leaving an empty or truncated-header file. The
+    // original database is still intact at v6, so the next open must rebuild
+    // the backup rather than brick startup with a corrupt-backup error.
+    for interrupted in [&b""[..], &b"SQLite format 3\0"[..]] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite");
+        let legacy = legacy_database(&path);
+        drop(legacy);
+        let backup_path = sqlite_sidecar(&path, ".pre-agent-identity");
+        std::fs::write(&backup_path, interrupted).unwrap();
+
+        let store = Store::open(&path).expect(
+            "an interrupted empty/partial backup must be rebuilt from the intact legacy DB",
+        );
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        drop(store);
+
+        // The published backup is a complete v6 snapshot of the original DB.
+        let backup =
+            Connection::open_with_flags(&backup_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        assert_eq!(
+            backup
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            6
+        );
+        assert_eq!(
+            backup
+                .query_row("SELECT count(*) FROM instances", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert!(backup.prepare("SELECT agent_id FROM agents").is_err());
+        drop(backup);
+        // Migration applied to the live DB with both legacy instances.
+        let migrated = Connection::open(&path).unwrap();
+        assert_eq!(
+            migrated
+                .query_row("SELECT count(*) FROM agents", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        drop(migrated);
+
+        // A valid final backup is never clobbered on later startup.
+        let valid_bytes = std::fs::read(&backup_path).unwrap();
+        assert_eq!(
+            Store::open(&path).unwrap().schema_version().unwrap(),
+            SCHEMA_VERSION
+        );
+        assert_eq!(
+            std::fs::read(&backup_path).unwrap(),
+            valid_bytes,
+            "reopening with a valid backup must leave it byte-identical"
+        );
+    }
+}
+
+#[test]
 fn schema_migration_is_idempotent_and_versioned() {
     let (dir, store) = store();
     assert_eq!(store.schema_version().expect("version"), SCHEMA_VERSION);
@@ -836,6 +901,7 @@ async fn read_history_result_is_not_persisted_as_content() {
     .with_session(session("native-1", "Test", true, true, None))
     .with_history(vec![HistoryMessage {
         message_id: format!("message-{token}"),
+        delivery_id: None,
         origin_attempt: None,
         authored_at_unix_ms: 0,
         role: "assistant".into(),

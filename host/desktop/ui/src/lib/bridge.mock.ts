@@ -57,6 +57,8 @@ interface HubMockControl {
   finishPairingClaim(): void;
   /** Make the next cancel_standalone_pairing call reject without clearing the live invitation. */
   failNextPairingCancel(): void;
+  /** Reject the next pairing_status read without changing the live invitation. */
+  failNextPairingStatus(): void;
   setSignInState(state: SignInView['state'], error?: string | null): void;
   setNativeConfirmation(accepted: boolean): void;
   setRemoteDisableUnavailable(): void;
@@ -65,6 +67,13 @@ interface HubMockControl {
   setDshControlOffline(): void;
   setDiscoveryFailure(enabled: boolean): void;
   setRuntimeSnapshotFailure(enabled: boolean): void;
+  /** Make one Agent row fail while emitting the resulting state event. */
+  setAgentFailure(id: string, detail?: string): void;
+  /** Return one Agent row to ready with a fresh incarnation, emitting a state event. */
+  restartAgent(
+    id: string,
+    instance: { instanceId: string; endpoint?: string; startedAtUnixMs?: number }
+  ): void;
   setExternalPresence(agent: boolean, device: boolean): void;
   /**
    * Hold the next source reads open while capturing their response at request
@@ -322,6 +331,12 @@ export function createMockBridge(): HubBridge {
   let nativeConfirmation = true;
   let remoteDisableUnavailable = false;
   let failNextPairingCancel = false;
+  let failNextPairingStatus = false;
+  const incarnation = {
+    currentInstanceId: 'incarnation-1',
+    endpoint: 'Local socket',
+    startedAtUnixMs
+  };
   let enrollOutcome: EnrollOutcome = 'ok';
   let rejectNextEnroll = false;
   let displayNameFailure = false;
@@ -582,9 +597,9 @@ export function createMockBridge(): HubBridge {
     async ownerAgentIncarnation(agentId) {
       record('owner_agent_incarnation', { agentId });
       return projectIncarnation({
-        current_instance_id: 'incarnation-1',
-        endpoint: 'Local socket',
-        started_at_unix_ms: startedAtUnixMs
+        current_instance_id: incarnation.currentInstanceId,
+        endpoint: incarnation.endpoint,
+        started_at_unix_ms: incarnation.startedAtUnixMs
       });
     },
     async disconnectDevice(deviceId) {
@@ -945,6 +960,10 @@ export function createMockBridge(): HubBridge {
     async pairingStatus() {
       record('pairing_status');
       ensureNetwork();
+      if (failNextPairingStatus) {
+        failNextPairingStatus = false;
+        throw new HubBridgeError('The local pairing service did not answer.');
+      }
       const response: PairingStatus = !activePairing
         ? { state: 'idle', detail: null }
         : { state: pairingState, detail: safeText(pairingDetail, 200) || null };
@@ -994,6 +1013,9 @@ export function createMockBridge(): HubBridge {
     failNextPairingCancel() {
       failNextPairingCancel = true;
     },
+    failNextPairingStatus() {
+      failNextPairingStatus = true;
+    },
     setPairingState(state, detail = null) {
       activePairing = true;
       pairingState = state;
@@ -1039,6 +1061,28 @@ export function createMockBridge(): HubBridge {
     },
     setRuntimeSnapshotFailure(enabled) {
       runtimeFailure = enabled;
+    },
+    setAgentFailure(id, detail = 'The agent stopped responding.') {
+      const agent = agents.find((entry) => entry.id === id);
+      if (!agent) return;
+      agent.status = 'error';
+      agent.runtime = 'failed';
+      agent.remoteEnabled = false;
+      agent.detail = detail;
+      notify();
+    },
+    restartAgent(id, instance) {
+      const agent = agents.find((entry) => entry.id === id);
+      if (!agent) return;
+      agent.status = 'ready';
+      agent.runtime = 'attached';
+      agent.remoteEnabled = true;
+      agent.canToggle = true;
+      agent.detail = null;
+      incarnation.currentInstanceId = instance.instanceId;
+      incarnation.endpoint = instance.endpoint ?? 'Local socket';
+      incarnation.startedAtUnixMs = instance.startedAtUnixMs ?? Date.now();
+      notify();
     },
     setExternalPresence(agent, device) {
       agents = agents.filter((entry) => entry.id !== 'external-agent');

@@ -937,7 +937,7 @@ async fn send_stages_inline_files_and_keeps_plain_text_on_deliver() {
 
     // A plain prompt keeps the older `Deliver` input so an adapter that does
     // not understand staged files never sees the richer shape.
-    let plain = query_with_command(
+    let plain = command_reply(
         &router,
         &mut device,
         "q-picker-send-plain",
@@ -954,7 +954,7 @@ async fn send_stages_inline_files_and_keeps_plain_text_on_deliver() {
         [TurnInput::Deliver { text, .. }] if text == "plain"
     ));
 
-    let inline = query_with_command(
+    let inline = command_reply(
         &router,
         &mut device,
         "q-picker-send-inline",
@@ -1022,7 +1022,7 @@ async fn send_decrypts_verifies_and_stages_uploaded_files() {
     let (uploaded, ciphertext) = sealed_upload(&plaintext, "doc.txt", "text/plain");
     let (access, server) = serve_relay_object(200, ciphertext).await;
     router.set_access(access);
-    let response = query_with_command(
+    let response = command_reply(
         &router,
         &mut device,
         "q-picker-send-uploaded",
@@ -1183,7 +1183,7 @@ async fn send_remote_refs_are_canonicalized_and_vanished_paths_are_not_found() {
     // the client's spelling.
     let uncanonical = format!("{}/./document.txt", dir.path().to_string_lossy());
 
-    let response = query_with_command(
+    let response = command_reply(
         &router,
         &mut device,
         "q-picker-send-refs",
@@ -1285,7 +1285,7 @@ async fn session_close_and_ttl_sweep_remove_staged_attachments() {
             Vec::new(),
         )
     };
-    query_with_command(
+    command_reply(
         &router,
         &mut device,
         "q-picker-stage-1",
@@ -1304,7 +1304,7 @@ async fn session_close_and_ttl_sweep_remove_staged_attachments() {
 
     // The periodic sweep reaps a directory that outlived the TTL even when no
     // close event arrived.
-    query_with_command(
+    command_reply(
         &router,
         &mut device,
         "q-picker-stage-2",

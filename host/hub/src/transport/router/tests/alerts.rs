@@ -156,7 +156,7 @@ fn fast_config(throttle: Duration) -> SessionAlertConfig {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn monitor_publishes_attention_withdrawal_and_terminal_transitions() {
     let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
     let adapter = attach_spec(&hub, shared_spec("reg-alerts").with_runtime_phase("idle")).await;
@@ -278,7 +278,7 @@ async fn monitor_publishes_attention_withdrawal_and_terminal_transitions() {
     assert_eq!(completed.phase, 4, "completed");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fallback_monitor_does_not_mark_a_running_turn_idle_on_attempt_end() {
     let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
     let registration = "reg-attempt-ended";
@@ -358,7 +358,7 @@ async fn fallback_monitor_does_not_mark_a_running_turn_idle_on_attempt_end() {
 /// the announced `running` phase with a low-frequency keepalive on the existing
 /// tick. A keepalive is best effort and must never enter the retained-transition
 /// buffer.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn monitor_publishes_running_heartbeats_without_retaining_them() {
     let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
     let adapter = attach_spec(
@@ -406,7 +406,7 @@ async fn monitor_publishes_running_heartbeats_without_retaining_them() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn monitor_coalesces_running_and_keeps_attention_baseline_silent() {
     let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
     // The session is already waiting for an approval before the detector opens
@@ -483,6 +483,93 @@ async fn monitor_coalesces_running_and_keeps_attention_baseline_silent() {
     assert_eq!(resumed.phase, 1, "running after the window");
 }
 
+/// Negative/boundary guard for the running coalescing window under the paused
+/// virtual clock: one millisecond before the throttle expires a fresh running
+/// turn is still suppressed (and `expect_no_alert` would observe it if it were
+/// emitted), while the first transition after the window is published. This
+/// also covers a delayed monitor wake: the window is measured from the last
+/// running emission, not from when a suppressed transition was sampled.
+#[tokio::test(start_paused = true)]
+async fn running_throttle_boundary_suppresses_inside_and_publishes_after() {
+    let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
+    let mut spec = shared_spec("reg-throttle-boundary").with_runtime_phase("running");
+    spec = spec.with_approval(approval_request(60_000));
+    let adapter = attach_spec(&hub, spec).await;
+    router.enable_session_alerts_with(fast_config(Duration::from_millis(150)));
+    wait_for_background_watch(&adapter, "reg-throttle-boundary").await;
+    expect_no_alert(&mut outbox, Duration::from_millis(100)).await;
+
+    // Arm the last-running-emission clock with the withdrawal to running.
+    assert!(adapter.set_approvals("reg-throttle-boundary", Vec::new()));
+    adapter.emit(
+        "reg-throttle-boundary",
+        crate::SourceEvent::ApprovalResolved {
+            native_id: "approval-1".into(),
+        },
+    );
+    let withdrawn = next_alert(&mut outbox).await;
+    assert_eq!(withdrawn.phase, 1, "running withdrawal");
+    let armed = tokio::time::Instant::now();
+
+    // Complete the turn, then start a new one 149 ms after the last running
+    // emission: still inside the 150 ms throttle, so it must be coalesced.
+    adapter.emit(
+        "reg-throttle-boundary",
+        crate::SourceEvent::Live {
+            session: native(),
+            attempt: "attempt-boundary-1".into(),
+            update: crate::LiveUpdate::Ended {
+                committed: true,
+                committed_seq: Some(1),
+            },
+        },
+    );
+    adapter.emit(
+        "reg-throttle-boundary",
+        crate::SourceEvent::RunPhaseChanged {
+            session: native(),
+            running: false,
+        },
+    );
+    let completed = next_alert(&mut outbox).await;
+    assert_eq!(completed.phase, 4, "completed");
+    tokio::time::sleep(Duration::from_millis(149)).await;
+    adapter.emit(
+        "reg-throttle-boundary",
+        crate::SourceEvent::RunPhaseChanged {
+            session: native(),
+            running: true,
+        },
+    );
+    expect_no_alert(&mut outbox, Duration::from_millis(1)).await;
+
+    // End that suppressed turn and cross the throttle boundary. The next
+    // running transition must be published with a fresh event id.
+    adapter.emit(
+        "reg-throttle-boundary",
+        crate::SourceEvent::RunPhaseChanged {
+            session: native(),
+            running: false,
+        },
+    );
+    let completed = next_alert(&mut outbox).await;
+    assert_eq!(completed.phase, 4, "completed after the suppressed turn");
+    assert!(
+        tokio::time::Instant::now().saturating_duration_since(armed) >= Duration::from_millis(150),
+        "virtual time must have crossed the throttle window"
+    );
+    adapter.emit(
+        "reg-throttle-boundary",
+        crate::SourceEvent::RunPhaseChanged {
+            session: native(),
+            running: true,
+        },
+    );
+    let resumed = next_alert(&mut outbox).await;
+    assert_eq!(resumed.phase, 1, "running after the throttle window");
+    assert_ne!(resumed.event_id, withdrawn.event_id);
+}
+
 #[tokio::test]
 async fn alert_targets_track_live_checked_sessions_only() {
     let (hub, _router, _device) = fixture().await;
@@ -536,7 +623,7 @@ async fn alert_attached_rejects_a_target_from_another_authority() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn monitor_does_not_publish_without_a_transport_outbox() {
     let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
     let adapter = attach_spec(
@@ -779,7 +866,7 @@ async fn timed_out_baseline_run_phase_read_is_retried_so_a_later_completion_is_p
     assert_eq!(completed.phase, 4, "completed");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn idle_run_phase_false_does_not_emit_spurious_completed() {
     let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
     let adapter = attach_spec(
@@ -806,7 +893,7 @@ async fn idle_run_phase_false_does_not_emit_spurious_completed() {
     expect_no_alert(&mut outbox, Duration::from_millis(80)).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn approval_update_is_not_dropped_when_read_running_blocks() {
     let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
     let adapter = attach_spec(
@@ -844,7 +931,7 @@ async fn approval_update_is_not_dropped_when_read_running_blocks() {
 /// A failed approval inventory read is "unknown", never "zero pending": it
 /// must not fabricate a withdrawal (or flip to another attention phase) while
 /// approvals are still waiting.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn transient_approval_inventory_failure_never_invents_a_phase_transition() {
     let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
     let adapter = attach_spec(
@@ -911,7 +998,7 @@ async fn transient_approval_inventory_failure_never_invents_a_phase_transition()
 
 /// The same rule for the question inventory lane: a failed read must not
 /// withdraw an answerable batch it can no longer observe.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn transient_question_inventory_failure_never_invents_a_phase_transition() {
     let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
     let adapter = attach_spec(
@@ -1049,6 +1136,14 @@ async fn expired_approval_withdraws_the_attention_alert_without_a_native_event()
 
     let approval = approval_named("approval-expiry", 200);
     assert!(adapter.set_approvals("reg-approval-expiry", vec![approval.clone()]));
+    let target = hub.alert_targets().expect("targets")[0].clone();
+    let needs_confirmation = |hub: &Arc<crate::Hub>| {
+        hub.store()
+            .session_by_public(&target.authority, &target.session_public)
+            .expect("session row")
+            .expect("session exists")
+            .needs_confirmation
+    };
     adapter.emit(
         "reg-approval-expiry",
         crate::SourceEvent::ApprovalRequested(approval),
@@ -1056,6 +1151,10 @@ async fn expired_approval_withdraws_the_attention_alert_without_a_native_event()
     let awaiting = next_alert(&mut outbox).await;
     assert_eq!(awaiting.phase, 2, "awaiting_approval");
     assert_eq!(awaiting.pending_count, 1);
+    assert!(
+        needs_confirmation(&hub),
+        "a new pending approval marks the session as needing confirmation"
+    );
 
     // No ApprovalResolved event: the approval simply ages out of the pending
     // inventory while the turn keeps running.
@@ -1064,6 +1163,10 @@ async fn expired_approval_withdraws_the_attention_alert_without_a_native_event()
         .expect("approval expiry must withdraw the attention alert");
     assert_eq!(withdrawn.phase, 1, "running after approval expiry");
     assert_eq!(withdrawn.pending_count, 0);
+    assert!(
+        !needs_confirmation(&hub),
+        "TTL expiry observed by the tick must clear sessions.needs_confirmation"
+    );
 }
 
 /// The same TTL rule for the question lane: an answerable batch that expires
@@ -1103,7 +1206,7 @@ async fn expired_question_withdraws_the_attention_alert_without_a_native_event()
 /// that instant, so nothing is published then, but once the source recovers
 /// the detector must derive the current phase and publish it even though no
 /// further adapter event arrives.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn transient_attention_inventory_failure_is_retried_after_recovery() {
     let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
     let adapter = attach_spec(
@@ -1876,7 +1979,7 @@ async fn activity_stream_monitors_many_sessions_with_zero_per_session_watches() 
 /// batches, matching the Core phase order. An unanswerable (reply-queued or
 /// ownerless) batch must not fabricate `awaiting_question` just because the
 /// legacy flattened question inventory still lists its items.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn unanswerable_question_batch_does_not_raise_an_alert() {
     use crate::question::NativeQuestionPhase;
 
@@ -1911,7 +2014,7 @@ async fn unanswerable_question_batch_does_not_raise_an_alert() {
 
 /// One multi-question answerable batch is one pending attention item, not one
 /// per flattened question. This is the count the Live Activity shows.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn multi_question_batch_counts_as_one_pending_item() {
     let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
     let session = crate::NativeSessionId("native-batch".into());
@@ -1949,4 +2052,1231 @@ async fn multi_question_batch_counts_as_one_pending_item() {
         awaiting.pending_count, 1,
         "one answerable batch with three questions is one pending item"
     );
+}
+
+/// Counting batch-capable fake Agent used by the question-batch monitor
+/// regressions. The flat question inventory carries each batch's expiry, while
+/// `question_batches` returns only unexpired batches with their normalized
+/// answerability, matching a real batch-capable app-server plugin.
+mod question_batch_fake {
+    use super::*;
+    use crate::question::{
+        NativeQuestionBatch, NativeQuestionInventory, NativeQuestionItem, NativeQuestionPhase,
+        QuestionInventoryStamp,
+    };
+    use async_trait::async_trait;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex as StdMutex;
+
+    #[derive(Clone, Debug)]
+    pub(super) struct FakeBatch {
+        pub(super) session: &'static str,
+        /// `0` means the question never expires on its own.
+        pub(super) expires_at_unix_ms: i64,
+        /// Admission-normalized answerability returned by `question_batches`.
+        pub(super) answerable: bool,
+        /// Answerability visible in the flat legacy inventory/guard. DSH's
+        /// unnormalized `question.list` keeps reporting a `continued` question
+        /// as answerable while its reply is queued.
+        pub(super) flat_answerable: bool,
+        pub(super) questions: usize,
+    }
+
+    #[derive(Default)]
+    pub(super) struct State {
+        pub(super) batches: Vec<FakeBatch>,
+        /// Model Codex: expired batches stay in the flat inventory until a
+        /// normalized `question_batches` read retires them.
+        pub(super) retire_on_batches: bool,
+    }
+
+    #[derive(Default)]
+    pub(super) struct Calls {
+        approvals_unscoped: AtomicUsize,
+        approvals_scoped: AtomicUsize,
+        questions_unscoped: AtomicUsize,
+        question_batches: AtomicUsize,
+        question_batches_by_session: StdMutex<BTreeMap<String, usize>>,
+        retired_batches: AtomicUsize,
+        list_sessions: AtomicUsize,
+    }
+
+    impl Calls {
+        pub(super) fn unscoped_approvals(&self) -> usize {
+            self.approvals_unscoped.load(Ordering::SeqCst)
+        }
+        pub(super) fn scoped_approvals(&self) -> usize {
+            self.approvals_scoped.load(Ordering::SeqCst)
+        }
+        pub(super) fn unscoped_questions(&self) -> usize {
+            self.questions_unscoped.load(Ordering::SeqCst)
+        }
+        pub(super) fn batches(&self) -> usize {
+            self.question_batches.load(Ordering::SeqCst)
+        }
+        pub(super) fn batches_for(&self, session: &str) -> usize {
+            self.question_batches_by_session
+                .lock()
+                .unwrap()
+                .get(session)
+                .copied()
+                .unwrap_or(0)
+        }
+        pub(super) fn retired_batches(&self) -> usize {
+            self.retired_batches.load(Ordering::SeqCst)
+        }
+        pub(super) fn session_list_reads(&self) -> usize {
+            self.list_sessions.load(Ordering::SeqCst)
+        }
+    }
+
+    struct Connection {
+        identity: crate::InstanceIdentity,
+        capabilities: crate::CapabilitySet,
+        sessions: Vec<crate::SessionSummary>,
+        state: Arc<StdMutex<State>>,
+        activity_tx: tokio::sync::broadcast::Sender<crate::ActivityEvent>,
+        calls: Arc<Calls>,
+    }
+
+    #[async_trait]
+    impl crate::AgentConnection for Connection {
+        fn identity(&self) -> &crate::InstanceIdentity {
+            &self.identity
+        }
+        fn capabilities(&self) -> &crate::CapabilitySet {
+            &self.capabilities
+        }
+        async fn list_sessions(
+            &self,
+            _cursor: Option<String>,
+        ) -> Result<crate::SessionPage, crate::AdapterError> {
+            self.calls.list_sessions.fetch_add(1, Ordering::SeqCst);
+            Ok(crate::adapter::complete_page(self.sessions.clone()))
+        }
+        async fn read_history(
+            &self,
+            _session: &crate::NativeSessionId,
+            _cursor: Option<crate::HistoryCursor>,
+            _limit: usize,
+        ) -> Result<crate::HistoryPage, crate::AdapterError> {
+            Err(crate::AdapterError::Unsupported)
+        }
+        async fn read_state(
+            &self,
+            session: &crate::NativeSessionId,
+        ) -> Result<crate::RuntimeState, crate::AdapterError> {
+            let running = self
+                .sessions
+                .iter()
+                .find(|summary| &summary.native_id == session)
+                .is_some_and(|summary| summary.running);
+            Ok(crate::RuntimeState {
+                session: session.clone(),
+                phase: if running { "running" } else { "idle" }.into(),
+                turn: None,
+                selected_model: None,
+                selected_effort: None,
+                model_read: None,
+            })
+        }
+        async fn watch(
+            &self,
+            _session: &crate::NativeSessionId,
+            _interests: crate::Interests,
+        ) -> Result<crate::WatchStream, crate::AdapterError> {
+            Err(crate::AdapterError::Rejected(crate::RejectCode::Busy))
+        }
+        async fn watch_activity(
+            &self,
+        ) -> Result<tokio::sync::mpsc::Receiver<crate::ActivityEvent>, crate::AdapterError>
+        {
+            let mut rx = self.activity_tx.subscribe();
+            let (tx, out) = tokio::sync::mpsc::channel(64);
+            tokio::spawn(async move {
+                while let Ok(event) = rx.recv().await {
+                    if tx.send(event).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            Ok(out)
+        }
+        async fn approvals(
+            &self,
+            session: Option<&crate::NativeSessionId>,
+        ) -> Result<Vec<crate::ApprovalRequest>, crate::AdapterError> {
+            match session {
+                Some(_) => {
+                    self.calls.approvals_scoped.fetch_add(1, Ordering::SeqCst);
+                }
+                None => {
+                    self.calls.approvals_unscoped.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            Ok(Vec::new())
+        }
+        async fn questions(
+            &self,
+            session: Option<&crate::NativeSessionId>,
+        ) -> Result<Vec<crate::QuestionRequest>, crate::AdapterError> {
+            if session.is_none() {
+                self.calls.questions_unscoped.fetch_add(1, Ordering::SeqCst);
+            }
+            let batches = self.state.lock().unwrap().batches.clone();
+            let mut items = Vec::new();
+            for batch in batches {
+                if let Some(target) = session {
+                    if target.0 != batch.session {
+                        continue;
+                    }
+                }
+                for index in 0..batch.questions {
+                    items.push(crate::QuestionRequest {
+                        native_id: format!("{}-q{index}", batch.session),
+                        session: crate::NativeSessionId(batch.session.to_owned()),
+                        turn: None,
+                        prompt: "Pick one".into(),
+                        options: vec![crate::QuestionOption {
+                            id: "a".into(),
+                            label: "Alpha".into(),
+                        }],
+                        allows_free_text: false,
+                        answers: Some(1),
+                        version: 1,
+                        expires_at_unix_ms: batch.expires_at_unix_ms,
+                        native_guard: question_batch_guard(&batch),
+                    });
+                }
+            }
+            Ok(items)
+        }
+        fn supports_question_batches(&self) -> bool {
+            true
+        }
+        async fn question_batches(
+            &self,
+            session: &crate::NativeSessionId,
+        ) -> Result<NativeQuestionInventory, crate::AdapterError> {
+            self.calls.question_batches.fetch_add(1, Ordering::SeqCst);
+            *self
+                .calls
+                .question_batches_by_session
+                .lock()
+                .unwrap()
+                .entry(session.0.clone())
+                .or_insert(0) += 1;
+            let now = crate::util::now_unix_ms();
+            let active: Vec<FakeBatch> = {
+                let mut state = self.state.lock().unwrap();
+                if state.retire_on_batches {
+                    let before = state.batches.len();
+                    state.batches.retain(|batch| {
+                        !(batch.session == session.0
+                            && batch.expires_at_unix_ms != 0
+                            && batch.expires_at_unix_ms <= now)
+                    });
+                    let retired = before - state.batches.len();
+                    if retired > 0 {
+                        self.calls
+                            .retired_batches
+                            .fetch_add(retired, Ordering::SeqCst);
+                    }
+                }
+                state
+                    .batches
+                    .iter()
+                    .filter(|batch| {
+                        batch.session == session.0
+                            && (batch.expires_at_unix_ms == 0 || batch.expires_at_unix_ms > now)
+                    })
+                    .cloned()
+                    .collect()
+            };
+            let batches = active
+                .iter()
+                .map(|batch| NativeQuestionBatch {
+                    native_id: format!("batch-{}", session.0),
+                    session: session.clone(),
+                    source_epoch: "epoch".into(),
+                    native_guard: question_batch_guard(batch),
+                    version: 1,
+                    phase: NativeQuestionPhase::Open,
+                    answerable: batch.answerable,
+                    questions: (0..batch.questions)
+                        .map(|index| NativeQuestionItem {
+                            id: format!("q{index}"),
+                            question: "Pick one".into(),
+                            detail: None,
+                            header: None,
+                            options: Vec::new(),
+                            multi_select: false,
+                            intent: None,
+                        })
+                        .collect(),
+                    deferred_content: None,
+                })
+                .collect();
+            Ok(NativeQuestionInventory {
+                stamp: QuestionInventoryStamp {
+                    observation_epoch: "epoch".into(),
+                    revision: 1,
+                },
+                batches,
+            })
+        }
+        async fn execute(
+            &self,
+            _command: crate::NativeCommand,
+        ) -> Result<crate::ExecutionOutcome, crate::AdapterError> {
+            Err(crate::AdapterError::Unsupported)
+        }
+    }
+
+    struct Adapter {
+        connection: Arc<Connection>,
+    }
+
+    fn question_batch_guard(batch: &FakeBatch) -> String {
+        format!(
+            "guard-{}-{}-{}-{}",
+            batch.session, batch.flat_answerable, batch.questions, batch.expires_at_unix_ms
+        )
+    }
+
+    #[async_trait]
+    impl crate::AgentAdapter for Adapter {
+        fn product_key(&self) -> &'static str {
+            "question-batch-counting"
+        }
+        async fn discover(&self) -> Result<Vec<crate::AgentCandidate>, crate::AdapterError> {
+            Ok(vec![crate::AgentCandidate {
+                product: "question-batch-counting".into(),
+                agent_key: "question-batch-counting-profile".into(),
+                profile: "default".into(),
+                locator: None,
+                display_hint: "default".into(),
+                instance_id: Some("inc-qb-1".into()),
+                registration_key: "reg-qb-counting".into(),
+                label: "Question Batch Counting".into(),
+                endpoint: crate::EndpointRef {
+                    fingerprint: "fp-qb-counting".into(),
+                    descriptor: "mem://qb-counting".into(),
+                },
+                store: crate::StoreKind::Isolated,
+                install: crate::InstallState::Installed,
+                live: true,
+            }])
+        }
+        async fn attach(
+            &self,
+            _candidate: &crate::AgentCandidate,
+        ) -> Result<crate::AttachedInstance, crate::AdapterError> {
+            Ok(crate::AttachedInstance {
+                identity: self.connection.identity.clone(),
+                capabilities: self.connection.capabilities.clone(),
+                features: Default::default(),
+                connection: self.connection.clone(),
+            })
+        }
+    }
+
+    pub(super) struct Harness {
+        pub(super) calls: Arc<Calls>,
+        pub(super) state: Arc<StdMutex<State>>,
+        activity_tx: tokio::sync::broadcast::Sender<crate::ActivityEvent>,
+    }
+
+    impl Harness {
+        pub(super) fn set_batches(&self, batches: Vec<FakeBatch>) {
+            self.state.lock().unwrap().batches = batches;
+        }
+        pub(super) fn retire_expired_on_batches(&self, enabled: bool) {
+            self.state.lock().unwrap().retire_on_batches = enabled;
+        }
+        pub(super) fn emit(&self, event: crate::ActivityEvent) {
+            let _ = self.activity_tx.send(event);
+        }
+    }
+
+    pub(super) async fn attach(
+        hub: &Arc<crate::Hub>,
+        sessions: &[&'static str],
+        batches: Vec<FakeBatch>,
+    ) -> Harness {
+        let sessions: Vec<crate::SessionSummary> = sessions
+            .iter()
+            .map(|id| crate::SessionSummary {
+                native_id: crate::NativeSessionId((*id).into()),
+                title: format!("Session {id}"),
+                cwd: None,
+                updated_at_unix_ms: 1_700_000_000_000,
+                scope: crate::ScopeProof {
+                    store_id: None,
+                    proved_membership: true,
+                    evidence: "isolated".into(),
+                },
+                verified_target: true,
+                running: true,
+                queued_prompts: 0,
+                archived: false,
+                needs_confirmation: false,
+            })
+            .collect();
+        let calls = Arc::new(Calls::default());
+        let state = Arc::new(StdMutex::new(State {
+            batches,
+            retire_on_batches: false,
+        }));
+        let (activity_tx, _) = tokio::sync::broadcast::channel(64);
+        let connection = Arc::new(Connection {
+            identity: crate::InstanceIdentity {
+                product_key: "question-batch-counting".into(),
+                registration: "reg-qb-counting".into(),
+                incarnation: "inc-qb-1".into(),
+                label: "Question Batch Counting".into(),
+                store: crate::StoreKind::Isolated,
+            },
+            capabilities: [
+                crate::OperationKind::ListSessions,
+                crate::OperationKind::ReadState,
+                crate::OperationKind::Watch,
+            ]
+            .into_iter()
+            .collect(),
+            sessions,
+            state: Arc::clone(&state),
+            activity_tx: activity_tx.clone(),
+            calls: Arc::clone(&calls),
+        });
+        hub.register_adapter(Arc::new(Adapter { connection }))
+            .expect("register question-batch adapter");
+        let discovered = hub.discover().await.expect("discover");
+        let source = discovered
+            .into_iter()
+            .find(|s| s.product_key == "question-batch-counting")
+            .expect("discovered question-batch adapter");
+        let attached = hub.attach(&source).await.expect("attach");
+        hub.set_checked(&attached.public_id, true).expect("check");
+        hub.refresh_inventory(&attached.public_id)
+            .await
+            .expect("refresh inventory");
+        Harness {
+            calls,
+            state,
+            activity_tx,
+        }
+    }
+}
+
+fn batch(
+    session: &'static str,
+    expires_at_unix_ms: i64,
+    answerable: bool,
+) -> question_batch_fake::FakeBatch {
+    question_batch_fake::FakeBatch {
+        session,
+        expires_at_unix_ms,
+        answerable,
+        flat_answerable: answerable,
+        questions: 1,
+    }
+}
+
+async fn wait_for_question_batch_calls(
+    calls: &question_batch_fake::Calls,
+    predicate: impl Fn(&question_batch_fake::Calls) -> bool,
+    what: &str,
+) {
+    for _ in 0..400 {
+        if predicate(calls) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("the monitor did not reach {what}");
+}
+
+/// While questions are pending at baseline with no native change and no expiry,
+/// the monitor keeps polling the two O(1) unscoped inventories but must not
+/// re-issue one normalized `question_batches` RPC per session per tick.
+#[tokio::test(start_paused = true)]
+async fn question_batch_monitor_keeps_unscoped_polling_without_per_tick_batch_rpcs() {
+    use crate::transport::router::session_alerts::session_route_key;
+
+    let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
+    let fake = question_batch_fake::attach(
+        &hub,
+        &["s1", "s2", "s3"],
+        vec![
+            batch("s1", 0, true),
+            batch("s2", 0, true),
+            batch("s3", 0, true),
+        ],
+    )
+    .await;
+    let targets = hub.alert_targets().expect("targets");
+    assert_eq!(targets.len(), 3);
+    let _ = session_route_key(&router.fingerprint(), &targets[0].session_public);
+    router.enable_session_alerts_with(SessionAlertConfig {
+        tick: Duration::from_millis(100),
+        running_throttle: Duration::from_millis(50),
+        query_timeout: Duration::from_millis(500),
+        ..Default::default()
+    });
+    // Let the opening baseline (3 pending sessions) and the monitor's immediate
+    // first tick run at paused t=0.
+    for _ in 0..400 {
+        if fake.calls.session_list_reads() >= 1
+            && fake.calls.unscoped_questions() >= 1
+            && fake.calls.batches() >= 3
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    let baseline_ready = fake.calls.session_list_reads() >= 1
+        && fake.calls.unscoped_questions() >= 1
+        && fake.calls.batches() >= 3;
+    assert!(
+        baseline_ready,
+        "the monitor did not finish its baseline: {:?}",
+        (
+            fake.calls.session_list_reads(),
+            fake.calls.unscoped_questions(),
+            fake.calls.batches()
+        )
+    );
+    // The immediate first tick also runs at paused t=0. With the cache both the
+    // baseline and that tick share one normalized read per pending session.
+    let immediate_tick_ready = {
+        for _ in 0..400 {
+            if fake.calls.unscoped_questions() >= 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        fake.calls.unscoped_questions() >= 2
+    };
+    assert!(
+        immediate_tick_ready,
+        "the monitor did not run its first refresh tick"
+    );
+    let settled_batches = fake.calls.batches();
+    assert!(
+        outbox.try_recv().is_err(),
+        "a question already pending at baseline must stay silent"
+    );
+    // Five more ticks with no AttentionChanged and no expiry crossing.
+    for _ in 0..5 {
+        tokio::time::advance(Duration::from_millis(100)).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+    assert_eq!(
+        fake.calls.unscoped_questions(),
+        7,
+        "the monitor must keep polling the unscoped question inventory every tick"
+    );
+    assert_eq!(
+        fake.calls.unscoped_approvals(),
+        7,
+        "the monitor must keep polling the unscoped approval inventory every tick"
+    );
+    assert_eq!(
+        fake.calls.batches(),
+        settled_batches,
+        "per-session question_batches must not be re-issued on each tick"
+    );
+    assert_eq!(
+        settled_batches, 3,
+        "baseline plus the immediate tick normalized only once per pending session \
+         (observed {settled_batches} calls for 3 sessions)"
+    );
+    assert_eq!(fake.calls.batches_for("s1"), 1);
+    assert_eq!(fake.calls.batches_for("s2"), 1);
+    assert_eq!(fake.calls.batches_for("s3"), 1);
+    assert!(
+        outbox.try_recv().is_err(),
+        "no phase transition was fabricated"
+    );
+}
+
+/// AttentionChanged(session) remains the event that refreshes that session's
+/// normalized count; resolving its question withdraws the alert, and the
+/// following ticks neither poll `question_batches` again nor disturb a sibling
+/// that is still waiting.
+#[tokio::test(start_paused = true)]
+async fn question_batch_attention_event_refreshes_only_the_named_session() {
+    let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
+    let fake = question_batch_fake::attach(
+        &hub,
+        &["s1", "s2"],
+        vec![batch("s1", 0, true), batch("s2", 0, true)],
+    )
+    .await;
+    let targets = hub.alert_targets().expect("targets");
+    let public_id = |native: &str| {
+        targets
+            .iter()
+            .find(|target| target.session_native == native)
+            .expect("target")
+            .session_public
+            .clone()
+    };
+    let s1_route = crate::transport::router::session_alerts::session_route_key(
+        &router.fingerprint(),
+        &public_id("s1"),
+    );
+    router.enable_session_alerts_with(fast_config(Duration::from_millis(50)));
+    wait_for_question_batch_calls(
+        &fake.calls,
+        |calls| calls.batches() >= 2 && calls.unscoped_questions() >= 2,
+        "the baseline and first tick",
+    )
+    .await;
+    expect_no_alert(&mut outbox, Duration::from_millis(80)).await;
+    let baseline_batches = fake.calls.batches();
+    assert_eq!(
+        baseline_batches, 2,
+        "two pending sessions are normalized once each while waiting"
+    );
+    assert_eq!(fake.calls.batches_for("s1"), 1);
+    assert_eq!(fake.calls.batches_for("s2"), 1);
+
+    // A desktop/native resolution removes s1's question; only s1 gets the
+    // attention event.
+    fake.set_batches(vec![batch("s2", 0, true)]);
+    fake.emit(crate::ActivityEvent::AttentionChanged {
+        session: crate::NativeSessionId("s1".into()),
+    });
+    let withdrawn = next_alert(&mut outbox).await;
+    assert_eq!(withdrawn.route_key, s1_route);
+    assert_eq!(
+        withdrawn.phase, 1,
+        "running after the question was resolved"
+    );
+    assert_eq!(withdrawn.pending_count, 0);
+    assert_eq!(
+        fake.calls.batches_for("s1"),
+        2,
+        "the event read normalized the named session once"
+    );
+    assert_eq!(
+        fake.calls.scoped_approvals(),
+        1,
+        "the event read also refreshed the named session's approval lane"
+    );
+    assert_eq!(
+        fake.calls.batches_for("s2"),
+        1,
+        "a sibling's normalized count is untouched by the event read"
+    );
+
+    // Ticks keep reading the O(1) unscoped inventories, but no further
+    // per-session batch RPCs happen.
+    let unscoped_before = fake.calls.unscoped_questions();
+    let total_before = fake.calls.batches();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        fake.calls.unscoped_questions() >= unscoped_before + 4,
+        "ticks still poll the unscoped inventory"
+    );
+    assert_eq!(
+        fake.calls.batches(),
+        total_before,
+        "no per-session question_batches RPCs between events"
+    );
+    assert_eq!(fake.calls.batches_for("s1"), 2);
+    assert_eq!(fake.calls.batches_for("s2"), 1);
+    assert!(
+        outbox.try_recv().is_err(),
+        "still-pending s2 must not emit a transition while waiting"
+    );
+}
+
+/// A time-bounded answerable batch expiring with no native event must still
+/// withdraw the alert: the unchecked flat expiry crossing refreshes that
+/// session's normalized count exactly once, which drops to zero because only an
+/// unanswerable sibling remains. No per-tick batch polling occurs before or
+/// after the transition.
+#[tokio::test]
+async fn expired_question_batch_refreshes_once_and_withdraws_without_poll_storm() {
+    let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
+    let fake = question_batch_fake::attach(&hub, &["s1"], Vec::new()).await;
+    let targets = hub.alert_targets().expect("targets");
+    let route = crate::transport::router::session_alerts::session_route_key(
+        &router.fingerprint(),
+        &targets[0].session_public,
+    );
+    router.enable_session_alerts_with(SessionAlertConfig {
+        tick: Duration::from_millis(20),
+        running_throttle: Duration::from_millis(50),
+        query_timeout: Duration::from_millis(500),
+        ..Default::default()
+    });
+    wait_for_question_batch_calls(
+        &fake.calls,
+        |calls| calls.unscoped_questions() >= 1 && calls.session_list_reads() >= 1,
+        "the idle baseline",
+    )
+    .await;
+    expect_no_alert(&mut outbox, Duration::from_millis(60)).await;
+    assert_eq!(
+        fake.calls.batches(),
+        0,
+        "an idle baseline issues no normalized batch read"
+    );
+
+    let expires = crate::util::now_unix_ms() + 900;
+    fake.set_batches(vec![
+        batch("s1", expires, true),
+        batch("s1", expires + 60_000, false),
+    ]);
+    fake.emit(crate::ActivityEvent::AttentionChanged {
+        session: crate::NativeSessionId("s1".into()),
+    });
+    let awaiting = next_alert(&mut outbox).await;
+    assert_eq!(awaiting.route_key, route);
+    assert_eq!(awaiting.phase, 3, "awaiting_question");
+    assert_eq!(
+        awaiting.pending_count, 1,
+        "one answerable batch; the unanswerable sibling is not counted"
+    );
+    assert_eq!(
+        fake.calls.batches_for("s1"),
+        1,
+        "the AttentionChanged event normalizes the named session"
+    );
+    // Wait for the next tick to reconcile the cache metadata once, then check
+    // that ticks before expiry reuse the normalized count.
+    wait_for_question_batch_calls(
+        &fake.calls,
+        |calls| calls.batches_for("s1") >= 2,
+        "the one metadata reconcile after the event",
+    )
+    .await;
+    let before_expiry = fake.calls.batches_for("s1");
+    assert!(
+        before_expiry <= 2,
+        "the event plus at most one metadata reconcile; got {before_expiry} calls"
+    );
+    let unscoped_before = fake.calls.unscoped_questions();
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert!(
+        fake.calls.unscoped_questions() >= unscoped_before + 4,
+        "ticks keep polling the unscoped inventory before expiry"
+    );
+    assert_eq!(
+        fake.calls.batches_for("s1"),
+        before_expiry,
+        "ticks between the event and expiry must not re-issue normalized batch reads"
+    );
+
+    // Cross the answerable batch's TTL with no native event.
+    let withdrawn = tokio::time::timeout(Duration::from_secs(3), next_alert(&mut outbox))
+        .await
+        .expect("question expiry must withdraw the alert");
+    assert_eq!(withdrawn.route_key, route);
+    assert_eq!(
+        withdrawn.phase, 1,
+        "running after the answerable batch expired"
+    );
+    assert_eq!(withdrawn.pending_count, 0);
+    assert_eq!(
+        fake.calls.batches_for("s1"),
+        before_expiry + 1,
+        "the expiry crossing refreshes the normalized count exactly once"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        fake.calls.batches_for("s1"),
+        before_expiry + 1,
+        "after the withdrawal no further per-tick batch reads occur"
+    );
+}
+
+/// An answerability change that alters the batch guard is observed even when no
+/// attention event is delivered: the flat-item shape fingerprint changes, the
+/// next tick re-reads that session's normalized count once, and the alert
+/// withdraws. Subsequent ticks reuse the refreshed count.
+#[tokio::test(start_paused = true)]
+async fn changed_batch_guard_without_event_refreshes_normalized_count_once() {
+    let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
+    let fake = question_batch_fake::attach(&hub, &["s1"], vec![batch("s1", 0, true)]).await;
+    let targets = hub.alert_targets().expect("targets");
+    let route = crate::transport::router::session_alerts::session_route_key(
+        &router.fingerprint(),
+        &targets[0].session_public,
+    );
+    router.enable_session_alerts_with(fast_config(Duration::from_millis(50)));
+    wait_for_question_batch_calls(
+        &fake.calls,
+        |calls| calls.batches_for("s1") >= 1 && calls.unscoped_questions() >= 2,
+        "the baseline and first tick",
+    )
+    .await;
+    expect_no_alert(&mut outbox, Duration::from_millis(80)).await;
+    assert_eq!(
+        fake.calls.batches_for("s1"),
+        1,
+        "the pending batch at baseline stays silent and is not re-read per tick"
+    );
+
+    // The source marks the same flat question unanswerable (for example its
+    // owner was replaced); only the guard changes, with no native event.
+    fake.set_batches(vec![batch("s1", 0, false)]);
+    let withdrawn = tokio::time::timeout(Duration::from_secs(2), next_alert(&mut outbox))
+        .await
+        .expect("a changed batch guard must refresh the normalized count and withdraw");
+    assert_eq!(withdrawn.route_key, route);
+    assert_eq!(
+        withdrawn.phase, 1,
+        "running after the only batch became unanswerable"
+    );
+    assert_eq!(withdrawn.pending_count, 0);
+    assert_eq!(
+        fake.calls.batches_for("s1"),
+        2,
+        "exactly one normalized refresh followed the guard change"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        fake.calls.batches_for("s1"),
+        2,
+        "after the refresh the changed guard shape is cached and not polled"
+    );
+    assert!(outbox.try_recv().is_err());
+}
+
+/// Codex retires expired question batches only inside normalized
+/// `question_batches` reads (its flat `snapshot()` still lists them). When a
+/// session's only pending question expires, the monitor must issue one bounded
+/// normalized read so the adapter retires it, then drop the cached shape and
+/// never poll that expired session again while a sibling keeps ticking.
+#[tokio::test]
+async fn expired_question_batch_retired_only_by_normalized_read_is_retired_once() {
+    let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
+    let expires = crate::util::now_unix_ms() + 1_500;
+    let fake = question_batch_fake::attach(
+        &hub,
+        &["s1", "s2"],
+        vec![batch("s1", expires, true), batch("s2", 0, true)],
+    )
+    .await;
+    // Like Codex: expired batches remain in flat questions(None) until the
+    // normalized read for that session retires them.
+    fake.retire_expired_on_batches(true);
+    let targets = hub.alert_targets().expect("targets");
+    let s1_route = crate::transport::router::session_alerts::session_route_key(
+        &router.fingerprint(),
+        &targets
+            .iter()
+            .find(|target| target.session_native == "s1")
+            .expect("s1 target")
+            .session_public,
+    );
+    router.enable_session_alerts_with(SessionAlertConfig {
+        tick: Duration::from_millis(20),
+        running_throttle: Duration::from_millis(50),
+        query_timeout: Duration::from_millis(500),
+        ..Default::default()
+    });
+    wait_for_question_batch_calls(
+        &fake.calls,
+        |calls| {
+            calls.session_list_reads() >= 1
+                && calls.unscoped_questions() >= 2
+                && calls.batches() >= 2
+        },
+        "the baseline and first tick",
+    )
+    .await;
+    expect_no_alert(&mut outbox, Duration::from_millis(80)).await;
+    assert_eq!(
+        fake.calls.batches_for("s1"),
+        1,
+        "s1 is normalized once at baseline and cached while its question is live"
+    );
+    assert_eq!(fake.calls.batches_for("s2"), 1);
+    assert_eq!(fake.calls.retired_batches(), 0);
+    let s1_before_expiry = fake.calls.batches_for("s1");
+
+    // Cross s1's deadline with no native event. The tick withdraws s1's alert
+    // (running) while s2 remains pending.
+    let withdrawn = tokio::time::timeout(Duration::from_secs(4), next_alert(&mut outbox))
+        .await
+        .expect("s1 expiry must withdraw its alert");
+    assert_eq!(withdrawn.route_key, s1_route);
+    assert_eq!(
+        withdrawn.phase, 1,
+        "running after s1's only question expired"
+    );
+    assert_eq!(withdrawn.pending_count, 0);
+    // Let several more ticks run while s2 keeps the monitor hot.
+    let unscoped_at_withdrawal = fake.calls.unscoped_questions();
+    wait_for_question_batch_calls(
+        &fake.calls,
+        |calls| calls.unscoped_questions() >= unscoped_at_withdrawal + 4,
+        "ticks after the expiry withdrawal",
+    )
+    .await;
+    assert_eq!(
+        fake.calls.retired_batches(),
+        1,
+        "the expired Codex-style batch must be retired exactly once"
+    );
+    assert_eq!(
+        fake.calls.batches_for("s1"),
+        s1_before_expiry + 1,
+        "one normalized read for the expired-only session retires it"
+    );
+    assert_eq!(
+        fake.calls.batches_for("s2"),
+        1,
+        "the still-live sibling keeps reusing its cached normalized count"
+    );
+    let remaining: Vec<&'static str> = fake
+        .state
+        .lock()
+        .unwrap()
+        .batches
+        .iter()
+        .map(|batch| batch.session)
+        .collect();
+    assert_eq!(
+        remaining,
+        vec!["s2"],
+        "the expired s1 batch must no longer remain in the adapter inventory"
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        fake.calls.batches_for("s1"),
+        s1_before_expiry + 1,
+        "an expired-only session must not be polled on every subsequent tick"
+    );
+    assert_eq!(fake.calls.retired_batches(), 1);
+}
+
+/// DSH's unnormalized flat question inventory keeps reporting a `continued`
+/// question as answerable with an unchanged guard/version while its reply sits
+/// in the inbox (`reply_queued` is visible only through `normalize_admission`).
+/// If that queued reply is later dropped without a native settlement event,
+/// normalized admission flips back to answerable with the same flat shape. A
+/// cached normalized zero must therefore be revalidated within a bounded TTL
+/// so the alert re-raises, while positive counts are not polled per tick.
+#[tokio::test(start_paused = true)]
+async fn normalized_zero_with_unchanged_flat_shape_is_revalidated_within_bounded_ttl() {
+    let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
+    // s1's continued question has a queued reply (normalized answerable=false,
+    // flat answerable=true). s2 keeps pending attention alive so the monitor
+    // keeps refreshing the unscoped inventories.
+    let fake = question_batch_fake::attach(
+        &hub,
+        &["s1", "s2"],
+        vec![
+            question_batch_fake::FakeBatch {
+                session: "s1",
+                expires_at_unix_ms: 0,
+                answerable: false,
+                flat_answerable: true,
+                questions: 1,
+            },
+            batch("s2", 0, true),
+        ],
+    )
+    .await;
+    let targets = hub.alert_targets().expect("targets");
+    let s1_route = crate::transport::router::session_alerts::session_route_key(
+        &router.fingerprint(),
+        &targets
+            .iter()
+            .find(|target| target.session_native == "s1")
+            .expect("s1 target")
+            .session_public,
+    );
+    router.enable_session_alerts_with(SessionAlertConfig {
+        tick: Duration::from_millis(20),
+        running_throttle: Duration::from_millis(50),
+        query_timeout: Duration::from_millis(500),
+        ..Default::default()
+    });
+    wait_for_question_batch_calls(
+        &fake.calls,
+        |calls| {
+            calls.unscoped_questions() >= 1
+                && calls.session_list_reads() >= 1
+                && calls.batches_for("s1") >= 1
+                && calls.batches_for("s2") >= 1
+        },
+        "the baseline with s1 reply_queued",
+    )
+    .await;
+    expect_no_alert(&mut outbox, Duration::from_millis(80)).await;
+    expect_no_alert(&mut outbox, Duration::from_millis(100)).await;
+    let cached_zero_reads = fake.calls.batches_for("s1");
+    assert_eq!(cached_zero_reads, 1);
+    assert_eq!(fake.calls.retired_batches(), 0);
+    assert_eq!(fake.calls.batches_for("s2"), 1);
+
+    // The queued reply is dropped without settling the native question and
+    // without a questions_changed event. Normalized admission flips back to
+    // answerable, while the flat guard/version/items are byte-identical.
+    fake.set_batches(vec![
+        question_batch_fake::FakeBatch {
+            session: "s1",
+            expires_at_unix_ms: 0,
+            answerable: true,
+            flat_answerable: true,
+            questions: 1,
+        },
+        batch("s2", 0, true),
+    ]);
+    let awaiting = tokio::time::timeout(Duration::from_secs(3), next_alert(&mut outbox))
+        .await
+        .expect("bounded zero revalidation must re-raise the answerable question");
+    assert_eq!(awaiting.route_key, s1_route);
+    assert_eq!(awaiting.phase, 3, "awaiting_question");
+    assert_eq!(awaiting.pending_count, 1);
+    assert_eq!(
+        fake.calls.batches_for("s1"),
+        cached_zero_reads + 1,
+        "one bounded revalidation refreshes the stale zero; no per-tick storm"
+    );
+    assert_eq!(
+        fake.calls.batches_for("s2"),
+        1,
+        "the positive cached count is not revalidated by the zero-TTL bound"
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        fake.calls.batches_for("s1"),
+        cached_zero_reads + 1,
+        "the refreshed positive count is reused by subsequent ticks"
+    );
+    assert!(outbox.try_recv().is_err());
+}
+
+/// A transport rebuild replaces the `HostRouter` while the desktop `Runtime`
+/// keeps `Arc<Hub>` alive. The old session-alert monitor must stop with the
+/// router (shutdown receiver + released adapter watches), not keep ticking
+/// against the dropped router's outbox and retained-alert buffer forever.
+#[tokio::test]
+async fn dropped_router_stops_its_session_alert_monitor_while_hub_lives() {
+    let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
+    let registration = "reg-alert-drop";
+    let adapter = attach_spec(
+        &hub,
+        shared_spec(registration).with_runtime_phase("running"),
+    )
+    .await;
+    router.enable_session_alerts_with(fast_config(Duration::from_millis(50)));
+    let shutdown = router.shutdown_sender();
+    wait_for_background_watch(&adapter, registration).await;
+    for _ in 0..64 {
+        if shutdown.receiver_count() >= 4 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        shutdown.receiver_count(),
+        4,
+        "the alert monitor must hold a shutdown receiver beside the three maintenance loops"
+    );
+    assert!(adapter.watcher_count(registration) >= 1);
+    // The running baseline is silent.
+    expect_no_alert(&mut outbox, Duration::from_millis(20)).await;
+
+    // Rebuild the relay: drop the old router while the Hub process stays alive.
+    drop(router);
+    for _ in 0..200 {
+        if shutdown.receiver_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        shutdown.receiver_count(),
+        0,
+        "every loop owned by the dropped router, including the alert monitor, must release its shutdown receiver"
+    );
+
+    // Synthetic prunes closed watches on emit. Give aborted watch tasks a
+    // bounded moment to drop their receivers; a leaked monitor keeps a live
+    // watch forever and every emit succeeds (and would emit a completed alert).
+    let mut emitted = usize::MAX;
+    for _ in 0..100 {
+        emitted = adapter.emit(
+            registration,
+            crate::SourceEvent::RunPhaseChanged {
+                session: native(),
+                running: false,
+            },
+        );
+        if emitted == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        emitted, 0,
+        "the replaced monitor must not retain a watch on the old router"
+    );
+    assert_eq!(adapter.watcher_count(registration), 0);
+    // The old monitor's outbox clone is gone too: the receiver is closed with
+    // no queued stale alert.
+    assert!(
+        matches!(
+            outbox.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+                | Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ),
+        "no stale alert may remain queued on the old router's outbox"
+    );
+    // Keep the process-lifetime Hub Arc alive past the assertion (desktop Runtime).
+    drop(hub);
+}
+
+/// Paused-time red/green guard for tick-driven attention reconciliation: the
+/// stored `needs_confirmation` row must follow both a tick-only withdrawal
+/// (TTL expiry/resolution observed through the unscoped inventory) and a
+/// tick-only recovered pending attention, exactly like the event paths do.
+#[tokio::test(start_paused = true)]
+async fn tick_attention_reconciliation_updates_session_needs_confirmation() {
+    let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
+    let registration = "reg-needs-confirmation";
+    let approval = approval_named("approval-expiry", 60_000);
+    let adapter = attach_spec(
+        &hub,
+        shared_spec(registration)
+            .with_runtime_phase("running")
+            .with_approval(approval.clone()),
+    )
+    .await;
+    let target = hub.alert_targets().expect("targets")[0].clone();
+    let needs_confirmation = |hub: &Arc<crate::Hub>, target: &crate::router::AlertTarget| {
+        hub.store()
+            .session_by_public(&target.authority, &target.session_public)
+            .expect("session row")
+            .expect("session exists")
+            .needs_confirmation
+    };
+    router.enable_session_alerts_with(fast_config(Duration::from_millis(50)));
+    wait_for_background_watch(&adapter, registration).await;
+    expect_no_alert(&mut outbox, Duration::from_millis(60)).await;
+    // Arm the stored attention flag through the event path.
+    adapter.emit(
+        registration,
+        crate::SourceEvent::ApprovalRequested(approval),
+    );
+    expect_no_alert(&mut outbox, Duration::from_millis(40)).await;
+    assert!(
+        needs_confirmation(&hub, &target),
+        "event path must mark the session as needing confirmation"
+    );
+
+    // The approval expires/resolves without a native event: only the tick's
+    // unscoped inventory observes zero pending and withdraws the alert.
+    assert!(adapter.set_approvals(registration, Vec::new()));
+    let withdrawn = next_alert(&mut outbox).await;
+    assert_eq!(withdrawn.phase, 1, "running after approval expiry");
+    assert!(
+        !needs_confirmation(&hub, &target),
+        "tick-only withdrawal must clear sessions.needs_confirmation"
+    );
+    drop(hub);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tick_recovered_pending_attention_sets_session_needs_confirmation() {
+    let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
+    // s1's continued question has a queued reply (normalized answerable=false)
+    // while s2 keeps pending attention alive so ticks refresh unscoped
+    // inventories. Later the queued reply is dropped without any native event:
+    // only the tick's normalized-zero revalidation recovers s1's pending
+    // question and raises the alert.
+    let fake = question_batch_fake::attach(
+        &hub,
+        &["s1", "s2"],
+        vec![
+            question_batch_fake::FakeBatch {
+                session: "s1",
+                expires_at_unix_ms: 0,
+                answerable: false,
+                flat_answerable: true,
+                questions: 1,
+            },
+            batch("s2", 0, true),
+        ],
+    )
+    .await;
+    let targets = hub.alert_targets().expect("targets");
+    let s1_target = targets
+        .iter()
+        .find(|target| target.session_native == "s1")
+        .expect("s1 target")
+        .clone();
+    let s1_route = crate::transport::router::session_alerts::session_route_key(
+        &router.fingerprint(),
+        &s1_target.session_public,
+    );
+    let needs_confirmation = |hub: &Arc<crate::Hub>, target: &crate::router::AlertTarget| {
+        hub.store()
+            .session_by_public(&target.authority, &target.session_public)
+            .expect("session row")
+            .expect("session exists")
+            .needs_confirmation
+    };
+    router.enable_session_alerts_with(SessionAlertConfig {
+        tick: Duration::from_millis(20),
+        running_throttle: Duration::from_millis(50),
+        query_timeout: Duration::from_millis(500),
+        ..Default::default()
+    });
+    wait_for_question_batch_calls(
+        &fake.calls,
+        |calls| {
+            calls.unscoped_questions() >= 1
+                && calls.session_list_reads() >= 1
+                && calls.batches_for("s1") >= 1
+                && calls.batches_for("s2") >= 1
+        },
+        "the baseline with s1 reply_queued",
+    )
+    .await;
+    expect_no_alert(&mut outbox, Duration::from_millis(80)).await;
+    expect_no_alert(&mut outbox, Duration::from_millis(100)).await;
+    assert!(
+        !needs_confirmation(&hub, &s1_target),
+        "normalized-zero s1 starts without the attention flag"
+    );
+
+    fake.set_batches(vec![
+        question_batch_fake::FakeBatch {
+            session: "s1",
+            expires_at_unix_ms: 0,
+            answerable: true,
+            flat_answerable: true,
+            questions: 1,
+        },
+        batch("s2", 0, true),
+    ]);
+    let awaiting = next_alert(&mut outbox).await;
+    assert_eq!(awaiting.route_key, s1_route);
+    assert_eq!(awaiting.phase, 3, "awaiting_question");
+    assert_eq!(awaiting.pending_count, 1);
+    assert!(
+        needs_confirmation(&hub, &s1_target),
+        "tick-only recovered pending attention must set sessions.needs_confirmation"
+    );
+    drop(hub);
 }

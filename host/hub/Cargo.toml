@@ -61,6 +61,7 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 whalerein-hub = { path = ".", features = ["test-support"] }
 whalerein-crypto = { workspace = true, features = ["protocol-testing"] }
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
 
 [[example]]

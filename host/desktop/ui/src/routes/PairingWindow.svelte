@@ -151,6 +151,15 @@
     return phase === 'waiting' || phase === 'expired';
   }
 
+  // Once an outcome is settled (paired, idle or error), a queued re-read must
+  // never replace it with a status read failure or another attempt. `loading`
+  // is the establishing read of a new invitation, not a settled view: if it
+  // rejects, the window must show the recoverable error/Try again view just
+  // like a failure in the polling loop.
+  function isSettledPhase(): boolean {
+    return phase === 'paired' || phase === 'idle' || phase === 'error';
+  }
+
   async function pollStatus() {
     // A queued timer tick or state event must not start a read once the window
     // is closing, even if it is still mounted while the native close settles.
@@ -174,9 +183,7 @@
           applyStatus(status);
         } catch (error) {
           if (epoch !== statusEpoch) return;
-          // The outcome is already settled (paired, idle or error); a queued
-          // re-read must never replace it with a status read failure.
-          if (!isPollingPhase()) return;
+          if (isSettledPhase()) return;
           // A state event queued a re-read while this read was in flight. The
           // failed intermediate read must not replace that re-read.
           if (pollQueued) continue;
@@ -185,7 +192,7 @@
           stopPolling();
           return;
         }
-      } while (pollQueued && epoch === statusEpoch && isPollingPhase());
+      } while (pollQueued && epoch === statusEpoch && !isSettledPhase());
     } finally {
       // An earlier generation's response must not clear the queue or polling
       // ownership of the invitation that replaced it.
@@ -292,6 +299,11 @@
       }
       closingNow = false;
       if (isPollingPhase()) startPolling();
+      // Escape landed while begin() was still in flight. Invalidating the
+      // invitation made that begin() return without applying anything, so the
+      // open window must start a fresh invitation instead of staying on the
+      // loading panel with no controls.
+      else if (phase === 'loading') void begin();
       toast.error('The window could not close', { description: safeDetail(error) });
     }
   }

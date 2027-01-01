@@ -23,9 +23,14 @@
 //! keeps refreshing the pending inventory while attention is pending (and after a
 //! failed inventory read), so an expiry or a recovered read still advances the
 //! derived phase. The refresh runs on the monitor tick (`DEFAULT_TICK`, 1 s):
-//! each pending session issues its approval/question inventory reads once per
-//! tick, and a failed read is retried on the next tick without backoff. That
-//! promptness is deliberate
+//! each tick reads the O(1) unscoped approval and question inventories, and a
+//! failed read is retried on the next tick without backoff. Batch-capable
+//! adapters need an extra normalized `question_batches(session)` read per
+//! pending session to know answerable-batch counts; those normalized counts are
+//! cached and refreshed only for a session whose attention changed, whose flat
+//! inventory shape/expiry crossed, or on a full baseline/`AttentionChangedAll`
+//! re-read, so a steady pending card does not issue per-session RPCs every tick.
+//! That promptness is deliberate
 //! (expiry and recovery are otherwise invisible), but the steady-state adapter
 //! cost is a product/ops trade-off; a slower pending cadence or bounded backoff
 //! can be layered on without changing the transition semantics.
@@ -49,11 +54,15 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
+// Clock-aware Instant: identical to `std::time::Instant` under the real runtime,
+// and advances with tokio's paused test clock so throttle/heartbeat/retry
+// windows can be tested deterministically without wall-clock sleeps.
+use tokio::time::Instant;
 
 use whalerein_proto::SessionAlertSignal;
 
@@ -90,6 +99,17 @@ pub(crate) const RUNNING_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25 *
 pub(crate) const DEFAULT_TICK: Duration = Duration::from_secs(1);
 /// Bound on one adapter inventory read inside the detector.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum reuse of a cached normalized zero count before one bounded
+/// revalidation read. Admission-only answerability flips (for example DSH
+/// `reply_queued` becoming answerable again when a queued reply is dropped
+/// without settling and without a new event) leave the flat guard/version/items
+/// unchanged, so a zero cached from an event or baseline must expire. Positive
+/// counts are invalidated by attention events, guard/shape changes and expiry
+/// and are not polled on this timer.
+#[cfg(not(test))]
+const ZERO_COUNT_REVALIDATE_INTERVAL: Duration = Duration::from_secs(15);
+#[cfg(test)]
+const ZERO_COUNT_REVALIDATE_INTERVAL: Duration = Duration::from_secs(1);
 /// Bound on transitions retained while the connected outbox cannot accept them.
 ///
 /// The buffer only holds signals refused by a full or closing outbox until the
@@ -645,6 +665,7 @@ impl super::HostRouter {
         };
         let hub = Arc::downgrade(&self.hub);
         let outbox = Arc::clone(&self.outbox);
+        let shutdown = self.shutdown_tx.subscribe();
         let metrics = self.alert_metrics();
         let pending = PendingAlerts::with_metrics(Arc::clone(&metrics));
         let reporting = AlertReporting {
@@ -662,7 +683,7 @@ impl super::HostRouter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pending.clone());
         runtime.spawn(async move {
-            run_session_alert_monitor(
+            run_session_alert_monitor(AlertMonitorLoop {
                 hub,
                 outbox,
                 pending,
@@ -670,7 +691,8 @@ impl super::HostRouter {
                 fingerprint,
                 config,
                 reporting,
-            )
+                shutdown,
+            })
             .await;
         });
     }
@@ -761,7 +783,7 @@ struct InstanceMonitor {
 /// [`crate::AgentConnection::watch_activity`] use a single O(1) connection-wide
 /// activity stream and O(1) bulk baseline; adapters that report `Unsupported`
 /// fall back to per-session watches with bounded retry backoff.
-async fn run_session_alert_monitor(
+struct AlertMonitorLoop {
     hub: Weak<Hub>,
     outbox: Arc<Mutex<Option<Outbox>>>,
     pending: PendingAlerts,
@@ -769,7 +791,20 @@ async fn run_session_alert_monitor(
     fingerprint: String,
     config: SessionAlertConfig,
     reporting: AlertReporting,
-) {
+    shutdown: tokio::sync::watch::Receiver<bool>,
+}
+
+async fn run_session_alert_monitor(run: AlertMonitorLoop) {
+    let AlertMonitorLoop {
+        hub,
+        outbox,
+        pending,
+        host_id,
+        fingerprint,
+        config,
+        reporting,
+        mut shutdown,
+    } = run;
     let context = AlertMonitorContext {
         outbox,
         pending,
@@ -781,7 +816,13 @@ async fn run_session_alert_monitor(
     let mut ticker = tokio::time::interval(context.config.tick.max(Duration::from_millis(1)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        ticker.tick().await;
+        let shutdown_requested = tokio::select! {
+            _ = ticker.tick() => false,
+            changed = shutdown.changed() => changed.is_err() || *shutdown.borrow(),
+        };
+        if shutdown_requested {
+            break;
+        }
         let Some(upgraded) = hub.upgrade() else {
             break;
         };
@@ -925,7 +966,14 @@ async fn run_activity_stream_monitor(
     let base_tick = config.tick.max(Duration::from_millis(1));
     let mut baseline_retry_multiplier = 1u32;
     let mut next_baseline_retry = Instant::now();
-    if let Some(baseline) = read_instance_alert_baseline(&attached, config.query_timeout).await {
+    // Normalized answerable-question counts for batch-capable adapters. The
+    // opening baseline primes it; ticks reuse it until an attention event or an
+    // expiry crossing invalidates that session's entry.
+    let mut question_batch_cache = QuestionBatchCache::default();
+    if let Some(baseline) =
+        read_instance_alert_baseline(&attached, config.query_timeout, &mut question_batch_cache)
+            .await
+    {
         let now = Instant::now();
         for (native_id, state) in &mut tracked {
             state
@@ -978,14 +1026,20 @@ async fn run_activity_stream_monitor(
                         if let Some(inputs) =
                             read_alert_inputs(&attached, &native, config.query_timeout).await
                         {
+                            question_batch_cache
+                                .note_scoped_read(native_id, inputs.questions);
                             if let Some(state) = tracked.get_mut(native_id) {
                                 state.tracker.baseline_at(inputs, Instant::now());
                             }
                         } else if let Some(state) = tracked.get_mut(native_id) {
                             state.needs_baseline = true;
                         }
-                    } else if let Some(baseline) =
-                        read_instance_alert_baseline(&attached, config.query_timeout).await
+                    } else if let Some(baseline) = read_instance_alert_baseline(
+                        &attached,
+                        config.query_timeout,
+                        &mut question_batch_cache,
+                    )
+                    .await
                     {
                         let now = Instant::now();
                         for native_id in added {
@@ -1066,6 +1120,7 @@ async fn run_activity_stream_monitor(
                         if tracked.contains_key(&session.0) {
                             match read_attention_counts(&attached, &session, config.query_timeout).await {
                                 Some((approvals, questions)) => {
+                                    question_batch_cache.note_scoped_read(&session.0, questions);
                                     if let Some(state) = tracked.get_mut(&session.0) {
                                         state.refresh_due = false;
                                         state.tracker.set_counts(approvals, questions);
@@ -1088,6 +1143,7 @@ async fn run_activity_stream_monitor(
                                     }
                                 }
                                 None => {
+                                    question_batch_cache.invalidate(&session.0);
                                     if let Some(state) = tracked.get_mut(&session.0) {
                                         state.refresh_due = true;
                                     }
@@ -1096,7 +1152,14 @@ async fn run_activity_stream_monitor(
                         }
                     }
                     ActivityEvent::AttentionChangedAll => {
-                        match read_instance_attention_maps(&attached, config.query_timeout).await {
+                        match read_instance_attention_maps(
+                            &attached,
+                            config.query_timeout,
+                            &mut question_batch_cache,
+                            true,
+                        )
+                        .await
+                        {
                             Some((approvals_map, questions_map)) => {
                                 for (native_id, state) in &mut tracked {
                                     let approvals = approvals_map.get(native_id).copied().unwrap_or(0);
@@ -1122,6 +1185,7 @@ async fn run_activity_stream_monitor(
                                 }
                             }
                             None => {
+                                question_batch_cache.clear();
                                 for state in tracked.values_mut() {
                                     if state.tracker.has_pending_attention() {
                                         state.refresh_due = true;
@@ -1132,9 +1196,19 @@ async fn run_activity_stream_monitor(
                     }
                     ActivityEvent::SessionWithdrawn { session } => {
                         tracked.remove(&session.0);
+                        question_batch_cache.invalidate(&session.0);
                     }
                     ActivityEvent::Gap { .. } => {
-                        match read_instance_alert_baseline(&attached, config.query_timeout).await {
+                        // A source gap may have hidden resolutions or new
+                        // questions, so no cached normalized count survives it.
+                        question_batch_cache.clear();
+                        match read_instance_alert_baseline(
+                            &attached,
+                            config.query_timeout,
+                            &mut question_batch_cache,
+                        )
+                        .await
+                        {
                             Some(baseline) => {
                                 let opening = !baseline_installed;
                                 baseline_installed = true;
@@ -1145,9 +1219,10 @@ async fn run_activity_stream_monitor(
                                 for (native_id, state) in &mut tracked {
                                     let session_opening = opening || state.needs_baseline;
                                     state.needs_baseline = false;
+                                    let inputs = baseline.inputs_for(native_id);
                                     if let Some(signal) = apply_recovered_inputs(
                                         &mut state.tracker,
-                                        baseline.inputs_for(native_id),
+                                        inputs,
                                         session_opening,
                                         state.observed,
                                         &mut state.refresh_due,
@@ -1155,6 +1230,14 @@ async fn run_activity_stream_monitor(
                                         now_ms,
                                     ) {
                                         signals.push(signal);
+                                    }
+                                    if baseline_installed && !session_opening {
+                                        if let Some(hub) = hub.upgrade() {
+                                            hub.set_session_needs_confirmation(
+                                                &state.public_id,
+                                                inputs.approvals > 0 || inputs.questions > 0,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -1177,7 +1260,13 @@ async fn run_activity_stream_monitor(
                         continue;
                     }
                     let opening = !baseline_installed;
-                    if let Some(baseline) = read_instance_alert_baseline(&attached, config.query_timeout).await {
+                    if let Some(baseline) = read_instance_alert_baseline(
+                        &attached,
+                        config.query_timeout,
+                        &mut question_batch_cache,
+                    )
+                    .await
+                    {
                         baseline_installed = true;
                         gap_rebaseline_due = false;
                         baseline_retry_multiplier = 1;
@@ -1186,9 +1275,10 @@ async fn run_activity_stream_monitor(
                         for (native_id, state) in &mut tracked {
                             let session_opening = opening || state.needs_baseline;
                             state.needs_baseline = false;
+                            let inputs = baseline.inputs_for(native_id);
                             if let Some(signal) = apply_recovered_inputs(
                                 &mut state.tracker,
-                                baseline.inputs_for(native_id),
+                                inputs,
                                 session_opening,
                                 state.observed,
                                 &mut state.refresh_due,
@@ -1196,6 +1286,14 @@ async fn run_activity_stream_monitor(
                                 now_ms,
                             ) {
                                 signals.push(signal);
+                            }
+                            if baseline_installed && !session_opening {
+                                if let Some(hub) = hub.upgrade() {
+                                    hub.set_session_needs_confirmation(
+                                        &state.public_id,
+                                        inputs.approvals > 0 || inputs.questions > 0,
+                                    );
+                                }
                             }
                         }
                     } else {
@@ -1216,6 +1314,7 @@ async fn run_activity_stream_monitor(
                         if let Some(inputs) =
                             read_alert_inputs(&attached, &native, config.query_timeout).await
                         {
+                            question_batch_cache.note_scoped_read(&native_id, inputs.questions);
                             let now = Instant::now();
                             let now_ms = now_unix_ms();
                             if let Some(state) = tracked.get_mut(&native_id) {
@@ -1240,27 +1339,53 @@ async fn run_activity_stream_monitor(
                     }) {
                         let now = Instant::now();
                         let now_ms = now_unix_ms();
-                        match read_instance_attention_maps(&attached, config.query_timeout).await {
+                        match read_instance_attention_maps(
+                            &attached,
+                            config.query_timeout,
+                            &mut question_batch_cache,
+                            false,
+                        )
+                        .await
+                        {
                             Some((approvals_map, questions_map)) => {
                                 for (native_id, state) in &mut tracked {
-                                    if state.needs_baseline
-                                        || (!state.refresh_due
-                                            && !state.tracker.has_pending_attention())
-                                    {
+                                    if state.needs_baseline {
                                         continue;
                                     }
                                     let approvals =
                                         approvals_map.get(native_id).copied().unwrap_or(0);
                                     let questions =
                                         questions_map.get(native_id).copied().unwrap_or(0);
+                                    // A session the tracker last saw as idle can
+                                    // acquire attention without an event (for
+                                    // example a normalized-only admission flip
+                                    // restored by the bounded zero revalidation).
+                                    // Apply any refreshed pending inventory, not
+                                    // only sessions already known to be pending.
+                                    if !state.refresh_due
+                                        && !state.tracker.has_pending_attention()
+                                        && approvals == 0
+                                        && questions == 0
+                                    {
+                                        continue;
+                                    }
                                     state.refresh_due = false;
                                     state.tracker.set_counts(approvals, questions);
+                                    if baseline_installed && !state.needs_baseline {
+                                        if let Some(hub) = hub.upgrade() {
+                                            hub.set_session_needs_confirmation(
+                                                &state.public_id,
+                                                approvals > 0 || questions > 0,
+                                            );
+                                        }
+                                    }
                                     if let Some(signal) = state.tracker.observe(now, now_ms) {
                                         signals.push(signal);
                                     }
                                 }
                             }
                             None => {
+                                question_batch_cache.clear();
                                 for state in tracked.values_mut() {
                                     if !state.needs_baseline && state.tracker.has_pending_attention()
                                     {
@@ -1308,11 +1433,117 @@ impl InstanceAlertBaseline {
     }
 }
 
+/// Cached normalized answerable-question counts for batch-capable adapters.
+///
+/// Normalizing admission needs one `question_batches(session)` read per pending
+/// session, far more expensive than the O(1) unscoped inventories. The cache
+/// keeps the count derived from the last unscoped snapshot together with the
+/// flat-item shape it was derived from. Ticks reuse the count while that shape
+/// is unchanged; a scoped `AttentionChanged` read replaces the count, and a
+/// changed flat inventory (including an expiry crossing) forces a fresh
+/// normalized read for that session only. A cached zero is additionally
+/// revalidated once per bounded TTL because admission-only answerability can
+/// change without altering the flat shape.
+#[derive(Default)]
+struct QuestionBatchCache {
+    sessions: HashMap<String, CachedQuestionCount>,
+    /// Sessions whose flat inventory currently has only expired items and for
+    /// which the one-shot expiry retirement read was already issued. Cleared
+    /// when the session becomes live again or disappears from the flat list.
+    retire_checked: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CachedQuestionCount {
+    count: u32,
+    /// Number of unexpired flat question items the normalized count was derived
+    /// from. `None` when the count came from a scoped event read before the next
+    /// unscoped inventory snapshot supplied its shape.
+    flat_items: Option<usize>,
+    /// Earliest positive expiry among those flat items; `None` when none is
+    /// time-bounded.
+    earliest_expiry_unix_ms: Option<i64>,
+    /// Order-independent identity of the flat items' guards/versions. A changed
+    /// guard means the source state changed (for example a batch became
+    /// answerable), so the normalized count must be re-read even if no event
+    /// was delivered.
+    flat_fingerprint: Option<u64>,
+    /// When a cached zero count must be revalidated even though its flat shape
+    /// is unchanged. `None` for positive counts (event/guard/expiry driven).
+    revalidate_at: Option<Instant>,
+}
+
+impl CachedQuestionCount {
+    fn matches(&self, flat: &FlatQuestionShape) -> bool {
+        self.flat_items == Some(flat.items)
+            && self.earliest_expiry_unix_ms == flat.earliest_expiry_unix_ms
+            && self.flat_fingerprint == Some(flat.fingerprint)
+    }
+
+    /// A cached normalized zero can hide an admission-only flip that leaves the
+    /// flat shape byte-identical; after the bounded TTL it is re-read once.
+    fn zero_revalidation_due(&self, now: Instant) -> bool {
+        self.count == 0 && self.revalidate_at.is_some_and(|at| now >= at)
+    }
+}
+
+impl QuestionBatchCache {
+    fn clear(&mut self) {
+        self.sessions.clear();
+        self.retire_checked.clear();
+    }
+
+    fn invalidate(&mut self, native_id: &str) {
+        self.sessions.remove(native_id);
+        self.retire_checked.remove(native_id);
+    }
+
+    /// Fold a scoped event-read count into the cache. A known session keeps its
+    /// flat-item shape; a newly noticed session learns the shape on the next
+    /// unscoped snapshot (one reconcile read, not a per-tick loop).
+    fn note_scoped_read(&mut self, native_id: &str, count: u32) {
+        self.retire_checked.remove(native_id);
+        match self.sessions.get_mut(native_id) {
+            Some(entry) => {
+                entry.count = count;
+                entry.revalidate_at =
+                    (count == 0).then(|| Instant::now() + ZERO_COUNT_REVALIDATE_INTERVAL);
+            }
+            None if count > 0 => {
+                self.sessions.insert(
+                    native_id.to_owned(),
+                    CachedQuestionCount {
+                        count,
+                        flat_items: None,
+                        earliest_expiry_unix_ms: None,
+                        flat_fingerprint: None,
+                        revalidate_at: None,
+                    },
+                );
+            }
+            None => {}
+        }
+    }
+}
+
+/// Shape of one session's unexpired flat question items in an unscoped
+/// inventory snapshot.
+#[derive(Default)]
+struct FlatQuestionShape {
+    items: usize,
+    earliest_expiry_unix_ms: Option<i64>,
+    fingerprint: u64,
+}
+
 /// Read pending approval and question counts for every session on one instance
-/// in O(1) adapter calls (two unscoped inventory queries).
+/// in O(1) adapter calls: the two unscoped inventory queries, plus normalized
+/// `question_batches` reads only for pending sessions the cache cannot answer
+/// (or all pending sessions when `refresh_normalized` is set).
 async fn read_instance_attention_maps(
     attached: &Arc<AttachedInstance>,
     timeout: Duration,
+    question_cache: &mut QuestionBatchCache,
+    refresh_normalized: bool,
 ) -> Option<(HashMap<String, u32>, HashMap<String, u32>)> {
     let now = now_unix_ms();
     let approvals = tokio::time::timeout(timeout, attached.connection.approvals(None)).await;
@@ -1330,29 +1561,17 @@ async fn read_instance_attention_maps(
     let questions_map = match questions {
         Ok(Ok(items)) => {
             if attached.connection.supports_question_batches() {
-                let sessions: BTreeSet<String> =
-                    items.into_iter().map(|item| item.session.0).collect();
-                let mut counts = HashMap::new();
-                for session_id in sessions {
-                    let native = NativeSessionId(session_id.clone());
-                    let batches = tokio::time::timeout(
-                        timeout,
-                        attached.connection.question_batches(&native),
-                    )
-                    .await;
-                    match batches {
-                        Ok(Ok(inventory)) => {
-                            let count = count_answerable_batches(&inventory.batches);
-                            if count > 0 {
-                                counts.insert(session_id, count);
-                            }
-                        }
-                        Ok(Err(AdapterError::Unsupported)) => {}
-                        Ok(Err(_)) | Err(_) => return None,
-                    }
-                }
-                counts
+                read_normalized_question_counts(
+                    attached,
+                    timeout,
+                    items,
+                    now,
+                    question_cache,
+                    refresh_normalized,
+                )
+                .await?
             } else {
+                question_cache.clear();
                 count_unexpired_by_session(
                     items
                         .into_iter()
@@ -1361,19 +1580,168 @@ async fn read_instance_attention_maps(
                 )
             }
         }
-        Ok(Err(AdapterError::Unsupported)) => HashMap::new(),
+        Ok(Err(AdapterError::Unsupported)) => {
+            question_cache.clear();
+            HashMap::new()
+        }
         Ok(Err(_)) | Err(_) => return None,
     };
     Some((approvals_map, questions_map))
 }
 
+/// Turn the unscoped flat question inventory into normalized per-session
+/// answerable-batch counts, reusing cached counts between attention events and
+/// expiry crossings.
+///
+/// The flat inventory's unexpired shape (item count and earliest positive
+/// expiry) is the invalidation key: while a session's shape matches the cache,
+/// only a real attention event can change its normalized answerability, and
+/// once the earliest expiry passes the shape changes so that session is
+/// refreshed exactly once. A session whose flat inventory has only expired
+/// items gets one bounded normalized read so adapters like Codex that retire
+/// expired batches only in `question_batches` still prune them; that session is
+/// then dropped from the cache and never polled again while it stays
+/// expired-only. A failed normalized read clears the cache so the retry starts
+/// from authoritative data instead of a half-updated mix.
+async fn read_normalized_question_counts(
+    attached: &Arc<AttachedInstance>,
+    timeout: Duration,
+    items: Vec<crate::QuestionRequest>,
+    now: i64,
+    cache: &mut QuestionBatchCache,
+    refresh: bool,
+) -> Option<HashMap<String, u32>> {
+    let mut pending: BTreeMap<String, FlatQuestionShape> = BTreeMap::new();
+    let mut expired_only: BTreeSet<String> = BTreeSet::new();
+    for item in items {
+        if item.expires_at_unix_ms != 0 && item.expires_at_unix_ms <= now {
+            expired_only.insert(item.session.0);
+            continue;
+        }
+        let fingerprint = flat_item_fingerprint(&item);
+        let shape = pending.entry(item.session.0).or_default();
+        shape.items = shape.items.saturating_add(1);
+        shape.fingerprint = shape.fingerprint.wrapping_add(fingerprint);
+        if item.expires_at_unix_ms > 0 {
+            shape.earliest_expiry_unix_ms = Some(
+                shape
+                    .earliest_expiry_unix_ms
+                    .map_or(item.expires_at_unix_ms, |earliest| {
+                        earliest.min(item.expires_at_unix_ms)
+                    }),
+            );
+        }
+    }
+    // A live item for the session supersedes its expired-only retirement state.
+    for session_id in pending.keys() {
+        expired_only.remove(session_id);
+        cache.retire_checked.remove(session_id);
+    }
+    cache
+        .sessions
+        .retain(|session_id, _| pending.contains_key(session_id));
+    cache
+        .retire_checked
+        .retain(|session_id| expired_only.contains(session_id));
+    // Codex retires expired batches only inside `question_batches` (its flat
+    // snapshot never sweeps them). Issue that read once for a session whose
+    // only remaining flat items are expired so the adapter cannot accumulate
+    // dead batches; remember it so an adapter that keeps advertising expired
+    // flat items cannot turn this into a per-tick poll.
+    for session_id in expired_only {
+        if !cache.retire_checked.insert(session_id.clone()) {
+            continue;
+        }
+        let native = NativeSessionId(session_id);
+        let batches =
+            tokio::time::timeout(timeout, attached.connection.question_batches(&native)).await;
+        match batches {
+            Ok(Ok(_)) | Ok(Err(AdapterError::Unsupported)) => {}
+            Ok(Err(_)) | Err(_) => {
+                cache.clear();
+                return None;
+            }
+        }
+    }
+    let mut counts = HashMap::new();
+    let checked_at = Instant::now();
+    for (session_id, shape) in pending {
+        let cached = cache.sessions.get(&session_id).copied();
+        let (count, revalidate_at) = match cached {
+            Some(entry)
+                if !refresh
+                    && entry.matches(&shape)
+                    && !entry.zero_revalidation_due(checked_at) =>
+            {
+                // Preserve the original zero-revalidation deadline across
+                // cache reuses; only a fresh normalized read restarts it.
+                (entry.count, entry.revalidate_at)
+            }
+            _ => {
+                let native = NativeSessionId(session_id.clone());
+                let batches =
+                    tokio::time::timeout(timeout, attached.connection.question_batches(&native))
+                        .await;
+                let count = match batches {
+                    Ok(Ok(inventory)) => count_answerable_batches(&inventory.batches),
+                    Ok(Err(AdapterError::Unsupported)) => 0,
+                    Ok(Err(_)) | Err(_) => {
+                        cache.sessions.clear();
+                        return None;
+                    }
+                };
+                let revalidate_at =
+                    (count == 0).then(|| checked_at + ZERO_COUNT_REVALIDATE_INTERVAL);
+                (count, revalidate_at)
+            }
+        };
+        cache.sessions.insert(
+            session_id.clone(),
+            CachedQuestionCount {
+                count,
+                flat_items: Some(shape.items),
+                earliest_expiry_unix_ms: shape.earliest_expiry_unix_ms,
+                flat_fingerprint: Some(shape.fingerprint),
+                revalidate_at,
+            },
+        );
+        if count > 0 {
+            counts.insert(session_id, count);
+        }
+    }
+    Some(counts)
+}
+
+/// Deterministic FNV-1a over one flat question item's identity (id, guard and
+/// version). Adding the per-item hashes keeps a session's shape independent of
+/// adapter item order while still changing whenever a batch's guard/version
+/// changes (for example when it becomes answerable or unanswerable).
+fn flat_item_fingerprint(item: &crate::QuestionRequest) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for bytes in [
+        item.native_id.as_bytes(),
+        item.native_guard.as_bytes(),
+        &item.version.to_le_bytes(),
+    ] {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
+}
+
 /// Read an instance-wide baseline (approvals, questions, and running flags)
-/// without issuing per-session RPCs.
+/// without issuing per-session RPCs. Approval/question counts come from the
+/// unscoped inventories; batch-capable adapters normalize the pending sessions
+/// and prime the monitor's normalized-count cache.
 async fn read_instance_alert_baseline(
     attached: &Arc<AttachedInstance>,
     timeout: Duration,
+    question_cache: &mut QuestionBatchCache,
 ) -> Option<InstanceAlertBaseline> {
-    let (approvals, questions) = read_instance_attention_maps(attached, timeout).await?;
+    let (approvals, questions) =
+        read_instance_attention_maps(attached, timeout, question_cache, true).await?;
     let list_timeout = if timeout >= QUERY_TIMEOUT {
         Duration::from_secs(5)
     } else {
@@ -1680,7 +2048,7 @@ async fn run_session_alert_watch(
                                 baseline_installed = true;
                                 gap_rebaseline_due = false;
                                 baseline_retry_multiplier = 1;
-                                apply_recovered_inputs(
+                                let signal = apply_recovered_inputs(
                                     &mut tracker,
                                     inputs,
                                     opening,
@@ -1688,7 +2056,16 @@ async fn run_session_alert_watch(
                                     &mut refresh_due,
                                     Instant::now(),
                                     now_unix_ms(),
-                                )
+                                );
+                                if baseline_installed && !opening {
+                                    if let Some(hub) = hub.upgrade() {
+                                        hub.set_session_needs_confirmation(
+                                            &target.session_public,
+                                            inputs.approvals > 0 || inputs.questions > 0,
+                                        );
+                                    }
+                                }
+                                signal
                             }
                             None => {
                                 gap_rebaseline_due = true;
@@ -1722,7 +2099,7 @@ async fn run_session_alert_watch(
                             baseline_installed = true;
                             gap_rebaseline_due = false;
                             baseline_retry_multiplier = 1;
-                            apply_recovered_inputs(
+                            let signal = apply_recovered_inputs(
                                 &mut tracker,
                                 inputs,
                                 opening,
@@ -1730,7 +2107,16 @@ async fn run_session_alert_watch(
                                 &mut refresh_due,
                                 now,
                                 now_ms,
-                            )
+                            );
+                            if baseline_installed && !opening {
+                                if let Some(hub) = hub.upgrade() {
+                                    hub.set_session_needs_confirmation(
+                                        &target.session_public,
+                                        inputs.approvals > 0 || inputs.questions > 0,
+                                    );
+                                }
+                            }
+                            signal
                         }
                         None => {
                             next_baseline_retry = Instant::now()
@@ -1764,6 +2150,14 @@ async fn run_session_alert_watch(
                         Some((approvals, questions)) => {
                             refresh_due = false;
                             tracker.set_counts(approvals, questions);
+                            if baseline_installed {
+                                if let Some(hub) = hub.upgrade() {
+                                    hub.set_session_needs_confirmation(
+                                        &target.session_public,
+                                        approvals > 0 || questions > 0,
+                                    );
+                                }
+                            }
                             tracker.observe(now, now_ms)
                         }
                         None => {
