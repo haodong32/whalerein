@@ -653,13 +653,20 @@ async fn path_5_an_unloaded_session_is_loaded_once_with_the_cached_cwd() {
         1,
         "SetModel must not load twice"
     );
-    assert_eq!(
-        harness.log_calls("session/set_model")[0]["modelId"],
-        "fake-pro"
+    // ACP v1 selects the model through a session configuration option; the
+    // legacy `session/set_model` verb must not be used when the agent exposes
+    // the canonical selector.
+    assert!(
+        harness.log_calls("session/set_model").is_empty(),
+        "the canonical model selector must be used"
     );
-    let effort = &harness.log_calls("session/set_config_option")[0];
-    assert_eq!(effort["configId"], "thought_level");
-    assert_eq!(effort["value"], "High");
+    let calls = harness.log_calls("session/set_config_option");
+    assert!(calls
+        .iter()
+        .any(|call| call["configId"] == "model" && call["value"] == "fake-pro"));
+    assert!(calls
+        .iter()
+        .any(|call| call["configId"] == "thought_level" && call["value"] == "High"));
 
     // A second connection replays the same session into the same ids, so a
     // restart never renames a bubble.
@@ -958,14 +965,17 @@ async fn path_9_models_apply_and_the_activity_stream_reports_every_phase() {
     let selection = receipt.model_selection.expect("model selection receipt");
     assert_eq!(selection.model, "fake-pro");
     assert_eq!(selection.effort.as_deref(), Some("Medium"));
-    assert_eq!(
-        harness.log_calls("session/set_model")[0]["modelId"],
-        "fake-pro"
+    assert!(
+        harness.log_calls("session/set_model").is_empty(),
+        "the canonical model selector must be used"
     );
-    assert_eq!(
-        harness.log_calls("session/set_config_option")[0]["value"],
-        "Medium"
-    );
+    let calls = harness.log_calls("session/set_config_option");
+    assert!(calls
+        .iter()
+        .any(|call| call["configId"] == "model" && call["value"] == "fake-pro"));
+    assert!(calls
+        .iter()
+        .any(|call| call["configId"] == "thought_level" && call["value"] == "Medium"));
     let state = connection.read_state(&session).await.expect("state");
     assert_eq!(state.selected_model.as_deref(), Some("fake-pro"));
     assert_eq!(state.selected_effort.as_deref(), Some("Medium"));
@@ -1019,6 +1029,44 @@ async fn path_9_models_apply_and_the_activity_stream_reports_every_phase() {
 // ---------------------------------------------------------------------------
 // 10. Subprocess crash and cleanup
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_legacy_agent_without_a_model_selector_uses_session_set_model() {
+    // Early ACP agents shipped `session/set_model` before the model became a
+    // session configuration option. The adapter must still switch models there.
+    let harness = Harness::new(&[("FAKE_ACP_LEGACY_SET_MODEL", "1")]);
+    let attached = harness.attach().await;
+    let connection = attached.connection.as_ref();
+    let session = create_session(connection, &harness.workdir()).await;
+    let catalog = connection.models(&session).await.expect("models");
+    assert_eq!(
+        catalog.groups[0]
+            .models
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["fake-default", "fake-pro"]
+    );
+    let receipt = confirmed_receipt(
+        connection
+            .execute(NativeCommand::SetModel {
+                session: session.clone(),
+                model: "fake-pro".into(),
+                effort: None,
+            })
+            .await
+            .expect("set model"),
+    );
+    assert!(receipt.model_selection.is_some());
+    assert_eq!(
+        harness.log_calls("session/set_model")[0]["modelId"],
+        "fake-pro"
+    );
+    assert!(harness
+        .log_calls("session/set_config_option")
+        .iter()
+        .all(|call| call["configId"] != "model"));
+}
 
 #[tokio::test]
 async fn path_10_a_crashed_agent_fails_fast_and_drop_reaps_the_child() {

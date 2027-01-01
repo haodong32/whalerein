@@ -37,6 +37,10 @@ struct Shared {
     load_capable: bool,
     list_capable: bool,
     unauthenticated: bool,
+    /// When set the agent exposes no `model` session configuration option and
+    /// only the legacy `session/set_model` verb, like the early agents that
+    /// predate the canonical selector.
+    legacy_set_model: bool,
 }
 
 impl Shared {
@@ -134,6 +138,9 @@ fn main() {
         unauthenticated: std::env::var("FAKE_ACP_UNAUTHENTICATED")
             .map(|value| value == "1")
             .unwrap_or(false),
+        legacy_set_model: std::env::var("FAKE_ACP_LEGACY_SET_MODEL")
+            .map(|value| value == "1")
+            .unwrap_or(false),
     });
 
     let stdin = std::io::stdin();
@@ -204,26 +211,51 @@ fn handle_request(shared: &Arc<Shared>, method: &str, id: Value, params: Value) 
                 title: String::new(),
                 updated_at: 1_700_000_100_000,
             });
-            shared.respond(
-                &id,
-                json!({
-                    "sessionId": session_id,
-                    "models": [
-                        { "modelId": "fake-default", "name": "Fake Default" },
-                        { "modelId": "fake-pro", "name": "Fake Pro" }
-                    ],
-                    "configOptions": [{
-                        "id": "thought_level",
-                        "name": "Thought level",
-                        "currentValue": "Low",
+            // ACP v1 selects the model with a session configuration option; the
+            // `models` array and `session/set_model` only exist in the legacy
+            // variant this fixture can also emulate.
+            let mut config_options = vec![json!({
+                "id": "thought_level",
+                "name": "Thought level",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "Low",
+                "options": [
+                    { "value": "Low", "name": "Low" },
+                    { "value": "Medium", "name": "Medium" },
+                    { "value": "High", "name": "High" }
+                ]
+            })];
+            let mut response = json!({
+                "sessionId": session_id,
+                "modes": {
+                    "currentModeId": "default",
+                    "availableModes": [{ "id": "default", "name": "Default" }]
+                },
+            });
+            if shared.legacy_set_model {
+                response["models"] = json!([
+                    { "modelId": "fake-default", "name": "Fake Default" },
+                    { "modelId": "fake-pro", "name": "Fake Pro" }
+                ]);
+            } else {
+                config_options.insert(
+                    0,
+                    json!({
+                        "id": "model",
+                        "name": "Model",
+                        "category": "model",
+                        "type": "select",
+                        "currentValue": "fake-default",
                         "options": [
-                            { "value": "Low", "name": "Low" },
-                            { "value": "Medium", "name": "Medium" },
-                            { "value": "High", "name": "High" }
+                            { "value": "fake-default", "name": "Fake Default" },
+                            { "value": "fake-pro", "name": "Fake Pro" }
                         ]
-                    }]
-                }),
-            );
+                    }),
+                );
+            }
+            response["configOptions"] = json!(config_options);
+            shared.respond(&id, response);
         }
         "session/load" => {
             let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
@@ -268,7 +300,45 @@ fn handle_request(shared: &Arc<Shared>, method: &str, id: Value, params: Value) 
                     "content": [{ "type": "content", "content": { "type": "text", "text": "replayed output" } }]
                 }),
             );
-            shared.respond(&id, json!({}));
+            let config_options = if shared.legacy_set_model {
+                json!([{
+                    "id": "thought_level",
+                    "name": "Thought level",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "High",
+                    "options": [
+                        { "value": "Low", "name": "Low" },
+                        { "value": "High", "name": "High" }
+                    ]
+                }])
+            } else {
+                json!([
+                    {
+                        "id": "model",
+                        "name": "Model",
+                        "category": "model",
+                        "type": "select",
+                        "currentValue": "fake-pro",
+                        "options": [
+                            { "value": "fake-default", "name": "Fake Default" },
+                            { "value": "fake-pro", "name": "Fake Pro" }
+                        ]
+                    },
+                    {
+                        "id": "thought_level",
+                        "name": "Thought level",
+                        "category": "thought_level",
+                        "type": "select",
+                        "currentValue": "High",
+                        "options": [
+                            { "value": "Low", "name": "Low" },
+                            { "value": "High", "name": "High" }
+                        ]
+                    }
+                ])
+            };
+            shared.respond(&id, json!({ "configOptions": config_options }));
         }
         "session/list" => {
             if !shared.list_capable {

@@ -168,7 +168,9 @@ pub struct SessionInfo {
     pub session_id: Option<String>,
     pub cwd: Option<String>,
     pub title: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_i64_option")]
+    /// ISO 8601 text in canonical ACP v1; a Unix millisecond number is also
+    /// accepted for agents that predate the schema.
+    #[serde(default, deserialize_with = "deserialize_timestamp_option")]
     pub updated_at: Option<i64>,
 }
 
@@ -198,8 +200,13 @@ pub struct AgentModel {
     pub description: Option<String>,
 }
 
-/// One per-session configuration option (Antigravity reports its thought
-/// levels this way).
+/// One per-session configuration option.
+///
+/// ACP v1 has no `session/set_model`: model selection, thought level and every
+/// other selector is a session configuration option, identified by `id` and
+/// optionally categorised by `category` (`model`, `model_config`,
+/// `thought_level`, `mode`, `speed`). The adapter therefore resolves the model
+/// and effort selectors from this list instead of assuming fixed ids.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ConfigOption {
@@ -207,10 +214,152 @@ pub struct ConfigOption {
     pub id: Option<String>,
     pub name: Option<String>,
     pub description: Option<String>,
+    /// Semantic selector kind. Advisory only: an unknown or missing category
+    /// must still be handled.
+    #[serde(default, deserialize_with = "deserialize_string_option")]
+    pub category: Option<String>,
+    /// `select` or `boolean`.
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_string_option"
+    )]
+    pub option_type: Option<String>,
     #[serde(default, deserialize_with = "deserialize_string_option")]
     pub current_value: Option<String>,
     #[serde(default, deserialize_with = "deserialize_vec_or_default")]
     pub options: Vec<ConfigOptionValue>,
+}
+
+impl ConfigOption {
+    pub fn id(&self) -> Option<&str> {
+        self.id.as_deref().filter(|id| !id.is_empty())
+    }
+
+    pub fn category(&self) -> &str {
+        self.category.as_deref().unwrap_or_default()
+    }
+
+    fn matches(&self, category: &str, ids: &[&str]) -> bool {
+        self.category() == category || self.id().is_some_and(|id| ids.contains(&id))
+    }
+}
+
+/// The session configuration option that selects the model, when the agent
+/// exposes one.
+pub fn model_config_option(options: &[ConfigOption]) -> Option<&ConfigOption> {
+    options
+        .iter()
+        .find(|option| option.matches("model", &["model", "model_id", "modelId"]))
+}
+
+/// The session configuration option that selects the thought/reasoning level.
+pub fn thought_level_config_option(options: &[ConfigOption]) -> Option<&ConfigOption> {
+    options
+        .iter()
+        .find(|option| option.matches("thought_level", &[THOUGHT_LEVEL_CONFIG_ID]))
+}
+
+/// Parse an ACP session timestamp: ISO 8601 text (the v1 `session/list` shape)
+/// or a Unix millisecond number, into Unix milliseconds.
+pub fn parse_timestamp(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(number) => number.as_i64(),
+        Value::String(text) => parse_iso8601(text),
+        _ => None,
+    }
+}
+
+/// Minimal RFC 3339 parser: `YYYY-MM-DDTHH:MM:SS[.fff][Z|±HH:MM]`.
+///
+/// ACP only needs a comparable ordering key for session activity, so this
+/// converts to Unix milliseconds without pulling in a date-time dependency.
+pub fn parse_iso8601(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let bytes = text.as_bytes();
+    if bytes.len() < 19 {
+        return None;
+    }
+    let number = |start: usize, len: usize| -> Option<i64> {
+        let slice = text.get(start..start + len)?;
+        if !slice.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        slice.parse::<i64>().ok()
+    };
+    let year = number(0, 4)?;
+    let month = number(5, 2)?;
+    let day = number(8, 2)?;
+    let hour = number(11, 2)?;
+    let minute = number(14, 2)?;
+    let second = number(17, 2)?;
+    if !matches!(bytes[4], b'-') || !matches!(bytes[7], b'-') {
+        return None;
+    }
+    if !matches!(bytes[10], b'T' | b't' | b' ')
+        || !matches!(bytes[13], b':')
+        || !matches!(bytes[16], b':')
+    {
+        return None;
+    }
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let mut index = 19;
+    let mut millis = 0i64;
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let start = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        let fraction = text.get(start..index)?;
+        if fraction.is_empty() {
+            return None;
+        }
+        let mut digits = fraction.to_string();
+        while digits.len() < 3 {
+            digits.push('0');
+        }
+        millis = digits.get(..3)?.parse().ok()?;
+    }
+    // Offset: absent or `Z` means UTC.
+    let offset_seconds = match bytes.get(index).copied() {
+        None | Some(b'Z') | Some(b'z') => 0,
+        Some(sign @ (b'+' | b'-')) => {
+            let hours = number(index + 1, 2)?;
+            let minutes = number(index + 4, 2)?;
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            let magnitude = hours * 3600 + minutes * 60;
+            if sign == b'-' {
+                -magnitude
+            } else {
+                magnitude
+            }
+        }
+        Some(_) => return None,
+    };
+    let days = days_from_civil(year, month, day)?;
+    let seconds = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + minute * 60 + second)?;
+    Some((seconds - offset_seconds) * 1000 + millis)
+}
+
+/// Days since the Unix epoch for one civil date (Howard Hinnant's algorithm).
+fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || year < 1 {
+        return None;
+    }
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_index = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    Some(era * 146_097 + day_of_era - 719_468)
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -672,6 +821,15 @@ where
         Value::Number(number) => Some(number.to_string()),
         _ => None,
     })
+}
+
+/// Accept an ISO 8601 string or a Unix millisecond number as Unix milliseconds.
+pub fn deserialize_timestamp_option<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(parse_timestamp(&value))
 }
 
 pub fn deserialize_i64_option<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>

@@ -212,15 +212,18 @@ or admission.
 | `watch_activity` | none | Forwarder over the connection-wide `ActivityEvent` broadcast. |
 | `execute(Send)` | `session/prompt` | Lazily loads, rejects `Busy` while a turn runs, commits the user message, returns a receipt, and runs the prompt in the background. |
 | `execute(Interrupt)` | `session/cancel` notification | Requires a running turn; sets the session cancelling so the settling prompt commits the partial turn as not committed. |
-| `execute(SetModel)` | `session/set_model`, optionally `session/set_config_option` | Model switch plus the `thought_level` effort option. |
-| `models` | none | Cached models/config options from `session/new`, `session/load` or updates; `Unsupported` when the agent exposes no model list. |
+| `execute(SetModel)` | `session/set_config_option` (model selector), then the effort selector | ACP v1 has **no** `session/set_model`: a model is a session configuration option. The adapter resolves the option whose `category` is `model` (or whose id is `model`/`model_id`/`modelId`) and sets it with `session/set_config_option`. Only when the agent exposes no model selector does it try the legacy `session/set_model` verb; `-32601` there is `Unsupported`. The effort uses the option whose category/id is `thought_level`, and its `-32601` is tolerated because the model change already succeeded. |
+| `models` | none | Cached model catalog: the canonical model selector's `options` (with the thought-level `options` as the effort list and their current values as defaults), or a legacy `models` array from `session/new`/`session/load`. `Unsupported` when the agent exposes neither. |
 | `approvals` | none | Unexpired entries of the permission registry. |
 | `resolve_approval` | replies to `session/request_permission` | Guard/version CAS, then a single JSON-RPC response. |
 | `probe_live` | none | The stream and child are alive; never an optional verb. |
 
-`session/set_model` answering `-32601` maps to `Unsupported`. An agent that
-exposes no `thought_level` option cannot apply an effort selection, and that
-`-32601` is tolerated because the model change already succeeded.
+Selector ids are never assumed: both the model and the thought level are found
+by their canonical `category` first and by a familiar `id` second, so an agent
+that names its options `model_choice` and `reasoning_effort` works unchanged.
+An agent that exposes no `thought_level` option cannot apply an effort
+selection, and that absence is tolerated because the model change already
+succeeded.
 
 ### `session/update` projection
 
@@ -234,9 +237,9 @@ adapter owns identity (see [History window and cursors](#history-window-and-curs
 | `agent_thought_chunk` | Same as text with `kind: Reasoning`. |
 | `tool_call` | Appends a `ToolActivity` revision row with id `acp-tool:<session>:<call_id>`, role `tool`, stages `Preparation` and `Execution`, and publishes it immediately as a `HistoryBatch` with an advancing cursor so a phone sees the card during a long turn. The summary comes from the first content part, then an allowlisted `rawInput` key (`path`, `command`, `file_path`, `query`, `url`, `name`), then the first location path, bounded to 2 KiB. |
 | `tool_call_update` | Merges the update into the cached card (name, outcome, result parts) and appends a new revision with the same message id. The cursor advances, while a page read collapses revisions to the newest content at its newest position. Status maps `completed`/`succeeded`/`success` → succeeded, `failed`/`error` → failed, `cancelled`/`canceled`/`interrupted` → interrupted, anything else → unspecified. |
-| `session_info_update` | Updates the cached title and timestamp (a seconds value is converted to milliseconds) and emits `SessionUpserted`. |
-| `config_option_update` | Updates the cached model (`model`, `model_id`) or thought level (`thought_level`) and emits `SessionUpserted`. |
-| `current_mode_update` | Updates the cached selected model from the mode id and emits `SessionUpserted`. |
+| `session_info_update` | Updates the cached title and timestamp and emits `SessionUpserted`. ACP v1 sends `updatedAt` as ISO 8601 text; the adapter parses it (and still accepts a millisecond number for older agents). |
+| `config_option_update` | Updates the cached selection for the option's own `category` (`model`/`model_config`, `thought_level`, `mode`) and emits `SessionUpserted`. |
+| `current_mode_update` | Updates the cached session mode (a mode is not a model) and emits `SessionUpserted`. |
 | any other tag | Ignored. ACP is extensible and a newer agent must not break the stream. |
 
 Malformed `session/update` notifications are dropped rather than tearing down
@@ -452,10 +455,10 @@ model list.
 
 | Condition | Result |
 | --- | --- |
-| Agent is not signed in (handshake, `session/new`, `session/load`, `session/list`, `session/set_model`) | `AdapterError::Unauthorized` |
+| Agent is not signed in (handshake, `session/new`, `session/load`, `session/list`, `session/set_config_option`/legacy `session/set_model`) | `AdapterError::Unauthorized` |
 | Agent is not signed in during `session/prompt` | Turn notice "Sign in to the agent before sending a message.", `committed: false` |
 | Launch, handshake, protocol-version gate or missing working directory fails | `AdapterError::AttachmentRejected` |
-| Agent lacks an optional verb | `session/list` and `session/load` fall back to the local window; `session/set_model` is `Unsupported`; a missing `thought_level` option is ignored |
+| Agent lacks an optional verb | `session/list` and `session/load` fall back to the local window; a missing model selector falls back to legacy `session/set_model`, then `Unsupported`; a missing `thought_level` option is ignored |
 | A turn already runs on the session | `Rejected(Busy)` |
 | Interrupt on an idle session, second approval resolution, approve without an allow option | `Rejected(Conflict)` |
 | Approval past its TTL | `Rejected(Expired)` |
@@ -541,10 +544,12 @@ prompt text. The ten product paths are:
 8. **Busy protection and interrupt** — a second send during a live turn is
    `Busy`; `Interrupt` sends `session/cancel` and ends the turn as
    `committed: false`; interrupting an idle session is a conflict.
-9. **Model selection and the activity stream** — the model catalog carries the
-   thought-level efforts, `SetModel` sends `session/set_model` and
+9. **Model selection and the activity stream** — the catalog comes from the
+   canonical `category: model` selector with the thought-level efforts,
+   `SetModel` sets the model selector and then the effort selector with
    `session/set_config_option`, state reflects both, and `watch_activity`
-   reports run phase, attention and turn end.
+   reports run phase, attention and turn end. A legacy agent without a model
+   selector is covered by a separate case that asserts `session/set_model`.
 10. **Subprocess crash and cleanup** — a crash mid-turn seals the turn as not
     committed, a closed transport fails fast instead of hanging, and dropping
     the connection reaps the child.
@@ -554,9 +559,14 @@ Four additional paths pin the edges: an unauthenticated agent maps to
 inventory; an agent without `session/load` keeps an empty local window; and
 unsupported commands, inline images and empty prompts are refused.
 
-No automated test contacts a real Antigravity installation; the fixture speaks
-the same wire protocol. Real-agent acceptance (install and sign in `agy`, then
-enable the switch on the Hub) remains manual.
+The contract suite never contacts a real Antigravity installation; the fixture
+speaks the same wire protocol. `examples/real_agent_probe.rs` is the manual
+tool for a real agent: it drives discover, attach, inventory, create and an
+optional turn, printing structural facts only. It has been run against
+**Gemini CLI 0.74.1** (`gemini --acp`): the handshake, capability decoding, the
+`-32601` inventory fallback, the `-32000` → `Unauthorized` mapping and
+`kill_on_drop` reaping were verified against that real agent. A full real turn
+needs a signed-in agent and is still manual.
 
 ## Current limits
 

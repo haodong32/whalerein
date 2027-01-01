@@ -544,6 +544,103 @@ mod protocol_tests {
     }
 
     #[test]
+    fn iso_timestamps_parse_to_unix_milliseconds() {
+        use crate::protocol::{parse_iso8601, parse_timestamp};
+        assert_eq!(
+            parse_iso8601("2026-12-31T23:59:59Z"),
+            Some(1_798_761_599_000)
+        );
+        assert_eq!(
+            parse_iso8601("2026-12-31T23:59:59.500Z"),
+            Some(1_798_761_599_500)
+        );
+        assert_eq!(
+            parse_iso8601("2026-12-31T20:00:00-04:00"),
+            Some(1_798_761_600_000)
+        );
+        assert_eq!(
+            parse_iso8601("2026-12-31T23:59:59"),
+            Some(1_798_761_599_000)
+        );
+        assert_eq!(parse_iso8601("1970-01-01T00:00:01Z"), Some(1_000));
+        for invalid in [
+            "",
+            "2026",
+            "2026-12-31",
+            "2026-13-01T00:00:00Z",
+            "2026-12-32T00:00:00Z",
+            "2026-12-31T99:00:00Z",
+            "2026/12/31T00:00:00Z",
+            "not a timestamp",
+            "2026-12-31T00:00:00+25:00",
+            "2026-12-31T00:00:00.Z",
+        ] {
+            assert_eq!(parse_iso8601(invalid), None, "{invalid:?}");
+        }
+        assert_eq!(
+            parse_timestamp(&json!("2026-12-31T23:59:59Z")),
+            Some(1_798_761_599_000)
+        );
+        assert_eq!(
+            parse_timestamp(&json!(1_700_000_000_000_i64)),
+            Some(1_700_000_000_000)
+        );
+        assert_eq!(parse_timestamp(&json!(true)), None);
+    }
+
+    #[test]
+    fn session_config_selectors_resolve_by_category_then_id() {
+        use crate::protocol::{
+            model_config_option, parse_timestamp, thought_level_config_option, ConfigOption,
+        };
+        let options: Vec<ConfigOption> = serde_json::from_value(json!([
+            { "id": "reasoning_effort", "name": "Effort", "category": "thought_level",
+              "type": "select", "currentValue": "High",
+              "options": [{ "value": "High", "name": "High" }] },
+            { "id": "model_choice", "name": "Model", "category": "model",
+              "type": "select", "currentValue": "pro",
+              "options": [{ "value": "pro", "name": "Pro" }] },
+            { "id": "model", "name": "Legacy model", "type": "select", "currentValue": "x" },
+            { "id": "thought_level", "name": "Legacy effort", "currentValue": "Low" },
+            { "id": "fast_mode", "name": "Fast", "category": "speed", "type": "boolean",
+              "currentValue": true }
+        ]))
+        .unwrap();
+        // The canonical category wins over an id that merely looks familiar.
+        assert_eq!(
+            model_config_option(&options).and_then(|option| option.id()),
+            Some("model_choice")
+        );
+        assert_eq!(
+            thought_level_config_option(&options).and_then(|option| option.id()),
+            Some("reasoning_effort")
+        );
+        assert_eq!(options[1].category(), "model");
+        assert_eq!(options[1].option_type.as_deref(), Some("select"));
+        // A boolean option carries no string value and is still decoded.
+        assert_eq!(options[4].option_type.as_deref(), Some("boolean"));
+        assert_eq!(options[4].current_value, None);
+        assert_eq!(options[4].category(), "speed");
+        let by_id: Vec<ConfigOption> = serde_json::from_value(json!([
+            { "id": "model", "name": "Model" },
+            { "id": "thought_level", "name": "Effort" }
+        ]))
+        .unwrap();
+        assert_eq!(
+            model_config_option(&by_id).and_then(|option| option.id()),
+            Some("model")
+        );
+        assert_eq!(
+            thought_level_config_option(&by_id).and_then(|option| option.id()),
+            Some("thought_level")
+        );
+        assert_eq!(
+            parse_timestamp(&json!("2026-12-31T23:59:59Z")),
+            Some(1_798_761_599_000)
+        );
+    }
+
+    #[test]
     fn content_and_tool_content_summaries_are_read_defensively() {
         let text: ContentBlock =
             serde_json::from_value(json!({"type": "text", "text": "hello"})).unwrap();
@@ -659,17 +756,23 @@ mod protocol_tests {
     fn session_list_and_model_shapes_decode_tolerantly() {
         let list: crate::protocol::SessionListResult = serde_json::from_value(json!({
             "sessions": [
-                { "sessionId": "s1", "cwd": "/w", "title": "T", "updatedAt": 1_700_000_000 },
-                { "sessionId": 7, "updatedAt": "8" },
+                { "sessionId": "s1", "cwd": "/w", "title": "T",
+                  "updatedAt": "2026-12-31T23:59:59Z" },
+                { "sessionId": 7, "updatedAt": 1_700_000_000_123_i64 },
+                { "sessionId": "s3", "updatedAt": "not a timestamp" },
                 { "noId": true }
             ],
             "nextCursor": "c"
         }))
         .unwrap();
-        assert_eq!(list.sessions.len(), 3);
+        assert_eq!(list.sessions.len(), 4);
         assert_eq!(list.sessions[0].session_id.as_deref(), Some("s1"));
+        // Canonical ACP v1 sends ISO 8601 text; a millisecond number is kept
+        // for older agents and an unparseable value falls back to absent.
+        assert_eq!(list.sessions[0].updated_at, Some(1_798_761_599_000));
         assert_eq!(list.sessions[1].session_id.as_deref(), Some("7"));
-        assert_eq!(list.sessions[1].updated_at, Some(8));
+        assert_eq!(list.sessions[1].updated_at, Some(1_700_000_000_123));
+        assert_eq!(list.sessions[2].updated_at, None);
         assert_eq!(list.next_cursor.as_deref(), Some("c"));
 
         let created: crate::protocol::NewSessionResult = serde_json::from_value(json!({

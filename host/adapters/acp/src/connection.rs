@@ -82,6 +82,9 @@ struct SessionMeta {
     config_options: Vec<ConfigOption>,
     selected_model: Option<String>,
     selected_effort: Option<String>,
+    /// Session mode (`session/set_mode` / `current_mode_update`). A mode is not
+    /// a model: ACP keeps them as separate selectors.
+    selected_mode: Option<String>,
     running: bool,
     cancelling: bool,
     turn: Option<String>,
@@ -116,6 +119,7 @@ impl SessionMeta {
             config_options: Vec::new(),
             selected_model: None,
             selected_effort: None,
+            selected_mode: None,
             running: false,
             cancelling: false,
             turn: None,
@@ -438,7 +442,7 @@ impl AcpConnection {
                     let mut sessions = self.state.sessions.lock().await;
                     if let Some(meta) = sessions.get_mut(&session_id) {
                         if let Some(mode_id) = mode_id {
-                            meta.selected_model = Some(mode_id);
+                            meta.selected_mode = Some(mode_id);
                         }
                     }
                 }
@@ -942,47 +946,46 @@ impl AcpConnection {
     ) -> Result<ExecutionOutcome, AdapterError> {
         let session_id = session.0.clone();
         self.ensure_session_loaded(&session_id).await?;
-        let reply = self
-            .rpc
-            .request(
-                method::SESSION_SET_MODEL,
-                protocol::set_model_params(&session_id, model),
+        // ACP v1 has no `session/set_model`: the model is a session configuration
+        // option selected with `session/set_config_option`. Only when the agent
+        // exposes no model selector does the adapter try the legacy extension
+        // verb some early agents shipped.
+        let (model_config_id, thought_level_id) = {
+            let sessions = self.state.sessions.lock().await;
+            let meta = sessions
+                .get(&session_id)
+                .ok_or(AdapterError::Rejected(RejectCode::NotFound))?;
+            (
+                protocol::model_config_option(&meta.config_options)
+                    .and_then(|option| option.id().map(str::to_string)),
+                protocol::thought_level_config_option(&meta.config_options)
+                    .and_then(|option| option.id().map(str::to_string)),
             )
-            .await;
-        match reply {
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) if error.code == protocol::METHOD_NOT_FOUND => {
-                return Err(AdapterError::Unsupported)
-            }
-            Ok(Err(error))
-                if protocol::is_authentication_error(
-                    error.code,
-                    &error.message,
-                    error.data.as_ref(),
-                ) =>
-            {
-                return Err(AdapterError::Unauthorized)
-            }
-            Ok(Err(error)) => return Err(AdapterError::Protocol(error.message)),
-            Err(failure) => return Err(failure_with_tail(&failure, &self.state.stderr)),
-        }
-        if let Some(effort) = effort {
+        };
+        // The canonical selector first; the legacy verb is the fallback for an
+        // agent that advertises a model option it never implemented, or that
+        // exposes no selector at all.
+        let selected = match model_config_id {
+            Some(config_id) => match self.set_config_option(&session_id, &config_id, model).await {
+                Ok(()) => true,
+                Err(AdapterError::Unsupported) => false,
+                Err(error) => return Err(error),
+            },
+            None => false,
+        };
+        if !selected {
             let reply = self
                 .rpc
                 .request(
-                    method::SESSION_SET_CONFIG_OPTION,
-                    protocol::set_config_option_params(
-                        &session_id,
-                        protocol::THOUGHT_LEVEL_CONFIG_ID,
-                        effort,
-                    ),
+                    method::SESSION_SET_MODEL,
+                    protocol::set_model_params(&session_id, model),
                 )
                 .await;
             match reply {
                 Ok(Ok(_)) => {}
-                // An agent that exposes no thought-level option cannot apply an
-                // effort selection; the model change itself already succeeded.
-                Ok(Err(error)) if error.code == protocol::METHOD_NOT_FOUND => {}
+                Ok(Err(error)) if error.code == protocol::METHOD_NOT_FOUND => {
+                    return Err(AdapterError::Unsupported)
+                }
                 Ok(Err(error))
                     if protocol::is_authentication_error(
                         error.code,
@@ -994,6 +997,18 @@ impl AcpConnection {
                 }
                 Ok(Err(error)) => return Err(AdapterError::Protocol(error.message)),
                 Err(failure) => return Err(failure_with_tail(&failure, &self.state.stderr)),
+            }
+        }
+        if let Some(effort) = effort {
+            // An agent that exposes no thought-level selector still gets the
+            // model change: a missing selector is not a failed switch.
+            let config_id = thought_level_id
+                .as_deref()
+                .unwrap_or(protocol::THOUGHT_LEVEL_CONFIG_ID);
+            match self.set_config_option(&session_id, config_id, effort).await {
+                Ok(()) => {}
+                Err(AdapterError::Unsupported) => {}
+                Err(error) => return Err(error),
             }
         }
         {
@@ -1015,6 +1030,48 @@ impl AcpConnection {
             default_persistence: "session".into(),
         }));
         Ok(ExecutionOutcome::Confirmed(receipt))
+    }
+
+    /// Set one session configuration option, mapping protocol failures.
+    ///
+    /// `Unsupported` means the verb itself is absent; every other failure is
+    /// returned as-is so the caller can distinguish it.
+    async fn set_config_option(
+        &self,
+        session_id: &str,
+        config_id: &str,
+        value: &str,
+    ) -> Result<(), AdapterError> {
+        let reply = self
+            .rpc
+            .request(
+                method::SESSION_SET_CONFIG_OPTION,
+                protocol::set_config_option_params(session_id, config_id, value),
+            )
+            .await;
+        match reply {
+            Ok(Ok(_)) => {
+                let mut sessions = self.state.sessions.lock().await;
+                if let Some(meta) = sessions.get_mut(session_id) {
+                    apply_config_option(meta, config_id, value);
+                }
+                Ok(())
+            }
+            Ok(Err(error)) if error.code == protocol::METHOD_NOT_FOUND => {
+                Err(AdapterError::Unsupported)
+            }
+            Ok(Err(error))
+                if protocol::is_authentication_error(
+                    error.code,
+                    &error.message,
+                    error.data.as_ref(),
+                ) =>
+            {
+                Err(AdapterError::Unauthorized)
+            }
+            Ok(Err(error)) => Err(AdapterError::Protocol(error.message)),
+            Err(failure) => Err(failure_with_tail(&failure, &self.state.stderr)),
+        }
     }
 
     /// Close the transport from a test without dropping the connection.
@@ -1332,9 +1389,7 @@ impl whalerein_hub::AgentConnection for AcpConnection {
         };
         let efforts = effort_levels(&meta.config_options);
         let default_effort = meta.selected_effort.clone().or_else(|| {
-            meta.config_options
-                .iter()
-                .find(|option| option.id.as_deref() == Some(protocol::THOUGHT_LEVEL_CONFIG_ID))
+            protocol::thought_level_config_option(&meta.config_options)
                 .and_then(|option| option.current_value.clone())
         });
         let mut models: Vec<ModelOption> = meta
@@ -1356,7 +1411,22 @@ impl whalerein_hub::AgentConnection for AcpConnection {
         if models.is_empty() {
             return Err(AdapterError::Unsupported);
         }
-        let selected = meta.selected_model.clone();
+        // A catalog built from the canonical model selector carries no effort
+        // data of its own; the thought-level selector supplies it.
+        for model in &mut models {
+            if model.efforts.is_empty() {
+                model.efforts = efforts.clone();
+            }
+            if model.default_effort.is_none() {
+                model.default_effort = default_effort.clone();
+            }
+        }
+        // The model selector's own current value is authoritative; the cached
+        // selection and the first catalog entry are fallbacks.
+        let selected = meta.selected_model.clone().or_else(|| {
+            protocol::model_config_option(&meta.config_options)
+                .and_then(|option| option.current_value.clone())
+        });
         let default_selection = selected
             .or_else(|| models.first().map(|model| model.id.clone()))
             .map(|model| whalerein_hub::types::ModelChoice {
@@ -1448,11 +1518,11 @@ impl whalerein_hub::AgentConnection for AcpConnection {
                 .filter_map(decode_agent_model)
                 .collect();
             meta.config_options = result.config_options;
-            meta.selected_effort = meta
-                .config_options
-                .iter()
-                .find(|option| option.id.as_deref() == Some(protocol::THOUGHT_LEVEL_CONFIG_ID))
-                .and_then(|option| option.current_value.clone());
+            meta.selected_mode = result
+                .modes
+                .as_ref()
+                .and_then(|modes| modes.current_mode_id.clone());
+            seed_selectors_from_config(meta);
             meta.title.clone()
         };
         self.publish_summary(&session_id).await;
@@ -1901,10 +1971,23 @@ fn mention(path: &str) -> String {
 }
 
 fn apply_config_option(meta: &mut SessionMeta, config_id: &str, value: &str) {
-    match config_id {
-        protocol::THOUGHT_LEVEL_CONFIG_ID => meta.selected_effort = Some(value.to_string()),
-        "model" | "model_id" => meta.selected_model = Some(value.to_string()),
-        _ => {}
+    // Prefer the option's own semantic category; fall back to its id so an
+    // agent that ships no category still updates the right selector.
+    let category = meta
+        .config_options
+        .iter()
+        .find(|option| option.id() == Some(config_id))
+        .map(|option| option.category().to_string())
+        .unwrap_or_default();
+    match category.as_str() {
+        "model" | "model_config" => meta.selected_model = Some(value.to_string()),
+        "thought_level" => meta.selected_effort = Some(value.to_string()),
+        "mode" => meta.selected_mode = Some(value.to_string()),
+        _ => match config_id {
+            protocol::THOUGHT_LEVEL_CONFIG_ID => meta.selected_effort = Some(value.to_string()),
+            "model" | "model_id" | "modelId" => meta.selected_model = Some(value.to_string()),
+            _ => {}
+        },
     }
 }
 
@@ -1918,10 +2001,19 @@ fn apply_load_result(meta: &mut SessionMeta, result: &LoadSessionResult) {
     }
     if !result.config_options.is_empty() {
         meta.config_options = result.config_options.clone();
-        meta.selected_effort = meta
-            .config_options
-            .iter()
-            .find(|option| option.id.as_deref() == Some(protocol::THOUGHT_LEVEL_CONFIG_ID))
+        seed_selectors_from_config(meta);
+    }
+}
+
+/// Seed the cached model, effort and mode selections from the session's
+/// configuration options.
+fn seed_selectors_from_config(meta: &mut SessionMeta) {
+    if meta.selected_model.is_none() {
+        meta.selected_model = protocol::model_config_option(&meta.config_options)
+            .and_then(|option| option.current_value.clone());
+    }
+    if meta.selected_effort.is_none() {
+        meta.selected_effort = protocol::thought_level_config_option(&meta.config_options)
             .and_then(|option| option.current_value.clone());
     }
 }
@@ -1935,9 +2027,7 @@ fn decode_agent_model(value: &Value) -> Option<AgentModel> {
 }
 
 fn effort_levels(options: &[ConfigOption]) -> Vec<String> {
-    options
-        .iter()
-        .find(|option| option.id.as_deref() == Some(protocol::THOUGHT_LEVEL_CONFIG_ID))
+    protocol::thought_level_config_option(options)
         .map(|option| {
             option
                 .options
@@ -1949,14 +2039,7 @@ fn effort_levels(options: &[ConfigOption]) -> Vec<String> {
 }
 
 fn models_from_config(options: &[ConfigOption]) -> Vec<ModelOption> {
-    options
-        .iter()
-        .find(|option| {
-            matches!(
-                option.id.as_deref(),
-                Some("model") | Some("model_id") | Some("modelId")
-            )
-        })
+    protocol::model_config_option(options)
         .map(|option| {
             option
                 .options
