@@ -275,8 +275,18 @@ fn parse_json_string(bytes: &[u8], start: usize) -> Result<(String, usize), ()> 
             }
             0x00..=0x1f => return Err(()),
             _ => {
-                let rest = std::str::from_utf8(&bytes[index..]).map_err(|_| ())?;
-                let ch = rest.chars().next().ok_or(())?;
+                // Decode only the next 1..=4 bytes so a UTF-8 codepoint split at
+                // the 64 KiB prefix tail cannot invalidate earlier characters
+                // (and stays O(1) per character).
+                let window = &bytes[index..(index + 4).min(bytes.len())];
+                let valid = match std::str::from_utf8(window) {
+                    Ok(s) => s,
+                    Err(err) if err.valid_up_to() > 0 => {
+                        std::str::from_utf8(&window[..err.valid_up_to()]).map_err(|_| ())?
+                    }
+                    Err(_) => return Err(()),
+                };
+                let ch = valid.chars().next().ok_or(())?;
                 out.push(ch);
                 index += ch.len_utf8();
             }

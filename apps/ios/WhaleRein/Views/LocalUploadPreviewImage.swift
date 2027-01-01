@@ -19,11 +19,13 @@ struct LocalUploadPreviewImage: View {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFit()
+                    .accessibilityHidden(true)
             } else if loader?.phase == .failed {
                 unavailable
             } else {
                 ProgressView()
                     .frame(maxWidth: .infinity, minHeight: 160)
+                    .accessibilityHidden(true)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: maxPointSize)
@@ -46,7 +48,6 @@ struct LocalUploadPreviewImage: View {
             self.loader = loader
             await loader.load()
         }
-        .accessibilityHidden(true)
     }
 
     /// The decode returned nil twice (for example a purge-fenced decode and a

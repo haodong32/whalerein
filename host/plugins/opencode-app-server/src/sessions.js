@@ -509,10 +509,15 @@ export function createSessions({
       }
       return { watch_id: entry.id, baseline_seq: baseline, live_epoch: watchEpoch }
     })
-    await Promise.all([
-      approvals.hydrate(sessionId),
-      questions?.hydrate(sessionId),
-    ])
+    try {
+      await Promise.all([
+        approvals.hydrate(sessionId),
+        questions?.hydrate(sessionId),
+      ])
+    } catch (error) {
+      watches.unwatch(transportClient, result.watch_id)
+      throw error
+    }
     return result
   }
 

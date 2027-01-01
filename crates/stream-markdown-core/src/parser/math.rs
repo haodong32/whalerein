@@ -853,6 +853,7 @@ impl Scanner<'_> {
             #[cfg(feature = "math")]
             if self.options.enable_math
                 && byte == b'\\'
+                && matches!(self.bytes.get(self.index + 1), Some(b'(' | b'['))
                 && !self.in_protected_inline(self.index)
                 && self.rewrite_latex_delimiter(self.bytes.len(), true)
             {
@@ -1076,6 +1077,7 @@ impl Scanner<'_> {
             #[cfg(feature = "math")]
             if self.options.enable_math
                 && byte == b'\\'
+                && matches!(self.bytes.get(self.index + 1), Some(b'(' | b'['))
                 && !self.in_protected_inline(self.index)
                 && self.rewrite_latex_delimiter(end, false)
             {
