@@ -29,8 +29,13 @@ struct SessionListToolbar: ToolbarContent {
     let onSettings: () -> Void
     let onCreate: (HostRow, WorkspaceSummaryView?) -> Void
 
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @ScaledMetric(relativeTo: .headline) private var maxHostTitleWidth: CGFloat = 180
     @ScaledMetric(relativeTo: .caption) private var maxComposeWorkspaceWidth: CGFloat = 72
+
+    private var effectiveMaxHostTitleWidth: CGFloat {
+        horizontalSizeClass == .regular ? min(maxHostTitleWidth, 132) : maxHostTitleWidth
+    }
 
     private var hasHiddenAgentAttention: Bool {
         bridge.agentFilter != nil && bridge.sessionAgentChips.contains(where: \.needsAttention)
@@ -164,7 +169,7 @@ struct SessionListToolbar: ToolbarContent {
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .frame(maxWidth: maxHostTitleWidth, alignment: .leading)
+                        .frame(maxWidth: effectiveMaxHostTitleWidth, alignment: .leading)
                     Image(systemName: "chevron.down")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.secondary)

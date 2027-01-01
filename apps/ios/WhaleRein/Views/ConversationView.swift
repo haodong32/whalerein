@@ -18,6 +18,7 @@ struct ConversationView: View {
     var onShowDetails: () -> Void = {}
     var onFork: () -> Void = {}
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var composerFocused = false
     @State private var showsRemoteBrowser = false
     @State private var remoteBrowserSeedsDraftCards = false
@@ -59,7 +60,10 @@ struct ConversationView: View {
                 jumpToBottomControl
                     .padding(.trailing, 16)
                     .padding(.bottom, 10)
-                    .animation(.snappy(duration: 0.2), value: transcriptNearBottom)
+                    .animation(
+                        reduceMotion ? .easeInOut(duration: 0.15) : .snappy(duration: 0.2),
+                        value: transcriptNearBottom
+                    )
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if showsComposer {
@@ -73,6 +77,8 @@ struct ConversationView: View {
                         remoteBrowserSeedsDraftCards: $remoteBrowserSeedsDraftCards,
                         intake: intake
                     )
+                    .frame(maxWidth: 820)
+                    .frame(maxWidth: .infinity)
                     .modifier(ComposerBackdropModifier())
                     .opacity(isEmpty || isTranscriptReady ? 1 : 0)
                     .allowsHitTesting(isEmpty || isTranscriptReady)
@@ -262,7 +268,9 @@ struct ConversationView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
         .task(id: sessionKey) { markTranscriptReady(for: sessionKey) }
-        .onTapGesture { composerFocused.toggle() }
+        .onTapGesture {
+            if composerFocused { composerFocused = false }
+        }
         .accessibilityIdentifier("conversation.empty")
     }
 

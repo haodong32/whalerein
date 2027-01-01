@@ -236,8 +236,9 @@ struct ApprovalCardView: View {
                     .foregroundStyle(
                         copyFeedback.copiedKey == key ? Color.green : Color.secondary
                     )
-                    .frame(width: 28, height: 28)
+                    .frame(width: 36, height: 36)
                     .contentShape(Rectangle())
+                    .padding(-4)
             }
             .buttonStyle(.plain)
             .accessibilityLabel(Text(L10n.conversationMessageCopy.key))

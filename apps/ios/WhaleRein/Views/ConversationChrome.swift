@@ -87,8 +87,9 @@ struct ComposerStatusBanner: View {
                     Image(systemName: "xmark")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
+                        .frame(width: 36, height: 36)
                         .contentShape(Rectangle())
+                        .padding(-6)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(L10n.commonClose.key)
@@ -182,6 +183,7 @@ struct ConversationTitleMenuContent: View {
 struct ConversationJumpToBottomButton: View {
     let hasUnreadBelow: Bool
     let action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button(action: action) {
@@ -202,7 +204,7 @@ struct ConversationJumpToBottomButton: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .transition(.scale.combined(with: .opacity))
+        .transition(reduceMotion ? .opacity : .scale.combined(with: .opacity))
         .accessibilityLabel(Text(L10n.conversationScrollToBottom.key))
         .accessibilityIdentifier("conversation.jumpToBottom")
     }
