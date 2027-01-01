@@ -1576,7 +1576,7 @@ async fn a_cleared_registration_journal_revision_cannot_alias_a_later_intent() {
     // An identity transition drops the local journal while A's round trip
     // is still in flight. Its revision must stay monotone so the later
     // same-account intent cannot reuse A's revision.
-    client.clear_push_state_local().unwrap();
+    client.clear_push_state_local().await.unwrap();
     let newer = client
         .set_push_registration("device-1", Some(push_input(&token_b)))
         .await
@@ -1663,7 +1663,7 @@ async fn a_cleared_live_activity_journal_revision_cannot_alias_a_later_intent() 
     };
     a_in_flight.notified().await;
 
-    client.clear_push_state_local().unwrap();
+    client.clear_push_state_local().await.unwrap();
     let newer = client
         .set_live_activity_registration("device-1", "", Some(binding_b))
         .await
@@ -1807,7 +1807,7 @@ async fn clear_push_state_local_drops_account_scope_when_journal_is_empty() {
     assert!(before.is_empty());
     assert!(before.account_scope.is_some());
 
-    client.clear_push_state_local().unwrap();
+    client.clear_push_state_local().await.unwrap();
     let after = load_state(&secrets).unwrap().push;
     assert!(after.account_scope.is_none());
 }

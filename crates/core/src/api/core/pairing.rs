@@ -1797,8 +1797,8 @@ impl Core {
         // be swept as part of every confirmed revocation/forget cleanup; the
         // sweep works from the Core-owned directory even if the cache handle
         // is already unavailable or the database is unlinked below.
-        let mut failed = self.clear_cached_attachments().is_err()
-            || self.clear_local_pairing_secrets(device_id).is_err();
+        let mut failed = self.clear_cached_attachments().is_err();
+        failed |= self.clear_local_pairing_secrets(device_id).is_err();
         #[cfg(windows)]
         let mut database_bound = true;
         let cached = match self.cache.try_lock() {

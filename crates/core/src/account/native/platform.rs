@@ -278,8 +278,9 @@ impl AccountClient {
             }
             if attempt.proof_key.is_empty() {
                 // This attempt has no recoverable proof material; retire the
-                // dead pending record instead of leaving it on disk forever.
-                self.retire_pending_attempt(&attempt.attempt_id).await?;
+                // dead pending record while holding `account.lock` instead of
+                // leaving it on disk forever (state.ios was already taken).
+                self.save(&state)?;
                 return Err(CoreError::AuthenticationRequired);
             }
             attempt

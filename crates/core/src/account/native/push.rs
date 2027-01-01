@@ -874,12 +874,12 @@ impl AccountClient {
                 }
             }
         }
-        self.clear_push_state_local()
+        self.clear_push_state_local().await
     }
 
     /// Drop the local journal under the profile lock without any network call.
-    pub(crate) fn clear_push_state_local(&self) -> CoreResult<()> {
-        let _lock = self.lock_push_state_sync()?;
+    pub(crate) async fn clear_push_state_local(&self) -> CoreResult<()> {
+        let _lock = self.lock("account.lock").await?;
         let mut state = load_state(&self.secrets)?;
         if state.push.is_empty() && state.push.account_scope.is_none() {
             return Ok(());
@@ -1041,7 +1041,7 @@ impl AccountClient {
         if journal.has_pending_work() && journal.account_scope.as_deref() != Some(scope.as_str()) {
             // The journal belongs to another account; drop it instead of
             // applying it under the wrong workspace.
-            self.clear_push_state_local()?;
+            self.clear_push_state_local().await?;
             return self.push_status();
         }
         if !journal.has_pending_work() {
@@ -1060,14 +1060,18 @@ impl AccountClient {
             return self.push_status();
         };
         let claim_revision = _claim.0.revision;
-        // The first claim driving the revision whose write armed a leg's
-        // reconcile debt is that leg's *arming claim*: its own success keeps
-        // the debt (see `SettlementClaim`). Hold markers were read from the
-        // same journal snapshot the claim revision came from.
+        // Any claim at or above the revision that armed a leg's reconcile debt
+        // releases that hold on its own success (keeping the debt for one fresh
+        // re-assertion). Using `<=` prevents a sibling leg's `push.bump()` from
+        // stranding `*_reconcile_hold` below `claim_revision` forever.
         let arming_registration = journal.registration_reconcile
-            && journal.registration_reconcile_hold == Some(claim_revision);
+            && journal
+                .registration_reconcile_hold
+                .is_some_and(|hold| hold <= claim_revision);
         let arming_live_activity = journal.live_activity_reconcile
-            && journal.live_activity_reconcile_hold == Some(claim_revision);
+            && journal
+                .live_activity_reconcile_hold
+                .is_some_and(|hold| hold <= claim_revision);
         let api = self.account_api()?;
         // Alert-registration leg. A superseded round trip can land on Cloud
         // after the newer one; settling it re-arms the current revision and
@@ -1329,16 +1333,6 @@ impl AccountClient {
         }
         self.save(&state)?;
         Ok(Settlement::Done)
-    }
-
-    /// Synchronous journal lock for identity-reset paths that are not async
-    /// (forget/revoke are already holding the profile locks). Fails closed
-    /// when the lock cannot be acquired within the bounded wait rather than
-    /// saving a cleared snapshot without serialization.
-    fn lock_push_state_sync(&self) -> CoreResult<ProfileLock> {
-        try_lock_push_state_for(&self.instance, PUSH_STATE_CLEAR_LOCK_WAIT).ok_or_else(|| {
-            CoreError::Conflict("account state is busy; push state was not cleared".into())
-        })
     }
 }
 

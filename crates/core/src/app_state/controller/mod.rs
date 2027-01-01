@@ -970,6 +970,7 @@ impl Shared {
             .lock()
             .expect("at completion cache")
             .clear();
+        self.draft_writes.lock().expect("draft writes").clear();
         self.abort_pairing();
         self.abort_bootstrap();
         self.abort_resume();
