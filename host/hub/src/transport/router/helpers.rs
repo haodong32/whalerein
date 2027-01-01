@@ -847,6 +847,19 @@ pub(crate) async fn run_watch(
             payload_reference: None,
             catalog_changed: false,
         };
+        let is_live_lifecycle = live
+            && matches!(
+                payload.update.as_ref().and_then(|u| u.payload.as_ref()),
+                Some(whalerein_proto::session_update::Payload::Live(
+                    whalerein_proto::LiveFrame {
+                        payload: Some(
+                            whalerein_proto::live_frame::Payload::Started(_)
+                                | whalerein_proto::live_frame::Payload::Ended(_)
+                        ),
+                        ..
+                    }
+                ))
+            );
         let outbound = if live {
             Outbound::Live {
                 device_id: device_id.clone(),
@@ -863,7 +876,12 @@ pub(crate) async fn run_watch(
                 envelope,
             }
         };
-        match outbox.send(outbound) {
+        let send_result = if is_live_lifecycle {
+            outbox.send_live_lifecycle(outbound)
+        } else {
+            outbox.send(outbound)
+        };
+        match send_result {
             Ok(true) => {
                 registry.note_watch_delivery(&watch_id, created_at);
                 true

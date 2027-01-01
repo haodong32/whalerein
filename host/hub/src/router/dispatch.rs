@@ -44,11 +44,58 @@ fn unrecorded_outcome(
 }
 
 impl Hub {
+    /// Check whether a control operation id is already recorded in the journal
+    /// for this device before running side-effectful pre-dispatch resolution
+    /// (such as downloading uploaded relay objects or resolving workspace file
+    /// references).
+    ///
+    /// Returns `Ok(Some(receipt))` when the exact same request was already
+    /// journaled, `Err(OperationConflict)` when the id was used for a different
+    /// request, and `Ok(None)` when no journal row exists yet.
+    pub fn lookup_journal_duplicate(
+        &self,
+        device: &DeviceId,
+        operation_id: &str,
+        expected_digest: &str,
+    ) -> HubResult<Option<OperationReceipt>> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let authority = binding.authority.as_str().to_string();
+        if operation_id.trim().is_empty() {
+            return Err(HubError::InvalidRequest("operation id is empty".into()));
+        }
+        let Some(grant) = self.grants.find(&binding, device)? else {
+            return Err(HubError::Unauthorized);
+        };
+        let Some(existing) = self
+            .store
+            .journal_entry(&authority, &grant.grant_id, operation_id)?
+        else {
+            return Ok(None);
+        };
+        if existing.digest != expected_digest {
+            return Err(HubError::OperationConflict(operation_id.to_owned()));
+        }
+        Ok(Some(receipt_from_journal(&existing)))
+    }
+
     /// Route one operation through the full admission pipeline.
     pub async fn dispatch(
         &self,
         device: &DeviceId,
         operation: RoutedOperation,
+    ) -> HubResult<OperationReceipt> {
+        self.dispatch_with_digest(device, operation, None).await
+    }
+
+    /// Route one operation through the full admission pipeline, optionally
+    /// pinning the journal idempotency digest to a pre-resolution request
+    /// digest so retries can short-circuit before re-resolving attachments.
+    pub async fn dispatch_with_digest(
+        &self,
+        device: &DeviceId,
+        operation: RoutedOperation,
+        digest_override: Option<String>,
     ) -> HubResult<OperationReceipt> {
         self.ensure_open()?;
         let binding = self.authority.require()?;
@@ -69,7 +116,10 @@ impl Hub {
         let Some(grant) = self.grants.find(&binding, device)? else {
             return Err(HubError::Unauthorized);
         };
-        let digest = operation_digest(&operation)?;
+        let digest = match digest_override {
+            Some(digest) => digest,
+            None => operation_digest(&operation)?,
+        };
         // Only control operations keep a durable result. Query/read
         // operations are safe reads: a retry (same request/operation id after
         // channel loss) re-executes against the source instead of replaying a
