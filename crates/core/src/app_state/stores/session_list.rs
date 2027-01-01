@@ -67,6 +67,24 @@ pub(crate) struct SessionListStore {
     /// [`crate::app_state::stores::AppState::reconcile_session_list_connection`]
     /// on every transition and bumped only when the projected value changes.
     connection_presentation: SessionConnectionPresentation,
+    /// Last failed-session projection applied to rows/inventory plus the list
+    /// revision it was applied at. When both the failed-id set and the list
+    /// revision are unchanged, the `O(R + S)` row/inventory walk is skipped.
+    failed_sends_applied: Option<(std::collections::HashSet<String>, u64)>,
+    /// Cached next-attention projection keyed by `(list revision, open host,
+    /// open session)`. The inventory-wide scan only runs when the list changed
+    /// or the open session moved.
+    attention_cache: Option<(
+        u64,
+        String,
+        String,
+        Option<crate::app_state::snapshot::AttentionSessionTarget>,
+    )>,
+    /// Test-only visit counters for the PERF-3 per-mutation scan regressions.
+    #[cfg(test)]
+    failed_sends_visits: usize,
+    #[cfg(test)]
+    attention_visits: usize,
 }
 
 impl SessionListStore {
@@ -76,6 +94,52 @@ impl SessionListStore {
 
     pub(crate) fn data_generation(&self) -> u64 {
         self.data_generation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_perf_counters(&mut self) {
+        self.failed_sends_visits = 0;
+        self.attention_visits = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn perf_failed_sends_visits(&self) -> usize {
+        self.failed_sends_visits
+    }
+
+    #[cfg(test)]
+    pub(crate) fn perf_attention_visits(&self) -> usize {
+        self.attention_visits
+    }
+
+    /// The single next session needing attention, excluding the open one.
+    /// PERF-3 routes this through the store so scans are countable and can be
+    /// cached against the store revision.
+    pub(crate) fn next_attention_session(
+        &mut self,
+        open: &crate::app_state::snapshot::SessionRef,
+    ) -> Option<crate::app_state::snapshot::AttentionSessionTarget> {
+        if let Some((revision, host_id, session_id, cached)) = &self.attention_cache {
+            if *revision == self.revision
+                && host_id == &open.host_id
+                && session_id == &open.session_id
+            {
+                return cached.clone();
+            }
+        }
+        #[cfg(test)]
+        {
+            self.attention_visits += self.inventory.len();
+        }
+        let result =
+            crate::app_state::policy::select_next_attention_session(open, self.inventory_rows());
+        self.attention_cache = Some((
+            self.revision,
+            open.host_id.clone(),
+            open.session_id.clone(),
+            result.clone(),
+        ));
+        result
     }
 
     fn bump(&mut self) {
@@ -424,6 +488,7 @@ impl SessionListStore {
         // resolution.
         if !self.rows.is_empty() && !self.showing_cached {
             self.absorb_seen(persisted_seen);
+            let inventory_before = self.inventory.len();
             for summary in cached {
                 self.inventory
                     .entry(summary.session_id.clone())
@@ -436,6 +501,15 @@ impl SessionListStore {
                         stamp_host_routing(&mut row, &self.host_fingerprint, &self.host_label);
                         row
                     });
+            }
+            // Inventory-only cached rows (hidden/archived entries) are part of
+            // next-attention and failed-send projections even though visible
+            // rows stay unchanged. Bump only when the inventory actually grew,
+            // so repeating the same cached overlay keeps the PERF-004 caches
+            // warm while a fresh hidden NeedsConfirmation/failed row invalidates
+            // attention, failed-send and display caches immediately.
+            if self.inventory.len() != inventory_before {
+                self.bump();
             }
             return;
         }
@@ -745,6 +819,19 @@ impl SessionListStore {
         &mut self,
         failed_session_ids: &std::collections::HashSet<&str>,
     ) {
+        let next_ids: std::collections::HashSet<String> = failed_session_ids
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect();
+        if let Some((applied_ids, revision)) = &self.failed_sends_applied {
+            if *revision == self.revision && *applied_ids == next_ids {
+                return;
+            }
+        }
+        #[cfg(test)]
+        {
+            self.failed_sends_visits += self.rows.len() + self.inventory.len();
+        }
         let mut changed = false;
         for row in &mut self.rows {
             let next = failed_session_ids.contains(row.session_id.as_str());
@@ -763,6 +850,7 @@ impl SessionListStore {
         if changed {
             self.bump();
         }
+        self.failed_sends_applied = Some((next_ids, self.revision));
     }
 
     /// Update the Host's projected Agent catalog even when session paging fails
@@ -847,6 +935,20 @@ impl SessionListStore {
     /// current window.
     pub(crate) fn load_more_is_current(&self, token: OpToken) -> bool {
         self.loading_more && self.more.accepts(token)
+    }
+
+    /// True when `token` still owns the page slot that was just applied, so a
+    /// caller may project side effects (for example resolving the durable
+    /// outbox's accepted running hold) only for an accepted page.
+    pub(crate) fn page_is_current(&self, host_id: &str, token: OpToken, append: bool) -> bool {
+        if self.host_id != host_id {
+            return false;
+        }
+        if append {
+            self.more.accepts(token)
+        } else {
+            self.load.accepts(token)
+        }
     }
 
     /// Invalidate the page cursor after `SnapshotRequired` so the controller
@@ -3006,5 +3108,90 @@ mod tests {
         assert_eq!(store.snapshot().workspaces.len(), 3);
         store.reset_identity();
         assert!(store.snapshot().workspaces.is_empty());
+    }
+
+    #[test]
+    fn cached_inventory_growth_invalidates_attention_and_failed_send_caches() {
+        let mut store = SessionListStore::default();
+        let first = store.begin_load("host");
+        store.apply_page(
+            first,
+            "host",
+            &list(vec![summary("live-1", "/w", 10, false)], "remote", true),
+            &HashMap::new(),
+            &[],
+            false,
+        );
+        let open = crate::app_state::snapshot::SessionRef::new("host", "live-1");
+        // A background reconcile starts (bumps the list revision) while live
+        // rows stay displayed. Warm the attention and failed-send caches at
+        // that revision against the current inventory.
+        let reload = store.begin_load("host");
+        assert!(!store.snapshot().showing_cached);
+        assert!(store.next_attention_session(&open).is_none());
+        let failed: std::collections::HashSet<&str> = ["cached-pending"].into_iter().collect();
+        store.sync_failed_sends(&failed);
+        assert!(!store.inventory.contains_key("cached-pending"));
+        store.reset_perf_counters();
+        // The cached overlay now hydrates a hidden NeedsConfirmation row into
+        // inventory without changing the visible live rows.
+        let mut hidden = summary("cached-pending", "/work/other", 1, false);
+        hidden.needs_confirmation = true;
+        store.apply_cached(reload, "host", &[hidden.clone()], &HashMap::new(), &[]);
+        assert_eq!(store.snapshot().rows.len(), 1, "visible live rows stay put");
+        let target = store.next_attention_session(&open);
+        assert_eq!(
+            target
+                .as_ref()
+                .map(|target| target.session.session_id.as_str()),
+            Some("cached-pending"),
+            "cached inventory growth must invalidate the cached next-attention selection"
+        );
+        assert!(
+            store.perf_attention_visits() > 0,
+            "next-attention must rescan after cached inventory growth"
+        );
+        // The outbox reconciler calls sync_failed_sends with the same id set;
+        // the freshly hydrated inventory row must receive its badge without
+        // waiting for the page response.
+        store.sync_failed_sends(&failed);
+        assert!(
+            store
+                .inventory
+                .get("cached-pending")
+                .is_some_and(|row| row.has_failed_send),
+            "a newly hydrated inventory row must receive the failed-send badge"
+        );
+        assert!(
+            store.perf_failed_sends_visits() > 0,
+            "failed-send projection must rescan after cached inventory growth"
+        );
+        // A normal mutate runs failed-send projection before display
+        // reconciliation; warm attention at the resulting revision, as the
+        // reconciler loop does. Re-applying the same cached overlay (no
+        // inventory growth) must then keep both PERF-004 caches warm and not
+        // bump the revision.
+        let revision_after_growth = store.revision();
+        store.reset_perf_counters();
+        assert!(store.next_attention_session(&open).is_some());
+        store.reset_perf_counters();
+        store.apply_cached(reload, "host", &[hidden], &HashMap::new(), &[]);
+        assert_eq!(
+            store.revision(),
+            revision_after_growth,
+            "an unchanged cached overlay must not invalidate cached projections"
+        );
+        assert!(store.next_attention_session(&open).is_some());
+        assert_eq!(
+            store.perf_attention_visits(),
+            0,
+            "unchanged inventory keeps the attention cache warm"
+        );
+        store.sync_failed_sends(&failed);
+        assert_eq!(
+            store.perf_failed_sends_visits(),
+            0,
+            "unchanged failed-id set and list revision keep failed-send projection cached"
+        );
     }
 }

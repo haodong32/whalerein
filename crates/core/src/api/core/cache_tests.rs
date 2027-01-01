@@ -548,3 +548,66 @@ async fn attachment_cache_persists_verified_copies_and_self_heals_missing_files(
     assert!(core.cached_attachments().unwrap().is_empty());
     assert!(!huge_file.exists());
 }
+
+// -- Pass 4 Core pairing/attachments: BUG-062 revocation cache sweep ---------
+
+#[tokio::test]
+async fn revocation_and_reset_sweep_verified_attachment_cache_files() {
+    use crate::api::AttachmentCacheWrite;
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let attachment_dir = dir.path().join("caches").join("attachments");
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    let core = core.configure_attachment_cache_dir(Some(attachment_dir.clone()));
+    let key = core.session_key("session-1").await.unwrap();
+    let cache_key = "a".repeat(64);
+    let file = attachment_dir.join(format!("{cache_key}.png"));
+    let write = AttachmentCacheWrite {
+        host_id: key.host_id.clone(),
+        session_id: key.session_id.clone(),
+        cache_key: cache_key.clone(),
+        ext: "png".into(),
+        media_type: "image/png".into(),
+        bytes: 14,
+        sha256: "b".repeat(64),
+    };
+    std::fs::write(&file, b"verified-bytes").unwrap();
+    core.record_cached_attachment(&write).unwrap();
+    assert!(file.exists());
+
+    // Normal reset while the cache database is available still sweeps both the
+    // row and its verified bytes.
+    core.clear_cached_attachments().unwrap();
+    assert!(!file.exists(), "normal clear sweeps verified files");
+    assert!(core.cached_attachments().unwrap().is_empty());
+
+    // Recreate a verified copy, then run the real revocation cleanup. The
+    // revocation writes a confirmed marker and unlinks the cache database, so
+    // the attachment sweep must not depend on reopening `self.cache()`.
+    std::fs::write(&file, b"verified-bytes").unwrap();
+    core.record_cached_attachment(&write).unwrap();
+    assert!(core.cached_attachments().unwrap().len() == 1);
+    assert!(file.exists());
+    match core.revoke().await {
+        Ok(_) => {}
+        Err(error) => panic!("revocation failed: {error:?}"),
+    }
+    assert!(
+        !file.exists(),
+        "revocation cleanup must sweep verified attachment bytes even after the confirmed marker/cache unlink"
+    );
+    assert!(
+        core.clear_cached_attachments().is_ok(),
+        "reset sweep after revocation is idempotent and must not fail closed on the marker"
+    );
+    assert!(!file.exists());
+    assert!(
+        std::fs::read_dir(&attachment_dir)
+            .map(|entries| entries.flatten().count() == 0)
+            .unwrap_or(true),
+        "attachment cache directory contains no verified user bytes after reset"
+    );
+}

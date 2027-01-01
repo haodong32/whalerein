@@ -458,12 +458,16 @@ a shell would otherwise re-derive:
   read leaves the retained rows visible but clears the flag, so shells gate
   Host actions on it instead of tracking their own freshness.
 - `landing` (`CloudLandingAction`) is the one rule
-  `CloudLandingAction::classify` over a projected directory: exactly one online
-  computer with a confirmed grant opens directly, one pairing-eligible
-  computer connects through Core, and every other shape (zero or several online
-  computers, or a sole online computer that is unavailable — including an
-  unrecognized wire value) shows the picker. Shells perform the projected
-  action only while `directory_fresh` is set.
+  `CloudLandingAction::classify_projected` over a projected directory: exactly
+  one displayed-online computer with a confirmed grant opens directly, one
+  displayed-online pairing-eligible computer connects through Core, and every
+  other shape (zero or several displayed-online computers, or a sole
+  displayed-online computer that is unavailable — including an unrecognized
+  wire value) shows the picker. Shells perform the projected action only while
+  `directory_fresh` is set. `ShellStore` recomputes `landing` after the Host
+  connection overlay, so a locally offline/errored/connecting/reconnecting host
+  is not treated as online by landing; `CloudStore`'s pre-overlay
+  `classify` over raw presence remains only for the standalone Cloud projection.
 - `removal_retry` (`CloudDeviceRemovalRetry` with `waiting`/`connecting`) is
   the device-quota connect retry Core owns end to end: a `ConnectCloud` failure
   on the workspace device quota remembers the computer, and a confirmed
@@ -522,7 +526,11 @@ before the callback runs, and the task applies the prompt and terminal outcome
 to the projection. An unanswered prompt is rejected after 120 s with a
 `timeout` outcome; an attempt that never reaches a prompt is fenced after 20 s
 so a retry is not reported as a conflict. `PairingCancel` rejects the pending
-callback, aborts the attempt and publishes `cancelled`. The same backend
+callback, aborts the attempt and publishes `cancelled` while the decision is
+still pending. Once an approval has been handed to Core, the backend may already
+be committing the device grant; `PairingCancel` is then refused with `conflict`
+(leaving the attempt and prompt intact) so the commit publishes its real
+success/failure outcome instead of a false `cancelled`. The same backend
 contract is scripted by deterministic scenarios and fixtures, so prompt,
 approve, reject, cancel and timeout run without a Host.
 

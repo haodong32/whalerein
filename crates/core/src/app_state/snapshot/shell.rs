@@ -264,6 +264,39 @@ impl CloudLandingAction {
             CloudHostAccess::Unavailable => Self::ShowPicker,
         }
     }
+
+    /// The landing rule over the **projected** Cloud directory.
+    ///
+    /// [`Self::classify`] is the pre-overlay rule over raw Cloud presence used
+    /// by [`crate::app_state::stores::cloud::CloudStore`] before this device's
+    /// Host connection is joined in. Once [`ShellStore::snapshot`] has applied
+    /// the connection overlay, `displayed_online` is the authoritative presence
+    /// signal and this method recomputes the same landing shape from it:
+    /// exactly one displayed-online authorized computer opens directly, one
+    /// displayed-online pairing-eligible computer connects, and every other
+    /// shape shows the picker. `Connecting`/`Reconnecting` are not displayed
+    /// online (the connection overlay wins), so a host mid-connect does not
+    /// auto-open before it is reachable.
+    ///
+    /// [`ShellStore::snapshot`]: crate::app_state::stores::shell::ShellStore::snapshot
+    pub fn classify_projected(directory: &[CloudDirectoryHostEntry]) -> Self {
+        let mut online = directory.iter().filter(|entry| entry.displayed_online);
+        let Some(sole) = online.next() else {
+            return Self::ShowPicker;
+        };
+        if online.next().is_some() {
+            return Self::ShowPicker;
+        }
+        match sole.access {
+            CloudHostAccess::Authorized { .. } => Self::OpenAuthorized {
+                host_id: sole.host_id.clone(),
+            },
+            CloudHostAccess::Eligible { .. } => Self::AutoConnect {
+                host_id: sole.host_id.clone(),
+            },
+            CloudHostAccess::Unavailable => Self::ShowPicker,
+        }
+    }
 }
 
 /// State of the device-quota connect retry Core owns end to end.

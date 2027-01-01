@@ -109,6 +109,11 @@ pub struct LiveCoreBackend {
     monitor: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     monitored: Arc<Mutex<Vec<String>>>,
     observation: Arc<tokio::sync::Mutex<Option<ActiveObservation>>>,
+    /// Serializes draft document text/metadata row writes and reads so a
+    /// concurrent save cannot land between the two rows (preventing a mixed
+    /// old-text/new-metadata or new-text/old-metadata document). Controller
+    /// draft revisions add latest-wins ordering on top of this containment.
+    draft_write: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl LiveCoreBackend {
@@ -118,6 +123,7 @@ impl LiveCoreBackend {
             monitor: Arc::new(Mutex::new(None)),
             monitored: Arc::new(Mutex::new(Vec::new())),
             observation: Arc::new(tokio::sync::Mutex::new(None)),
+            draft_write: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -1085,7 +1091,9 @@ impl CoreBackend for LiveCoreBackend {
 
     fn clear_draft(&self, key: &SessionKey) -> BoxFuture<'_, CoreResult<()>> {
         let key = key.clone();
+        let draft_write = Arc::clone(&self.draft_write);
         Box::pin(async move {
+            let _guard = draft_write.lock().await;
             self.core.clear_draft(&key.host_id, &key.session_id)?;
             let metadata_key = draft_metadata_key(&key.session_id);
             self.core.clear_draft(&key.host_id, &metadata_key)
@@ -1097,7 +1105,9 @@ impl CoreBackend for LiveCoreBackend {
         key: &SessionKey,
     ) -> BoxFuture<'_, CoreResult<Option<DraftDocument>>> {
         let key = key.clone();
+        let draft_write = Arc::clone(&self.draft_write);
         Box::pin(async move {
+            let _guard = draft_write.lock().await;
             let text = self
                 .core
                 .load_draft(&key.host_id, &key.session_id)?
@@ -1124,7 +1134,9 @@ impl CoreBackend for LiveCoreBackend {
     ) -> BoxFuture<'_, CoreResult<()>> {
         let key = key.clone();
         let document = document.clone();
+        let draft_write = Arc::clone(&self.draft_write);
         Box::pin(async move {
+            let _guard = draft_write.lock().await;
             self.core
                 .save_draft(&key.host_id, &key.session_id, &document.text)?;
             let metadata_key = draft_metadata_key(&key.session_id);
@@ -1257,6 +1269,10 @@ impl CoreBackend for LiveCoreBackend {
                 .await
                 .map(cloud_attempt)
         })
+    }
+
+    fn cloud_auth_has_pending_attempt(&self) -> BoxFuture<'_, CoreResult<bool>> {
+        Box::pin(async move { self.core.cloud_auth_has_pending_attempt().await })
     }
 
     fn cloud_auth_recover(&self) -> BoxFuture<'_, CoreResult<CloudAccountProfile>> {
@@ -2449,6 +2465,68 @@ mod tests {
             .stop_host_monitor()
             .await
             .expect("stop empty monitor");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_draft_documents_never_tear_text_from_attachment_metadata() {
+        let (_dir, backend, key, _access) = paired_backend().await;
+        let upload = |name: &str| crate::app_state::snapshot::AppDraftLocalUpload {
+            id: format!("u-{name}"),
+            name: name.to_owned(),
+            media_type: "application/octet-stream".to_owned(),
+            size_bytes: 4,
+            kind: crate::app_state::snapshot::AppDraftLocalUploadKind::File,
+            staging_path: format!("/tmp/{name}"),
+            thumbnail_path: None,
+            upload_state: crate::app_state::snapshot::AppDraftUploadState::Staged,
+            error: None,
+        };
+        let doc_a = crate::app_state::backend::DraftDocument {
+            text: "aaaa".to_owned(),
+            remote_refs: Vec::new(),
+            local_uploads: vec![upload("a.bin")],
+        };
+        let doc_b = crate::app_state::backend::DraftDocument {
+            text: "bbbb".to_owned(),
+            remote_refs: Vec::new(),
+            local_uploads: vec![upload("b.bin")],
+        };
+        for iteration in 0..40 {
+            let first = {
+                let backend = backend.clone();
+                let key = key.clone();
+                let doc = doc_a.clone();
+                tokio::spawn(async move { backend.save_draft_document(&key, &doc).await })
+            };
+            let second = {
+                let backend = backend.clone();
+                let key = key.clone();
+                let doc = doc_b.clone();
+                tokio::spawn(async move { backend.save_draft_document(&key, &doc).await })
+            };
+            first.await.expect("join a").expect("save a");
+            second.await.expect("join b").expect("save b");
+            let loaded = backend
+                .load_draft_document(&key)
+                .await
+                .expect("load")
+                .expect("document persisted");
+            let names: Vec<&str> = loaded
+                .local_uploads
+                .iter()
+                .map(|upload| upload.name.as_str())
+                .collect();
+            let coherent = match loaded.text.as_str() {
+                "aaaa" => names == ["a.bin"],
+                "bbbb" => names == ["b.bin"],
+                other => panic!("iteration {iteration}: unexpected text {other:?}"),
+            };
+            assert!(
+                coherent,
+                "iteration {iteration}: persisted text {:?} and attachment metadata {:?} came from different documents",
+                loaded.text, names
+            );
+        }
     }
 }
 

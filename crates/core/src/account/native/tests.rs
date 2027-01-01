@@ -3664,3 +3664,170 @@ async fn regional_permission_syncs_session_expires_at_and_recovers_stale_local_e
         extended_via_me
     );
 }
+
+// -- Pass 3 Core-Cloud: BUG-039 cold-restart pending attempt -----------------
+
+#[tokio::test]
+async fn native_restart_same_platform_start_preserves_pending_attempt_for_recovery() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counted_attempts = attempts.clone();
+    let exchanges = Arc::new(AtomicUsize::new(0));
+    let counted_exchanges = exchanges.clone();
+    let me_calls = Arc::new(AtomicUsize::new(0));
+    let counted_me = me_calls.clone();
+    let server = MockServer::start(Arc::new(move |request| {
+        let authority = format!("http://{}", request.headers["host"]);
+        match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/api/v1/client/android/attempts") => {
+                counted_attempts.fetch_add(1, Ordering::SeqCst);
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let attempt_id = body["attemptId"].as_str().unwrap().to_owned();
+                let state = format!("state-{attempt_id}");
+                MockResponse::json(
+                    201,
+                    &json!({
+                        "authorizationUrl": format!("{authority}/oidc/auth?state={state}"),
+                        "expiresAt": unix_now() + 600,
+                    }),
+                )
+            }
+            ("POST", "/api/v1/client/android/exchange") => {
+                counted_exchanges.fetch_add(1, Ordering::SeqCst);
+                MockResponse::empty(503)
+            }
+            ("GET", "/api/v1/client/me") => {
+                counted_me.fetch_add(1, Ordering::SeqCst);
+                MockResponse::json(
+                    200,
+                    &json!({
+                        "sessionId": "android-session",
+                        "expiresAt": unix_now() + 600,
+                        "account": {
+                            "id": "acct-android",
+                            "email": "user@example.test",
+                            "issuer": "https://login.whalerein.com/oidc",
+                            "subject": "subject-android",
+                        },
+                        "workspace": {"id": "ws-android"},
+                    }),
+                )
+            }
+            _ => MockResponse::empty(404),
+        }
+    }))
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(root.path());
+    let first = native_test_client(&instance, &secrets, &server, true).await;
+    let attempt_a = first
+        .auth_start_platform(CloudAuthPlatform::Android)
+        .await
+        .unwrap();
+    let state_a = load_state(&secrets).unwrap().ios.unwrap().state.clone();
+    // Cloud committed the session but the exchange response was lost (503).
+    assert!(matches!(
+        first
+            .auth_complete(&android_callback_with_state(&state_a))
+            .await,
+        Err(CoreError::Unavailable(_))
+    ));
+    let pending_a = load_state(&secrets)
+        .unwrap()
+        .ios
+        .expect("attempt A retained");
+    assert_eq!(pending_a.attempt_id, attempt_a.attempt_id);
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(exchanges.load(Ordering::SeqCst), 1);
+    drop(first);
+
+    // Relaunch: a second native client over the same instance/secrets must not
+    // overwrite attempt A's credential/revocation pair with a new start.
+    let second = native_test_client(&instance, &secrets, &server, true).await;
+    let error = match second.auth_start_platform(CloudAuthPlatform::Android).await {
+        Ok(_) => panic!("same-platform start must preserve the pending attempt"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(error, CoreError::Conflict(_)),
+        "refused start reports conflict, got {error:?}"
+    );
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "the refused start must not create another Cloud attempt"
+    );
+    let still_a = load_state(&secrets)
+        .unwrap()
+        .ios
+        .expect("attempt A survives");
+    assert_eq!(still_a.attempt_id, attempt_a.attempt_id);
+
+    // The retained credential still recovers the committed session.
+    let account = second.auth_recover().await.unwrap();
+    assert_eq!(account.account.id, "acct-android");
+    assert_eq!(account.workspace.id, "ws-android");
+    assert_eq!(me_calls.load(Ordering::SeqCst), 1);
+    assert!(load_state(&secrets).unwrap().ios.is_none());
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        exchanges.load(Ordering::SeqCst),
+        1,
+        "recovery never replays the consumed authorization code"
+    );
+}
+
+#[tokio::test]
+async fn native_auth_recover_retires_attempt_when_me_rejects_consumed_credential() {
+    let server = MockServer::start(Arc::new(|request| {
+        let authority = format!("http://{}", request.headers["host"]);
+        match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/api/v1/client/android/attempts") => {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let attempt_id = body["attemptId"].as_str().unwrap().to_owned();
+                let state = format!("state-{attempt_id}");
+                MockResponse::json(
+                    201,
+                    &json!({
+                        "authorizationUrl": format!("{authority}/oidc/auth?state={state}"),
+                        "expiresAt": unix_now() + 600,
+                    }),
+                )
+            }
+            ("POST", "/api/v1/client/android/exchange") => MockResponse::empty(503),
+            ("GET", "/api/v1/client/me") => MockResponse::empty(401),
+            _ => MockResponse::empty(404),
+        }
+    }))
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(root.path());
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    let attempt = client
+        .auth_start_platform(CloudAuthPlatform::Android)
+        .await
+        .unwrap();
+    let state = load_state(&secrets).unwrap().ios.unwrap().state.clone();
+    assert!(matches!(
+        client
+            .auth_complete(&android_callback_with_state(&state))
+            .await,
+        Err(CoreError::Unavailable(_))
+    ));
+    assert_eq!(
+        load_state(&secrets).unwrap().ios.unwrap().attempt_id,
+        attempt.attempt_id
+    );
+    // `/me` 401/403 proves the attempt credential was consumed/rejected and
+    // can never yield a session: recovery retires the durable attempt.
+    assert!(matches!(
+        client.auth_recover().await,
+        Err(CoreError::Unauthorized)
+    ));
+    assert!(
+        load_state(&secrets).unwrap().ios.is_none(),
+        "a definitively rejected pending attempt must be retired from durable state"
+    );
+    assert!(AccountClient::local_status(&instance, &secrets)
+        .unwrap()
+        .is_none());
+}

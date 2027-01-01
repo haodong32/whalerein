@@ -67,18 +67,44 @@ pub struct OutboxEntry {
     /// transcript bubble).
     #[serde(default)]
     pub queued_behind_turn: bool,
-    /// True after Host accepts a non-Queue submission until the Host's session
-    /// list observes `running == true` (preventing a stale list page from
-    /// briefly flashing the row back to `Idle`).
+    /// True after Host accepts a non-Queue submission until an authoritative
+    /// Host session-list page observes the session (whether it reports the
+    /// turn running or finished), preventing a stale pre-acceptance page from
+    /// briefly flashing the row back to `Idle`.
     #[serde(default)]
     pub accepted_pending_host_sync: bool,
+    /// Committed user message ids already visible in the session timeline when
+    /// this submission was created (bounded to the newest window). `None`
+    /// means no baseline could be established, including rows persisted by an
+    /// older client before this field existed; such an entry only retires on
+    /// message/delivery identity, never on text or attachments alone.
+    #[serde(default)]
+    pub baseline_user_ids: Option<Vec<String>>,
+}
+
+/// One outbox entry retired by a committed-message proof, paired with the
+/// committed message id that proved it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RetiredOutboxEntry {
+    pub entry: OutboxEntry,
+    pub committed_message_id: String,
 }
 
 impl OutboxEntry {
     /// Whether this entry projects a local bubble into the conversation
     /// timeline when its session is open.
     pub(crate) fn projects_timeline_bubble(&self) -> bool {
-        if self.queued_behind_turn {
+        // A queue-behind-turn send projects no transient bubble while it is
+        // in flight or accepted (the pending queue strip owns it). Once a
+        // recovered entry is Failed or Uncertain it is no longer queued behind
+        // a turn: it must project a retryable bubble so the failed-send badge
+        // has a user-reachable retry/discard affordance.
+        if self.queued_behind_turn
+            && matches!(
+                self.state,
+                OutboxState::Sending | OutboxState::Accepted { .. }
+            )
+        {
             return false;
         }
         match &self.state {
@@ -112,8 +138,8 @@ impl OutboxEntry {
             && matches!(self.state, OutboxState::Sending)
     }
 
-    /// Whether this entry was accepted by the Host and is still waiting for the
-    /// Host's session list to catch up with `running == true`.
+    /// Whether this entry was accepted by the Host and is still waiting for an
+    /// authoritative Host session-list page to observe its session.
     pub(crate) fn is_accepted_pending_host_sync(&self) -> bool {
         self.delivery != AppDeliveryChoice::Queue
             && !self.interrupt_after_send
@@ -195,9 +221,17 @@ impl OutboxStore {
             .collect()
     }
 
+    /// Clone one entry by `client_id` for persistence after a mutation.
+    pub(crate) fn entry_clone(&self, client_id: &str) -> Option<OutboxEntry> {
+        self.entries
+            .iter()
+            .find(|entry| entry.client_id == client_id)
+            .cloned()
+    }
+
     /// All sessions that should currently project `running = true` in the
-    /// session list (either actively uploading or freshly accepted before the
-    /// Host's session list catches up).
+    /// session list (either actively uploading or freshly accepted before an
+    /// authoritative Host list page observes the session).
     pub(crate) fn running_sessions(&self) -> Vec<SessionRef> {
         let mut sessions = Vec::new();
         for entry in &self.entries {
@@ -210,8 +244,11 @@ impl OutboxStore {
         sessions
     }
 
-    /// Clear `accepted_pending_host_sync` for `session` once the Host's session
-    /// list has caught up and reported `running == true`.
+    /// Clear `accepted_pending_host_sync` for `session` once an authoritative
+    /// Host session-list page has observed it. The Host's `running` value on
+    /// that page is authoritative: a fast turn that already finished, or a
+    /// cold-start page that never saw `running == true`, must not stay pinned
+    /// locally as Running.
     pub(crate) fn clear_accepted_host_sync(&mut self, session: &SessionRef) {
         for entry in &mut self.entries {
             if &entry.session == session && entry.accepted_pending_host_sync {
@@ -299,8 +336,12 @@ impl OutboxStore {
                 command_id,
                 message_id,
             };
-            entry.accepted_pending_host_sync =
-                entry.delivery != AppDeliveryChoice::Queue && !entry.interrupt_after_send;
+            // A submission whose deferred stop was already consumed by its
+            // proof (or dispatched directly) is not held running locally; the
+            // authoritative Host list decides its row status.
+            entry.accepted_pending_host_sync = entry.delivery != AppDeliveryChoice::Queue
+                && !entry.interrupt_after_send
+                && !entry.stop_dispatched;
             Some(entry.clone())
         } else {
             None
@@ -392,71 +433,74 @@ impl OutboxStore {
         })
     }
 
-    /// Reconcile `Accepted` entries for `session` against one committed
-    /// timeline item from a live event.
-    pub(crate) fn retire_committed_by_item(
+    /// Reconcile outbox entries for `session` against one committed user
+    /// message from a live event. A live commit is direct proof that one
+    /// pending submission of that content/identity landed, whatever its prior
+    /// local state (`Sending`, `Accepted`, `Failed`, or `Uncertain`).
+    pub(crate) fn retire_committed_for_message(
         &mut self,
         session: &SessionRef,
-        item: &crate::app_state::snapshot::TimelineItem,
-    ) -> Vec<OutboxEntry> {
-        if item.role != crate::app_state::snapshot::ItemRole::User {
-            return Vec::new();
-        }
-        let item_text = crate::app_state::timeline::text_of(item).unwrap_or_default();
-        let has_attachment = item.blocks.iter().any(|block| {
-            matches!(
-                block.payload,
-                crate::app_state::snapshot::BlockPayload::Attachment { .. }
-            )
-        });
-        let mut retired = Vec::new();
-        let mut keep = Vec::with_capacity(self.entries.len());
-        for entry in self.entries.drain(..) {
-            let matches_item = &entry.session == session
-                && matches!(entry.state, OutboxState::Accepted { .. })
-                && match &entry.state {
-                    OutboxState::Accepted {
-                        message_id: Some(mid),
-                        ..
-                    } if !mid.is_empty() && mid == &item.item_id => true,
-                    _ if !entry.text.trim().is_empty() => item_text.trim() == entry.text.trim(),
-                    _ => item_text.trim().is_empty() && has_attachment,
-                };
-            if matches_item {
-                retired.push(entry);
-            } else {
-                keep.push(entry);
-            }
-        }
-        self.entries = keep;
-        retired
+        message: &ConversationMessage,
+    ) -> Vec<RetiredOutboxEntry> {
+        self.retire_matching(session, std::slice::from_ref(message), false)
     }
 
-    /// Reconcile `Accepted` entries for `session` against committed user
-    /// messages (from history or live events). Matching entries are retired and
-    /// returned so the controller can delete their SQLite rows (staging files
-    /// are either seeded into attachment cache or cleaned up).
+    /// Reconcile outbox entries for `session` against committed user messages
+    /// from a history/cache baseline. Matching entries are retired and returned
+    /// so the controller can reconcile the conversation and release or seed
+    /// their staging uploads.
+    ///
+    /// Unlike a live commit, a baseline can contain older messages. Content
+    /// matching therefore requires proof that the message is new relative to
+    /// the submission: it must not be one of the committed ids already visible
+    /// when the entry was created, and when the Host supplies a trustworthy
+    /// authored timestamp it must not predate the submission.
     pub(crate) fn retire_committed_for_session(
         &mut self,
         session: &SessionRef,
         messages: &[ConversationMessage],
-    ) -> Vec<OutboxEntry> {
+    ) -> Vec<RetiredOutboxEntry> {
+        self.retire_matching(session, messages, true)
+    }
+
+    fn retire_matching(
+        &mut self,
+        session: &SessionRef,
+        messages: &[ConversationMessage],
+        require_newness: bool,
+    ) -> Vec<RetiredOutboxEntry> {
         if messages.is_empty() {
             return Vec::new();
         }
+        let mut remaining: Vec<OutboxEntry> = std::mem::take(&mut self.entries);
         let mut retired = Vec::new();
-        let mut keep = Vec::with_capacity(self.entries.len());
-        for entry in self.entries.drain(..) {
-            if &entry.session == session
-                && matches!(entry.state, OutboxState::Accepted { .. })
-                && entry_matches_messages(&entry, messages)
-            {
-                retired.push(entry);
-            } else {
-                keep.push(entry);
+        for message in messages {
+            if message.role != crate::conversation::MessageRole::User {
+                continue;
+            }
+            // Identity wins over content: a Host-assigned message id or a
+            // delivery/operation correlation proves the exact submission.
+            let mut chosen = remaining.iter().enumerate().position(|(_, entry)| {
+                &entry.session == session && entry_identity_matches_message(entry, message)
+            });
+            if chosen.is_none() {
+                // Content proof, oldest submission first, at most one entry
+                // per committed message so one echo cannot retire two sends.
+                chosen = remaining.iter().enumerate().position(|(_, entry)| {
+                    &entry.session == session
+                        && entry_content_matches_message(entry, message)
+                        && (!require_newness || message_is_new_for_entry(entry, message))
+                });
+            }
+            if let Some(index) = chosen {
+                let entry = remaining.remove(index);
+                retired.push(RetiredOutboxEntry {
+                    entry,
+                    committed_message_id: message.message_id.clone(),
+                });
             }
         }
-        self.entries = keep;
+        self.entries = remaining;
         retired
     }
 
@@ -510,6 +554,18 @@ impl OutboxStore {
                     }
                 };
                 entry.interrupt_after_send = false;
+                // The process that queued this send behind a turn is gone; a
+                // recovered failure/uncertainty is no longer waiting in that
+                // turn's queue and must surface as a recoverable bubble.
+                entry.queued_behind_turn = false;
+                changed = true;
+            }
+            if matches!(entry.state, OutboxState::Accepted { .. }) && entry.interrupt_after_send {
+                // Accepted already proved the send and its original receipt
+                // path consumed any deferred stop. Older clients persisted the
+                // pre-claim clone here; never let hydration replay the stop.
+                entry.interrupt_after_send = false;
+                entry.stop_dispatched = true;
                 changed = true;
             }
             self.next_sequence = self.next_sequence.max(entry.sequence);
@@ -576,36 +632,149 @@ impl OutboxStore {
     }
 }
 
-fn entry_matches_messages(entry: &OutboxEntry, messages: &[ConversationMessage]) -> bool {
-    let accepted_message_id = match &entry.state {
-        OutboxState::Accepted { message_id, .. } => message_id.as_deref(),
-        _ => None,
-    };
-    messages.iter().any(|message| {
-        if message.role != crate::conversation::MessageRole::User {
+/// Timestamp floor below which a Host `authored_at_unix_ms` is treated as
+/// unavailable (adapters commonly emit `0`) rather than as a real epoch.
+const AUTHORED_EPOCH_FLOOR_MS: i64 = 1_000_000_000_000;
+/// Bounded clock skew tolerated between the client submission clock and the
+/// Host authored timestamp of the committed message.
+const AUTHORED_SKEW_MS: i64 = 300_000;
+
+/// Identity proof for one submission: a Host-assigned committed message id
+/// matching the accepted receipt, or a delivery id correlating the operation.
+fn entry_identity_matches_message(entry: &OutboxEntry, message: &ConversationMessage) -> bool {
+    if message.role != crate::conversation::MessageRole::User {
+        return false;
+    }
+    let delivery = message.delivery_id.as_deref().filter(|id| !id.is_empty());
+    if delivery.is_some_and(|id| id == entry.client_id || id == entry.operation_id) {
+        return true;
+    }
+    if let OutboxState::Accepted {
+        message_id: Some(mid),
+        ..
+    } = &entry.state
+    {
+        if !mid.is_empty() && message.message_id == *mid {
+            return true;
+        }
+    }
+    false
+}
+
+/// Content proof (text or attachment shape). An accepted entry with a known
+/// Host message id is identity-only: a later message that merely repeats the
+/// same text or carries an attachment is not proof for that submission.
+fn entry_content_matches_message(entry: &OutboxEntry, message: &ConversationMessage) -> bool {
+    if message.role != crate::conversation::MessageRole::User {
+        return false;
+    }
+    if let OutboxState::Accepted {
+        message_id: Some(mid),
+        ..
+    } = &entry.state
+    {
+        if !mid.is_empty() {
             return false;
         }
-        if let Some(expected_id) = accepted_message_id {
-            if !expected_id.is_empty() && message.message_id == expected_id {
-                return true;
+    }
+    let committed_text =
+        crate::app_state::stores::conversation::message_text_block(message).unwrap_or_default();
+    let entry_text = entry.text.trim();
+    if !entry_text.is_empty() {
+        committed_text.trim() == entry_text
+    } else {
+        committed_text.trim().is_empty() && attachment_shape_matches(entry, message)
+    }
+}
+
+/// Whether a committed baseline message is new relative to the submission.
+/// A message id already visible when the entry was created is older history
+/// and can never prove this send committed.
+fn message_is_new_for_entry(entry: &OutboxEntry, message: &ConversationMessage) -> bool {
+    let authored = message.authored_at_unix_ms;
+    let authored_is_epoch = authored >= AUTHORED_EPOCH_FLOOR_MS;
+    match &entry.baseline_user_ids {
+        Some(baseline) => {
+            if baseline.iter().any(|id| id == &message.message_id) {
+                return false;
             }
+            if authored_is_epoch
+                && entry.created_at_unix_ms > 0
+                && authored.saturating_add(AUTHORED_SKEW_MS) < entry.created_at_unix_ms
+            {
+                return false;
+            }
+            true
         }
-        let text =
-            crate::app_state::stores::conversation::message_text_block(message).unwrap_or_default();
-        if !entry.text.trim().is_empty() {
-            text.trim() == entry.text.trim()
+        // Legacy/unknown baseline: content alone is not enough unless the
+        // commit carries a trustworthy timestamp after the submission.
+        None => {
+            authored_is_epoch
+                && (entry.created_at_unix_ms <= 0
+                    || authored.saturating_add(AUTHORED_SKEW_MS) >= entry.created_at_unix_ms)
+        }
+    }
+}
+
+fn attachment_shape_matches(entry: &OutboxEntry, message: &ConversationMessage) -> bool {
+    let committed: Vec<(String, String)> = message
+        .blocks
+        .iter()
+        .filter_map(|block| match block.content.as_ref()? {
+            crate::conversation::content_block::Content::Attachment(attachment) => {
+                Some((attachment.name.clone(), attachment.media_type.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut expected: Vec<(String, String, bool)> = Vec::new();
+    for upload in &entry.attachments.local_uploads {
+        expected.push((upload.name.clone(), upload.media_type.clone(), true));
+    }
+    for remote in &entry.attachments.remote_refs {
+        let media_type = match remote.kind {
+            crate::app_state::snapshot::AppRemoteEntryKind::Directory => "inode/directory",
+            crate::app_state::snapshot::AppRemoteEntryKind::Image => "image/*",
+            crate::app_state::snapshot::AppRemoteEntryKind::File => "application/octet-stream",
+        };
+        let name = if !remote.display_path.trim().is_empty() {
+            remote.display_path.clone()
         } else {
-            // Attachment-only submission: match any committed user message with
-            // at least one attachment block and no conflicting text.
-            text.trim().is_empty()
-                && message.blocks.iter().any(|block| {
-                    matches!(
-                        block.content,
-                        Some(crate::conversation::content_block::Content::Attachment(_))
-                    )
+            remote.full_path.clone()
+        };
+        expected.push((name, media_type.to_owned(), false));
+    }
+    if expected.is_empty() || expected.len() != committed.len() {
+        return false;
+    }
+    let mut used = vec![false; committed.len()];
+    for (name, media_type, is_local) in &expected {
+        let Some(position) =
+            committed
+                .iter()
+                .enumerate()
+                .position(|(index, (committed_name, committed_media))| {
+                    if used[index] {
+                        return false;
+                    }
+                    if *is_local {
+                        // Local uploads are proof only when the committed attachment
+                        // names the same file with a compatible media type.
+                        committed_name == name && media_types_match(media_type, committed_media)
+                    } else {
+                        committed_name == name || media_types_match(media_type, committed_media)
+                    }
                 })
-        }
-    })
+        else {
+            return false;
+        };
+        used[position] = true;
+    }
+    true
+}
+
+fn media_types_match(expected: &str, committed: &str) -> bool {
+    expected == committed || (expected == "image/*" && committed.starts_with("image/"))
 }
 
 #[cfg(test)]
@@ -645,6 +814,7 @@ mod tests {
             stop_dispatched: false,
             queued_behind_turn: false,
             accepted_pending_host_sync: false,
+            baseline_user_ids: None,
         }
     }
 

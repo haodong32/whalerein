@@ -526,7 +526,8 @@ proptest! {
             let messages = (0..*size)
                 .map(|index| history_message(&format!("p{page}-m{index}"), &body, at))
                 .collect();
-            store.apply_older_page(&HistoryPage {
+            let token = store.begin_older_history();
+            store.apply_older_page(token, &HistoryPage {
                 source: HistorySource::Online,
                 projection: "p".into(),
                 complete: false,

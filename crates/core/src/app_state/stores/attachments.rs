@@ -212,16 +212,11 @@ impl AttachmentStore {
         if self.cached_copy(session, key).is_some() {
             return None;
         }
-        // A verified completed transfer already owns the local copy even when
-        // the in-memory cache map has not been seeded yet. The legacy
-        // reference-addressed path still allows an explicit re-download.
-        if key != attachment_ref
-            && self.get(session, key).is_some_and(|transfer| {
-                transfer.state == TransferState::Completed && transfer.verified
-            })
-        {
-            return None;
-        }
+        // A `Completed`+verified transfer row is only history: the local copy
+        // may since have been LRU-evicted or reclaimed by the OS. The
+        // `cached_copy` hit above is the authoritative "file still owned"
+        // check; without it, eviction left retry/auto-ensure a permanent
+        // no-op until relaunch.
         if let Some(transfer) = self.get_mut(session, key) {
             match transfer.state {
                 TransferState::Queued | TransferState::Running => {
@@ -1081,7 +1076,10 @@ mod tests {
         assert!(store.get(&s, "ref-2").is_some());
         assert_eq!(store.latest_ref(&s, "content-key"), Some("ref-2"));
         assert!(store.complete(&s, "content-key", first, &outcome("/tmp/a")));
-        // A completed copy is never re-queued: the cache hit short-circuits.
+        // A verified copy that is really cached is never re-queued: the cache
+        // hit short-circuits. (A Completed transfer row alone is not proof the
+        // file still exists; see the eviction-retry test below.)
+        store.remember_cached(&s, "content-key", cached("/tmp/a"));
         assert!(store
             .begin_cached_download(
                 &s,
@@ -1303,5 +1301,72 @@ mod tests {
             TransferState::Cancelled
         );
         assert!(store.next_dispatch().is_none());
+    }
+
+    #[test]
+    fn evicted_or_purged_verified_copy_can_be_downloaded_again() {
+        let mut store = AttachmentStore::default();
+        let s = session();
+        let first = store
+            .begin_cached_download(
+                &s,
+                "content-key",
+                "ref-1",
+                "a.jpg",
+                "image/jpeg",
+                TransferOrigin::Auto,
+            )
+            .expect("first generation");
+        assert!(store.complete(&s, "content-key", first, &outcome("/cache/a.jpg")));
+        store.remember_cached(&s, "content-key", cached("/cache/a.jpg"));
+        assert_eq!(
+            store.get(&s, "content-key").expect("transfer").state,
+            TransferState::Completed
+        );
+        // LRU eviction or OS purge drops the cached copy; the old Completed
+        // transfer row survives in memory.
+        assert!(store.forget_cached(&s, "content-key"));
+        assert!(store.cached_copy(&s, "content-key").is_none());
+
+        // Manual Retry / auto-ensure with the freshest occurrence reference
+        // must start a fresh generation instead of being a permanent no-op.
+        let retry = store
+            .begin_cached_download(
+                &s,
+                "content-key",
+                "ref-2",
+                "a.jpg",
+                "image/jpeg",
+                TransferOrigin::Manual,
+            )
+            .expect("retry after eviction must enqueue a fresh generation");
+        assert_ne!(retry, first);
+        let transfer = store.get(&s, "content-key").expect("replacement transfer");
+        assert_eq!(transfer.state, TransferState::Queued);
+        assert_eq!(transfer.generation, retry);
+        assert_eq!(transfer.attachment_ref, "ref-2");
+        assert!(!transfer.verified);
+        assert!(transfer.local_path.is_none());
+        assert!(transfer.origin == TransferOrigin::Manual);
+        // The old generation can no longer advance the replacement transfer.
+        assert!(!store.complete(&s, "content-key", first, &outcome("/cache/a.jpg")));
+        assert_eq!(
+            store.get(&s, "content-key").expect("transfer").state,
+            TransferState::Queued
+        );
+        // Completing the replacement with a real remembered copy restores the
+        // genuine cache-hit short-circuit (no extra generation).
+        assert!(store.complete(&s, "content-key", retry, &outcome("/cache/a2.jpg")));
+        store.remember_cached(&s, "content-key", cached("/cache/a2.jpg"));
+        assert!(store
+            .begin_cached_download(
+                &s,
+                "content-key",
+                "ref-3",
+                "a.jpg",
+                "image/jpeg",
+                TransferOrigin::Manual,
+            )
+            .is_none());
     }
 }

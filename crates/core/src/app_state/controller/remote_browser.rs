@@ -38,6 +38,26 @@ impl AppController {
             .is_some_and(|host| host.online)
     }
 
+    /// Project the typed offline state for a Host-backed browser transition
+    /// that cannot start a read because the Host is confirmed offline.
+    fn project_remote_browser_offline(&self) {
+        self.shared.update(|state| {
+            state
+                .remote_browser
+                .project_unavailable(remote_browser_offline_state());
+        });
+    }
+
+    /// Project the typed unsupported state when the Host does not advertise
+    /// remote browsing, instead of leaving a cleared listing marked loaded.
+    fn project_remote_browser_unsupported(&self) {
+        self.shared.update(|state| {
+            state
+                .remote_browser
+                .project_unavailable(remote_browser_unsupported_state());
+        });
+    }
+
     /// Read the optional remote filesystem capabilities of one Host.
     async fn remote_fs_capabilities(&self, host_id: &str) -> RemoteFsCapabilities {
         self.shared
@@ -129,13 +149,7 @@ impl AppController {
         };
         let (host_id, path, workspace, query) = context;
         if !self.host_is_online(&host_id) {
-            self.shared.update(|state| {
-                state
-                    .remote_browser
-                    .set_load_state(AppRemoteBrowserLoadState::Offline {
-                        message: ErrorCode::HostOffline.as_str().to_owned(),
-                    });
-            });
+            self.project_remote_browser_offline();
             return Ok(());
         }
         let capabilities = self.remote_fs_capabilities(&host_id).await;
@@ -145,13 +159,7 @@ impl AppController {
                 .update_capabilities(capabilities.browse, capabilities.mkdir);
         });
         if !capabilities.browse {
-            self.shared.update(|state| {
-                state
-                    .remote_browser
-                    .set_load_state(AppRemoteBrowserLoadState::Failed {
-                        message: ErrorCode::Unsupported.as_str().to_owned(),
-                    });
-            });
+            self.project_remote_browser_unsupported();
             return Ok(());
         }
         if query.is_empty() {
@@ -258,23 +266,11 @@ impl AppController {
             );
         });
         if !online {
-            self.shared.update(|state| {
-                state
-                    .remote_browser
-                    .set_load_state(AppRemoteBrowserLoadState::Offline {
-                        message: ErrorCode::HostOffline.as_str().to_owned(),
-                    });
-            });
+            self.project_remote_browser_offline();
             return Ok(());
         }
         if !capabilities.browse {
-            self.shared.update(|state| {
-                state
-                    .remote_browser
-                    .set_load_state(AppRemoteBrowserLoadState::Failed {
-                        message: ErrorCode::Unsupported.as_str().to_owned(),
-                    });
-            });
+            self.project_remote_browser_unsupported();
             return Ok(());
         }
         self.read_remote_directory(host_id, &path, false).await;
@@ -282,17 +278,33 @@ impl AppController {
     }
 
     pub(super) async fn remote_browser_navigate(&self, path: &str) -> AppResult<()> {
-        let Some((host_id, can_browse)) = self.shared.update(|state| {
-            state.remote_browser.navigate(path).then(|| {
-                (
-                    state.remote_browser.host_id().to_owned(),
-                    state.remote_browser.can_browse(),
-                )
-            })
+        let Some((host_id, can_browse, online)) = self.shared.update(|state| {
+            if !state.remote_browser.navigate(path) {
+                return None;
+            }
+            let host_id = state.remote_browser.host_id().to_owned();
+            let online = state
+                .shell
+                .host_row(&host_id)
+                .is_some_and(|host| host.online);
+            let can_browse = state.remote_browser.can_browse();
+            // Fold the preflight outcome into the same store transition that
+            // clears the previous listing, so observers never see an
+            // intermediate `.loaded` + empty-entries snapshot for the new path.
+            if !online {
+                state
+                    .remote_browser
+                    .project_unavailable(remote_browser_offline_state());
+            } else if !can_browse {
+                state
+                    .remote_browser
+                    .project_unavailable(remote_browser_unsupported_state());
+            }
+            Some((host_id, can_browse, online))
         }) else {
             return Err(AppError::new(ErrorCode::NotOpen));
         };
-        if !can_browse || !self.host_is_online(&host_id) {
+        if !online || !can_browse {
             return Ok(());
         }
         self.read_remote_directory(&host_id, path, false).await;
@@ -304,12 +316,34 @@ impl AppController {
         anchor: crate::app_state::snapshot::AppRemoteBrowserAnchor,
     ) -> AppResult<()> {
         let (is_open, target) = self.shared.update(|state| {
-            let open = state.remote_browser.is_open();
-            let target = state
-                .remote_browser
-                .select_anchor(anchor)
-                .map(|target| (state.remote_browser.host_id().to_owned(), target));
-            (open, target)
+            if !state.remote_browser.is_open() {
+                return (false, None);
+            }
+            let selected = state.remote_browser.select_anchor(anchor);
+            let Some(target) = selected else {
+                return (true, None);
+            };
+            let host_id = state.remote_browser.host_id().to_owned();
+            let online = state
+                .shell
+                .host_row(&host_id)
+                .is_some_and(|host| host.online);
+            let can_browse = state.remote_browser.can_browse();
+            // Project a skipped Host read in the same transition as the anchor
+            // switch so a cleared listing is never published as `.loaded`.
+            if !online {
+                state
+                    .remote_browser
+                    .project_unavailable(remote_browser_offline_state());
+                (true, None)
+            } else if !can_browse {
+                state
+                    .remote_browser
+                    .project_unavailable(remote_browser_unsupported_state());
+                (true, None)
+            } else {
+                (true, Some((host_id, target)))
+            }
         });
         if !is_open {
             return Err(AppError::new(ErrorCode::NotOpen));
@@ -466,9 +500,53 @@ fn validate_folder_name(name: &str) -> AppResult<()> {
     Ok(())
 }
 
+fn remote_browser_offline_state() -> AppRemoteBrowserLoadState {
+    AppRemoteBrowserLoadState::Offline {
+        message: ErrorCode::HostOffline.as_str().to_owned(),
+    }
+}
+
+fn remote_browser_unsupported_state() -> AppRemoteBrowserLoadState {
+    AppRemoteBrowserLoadState::Failed {
+        message: ErrorCode::Unsupported.as_str().to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_state::action::RemoteBrowserAction;
+    use crate::app_state::snapshot::{
+        AppRemoteBrowserAnchor, AppRemoteEntryKind, RemoteBrowserSnapshot,
+    };
+
+    fn browser_snapshot(controller: &AppController) -> RemoteBrowserSnapshot {
+        match controller.snapshot(StoreScope::RemoteBrowser) {
+            StoreSnapshot::RemoteBrowser(snapshot) => snapshot,
+            other => panic!("unexpected snapshot {other:?}"),
+        }
+    }
+
+    async fn dispatch_browser(
+        controller: &AppController,
+        action: RemoteBrowserAction,
+    ) -> AppResult<()> {
+        controller
+            .dispatch(AppAction::RemoteBrowser { action })
+            .await
+    }
+
+    fn offline(message: &str) -> AppRemoteBrowserLoadState {
+        AppRemoteBrowserLoadState::Offline {
+            message: message.to_owned(),
+        }
+    }
+
+    fn unsupported() -> AppRemoteBrowserLoadState {
+        AppRemoteBrowserLoadState::Failed {
+            message: ErrorCode::Unsupported.as_str().to_owned(),
+        }
+    }
 
     #[test]
     fn folder_names_are_validated_before_the_host_call() {
@@ -482,5 +560,242 @@ mod tests {
         }
         let long = "x".repeat(256);
         assert!(validate_folder_name(&long).is_err());
+    }
+
+    #[tokio::test]
+    async fn offline_anchor_switch_from_recent_to_workspace_projects_offline_not_empty_loaded() {
+        let controller =
+            AppController::for_scenario("picker.remote-browser-offline").expect("controller");
+        dispatch_browser(&controller, RemoteBrowserAction::Close)
+            .await
+            .expect("close");
+        dispatch_browser(
+            &controller,
+            RemoteBrowserAction::Open {
+                host_id: "host-local".to_owned(),
+                mode: AppRemoteBrowserMode::SingleDirectory,
+                initial_path: Some("/Users/me/whalerein".to_owned()),
+                workspace_path: Some("/Users/me/whalerein".to_owned()),
+                initial_selected_paths: Vec::new(),
+            },
+        )
+        .await
+        .expect("open offline");
+        let opened = browser_snapshot(&controller);
+        assert_eq!(opened.load_state, offline("host_offline"));
+        assert!(opened.entries.is_empty());
+
+        // Recent is a local list and may be projected as loaded without a read.
+        dispatch_browser(
+            &controller,
+            RemoteBrowserAction::SelectAnchor {
+                anchor: AppRemoteBrowserAnchor::Recent,
+            },
+        )
+        .await
+        .expect("recent");
+        let recent = browser_snapshot(&controller);
+        assert_eq!(
+            recent.load_state,
+            AppRemoteBrowserLoadState::Loaded {
+                truncated_total: None
+            }
+        );
+        assert!(recent
+            .entries
+            .iter()
+            .all(|entry| entry.kind == AppRemoteEntryKind::Directory));
+
+        // Switching back to a Host-backed anchor cannot start a read while the
+        // browser lacks browse capability; it must project the typed state
+        // instead of presenting an empty "loaded" directory.
+        let observed = Arc::new(Mutex::new(Vec::<RemoteBrowserSnapshot>::new()));
+        let sink = Arc::clone(&observed);
+        let _subscription = controller.subscribe(Arc::new(move |event: AppEvent| {
+            if let AppEvent::Snapshot(StoreSnapshot::RemoteBrowser(snapshot)) = event {
+                sink.lock().expect("observed").push(snapshot);
+            }
+        }));
+        dispatch_browser(
+            &controller,
+            RemoteBrowserAction::SelectAnchor {
+                anchor: AppRemoteBrowserAnchor::Workspace,
+            },
+        )
+        .await
+        .expect("workspace");
+        let workspace = browser_snapshot(&controller);
+        assert_eq!(workspace.current_path, "/Users/me/whalerein");
+        assert!(workspace.entries.is_empty());
+        assert_eq!(
+            workspace.load_state,
+            offline("host_offline"),
+            "unread Host directory must not remain .loaded; got {:?}",
+            workspace.load_state
+        );
+        let events = observed.lock().expect("observed");
+        assert!(
+            !events.is_empty()
+                && events.iter().all(|snapshot| !matches!(
+                    snapshot.load_state,
+                    AppRemoteBrowserLoadState::Loaded { .. }
+                ) || !snapshot.entries.is_empty()),
+            "anchor switch must not publish an intermediate empty .loaded snapshot: {:?}",
+            *events
+        );
+    }
+
+    #[tokio::test]
+    async fn navigate_while_host_is_offline_projects_offline_and_refresh_recovers_when_online() {
+        let scenario =
+            crate::app_state::scenario::scenario_by_id("picker.remote-browser-workspace")
+                .expect("scenario");
+        let controller =
+            AppController::for_scenario("picker.remote-browser-workspace").expect("controller");
+        let initial = browser_snapshot(&controller);
+        assert_eq!(initial.entries.len(), 3);
+        assert_eq!(
+            initial.load_state,
+            AppRemoteBrowserLoadState::Loaded {
+                truncated_total: None
+            }
+        );
+
+        // The Host drops offline while the verified listing is still mounted.
+        let mut dropped = scenario.shell.clone();
+        for host in &mut dropped.hosts {
+            host.online = false;
+        }
+        controller.shared.update(|state| state.shell.apply(dropped));
+        let mounted = browser_snapshot(&controller);
+        assert_eq!(mounted.entries.len(), 3);
+        assert!(matches!(
+            mounted.load_state,
+            AppRemoteBrowserLoadState::Loaded { .. }
+        ));
+
+        let observed = Arc::new(Mutex::new(Vec::<RemoteBrowserSnapshot>::new()));
+        let sink = Arc::clone(&observed);
+        let _subscription = controller.subscribe(Arc::new(move |event: AppEvent| {
+            if let AppEvent::Snapshot(StoreSnapshot::RemoteBrowser(snapshot)) = event {
+                sink.lock().expect("observed").push(snapshot);
+            }
+        }));
+        dispatch_browser(
+            &controller,
+            RemoteBrowserAction::Navigate {
+                path: "/Users/me".to_owned(),
+            },
+        )
+        .await
+        .expect("navigate while offline");
+        let navigated = browser_snapshot(&controller);
+        assert_eq!(navigated.current_path, "/Users/me");
+        assert!(navigated.entries.is_empty());
+        assert_eq!(
+            navigated.load_state,
+            offline("host_offline"),
+            "navigating while offline must surface .offline, not empty .loaded; got {:?}",
+            navigated.load_state
+        );
+        {
+            let events = observed.lock().expect("observed");
+            assert!(
+                !events.is_empty()
+                    && events.iter().all(|snapshot| !matches!(
+                        snapshot.load_state,
+                        AppRemoteBrowserLoadState::Loaded { .. }
+                    ) || !snapshot.entries.is_empty()),
+                "Navigate must not publish an intermediate empty .loaded snapshot: {:?}",
+                *events
+            );
+        }
+
+        // Once the Host is back, refresh/Retry re-reads the requested path.
+        controller
+            .shared
+            .update(|state| state.shell.apply(scenario.shell.clone()));
+        dispatch_browser(&controller, RemoteBrowserAction::Refresh)
+            .await
+            .expect("refresh online");
+        let refreshed = browser_snapshot(&controller);
+        assert_eq!(refreshed.current_path, "/Users/me");
+        assert_eq!(
+            refreshed.load_state,
+            AppRemoteBrowserLoadState::Loaded {
+                truncated_total: None
+            }
+        );
+        assert!(
+            !refreshed.entries.is_empty(),
+            "refresh after reconnect reads /Users/me"
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_anchor_without_browse_capability_projects_unsupported_not_empty_loaded() {
+        let scenario = crate::app_state::scenario::scenario_by_id("picker.remote-browser-offline")
+            .expect("scenario");
+        let controller =
+            AppController::for_scenario("picker.remote-browser-offline").expect("controller");
+        // Open while the Host is offline: the capability probe is skipped and
+        // the browser holds can_browse=false.
+        dispatch_browser(&controller, RemoteBrowserAction::Close)
+            .await
+            .expect("close");
+        dispatch_browser(
+            &controller,
+            RemoteBrowserAction::Open {
+                host_id: "host-local".to_owned(),
+                mode: AppRemoteBrowserMode::SingleDirectory,
+                initial_path: Some("/Users/me/whalerein".to_owned()),
+                workspace_path: Some("/Users/me/whalerein".to_owned()),
+                initial_selected_paths: Vec::new(),
+            },
+        )
+        .await
+        .expect("open offline");
+        assert_eq!(
+            browser_snapshot(&controller).load_state,
+            offline("host_offline")
+        );
+
+        // The Host comes back, but no refresh has re-probed capabilities yet.
+        let mut online = scenario.shell.clone();
+        for host in &mut online.hosts {
+            host.online = true;
+        }
+        controller.shared.update(|state| state.shell.apply(online));
+
+        dispatch_browser(
+            &controller,
+            RemoteBrowserAction::SelectAnchor {
+                anchor: AppRemoteBrowserAnchor::Recent,
+            },
+        )
+        .await
+        .expect("recent");
+        assert_eq!(
+            browser_snapshot(&controller).load_state,
+            AppRemoteBrowserLoadState::Loaded {
+                truncated_total: None
+            }
+        );
+        dispatch_browser(
+            &controller,
+            RemoteBrowserAction::SelectAnchor {
+                anchor: AppRemoteBrowserAnchor::Workspace,
+            },
+        )
+        .await
+        .expect("workspace");
+        let workspace = browser_snapshot(&controller);
+        assert!(workspace.entries.is_empty());
+        assert_eq!(
+            workspace.load_state,
+            unsupported(),
+            "a skipped read without browse capability must project .failed(unsupported); got {:?}",
+            workspace.load_state
+        );
     }
 }

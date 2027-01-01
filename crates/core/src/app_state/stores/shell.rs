@@ -10,7 +10,7 @@ use crate::app_state::error::AppError;
 use crate::app_state::snapshot::{
     AccessState, ActivityProjection, AppCachedMessageEvidence, AppMessageRead, AppPairingOutcome,
     AppPairingPrompt, AppRetainedOperation, AuthState, CloudDirectoryHostEntry, CloudHostAccess,
-    CloudHostDisplayState, HostConnectionState, HostRow, InstanceAccountState,
+    CloudHostDisplayState, CloudLandingAction, HostConnectionState, HostRow, InstanceAccountState,
     InstanceDeviceAccess, InstanceServiceKind, LastSessionRef, PushSnapshot, RecoverySignal,
     RetainedOperationKind, SessionAlertEvent, SessionRef, ShellLandingState, ShellSnapshot,
 };
@@ -205,6 +205,11 @@ impl ShellStore {
             let host = hosts.iter().find(|row| row.host_id == entry.host_id);
             Self::project_cloud_row(entry, host);
         }
+        // `CloudStore::snapshot` classifies landing from raw Cloud presence
+        // before the Host overlay is available. Recompute it over the
+        // projected rows so `landing` never opens/auto-connects a host that
+        // this snapshot paints as offline, errored, or mid-connect.
+        cloud.landing = CloudLandingAction::classify_projected(&cloud.directory);
         ShellSnapshot {
             revision: self.revision,
             auth: id.auth,
@@ -248,7 +253,8 @@ impl ShellStore {
     /// Cloud presence is authoritative only until this device has a connection
     /// snapshot for the Host; from then on the connection wins, so a computer
     /// this device cannot reach is never displayed online and stays removable.
-    /// A disabled enrollment or unusable grant is always `Unavailable`.
+    /// This applies to both `Authorized` and pairing-eligible rows. A disabled
+    /// enrollment or unusable grant is always `Unavailable`.
     fn project_cloud_row(entry: &mut CloudDirectoryHostEntry, host: Option<&HostRow>) {
         let fallback_state = |online: bool| {
             if online {
@@ -259,41 +265,48 @@ impl ShellStore {
         };
         let display_state = match entry.access {
             CloudHostAccess::Unavailable => CloudHostDisplayState::Unavailable,
-            CloudHostAccess::Eligible { online } => fallback_state(online),
-            CloudHostAccess::Authorized { online } => match host {
-                None => fallback_state(online),
-                Some(row)
-                    if row.connection == HostConnectionState::NeverOpened
-                        && row.connection_code.is_none() =>
-                {
-                    fallback_state(online)
-                }
-                Some(row) => {
-                    if let Some(code) = row.connection_code.as_deref().filter(|c| !c.is_empty()) {
-                        CloudHostDisplayState::ConnectionError {
-                            code: code.to_ascii_lowercase(),
-                        }
-                    } else {
-                        match row.connection {
-                            HostConnectionState::Connected => CloudHostDisplayState::Online,
-                            HostConnectionState::NeverOpened | HostConnectionState::Connecting => {
-                                CloudHostDisplayState::Connecting
+            // Cloud presence is the fallback for both actionable access kinds
+            // until this device has a real Host connection snapshot; after
+            // that the local connection (online, error, connecting, offline)
+            // wins so an eligible row the monitor reports revoked/offline is
+            // not painted or auto-connected as online from stale Cloud data.
+            CloudHostAccess::Eligible { online } | CloudHostAccess::Authorized { online } => {
+                match host {
+                    None => fallback_state(online),
+                    Some(row)
+                        if row.connection == HostConnectionState::NeverOpened
+                            && row.connection_code.is_none() =>
+                    {
+                        fallback_state(online)
+                    }
+                    Some(row) => {
+                        if let Some(code) = row.connection_code.as_deref().filter(|c| !c.is_empty())
+                        {
+                            CloudHostDisplayState::ConnectionError {
+                                code: code.to_ascii_lowercase(),
                             }
-                            HostConnectionState::Reconnecting => {
-                                CloudHostDisplayState::Reconnecting
-                            }
-                            HostConnectionState::Revoked => {
-                                CloudHostDisplayState::ConnectionError {
-                                    code: "revoked".to_owned(),
+                        } else {
+                            match row.connection {
+                                HostConnectionState::Connected => CloudHostDisplayState::Online,
+                                HostConnectionState::NeverOpened
+                                | HostConnectionState::Connecting => {
+                                    CloudHostDisplayState::Connecting
                                 }
-                            }
-                            HostConnectionState::Disconnected | HostConnectionState::Offline => {
-                                CloudHostDisplayState::Offline
+                                HostConnectionState::Reconnecting => {
+                                    CloudHostDisplayState::Reconnecting
+                                }
+                                HostConnectionState::Revoked => {
+                                    CloudHostDisplayState::ConnectionError {
+                                        code: "revoked".to_owned(),
+                                    }
+                                }
+                                HostConnectionState::Disconnected
+                                | HostConnectionState::Offline => CloudHostDisplayState::Offline,
                             }
                         }
                     }
                 }
-            },
+            }
         };
         let displayed_online = display_state == CloudHostDisplayState::Online;
         entry.display_state = display_state;
@@ -2288,5 +2301,240 @@ mod tests {
         };
         store.apply_push_for_generation(new_generation, new_pending.clone());
         assert_eq!(store.snapshot().push, new_pending);
+    }
+}
+
+#[cfg(test)]
+mod bug040_landing_projection_tests {
+    use super::*;
+    use crate::api::ConnectionState;
+    use crate::app_state::scenario::scenario_cloud_account;
+    use crate::app_state::snapshot::{
+        CloudDirectoryHostEntry, CloudHostAccess, CloudHostDisplayState, CloudLandingAction,
+        CloudSnapshot,
+    };
+
+    fn host(id: &str, online: bool) -> HostInfo {
+        HostInfo {
+            host_id: id.into(),
+            display_name: format!("Host {id}"),
+            online,
+            ..HostInfo::default()
+        }
+    }
+
+    fn landing_with(
+        cloud_online: bool,
+        device_access: &str,
+        connection: Option<(ConnectionState, Option<&str>)>,
+    ) -> (CloudLandingAction, CloudHostDisplayState, bool, bool) {
+        let mut store = ShellStore::default();
+        store.apply(ShellStatus {
+            paired: true,
+            signed_in: true,
+            service: "whalerein_cloud".into(),
+            hosts: vec![host("h1", true)],
+            cloud: CloudSnapshot {
+                account: Some(scenario_cloud_account()),
+                ..CloudSnapshot::default()
+            },
+            ..ShellStatus::default()
+        });
+        if let Some((state, code)) = connection {
+            store.apply_connection(ConnectionSnapshot {
+                host_id: "h1".into(),
+                state,
+                code: code.map(str::to_owned),
+                since_unix_ms: 1,
+            });
+        }
+        store.cloud_mutate(|cloud| {
+            cloud.directory(vec![CloudDirectoryHostEntry {
+                host_id: "h1".into(),
+                enrolled: true,
+                online: cloud_online,
+                enrollment_state: "enrolled".into(),
+                device_access: device_access.into(),
+                pairing_eligible: device_access == "absent",
+                ..CloudDirectoryHostEntry::default()
+            }]);
+        });
+        let cloud = store.snapshot().cloud;
+        let row = &cloud.directory[0];
+        (
+            cloud.landing,
+            row.display_state.clone(),
+            row.displayed_online,
+            row.can_remove,
+        )
+    }
+
+    #[test]
+    fn landing_uses_projected_cloud_presence_after_host_overlay() {
+        use ConnectionState::{Connected, Connecting, Offline, Reconnecting};
+        // Raw Cloud online + local offline/error: the row is not displayed
+        // online and is removable, so the landing must not auto-open it.
+        let (landing, state, displayed, can_remove) =
+            landing_with(true, "granted", Some((Offline, Some("host_offline"))));
+        assert_eq!(
+            state,
+            CloudHostDisplayState::ConnectionError {
+                code: "host_offline".into()
+            }
+        );
+        assert!(!displayed);
+        assert!(can_remove);
+        assert_eq!(
+            landing,
+            CloudLandingAction::ShowPicker,
+            "a locally unreachable sole authorized host must not be opened by landing"
+        );
+
+        // Raw Cloud offline/stale + local Connected: the projected row is
+        // online, so the sole authorized Host is the landing target.
+        let (landing, state, displayed, can_remove) =
+            landing_with(false, "granted", Some((Connected, None)));
+        assert_eq!(state, CloudHostDisplayState::Online);
+        assert!(displayed);
+        assert!(!can_remove);
+        assert_eq!(
+            landing,
+            CloudLandingAction::OpenAuthorized {
+                host_id: "h1".into()
+            },
+            "a locally connected sole authorized host opens even when raw Cloud presence is stale"
+        );
+
+        // Eligible row with raw online but a local terminal connection error
+        // must not auto-connect (the shell's connect guard follows projection).
+        let (landing, state, displayed, can_remove) =
+            landing_with(true, "absent", Some((Offline, Some("revoked"))));
+        assert_eq!(
+            state,
+            CloudHostDisplayState::ConnectionError {
+                code: "revoked".into()
+            }
+        );
+        assert!(!displayed);
+        assert!(can_remove);
+        assert_eq!(landing, CloudLandingAction::ShowPicker);
+
+        // Connecting/Reconnecting are not displayed online: the connection
+        // overlay wins over raw Cloud presence and landing asks rather than
+        // auto-routing while the Host is mid-connect.
+        for transient in [Connecting, Reconnecting] {
+            let (landing, state, displayed, can_remove) =
+                landing_with(true, "granted", Some((transient, None)));
+            assert!(
+                matches!(
+                    state,
+                    CloudHostDisplayState::Connecting | CloudHostDisplayState::Reconnecting
+                ),
+                "transient state projects to its own display state: {state:?}"
+            );
+            assert!(!displayed);
+            assert!(can_remove);
+            assert_eq!(
+                landing,
+                CloudLandingAction::ShowPicker,
+                "mid-connect/reconnect is not projected online, so landing must not auto-open"
+            );
+        }
+
+        // No connection snapshot yet: raw Cloud presence remains the fallback.
+        let (landing, state, displayed, can_remove) = landing_with(true, "granted", None);
+        assert_eq!(state, CloudHostDisplayState::Online);
+        assert!(displayed);
+        assert!(!can_remove);
+        assert_eq!(
+            landing,
+            CloudLandingAction::OpenAuthorized {
+                host_id: "h1".into()
+            }
+        );
+
+        // Multiple projected-online rows: picker. Raw-online row projected
+        // offline does not count toward the online set.
+        let mut store = ShellStore::default();
+        store.apply(ShellStatus {
+            paired: true,
+            signed_in: true,
+            service: "whalerein_cloud".into(),
+            hosts: vec![host("h1", true), host("h2", true)],
+            cloud: CloudSnapshot {
+                account: Some(scenario_cloud_account()),
+                ..CloudSnapshot::default()
+            },
+            ..ShellStatus::default()
+        });
+        for host_id in ["h1", "h2"] {
+            store.apply_connection(ConnectionSnapshot {
+                host_id: host_id.into(),
+                state: Connected,
+                code: None,
+                since_unix_ms: 1,
+            });
+        }
+        store.cloud_mutate(|cloud| {
+            cloud.directory(vec![
+                CloudDirectoryHostEntry {
+                    host_id: "h1".into(),
+                    enrolled: true,
+                    online: true,
+                    enrollment_state: "enrolled".into(),
+                    device_access: "granted".into(),
+                    ..CloudDirectoryHostEntry::default()
+                },
+                CloudDirectoryHostEntry {
+                    host_id: "h2".into(),
+                    enrolled: true,
+                    online: true,
+                    enrollment_state: "enrolled".into(),
+                    device_access: "granted".into(),
+                    ..CloudDirectoryHostEntry::default()
+                },
+            ]);
+        });
+        assert_eq!(
+            store.snapshot().cloud.landing,
+            CloudLandingAction::ShowPicker
+        );
+        // h2 goes locally offline: h1 is the sole projected-online host.
+        store.apply_connection(ConnectionSnapshot {
+            host_id: "h2".into(),
+            state: Offline,
+            code: Some("host_offline".into()),
+            since_unix_ms: 2,
+        });
+        assert_eq!(
+            store.snapshot().cloud.landing,
+            CloudLandingAction::OpenAuthorized {
+                host_id: "h1".into()
+            }
+        );
+
+        // Signed out/no directory: no landing target.
+        let signed_out = ShellStore::default();
+        assert_eq!(
+            signed_out.snapshot().cloud.landing,
+            CloudLandingAction::ShowPicker
+        );
+        // Raw classify stays the pre-overlay rule used by CloudStore itself.
+        let raw = [CloudDirectoryHostEntry {
+            host_id: "h1".into(),
+            enrolled: true,
+            online: true,
+            enrollment_state: "enrolled".into(),
+            device_access: "granted".into(),
+            access: CloudHostAccess::Authorized { online: true },
+            ..CloudDirectoryHostEntry::default()
+        }];
+        assert_eq!(
+            CloudLandingAction::classify(&raw),
+            CloudLandingAction::OpenAuthorized {
+                host_id: "h1".into()
+            },
+            "raw classify is unchanged for pre-overlay CloudStore snapshot"
+        );
     }
 }

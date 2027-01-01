@@ -783,6 +783,67 @@ async fn push_rejections_map_to_the_scoped_error_taxonomy() {
     }
 }
 
+/// Cloud's BUG-022 Host-removal fence refuses a late Live Activity bind with
+/// `403 {"code":"host_not_authorized"}`. That is a definitive rejection of the
+/// push intent, not a dead/unauthorized App session, so every push route must
+/// classify it as `invalid_input` (which Core settles as `rejected`). A bare
+/// 403 or one carrying another problem code keeps the authentication taxonomy
+/// so revoked/disabled sessions are handled exactly as before.
+#[tokio::test]
+async fn host_not_authorized_push_refusals_are_definitive_not_unauthorized() {
+    let refusal =
+        br#"{"code":"host_not_authorized","error":"Host is not served by this node"}"#.to_vec();
+    let registration = registration(&valid_device_token());
+    let binding = LiveActivityRegistration {
+        host_id: "host-1".to_owned(),
+        route_key: "c".repeat(32),
+        activity_token: valid_activity_token(),
+        started_at_unix_ms: 1_798_092_000_000,
+    };
+
+    let (origin, _request) = respond_once("403 Forbidden", "", refusal.clone()).await;
+    let error = api(origin)
+        .put_push_token("session-bearer", "device_1", &registration)
+        .await
+        .expect_err("host_not_authorized must be an error");
+    assert_eq!(error_kind(&error), "invalid_input", "put_push_token");
+
+    let (origin, _request) = respond_once("403 Forbidden", "", refusal.clone()).await;
+    let error = api(origin)
+        .delete_push_token("session-bearer", "device_1")
+        .await
+        .expect_err("host_not_authorized must be an error");
+    assert_eq!(error_kind(&error), "invalid_input", "delete_push_token");
+
+    let (origin, _request) = respond_once("403 Forbidden", "", refusal.clone()).await;
+    let error = api(origin)
+        .put_live_activity("session-bearer", "device_1", &binding)
+        .await
+        .expect_err("host_not_authorized must be an error");
+    assert_eq!(error_kind(&error), "invalid_input", "put_live_activity");
+
+    let (origin, _request) = respond_once("403 Forbidden", "", refusal).await;
+    let error = api(origin)
+        .delete_live_activity("session-bearer", "device_1")
+        .await
+        .expect_err("host_not_authorized must be an error");
+    assert_eq!(error_kind(&error), "invalid_input", "delete_live_activity");
+
+    for body in [b"{}".to_vec(), br#"{"code":"forbidden"}"#.to_vec()] {
+        let (origin, _request) = respond_once("403 Forbidden", "", body.clone()).await;
+        let error = api(origin)
+            .delete_push_token("session-bearer", "device_1")
+            .await
+            .expect_err("bare 403 must stay unauthorized");
+        assert_eq!(
+            error_kind(&error),
+            "unauthorized",
+            "403 without the host refusal code keeps the auth taxonomy: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+}
+
 #[tokio::test]
 async fn push_routes_accept_wire_valid_identifiers_and_percent_encode_device_path() {
     let device_id = format!("iphone.alice:1?tag=a%20&{}", "d".repeat(150));

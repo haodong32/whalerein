@@ -123,6 +123,16 @@ struct Send {
     attachments: SendAttachments,
 }
 
+/// Which locally dispatched operation owns the shared composer command banner.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CommandOwnerKind {
+    #[default]
+    None,
+    Send,
+    Interrupt,
+    Auxiliary,
+}
+
 /// Upper bound on stops carried across conversation switches while their send
 /// proof is still outstanding.
 const CARRIED_DEFERRED_STOPS: usize = 8;
@@ -280,10 +290,23 @@ pub(crate) struct ConversationStore {
     resolved_approvals: Vec<(String, i64)>,
     resolved_questions: Vec<(String, u64)>,
     command: AppCommandView,
+    /// Local ownership of the shared composer command banner. A newer send or
+    /// interrupt supersedes an older auxiliary approval/question/queue receipt
+    /// so a slow non-send outcome can never overwrite the newer banner.
+    command_owner_kind: CommandOwnerKind,
+    command_owner_seq: u64,
+    next_command_seq: u64,
     quota: Option<QuotaState>,
     history: HistoryView,
     history_continuation: Option<String>,
     history_projection: Option<String>,
+    /// Monotone identity for one in-flight LoadOlderHistory request.
+    history_epoch: u64,
+    /// Active older-page request: `(token, expected_continuation,
+    /// expected_projection)`. Invalidated by any authoritative history
+    /// replacement or cached reload so a late response cannot splice across a
+    /// replaced window or resurrect cleared rows.
+    older_history_request: Option<(u64, Option<String>, Option<String>)>,
     /// The initial history baseline never loaded (no cached window). Live
     /// events may prove the watch is attached, but only a history snapshot or
     /// an explicit cached-history reload may clear the failure and make the
@@ -293,6 +316,12 @@ pub(crate) struct ConversationStore {
     /// open/reconnect lifecycle. `Live` with this false is `Syncing`: the link
     /// is healthy and the page is still aligning content.
     history_aligned: bool,
+    /// True once this open lifecycle has installed a committed baseline
+    /// (cached history or a history snapshot). Outbox submissions capture the
+    /// visible committed user ids as their "already present" baseline only
+    /// when this is true; an empty timeline before any baseline is unknown, not
+    /// proof that older same-text history is new.
+    baseline_established: bool,
     /// True while a foreground resume reattaches an open conversation over an
     /// already-connected Host transport (short background trip). Projects
     /// `Syncing` instead of `Reconnecting` while `WatchReady` is in flight.
@@ -309,6 +338,25 @@ pub(crate) struct ConversationStore {
     /// Terminal phase of the most recent finished turn, until a new turn starts.
     last_turn_phase: Option<SessionActivityPhase>,
     client_counter: u64,
+    /// Monotone counter bumped whenever the transcript window changes. Cheap
+    /// attachment-path hydration is gated on `(attachments_revision,
+    /// timeline_revision, open_generation)` so a draft/cursor edit never walks
+    /// the timeline while a history replacement, live commit or localized
+    /// path hydration still updates in the same transition.
+    timeline_revision: u64,
+    /// Key of the last gated attachment hydration pass.
+    hydrated_attachment_key: Option<(u64, u64, u64)>,
+    /// Display-reconciliation cache key: `(session_list revision,
+    /// session_management revision, shell revision, open session)`. When all
+    /// inputs are unchanged a keystroke skips the visible-row lookup and the
+    /// inventory-wide next-attention scan.
+    display_reconcile_key: Option<(u64, u64, u64, Option<SessionRef>)>,
+    /// Test-only operation counters used by the PERF-1/PERF-3 regressions.
+    /// They are per-store so parallel tests cannot contaminate each other.
+    #[cfg(test)]
+    snapshot_calls: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    hydration_item_visits: std::sync::atomic::AtomicUsize,
 }
 
 impl Default for ConversationStore {
@@ -351,12 +399,18 @@ impl Default for ConversationStore {
             resolved_approvals: Vec::new(),
             resolved_questions: Vec::new(),
             command: AppCommandView::default(),
+            command_owner_kind: CommandOwnerKind::None,
+            command_owner_seq: 0,
+            next_command_seq: 0,
             quota: None,
             history: HistoryView::default(),
             history_continuation: None,
             history_projection: None,
+            history_epoch: 0,
+            older_history_request: None,
             history_availability: HistoryAvailability::Available,
             history_aligned: false,
+            baseline_established: false,
             reconnecting_with_live_transport: false,
             watch: WatchView::default(),
             wait: WaitView::default(),
@@ -364,6 +418,13 @@ impl Default for ConversationStore {
             activity: None,
             last_turn_phase: None,
             client_counter: 0,
+            timeline_revision: 0,
+            hydrated_attachment_key: None,
+            display_reconcile_key: None,
+            #[cfg(test)]
+            snapshot_calls: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            hydration_item_visits: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -371,6 +432,26 @@ impl Default for ConversationStore {
 impl ConversationStore {
     pub(crate) fn revision(&self) -> u64 {
         self.revision
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_perf_counters(&self) {
+        self.snapshot_calls
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        self.hydration_item_visits
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn perf_snapshot_calls(&self) -> usize {
+        self.snapshot_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn perf_hydration_visits(&self) -> usize {
+        self.hydration_item_visits
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn bump(&mut self) {
@@ -401,6 +482,7 @@ impl ConversationStore {
             return false;
         }
         prepend_history(&mut self.timeline, incoming);
+        self.timeline_revision = self.timeline_revision.wrapping_add(1);
         true
     }
 
@@ -436,6 +518,7 @@ impl ConversationStore {
         }
         if dropped > 0 {
             self.timeline.drain(0..dropped);
+            self.timeline_revision = self.timeline_revision.wrapping_add(1);
         }
         // A trimmed head no longer matches the paging continuation, and a
         // single item above the byte budget blocks every further page, so
@@ -619,7 +702,9 @@ impl ConversationStore {
     /// layer (`Syncing`) is specific to this page. A cached history window is
     /// not alignment: `complete` is false only until the first authoritative
     /// history baseline installs.
-    fn connection_presentation(&self) -> crate::app_state::snapshot::SessionConnectionPresentation {
+    pub(crate) fn connection_presentation(
+        &self,
+    ) -> crate::app_state::snapshot::SessionConnectionPresentation {
         use crate::app_state::snapshot::SessionConnectionPresentation as Presentation;
         match self.availability {
             ConversationAvailability::Live
@@ -652,7 +737,31 @@ impl ConversationStore {
         }
     }
 
+    /// O(1) check used by live delta handling without cloning the transcript.
+    pub(crate) fn has_queued_items(&self) -> bool {
+        self.queue
+            .as_ref()
+            .is_some_and(|queue| !queue.items.is_empty())
+    }
+
+    /// Cheap projection for session-list live status, avoiding a full
+    /// `ConversationSnapshot` clone on live events and send/recovery paths.
+    /// Returns `(running, needs_confirmation, queued_prompts)`.
+    pub(crate) fn live_session_status(&self) -> (bool, bool, Option<u32>) {
+        let running = self.availability == ConversationAvailability::Live && self.running();
+        let needs_confirmation = self.approvals.iter().any(|approval| {
+            approval
+                .state
+                .eq_ignore_ascii_case("APPROVAL_STATE_PENDING")
+        }) || self.questions.batches.iter().any(|batch| batch.answerable);
+        let queued_prompts = self.queue.as_ref().map(|queue| queue.items.len() as u32);
+        (running, needs_confirmation, queued_prompts)
+    }
+
     pub(crate) fn snapshot(&self) -> ConversationSnapshot {
+        #[cfg(test)]
+        self.snapshot_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let projection = CapabilityProjection::from_session(self.capabilities.as_ref());
         let is_live = self.availability == ConversationAvailability::Live;
         let running = is_live && self.running();
@@ -751,7 +860,58 @@ impl ConversationStore {
     /// before the shell sees the snapshot, so an inline image renders on the
     /// first frame after a relaunch or history refresh. Returns true when a
     /// block changed, which republishes the conversation.
+    #[cfg(test)]
     pub(crate) fn hydrate_attachment_paths(
+        &mut self,
+        session: &SessionRef,
+        resolve: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
+        self.hydrate_attachment_paths_uncached(session, resolve)
+    }
+
+    /// Whether a gated hydration pass must run for `session`. O(1): true only
+    /// when the attachment store revision, transcript revision or open
+    /// conversation changed since the last pass.
+    pub(crate) fn needs_attachment_hydration(
+        &self,
+        session: &SessionRef,
+        attachments_revision: u64,
+    ) -> bool {
+        self.session.as_ref() == Some(session)
+            && self.hydrated_attachment_key
+                != Some((
+                    attachments_revision,
+                    self.timeline_revision,
+                    self.open_generation,
+                ))
+    }
+
+    /// Gated hydration used by the per-mutation reconciler: unchanged
+    /// attachment store and transcript cost one key comparison, while any
+    /// change still walks and publishes in the same transition.
+    pub(crate) fn hydrate_attachment_paths_gated(
+        &mut self,
+        session: &SessionRef,
+        attachments_revision: u64,
+        resolve: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
+        if self.session.as_ref() != Some(session) {
+            return false;
+        }
+        let key = (
+            attachments_revision,
+            self.timeline_revision,
+            self.open_generation,
+        );
+        if self.hydrated_attachment_key == Some(key) {
+            return false;
+        }
+        let changed = self.hydrate_attachment_paths_uncached(session, resolve);
+        self.hydrated_attachment_key = Some(key);
+        changed
+    }
+
+    fn hydrate_attachment_paths_uncached(
         &mut self,
         session: &SessionRef,
         resolve: &dyn Fn(&str) -> Option<String>,
@@ -759,6 +919,9 @@ impl ConversationStore {
         if self.session.as_ref() != Some(session) {
             return false;
         }
+        #[cfg(test)]
+        self.hydration_item_visits
+            .fetch_add(self.timeline.len(), std::sync::atomic::Ordering::SeqCst);
         let mut changed = false;
         for item in &mut self.timeline {
             for block in &mut item.blocks {
@@ -862,6 +1025,33 @@ impl ConversationStore {
     /// the proof and any armed stop claim are atomic. Returns `false` when the
     /// submission is genuinely still unconfirmed so the caller reports the
     /// original failure.
+    /// Settle a hydrated send row whose submission was already proved by a
+    /// carried live-commit proof (the receipt may time out/fail afterwards).
+    /// The carried stop itself stays responsible for any interrupt dispatch.
+    pub(crate) fn converge_send_from_carried_proof(&mut self, client_id: &str) -> bool {
+        let proved = self
+            .carried_deferred_stops
+            .iter()
+            .any(|carried| carried.client_id == client_id && carried.live_committed);
+        if !proved {
+            return false;
+        }
+        let Some(index) = self.send_index(client_id) else {
+            return false;
+        };
+        if !matches!(
+            self.sends[index].state,
+            SendState::Settled | SendState::Accepted
+        ) {
+            self.sends[index].state = SendState::Settled;
+        }
+        self.sends[index].receipt_pending = false;
+        self.sends[index].optimistic = false;
+        self.claim_turn(index);
+        self.bump();
+        true
+    }
+
     pub(crate) fn converge_send_after_live_commit(&mut self, client_id: &str) -> bool {
         if let Some(index) = self.send_index(client_id) {
             if !matches!(
@@ -989,12 +1179,18 @@ impl ConversationStore {
         self.resolved_approvals.clear();
         self.resolved_questions.clear();
         self.command = AppCommandView::default();
+        self.command_owner_kind = CommandOwnerKind::None;
         self.quota = None;
         self.history = HistoryView::default();
         self.history_continuation = None;
         self.history_projection = None;
+        self.older_history_request = None;
         self.history_availability = HistoryAvailability::Available;
         self.history_aligned = false;
+        self.baseline_established = false;
+        self.timeline_revision = self.timeline_revision.wrapping_add(1);
+        self.hydrated_attachment_key = None;
+        self.display_reconcile_key = None;
         self.reconnecting_with_live_transport = false;
         self.watch = WatchView {
             live: true,
@@ -1051,6 +1247,34 @@ impl ConversationStore {
             self.display = display;
             self.bump();
         }
+    }
+
+    /// Whether the reconciled display for `key` is still valid.
+    pub(crate) fn display_reconcile_is_current(
+        &self,
+        key: &(u64, u64, u64, Option<SessionRef>),
+    ) -> bool {
+        self.display_reconcile_key.as_ref() == Some(key)
+    }
+
+    /// Store the reconciled display together with the input revisions it was
+    /// derived from. Updating the cache key alone never bumps the revision.
+    pub(crate) fn set_display_reconciled(
+        &mut self,
+        display: ConversationDisplay,
+        key: (u64, u64, u64, Option<SessionRef>),
+    ) {
+        let changed = self.display != display;
+        self.display = display;
+        self.display_reconcile_key = Some(key);
+        if changed {
+            self.bump();
+        }
+    }
+
+    /// Forget the reconciled display cache when no session is open.
+    pub(crate) fn clear_display_reconcile_key(&mut self) {
+        self.display_reconcile_key = None;
     }
 
     /// Project a terminal availability transition while keeping any cached
@@ -1339,18 +1563,35 @@ impl ConversationStore {
     }
 
     /// Remove one draft attachment or remote reference by id.
+    #[cfg(test)]
     pub(crate) fn remove_draft_item(&mut self, id: &str) -> bool {
-        let before_uploads = self.draft_local_uploads.len();
-        self.draft_local_uploads.retain(|upload| upload.id != id);
+        self.remove_draft_item_with_uploads(id).0
+    }
+
+    /// Remove one draft chip and return the local uploads that were detached
+    /// from the draft (their staged bytes may now be released once no durable
+    /// outbox entry references them).
+    pub(crate) fn remove_draft_item_with_uploads(
+        &mut self,
+        id: &str,
+    ) -> (bool, Vec<AppDraftLocalUpload>) {
+        let mut removed_uploads = Vec::new();
+        self.draft_local_uploads.retain(|upload| {
+            if upload.id == id {
+                removed_uploads.push(upload.clone());
+                false
+            } else {
+                true
+            }
+        });
         let before_refs = self.draft_remote_refs.len();
         self.draft_remote_refs
             .retain(|remote_ref| remote_ref.id != id);
-        let removed = before_uploads != self.draft_local_uploads.len()
-            || before_refs != self.draft_remote_refs.len();
+        let removed = !removed_uploads.is_empty() || before_refs != self.draft_remote_refs.len();
         if removed {
             self.bump();
         }
-        removed
+        (removed, removed_uploads)
     }
 
     /// Append remote references selected in the browser picker.
@@ -1497,50 +1738,6 @@ impl ConversationStore {
                 .any(|send| !send.attachments.local_uploads.is_empty())
     }
 
-    /// Match pending sent uploads against committed user messages already in
-    /// the timeline (e.g. after a reconnect `HistorySnapshot` replaces live
-    /// commit delivery).
-    pub(crate) fn collect_sent_upload_seeds_from_timeline(
-        &mut self,
-    ) -> Vec<(AppDraftLocalUpload, String, String, String)> {
-        if !self.has_pending_sent_uploads() {
-            return Vec::new();
-        }
-        let candidates: Vec<(String, String, String, String)> = self
-            .timeline
-            .iter()
-            .rev()
-            .filter(|item| item.role == ItemRole::User && item.state == ItemState::Committed)
-            .flat_map(|item| item.blocks.iter())
-            .filter_map(|block| match &block.payload {
-                BlockPayload::Attachment {
-                    media_type,
-                    name,
-                    reference,
-                    cache_key,
-                    local_path: None,
-                    ..
-                } => Some((
-                    name.clone(),
-                    media_type.clone(),
-                    cache_key.clone(),
-                    reference.clone(),
-                )),
-                _ => None,
-            })
-            .collect();
-        let mut seeds = Vec::new();
-        for (name, media_type, cache_key, reference) in candidates {
-            if !self.has_pending_sent_uploads() {
-                break;
-            }
-            if let Some(upload) = self.take_matching_sent_upload(&name, &media_type) {
-                seeds.push((upload, cache_key, reference, media_type));
-            }
-        }
-        seeds
-    }
-
     /// Restore a failed submission's attachments back into an empty composer
     /// tray, optionally marking local uploads as failed or staged.
     pub(crate) fn restore_draft_attachments(
@@ -1641,6 +1838,92 @@ impl ConversationStore {
         None
     }
 
+    /// Remove one pending/sent upload by its staging path, so a later seed
+    /// cannot pick the same bytes twice.
+    pub(crate) fn take_upload_by_staging_path(
+        &mut self,
+        staging_path: &str,
+    ) -> Option<AppDraftLocalUpload> {
+        if let Some(index) = self
+            .pending_sent_uploads
+            .iter()
+            .position(|upload| upload.staging_path == staging_path)
+        {
+            return Some(self.pending_sent_uploads.remove(index));
+        }
+        for send in self.sends.iter_mut().rev() {
+            if let Some(index) = send
+                .attachments
+                .local_uploads
+                .iter()
+                .position(|upload| upload.staging_path == staging_path)
+            {
+                return Some(send.attachments.local_uploads.remove(index));
+            }
+        }
+        None
+    }
+
+    /// Build cache seeds only for the committed messages that actually proved
+    /// retired outbox entries. A history baseline can contain older attachment
+    /// messages; they must never consume a newer submission's staged upload
+    /// (and thereby seed the wrong cache key or delete its only local bytes).
+    pub(crate) fn take_sent_upload_seeds_for_retired(
+        &mut self,
+        retired: &[crate::app_state::stores::outbox::RetiredOutboxEntry],
+        committed_messages: &[ConversationMessage],
+    ) -> Vec<(AppDraftLocalUpload, String, String, String)> {
+        let mut seeds = Vec::new();
+        for retired in retired {
+            let Some(message) = committed_messages
+                .iter()
+                .find(|message| message.message_id == retired.committed_message_id)
+            else {
+                continue;
+            };
+            let mut uploads = retired.entry.attachments.local_uploads.clone();
+            for block in &message.blocks {
+                let Some(crate::conversation::content_block::Content::Attachment(attachment)) =
+                    block.content.as_ref()
+                else {
+                    continue;
+                };
+                let is_image = crate::api::is_image_media_type(&attachment.media_type);
+                let position = uploads
+                    .iter()
+                    .position(|upload| {
+                        upload.name == attachment.name && upload.media_type == attachment.media_type
+                    })
+                    .or_else(|| {
+                        uploads
+                            .iter()
+                            .position(|upload| upload.name == attachment.name)
+                    })
+                    .or_else(|| {
+                        is_image.then(|| {
+                            uploads.iter().position(|upload| {
+                                crate::api::is_image_media_type(&upload.media_type)
+                            })
+                        })?
+                    });
+                let Some(position) = position else {
+                    continue;
+                };
+                let picked = uploads.remove(position);
+                let upload = self
+                    .take_upload_by_staging_path(&picked.staging_path)
+                    .unwrap_or(picked);
+                seeds.push((
+                    upload,
+                    attachment.cache_key.clone(),
+                    attachment.attachment_ref.clone(),
+                    attachment.media_type.clone(),
+                ));
+            }
+        }
+        seeds
+    }
+
     /// Clear the composer after the Host accepted a submission.
     ///
     /// Returns the staged uploads whose temporary files the controller must
@@ -1711,7 +1994,9 @@ impl ConversationStore {
             return;
         }
         self.open_generation = self.open_generation.wrapping_add(1);
-        self.approvals_loaded = false;
+        // Known approvals survive backgrounding/reconnect; the next paged
+        // observation attaches with an unloaded baseline that is not
+        // authoritative, so keeping the loaded marker avoids clearing them.
         self.history_aligned = false;
         self.reconnecting_with_live_transport = false;
         self.availability = ConversationAvailability::Reconnecting;
@@ -1740,7 +2025,8 @@ impl ConversationStore {
     ) -> Option<(SessionRef, u64)> {
         let session = self.session.clone()?;
         self.open_generation = self.open_generation.wrapping_add(1);
-        self.approvals_loaded = false;
+        // Keep the last authoritative approvals-known marker across reconnect;
+        // an unloaded baseline State must not erase the retained prompt.
         self.history_aligned = false;
         self.reconnecting_with_live_transport = transport_connected;
         self.paused = false;
@@ -1994,25 +2280,25 @@ impl ConversationStore {
                     RunPhase::Idle | RunPhase::SourceUnavailable | RunPhase::Unspecified
                 );
                 let approvals_loaded = self.approvals_loaded || state.approvals_loaded;
-                let approvals: Vec<ApprovalInfo> =
-                    if state.approvals_loaded || !self.approvals_loaded {
-                        state
-                            .approvals
-                            .iter()
-                            .filter(|approval| {
-                                !self.approval_resolved(&approval.approval_id, approval.version)
-                            })
-                            .map(approval_info)
-                            .collect()
-                    } else {
-                        // An authoritative load already established the pending
-                        // set. A fresh or resumed observation attaches with an
-                        // empty approval cache while its bounded ApprovalList
-                        // read is in flight (or retrying); that baseline State
-                        // is not authoritative and must not silently clear a
-                        // known approval prompt.
-                        self.approvals.clone()
-                    };
+                let approvals: Vec<ApprovalInfo> = if state.approvals_loaded {
+                    state
+                        .approvals
+                        .iter()
+                        .filter(|approval| {
+                            !self.approval_resolved(&approval.approval_id, approval.version)
+                        })
+                        .map(approval_info)
+                        .collect()
+                } else {
+                    // Only an authoritative ApprovalList-bearing State may
+                    // replace the pending set. A fresh or resumed observation
+                    // (including after pause/reconnect, where the loaded marker
+                    // is kept) attaches with an empty approval cache while its
+                    // bounded read is in flight or retrying; that baseline must
+                    // not silently clear a known approval prompt. A real
+                    // authoritative empty State still clears a resolved prompt.
+                    self.approvals.clone()
+                };
                 let recovered_live = self.restore_live_on_event();
                 let before_running = self.running();
                 let before_working = self.working();
@@ -2180,12 +2466,17 @@ impl ConversationStore {
                     reconcile_optimistic(&mut self.timeline, item.clone(), delivery_id)
                 {
                     self.settle_send(&client_id);
+                    // A hydrated carried send can reconcile its optimistic
+                    // bubble here while its carried stop is still armed; the
+                    // live commit is proof for that stop too.
+                    self.mark_carried_live_commit(Some(&client_id), text_of(&item));
                 } else {
                     if item.role == crate::app_state::snapshot::ItemRole::User {
                         self.mark_carried_live_commit(delivery_id, text_of(&item));
                     }
                     insert_committed(&mut self.timeline, item.clone());
                 }
+                self.timeline_revision = self.timeline_revision.wrapping_add(1);
                 deltas.push(LiveDelta::MessageCommitted {
                     session: session.clone(),
                     item,
@@ -2390,6 +2681,12 @@ impl ConversationStore {
             self.cap_window();
             return;
         }
+        self.baseline_established = true;
+        // Any accepted history snapshot replaces/repairs the committed window;
+        // an older-page response requested against the previous window is now
+        // stale and must not be spliced onto this one.
+        self.invalidate_older_history();
+        self.timeline_revision = self.timeline_revision.wrapping_add(1);
         self.history_projection = Some(snapshot.page.projection.clone());
         if !preserved_prefix {
             self.history_continuation = snapshot
@@ -2483,13 +2780,55 @@ impl ConversationStore {
 
     // -- history ------------------------------------------------------------
 
-    pub(crate) fn begin_older_history(&mut self) {
+    /// Begin one older-page read and return its fence token.
+    ///
+    /// The token is bound to the current continuation/projection window; any
+    /// authoritative replacement, cached reload, or reopen/close invalidates it
+    /// so a late response is dropped instead of being spliced onto a different
+    /// window.
+    pub(crate) fn begin_older_history(&mut self) -> u64 {
+        self.history_epoch = self.history_epoch.wrapping_add(1);
+        let token = self.history_epoch;
+        self.older_history_request = Some((
+            token,
+            self.history_continuation.clone(),
+            self.history_projection.clone(),
+        ));
         self.history.loading = true;
         self.history.error = None;
         self.bump();
+        token
     }
 
-    pub(crate) fn apply_older_page(&mut self, page: &HistoryPage) {
+    /// Drop any in-flight older-page request whose window was replaced.
+    fn invalidate_older_history(&mut self) {
+        if self.older_history_request.take().is_some() {
+            self.history.loading = false;
+        }
+    }
+
+    /// Apply one older page only while `token` still owns the current window
+    /// and the page matches its continuation/projection. Returns true when the
+    /// page was accepted; a stale/foreign response is ignored without touching
+    /// the window or its continuation.
+    pub(crate) fn apply_older_page(&mut self, token: u64, page: &HistoryPage) -> bool {
+        let Some((active_token, expected_continuation, expected_projection)) =
+            self.older_history_request.take()
+        else {
+            return false;
+        };
+        let projection_matches = self
+            .history_projection
+            .as_deref()
+            .is_none_or(|projection| projection == page.projection);
+        if active_token != token
+            || self.history_continuation != expected_continuation
+            || self.history_projection != expected_projection
+            || !projection_matches
+        {
+            self.history.loading = false;
+            return false;
+        }
         let incoming: Vec<TimelineItem> = page
             .messages
             .iter()
@@ -2497,7 +2836,8 @@ impl ConversationStore {
             .collect();
         if !self.prepend_within_window(incoming) {
             self.cap_window();
-            return;
+            self.history.loading = false;
+            return false;
         }
         self.history_continuation = page
             .continuation
@@ -2508,12 +2848,21 @@ impl ConversationStore {
         self.history.loading = false;
         self.history.error = None;
         self.bump();
+        true
     }
 
-    pub(crate) fn fail_older_history(&mut self, error: AppError) {
+    pub(crate) fn fail_older_history(&mut self, token: u64, error: AppError) -> bool {
+        let Some((active_token, _, _)) = self.older_history_request.take() else {
+            return false;
+        };
+        if active_token != token {
+            self.history.loading = false;
+            return false;
+        }
         self.history.loading = false;
         self.history.error = Some(error);
         self.bump();
+        true
     }
 
     /// Replace the visible window with the local transcript cache.
@@ -2531,6 +2880,8 @@ impl ConversationStore {
             incoming,
             EmptyReplacement::PreserveCommitted,
         );
+        self.timeline_revision = self.timeline_revision.wrapping_add(1);
+        self.older_history_request = None;
         if let Some(session) = self.session.clone() {
             self.reconcile_carried_stops_with_messages(&session, messages);
         }
@@ -2542,7 +2893,9 @@ impl ConversationStore {
         self.history.error = None;
         self.history_continuation = None;
         self.history_projection = None;
+        self.older_history_request = None;
         self.history_availability = HistoryAvailability::Available;
+        self.baseline_established = true;
         self.status = LoadStatus::Ready;
         self.error = None;
         // The window and the cache marker always change together, so publish
@@ -2635,6 +2988,7 @@ impl ConversationStore {
             error: None,
             reply_error: None,
         };
+        self.claim_command_owner(CommandOwnerKind::Send);
         // A new attempt supersedes the previous quota block; it is set again
         // only if Access refuses this submission as well.
         self.quota = None;
@@ -2658,6 +3012,7 @@ impl ConversationStore {
             Some(index) => self.sends[index] = send,
             None => self.sends.push(send),
         }
+        self.timeline_revision = self.timeline_revision.wrapping_add(1);
         self.bump();
         client_id
     }
@@ -2698,6 +3053,7 @@ impl ConversationStore {
             }
         }
         if removed {
+            self.timeline_revision = self.timeline_revision.wrapping_add(1);
             self.bump();
         }
         orphaned
@@ -2719,6 +3075,7 @@ impl ConversationStore {
             status: AppCommandStatus::Submitted,
             ..AppCommandView::default()
         };
+        self.claim_command_owner(CommandOwnerKind::Interrupt);
         self.interrupting = true;
         self.bump();
     }
@@ -2951,21 +3308,18 @@ impl ConversationStore {
     /// entry stays as proof (marked `stop_dispatched`) until a command-lane
     /// outcome consumes it, so that outcome converges instead of reporting a
     /// failed send and no second interrupt can be dispatched.
-    pub(crate) fn claim_live_committed_carried_stop_for_current(&mut self) -> bool {
-        let Some(session) = self.session.clone() else {
-            return false;
-        };
+    pub(crate) fn claim_live_committed_carried_stop_for_current(&mut self) -> Option<String> {
+        let session = self.session.clone()?;
         if self.interrupting {
-            return false;
+            return None;
         }
-        let Some(index) = self.carried_deferred_stops.iter().position(|carried| {
+        let index = self.carried_deferred_stops.iter().position(|carried| {
             carried.session == session && carried.live_committed && !carried.stop_dispatched
-        }) else {
-            return false;
-        };
+        })?;
         self.carried_deferred_stops[index].stop_dispatched = true;
+        let client_id = self.carried_deferred_stops[index].client_id.clone();
         self.begin_interrupt();
-        true
+        Some(client_id)
     }
 
     /// Consume a carried stop whose live commit already proved its submission,
@@ -3078,11 +3432,22 @@ impl ConversationStore {
         if self.interrupting {
             return false;
         }
+        // An armed carried stop already owns a manual stop for this reopened
+        // conversation's in-flight send. Hydrating that send without its own
+        // stop flag must not turn the user's Stop tap into another deferred
+        // arm: dispatch now and let `begin_interrupt` consume the carried stop.
+        let carried_stop_armed = self.session.as_ref().is_some_and(|session| {
+            self.carried_deferred_stops
+                .iter()
+                .any(|carried| &carried.session == session && !carried.stop_dispatched)
+        });
         let mut deferred = false;
-        for send in &mut self.sends {
-            if send.state == SendState::Queued && send.delivery != AppDeliveryChoice::Queue {
-                send.interrupt_after_send = true;
-                deferred = true;
+        if !carried_stop_armed {
+            for send in &mut self.sends {
+                if send.state == SendState::Queued && send.delivery != AppDeliveryChoice::Queue {
+                    send.interrupt_after_send = true;
+                    deferred = true;
+                }
             }
         }
         if deferred {
@@ -3101,7 +3466,13 @@ impl ConversationStore {
     /// confirmation and read error stay on the retained-operation projection.
     pub(crate) fn finish_interrupt(&mut self, handle: &CommandHandle) {
         self.interrupting = false;
-        self.apply_command_receipt(handle);
+        if self.command_owner_kind == CommandOwnerKind::Interrupt {
+            self.apply_command_receipt(handle);
+        } else {
+            // A newer send claimed the banner while the stop RPC was in flight;
+            // its banner must not be replaced by the older interrupt receipt.
+            self.bump();
+        }
         if matches!(
             command_status(handle.status),
             AppCommandStatus::Accepted | AppCommandStatus::Settled
@@ -3118,6 +3489,10 @@ impl ConversationStore {
             // A submission this store no longer tracks owns no row and no turn.
             return;
         };
+        // Receipts may rename, commit, fail or drop an optimistic row; bump
+        // the transcript revision conservatively so attachment hydration can
+        // never stay stale for a block promoted in place.
+        self.timeline_revision = self.timeline_revision.wrapping_add(1);
         self.sends[index].receipt_pending = false;
         let delivery = Some(self.sends[index].delivery);
         let newest = self.is_newest_submission(client_id);
@@ -3299,9 +3674,101 @@ impl ConversationStore {
         self.bump();
     }
 
+    fn claim_command_owner(&mut self, kind: CommandOwnerKind) -> u64 {
+        self.next_command_seq = self.next_command_seq.wrapping_add(1);
+        let token = self.next_command_seq;
+        self.command_owner_seq = token;
+        self.command_owner_kind = kind;
+        token
+    }
+
+    /// Claim local banner ownership for a non-send auxiliary command
+    /// (approval/question/queue action) before its RPC is dispatched. Returns
+    /// the owner token its receipt/failure must present to update the banner.
+    pub(crate) fn begin_auxiliary_command(&mut self) -> u64 {
+        self.next_command_seq = self.next_command_seq.wrapping_add(1);
+        let token = self.next_command_seq;
+        // A non-send receipt may own the shared banner only when no send or
+        // interrupt currently owns it in flight. When one is active, the
+        // auxiliary action still gets a token (and still removes its approval/
+        // question row on success), but its receipt/failure must not replace
+        // the active send/interrupt banner.
+        let banner_busy = self.interrupting
+            || matches!(self.command.status, AppCommandStatus::Submitted)
+            || self
+                .sends
+                .iter()
+                .any(|send| matches!(send.state, SendState::Queued) || send.receipt_pending);
+        if !banner_busy {
+            self.command_owner_seq = token;
+            self.command_owner_kind = CommandOwnerKind::Auxiliary;
+        }
+        token
+    }
+
+    /// Whether `token` still owns a non-send auxiliary banner update.
+    fn auxiliary_owner_matches(&self, token: u64) -> bool {
+        self.command_owner_kind == CommandOwnerKind::Auxiliary && self.command_owner_seq == token
+    }
+
+    /// Apply an auxiliary receipt only while `token` still owns the banner.
+    /// A send or interrupt that claimed ownership after this auxiliary action
+    /// began is newer information and keeps its banner.
+    pub(crate) fn apply_auxiliary_receipt(&mut self, token: u64, handle: &CommandHandle) -> bool {
+        if !self.auxiliary_owner_matches(token) {
+            return false;
+        }
+        self.command = AppCommandView {
+            status: command_status(handle.status),
+            command_id: Some(handle.command_id.clone()).filter(|id| !id.is_empty()),
+            request_id: Some(handle.request_id.clone()).filter(|id| !id.is_empty()),
+            message_id: handle.message_id.clone(),
+            delivery: self.command.delivery,
+            error: command_handle_failure(handle),
+            reply_error: None,
+        };
+        self.bump();
+        true
+    }
+
+    /// Apply an auxiliary failure only while `token` still owns the banner.
+    /// Never clears `interrupting`: only the interrupt RPC owns that flag.
+    pub(crate) fn fail_auxiliary_command(&mut self, token: u64, error: &AppError) -> bool {
+        if !self.auxiliary_owner_matches(token) {
+            return false;
+        }
+        self.command.status = if matches!(error.code, ErrorCode::UnknownResult | ErrorCode::Timeout)
+        {
+            AppCommandStatus::Uncertain
+        } else {
+            AppCommandStatus::Rejected
+        };
+        self.command.error = Some(error.clone());
+        self.bump();
+        true
+    }
+
+    /// Failure of the interrupt RPC itself: only this path clears
+    /// `interrupting`, and it only replaces the banner while the interrupt
+    /// still owns it (a newer send that started meanwhile keeps its banner).
+    pub(crate) fn fail_interrupt_command(&mut self, error: &AppError) {
+        self.interrupting = false;
+        if self.command_owner_kind == CommandOwnerKind::Interrupt {
+            self.command.status =
+                if matches!(error.code, ErrorCode::UnknownResult | ErrorCode::Timeout) {
+                    AppCommandStatus::Uncertain
+                } else {
+                    AppCommandStatus::Rejected
+                };
+            self.command.error = Some(error.clone());
+        }
+        self.bump();
+    }
+
     /// Insert the canonical recovered reply and clear any unread marker.
     pub(crate) fn apply_recovered_reply(&mut self, message: &ConversationMessage) {
         insert_committed(&mut self.timeline, item_from_message(message, None));
+        self.timeline_revision = self.timeline_revision.wrapping_add(1);
         self.command.reply_error = None;
         self.bump();
     }
@@ -3378,8 +3845,10 @@ impl ConversationStore {
         self.bump();
     }
 
+    #[cfg(test)]
     pub(crate) fn fail_command(&mut self, error: &AppError) {
-        self.interrupting = false;
+        // Legacy/general failure helper: never clears `interrupting`; only
+        // `fail_interrupt_command` owns that flag.
         self.command.status = if matches!(error.code, ErrorCode::UnknownResult | ErrorCode::Timeout)
         {
             AppCommandStatus::Uncertain
@@ -3513,6 +3982,33 @@ impl ConversationStore {
         }
     }
 
+    /// Committed user message ids currently visible as this lifecycle's
+    /// baseline, bounded to the newest window. `None` while no baseline has
+    /// installed yet, so a submission cannot mistake unknown older history for
+    /// proof of its own commit.
+    pub(crate) fn baseline_user_messages(&self) -> Option<Vec<String>> {
+        if !self.baseline_established {
+            return None;
+        }
+        const BASELINE_USER_WINDOW: usize = 64;
+        let ids: Vec<String> = self
+            .timeline
+            .iter()
+            .filter(|item| !is_optimistic(item) && item.role == ItemRole::User)
+            .map(|item| item.item_id.clone())
+            .collect();
+        let start = ids.len().saturating_sub(BASELINE_USER_WINDOW);
+        Some(ids[start..].to_vec())
+    }
+
+    /// Whether a live committed echo already settled this submission while its
+    /// command receipt was still outstanding.
+    pub(crate) fn send_settled_by_commit(&self, client_id: &str) -> bool {
+        self.sends
+            .iter()
+            .any(|send| send.id == client_id && matches!(send.state, SendState::Settled))
+    }
+
     pub(crate) fn sync_client_counter(&mut self, min_sequence: u64) {
         self.client_counter = self.client_counter.max(min_sequence);
     }
@@ -3521,6 +4017,107 @@ impl ConversationStore {
         self.send_index(client_id)
             .map(|index| self.sends[index].sequence)
             .unwrap_or(self.client_counter)
+    }
+
+    /// Reconcile the open conversation with outbox entries that a committed
+    /// message proof retired.
+    ///
+    /// A committed user message is proof for its own submission regardless of
+    /// whether the local row was still pending, hydrated from disk, or had been
+    /// marked failed/uncertain by a flaky command lane. This heals both lanes
+    /// in one transition:
+    /// - a hydrated or optimistic bubble for the submission is replaced by (or
+    ///   dropped in favor of) the committed row, so history never shows a
+    ///   permanent Pending or phantom Failed/Uncertain duplicate;
+    /// - the tracked send settles and, when it is the newest submission, the
+    ///   command banner converges to Settled instead of staying Rejected or
+    ///   Uncertain;
+    /// - the committed item is present exactly once and re-sorted to its
+    ///   authored position.
+    pub(crate) fn reconcile_outbox_commits(
+        &mut self,
+        retired: &[crate::app_state::stores::outbox::RetiredOutboxEntry],
+        committed_messages: &[ConversationMessage],
+    ) {
+        let mut changed = false;
+        let mut timeline_changed = false;
+        for retired in retired {
+            let entry = &retired.entry;
+            let Some(message) = committed_messages
+                .iter()
+                .find(|message| message.message_id == retired.committed_message_id)
+            else {
+                continue;
+            };
+            let committed_item = item_from_message(message, None);
+            let committed_id = committed_item.item_id.clone();
+            let has_committed = self
+                .timeline
+                .iter()
+                .any(|item| !is_optimistic(item) && item.item_id == committed_id);
+            if let Some(position) = self
+                .timeline
+                .iter()
+                .position(|item| item.client_id.as_deref() == Some(entry.client_id.as_str()))
+            {
+                if has_committed {
+                    self.timeline.remove(position);
+                } else {
+                    let mut replacement = committed_item.clone();
+                    replacement.client_id = None;
+                    replacement.operation_id = None;
+                    self.timeline[position] = replacement;
+                    crate::app_state::timeline::resort(&mut self.timeline);
+                }
+                changed = true;
+                timeline_changed = true;
+            } else if !has_committed {
+                crate::app_state::timeline::insert_committed(&mut self.timeline, committed_item);
+                changed = true;
+                timeline_changed = true;
+            }
+            let Some(index) = self.send_index(&entry.client_id) else {
+                continue;
+            };
+            if matches!(
+                self.sends[index].state,
+                SendState::Queued | SendState::Failed | SendState::Rejected
+            ) {
+                self.sends[index].state = SendState::Settled;
+                self.sends[index].receipt_pending = false;
+                changed = true;
+            }
+            if self.sends[index].optimistic {
+                self.sends[index].optimistic = false;
+                changed = true;
+            }
+            let newest = self.is_newest_submission(&entry.client_id);
+            let delivery = Some(self.sends[index].delivery);
+            let operation_id = self.sends[index].operation_id.clone();
+            self.claim_turn(index);
+            if newest && self.command.status != AppCommandStatus::Settled {
+                self.command = AppCommandView {
+                    status: AppCommandStatus::Settled,
+                    command_id: self.command.command_id.clone(),
+                    request_id: self.command.request_id.clone().or(operation_id),
+                    message_id: self
+                        .command
+                        .message_id
+                        .clone()
+                        .or_else(|| Some(committed_id.clone())),
+                    delivery: delivery.or(self.command.delivery),
+                    error: None,
+                    reply_error: self.command.reply_error.clone(),
+                };
+                changed = true;
+            }
+        }
+        if timeline_changed {
+            self.timeline_revision = self.timeline_revision.wrapping_add(1);
+        }
+        if changed {
+            self.bump();
+        }
     }
 
     /// Re-project durable outbox entries belonging to the just-opened session
@@ -3535,15 +4132,20 @@ impl ConversationStore {
             return;
         }
         let mut changed = false;
+        let mut bubble_added = false;
         for entry in entries {
             self.client_counter = self.client_counter.max(entry.sequence);
-            if self.sends.iter().any(|send| send.id == entry.client_id)
-                || self.carried_deferred_stops.iter().any(|carried| {
-                    carried.session == entry.session && carried.client_id == entry.client_id
-                })
-            {
+            if self.sends.iter().any(|send| send.id == entry.client_id) {
                 continue;
             }
+            // A carried deferred stop owns the stop decision for this send, but
+            // the in-flight submission itself must still project its pending
+            // bubble/send row after switch-back. Hydrate it as ordinary
+            // optimistic state without re-arming a second stop flag so the
+            // carried entry remains the single stop owner.
+            let carried_owned = self.carried_deferred_stops.iter().any(|carried| {
+                carried.session == entry.session && carried.client_id == entry.client_id
+            });
             let (state, receipt_pending, optimistic) = match &entry.state {
                 crate::app_state::stores::outbox::OutboxState::Sending => (
                     SendState::Queued,
@@ -3566,7 +4168,7 @@ impl ConversationStore {
                 operation_id: Some(entry.operation_id.clone()),
                 text: entry.text.clone(),
                 delivery: entry.delivery,
-                interrupt_after_send: entry.interrupt_after_send,
+                interrupt_after_send: entry.interrupt_after_send && !carried_owned,
                 receipt_pending,
                 state,
                 optimistic,
@@ -3588,6 +4190,7 @@ impl ConversationStore {
                 item.state = entry.timeline_item_state();
                 item.operation_id = Some(entry.operation_id.clone());
                 self.timeline.push(item);
+                bubble_added = true;
             }
             if matches!(
                 entry.state,
@@ -3622,6 +4225,9 @@ impl ConversationStore {
                 error,
                 reply_error: None,
             };
+        }
+        if bubble_added {
+            self.timeline_revision = self.timeline_revision.wrapping_add(1);
         }
         if changed {
             crate::app_state::timeline::resort(&mut self.timeline);
@@ -3667,11 +4273,18 @@ impl ConversationStore {
         self.resolved_approvals.clear();
         self.resolved_questions.clear();
         self.command = AppCommandView::default();
+        self.command_owner_kind = CommandOwnerKind::None;
         self.quota = None;
         self.history = HistoryView::default();
         self.history_continuation = None;
         self.history_projection = None;
+        self.older_history_request = None;
         self.history_availability = HistoryAvailability::Available;
+        self.history_aligned = false;
+        self.baseline_established = false;
+        self.timeline_revision = self.timeline_revision.wrapping_add(1);
+        self.hydrated_attachment_key = None;
+        self.display_reconcile_key = None;
         self.watch = WatchView::default();
         self.wait = WaitView::default();
         self.activity = None;
@@ -4353,21 +4966,24 @@ mod tests {
         )));
         assert_eq!(store.snapshot().timeline.len(), 1);
         assert_eq!(store.snapshot().status, LoadStatus::Ready);
-        store.begin_older_history();
-        store.apply_older_page(&crate::history::HistoryPage {
-            source: crate::history::HistorySource::Cache,
-            projection: "p".into(),
-            complete: true,
-            messages: vec![message("m0", "zero", MessageRole::User, 0)],
-            activities: Vec::new(),
-            continuation: None,
-        });
+        let token = store.begin_older_history();
+        store.apply_older_page(
+            token,
+            &crate::history::HistoryPage {
+                source: crate::history::HistorySource::Cache,
+                projection: "p".into(),
+                complete: true,
+                messages: vec![message("m0", "zero", MessageRole::User, 0)],
+                activities: Vec::new(),
+                continuation: None,
+            },
+        );
         let snapshot = store.snapshot();
         assert_eq!(snapshot.timeline.len(), 2);
         assert!(snapshot.history.complete);
         assert!(!snapshot.history.has_more);
-        store.begin_older_history();
-        store.fail_older_history(AppError::from_code("timeout"));
+        let token = store.begin_older_history();
+        store.fail_older_history(token, AppError::from_code("timeout"));
         assert!(store.snapshot().history.error.is_some());
         assert_eq!(store.history_continuation(), None);
     }
@@ -4382,8 +4998,8 @@ mod tests {
                     message(&format!("p{page}-m{index}"), "body", MessageRole::User, at)
                 })
                 .collect();
-            store.begin_older_history();
-            store.apply_older_page(&history_page(messages, Some(&format!("c{page}"))));
+            let token = store.begin_older_history();
+            store.apply_older_page(token, &history_page(messages, Some(&format!("c{page}"))));
         }
 
         let snapshot = store.snapshot();
@@ -4391,11 +5007,14 @@ mod tests {
         assert!(!snapshot.history.window_capped);
         assert!(snapshot.history.can_load_older);
 
-        store.begin_older_history();
-        store.apply_older_page(&history_page(
-            vec![message("older", "body", MessageRole::User, -1)],
-            Some("c10"),
-        ));
+        let token = store.begin_older_history();
+        store.apply_older_page(
+            token,
+            &history_page(
+                vec![message("older", "body", MessageRole::User, -1)],
+                Some("c10"),
+            ),
+        );
 
         let snapshot = store.snapshot();
         assert_eq!(snapshot.timeline.len(), WINDOW_MAX_ITEMS);
@@ -4405,6 +5024,98 @@ mod tests {
         // A refused page must not advance the continuation, or the next page
         // would splice in front of a head that is no longer in the window.
         assert_eq!(store.history_continuation().as_deref(), Some("c9"));
+    }
+
+    fn bug075_snapshot(
+        messages: Vec<ConversationMessage>,
+        continuation: Option<&str>,
+    ) -> SessionEvent {
+        event(SessionEventPayload::HistorySnapshot(HistorySnapshot {
+            page: history_page(messages, continuation),
+            continuity: HistoryContinuity::Replacement,
+        }))
+    }
+
+    fn bug075_ids(store: &ConversationStore) -> Vec<String> {
+        store
+            .snapshot()
+            .timeline
+            .into_iter()
+            .map(|item| item.item_id)
+            .collect()
+    }
+
+    #[test]
+    fn bug075_stale_older_page_cannot_splice_after_replacement_or_cached_reload() {
+        let p0: Vec<_> = (31..=60)
+            .map(|at| message(&format!("m{at}"), "body", MessageRole::User, at))
+            .collect();
+        let p1: Vec<_> = (61..=90)
+            .map(|at| message(&format!("m{at}"), "body", MessageRole::User, at))
+            .collect();
+        let old: Vec<_> = (1..=30)
+            .map(|at| message(&format!("m{at}"), "body", MessageRole::User, at))
+            .collect();
+        let expected_new: Vec<String> = (61..=90).map(|at| format!("m{at}")).collect();
+
+        // Disjoint newer Replacement lands while an older page (requested at
+        // continuation c30) is in flight.
+        let mut store = opened();
+        store.apply_event(&bug075_snapshot(p0.clone(), Some("c30")));
+        assert_eq!(store.history_continuation().as_deref(), Some("c30"));
+        let token = store.begin_older_history();
+        store.apply_event(&bug075_snapshot(p1.clone(), Some("c60")));
+        assert_eq!(bug075_ids(&store), expected_new);
+        store.apply_older_page(token, &history_page(old.clone(), Some("c0")));
+        assert_eq!(
+            bug075_ids(&store),
+            expected_new,
+            "a late older page from the replaced window must be dropped instead of spliced across the gap"
+        );
+        assert_eq!(
+            store.history_continuation().as_deref(),
+            Some("c60"),
+            "the stale page must not overwrite the replacement continuation"
+        );
+        assert!(!store.snapshot().history.loading);
+
+        // Explicit cached-history reload replaces the window and resets
+        // continuation; a late older response for the previous window is stale.
+        let mut store = opened();
+        store.apply_event(&bug075_snapshot(p0.clone(), Some("c30")));
+        let token = store.begin_older_history();
+        store.apply_cached_history(&p1);
+        assert_eq!(bug075_ids(&store), expected_new);
+        store.apply_older_page(token, &history_page(old.clone(), Some("c0")));
+        assert_eq!(
+            bug075_ids(&store),
+            expected_new,
+            "cached reload must invalidate the in-flight older-page request"
+        );
+        assert_eq!(store.history_continuation(), None);
+        assert!(!store.snapshot().history.loading);
+
+        // Authoritative empty replacement clears the window; a late older page
+        // must not resurrect rows from the old history.
+        let mut store = opened();
+        store.apply_event(&bug075_snapshot(p0, Some("c30")));
+        let token = store.begin_older_history();
+        let mut empty = history_page(Vec::new(), None);
+        empty.complete = true;
+        store.apply_event(&event(SessionEventPayload::HistorySnapshot(
+            HistorySnapshot {
+                page: empty,
+                continuity: HistoryContinuity::Replacement,
+            },
+        )));
+        assert!(bug075_ids(&store).is_empty());
+        store.apply_older_page(token, &history_page(old, Some("c0")));
+        assert!(
+            bug075_ids(&store).is_empty(),
+            "a stale older page must not resurrect rows after an authoritative empty replacement"
+        );
+        assert_eq!(store.history_continuation(), None);
+        assert!(!store.snapshot().history.loading);
     }
 
     #[test]
@@ -4934,6 +5645,56 @@ mod tests {
                 .iter()
                 .find(|delta| matches!(delta, LiveDelta::ApprovalsChanged { .. })),
             Some(LiveDelta::ApprovalsChanged { approvals, .. }) if approvals.len() == 1
+        ));
+    }
+
+    #[test]
+    fn bug074_reconnect_and_pause_preserve_known_approval_until_authoritative_state() {
+        let mut store = opened();
+        store.apply_event(&conversation(ViewUpdate::State(state(
+            true,
+            vec![approval()],
+        ))));
+        assert_eq!(store.snapshot().approvals.len(), 1);
+
+        // Reconnect: the store deliberately keeps known approvals, but the new
+        // paged observation attaches with approvals_loaded=false first.
+        let _ = store.begin_reconnect();
+        let unloaded = SessionState {
+            approvals_loaded: false,
+            ..state(true, Vec::new())
+        };
+        let deltas = store.apply_event(&conversation(ViewUpdate::State(unloaded.clone())));
+        assert_eq!(
+            store.snapshot().approvals.len(),
+            1,
+            "reconnect baseline must not erase a known pending approval before the bounded read returns"
+        );
+        assert!(
+            !deltas.iter().any(|delta| matches!(
+                delta,
+                LiveDelta::ApprovalsChanged { approvals, .. } if approvals.is_empty()
+            )),
+            "no empty ApprovalsChanged delta may be published for an unloaded baseline"
+        );
+
+        // Pause/foreground resume follows the same unloaded baseline path.
+        store.pause();
+        store.apply_event(&conversation(ViewUpdate::State(unloaded)));
+        assert_eq!(
+            store.snapshot().approvals.len(),
+            1,
+            "pause/resume baseline must not erase a known pending approval"
+        );
+
+        // A real authoritative empty list still clears a resolved approval.
+        let deltas = store.apply_event(&conversation(ViewUpdate::State(state(true, Vec::new()))));
+        assert!(store.snapshot().approvals.is_empty());
+        assert!(matches!(
+            deltas
+                .iter()
+                .find(|delta| matches!(delta, LiveDelta::ApprovalsChanged { .. })),
+            Some(LiveDelta::ApprovalsChanged { approvals, .. }) if approvals.is_empty()
         ));
     }
 
@@ -5529,6 +6290,100 @@ mod tests {
         assert_eq!(store.command_status(), AppCommandStatus::Uncertain);
         store.fail_command(&AppError::from_code("conflict"));
         assert_eq!(store.command_status(), AppCommandStatus::Rejected);
+    }
+
+    fn command_handle(command_id: &str, status: OnlineStatus) -> CommandHandle {
+        CommandHandle {
+            command_id: command_id.into(),
+            request_id: format!("req-{command_id}"),
+            status,
+            message_id: Some(format!("msg-{command_id}")),
+            delivery_id: None,
+            model_selection: None,
+            lifecycle_receipt: None,
+            question_receipt: None,
+        }
+    }
+
+    #[test]
+    fn bug076_auxiliary_receipt_cannot_replace_newer_send_banner() {
+        let mut store = opened();
+        // A queue/approval/question action starts while the banner is idle.
+        let aux_token = store.begin_auxiliary_command();
+        let aux_handle = command_handle("cmd-queue", OnlineStatus::Succeeded);
+        // A newer send claims the composer banner before that receipt arrives.
+        let client = store.begin_send("newer send", 10, AppDeliveryChoice::Send);
+        assert_eq!(store.snapshot().command.status, AppCommandStatus::Submitted);
+        assert!(
+            !store.apply_auxiliary_receipt(aux_token, &aux_handle),
+            "a stale auxiliary receipt must not overwrite a newer pending send banner"
+        );
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.command.status, AppCommandStatus::Submitted);
+        assert!(snapshot.command.command_id.is_none());
+        assert_eq!(snapshot.command.delivery, Some(AppDeliveryChoice::Send));
+
+        // The send settles; the late auxiliary receipt still must not replace
+        // its settled identity/message/error banner.
+        store.apply_send_receipt(
+            &client,
+            &command_handle("cmd-send", OnlineStatus::Succeeded),
+        );
+        let settled = store.snapshot().command;
+        assert_eq!(settled.status, AppCommandStatus::Settled);
+        assert_eq!(settled.command_id.as_deref(), Some("cmd-send"));
+        assert!(!store.apply_auxiliary_receipt(aux_token, &aux_handle));
+        let after = store.snapshot().command;
+        assert_eq!(after.status, AppCommandStatus::Settled);
+        assert_eq!(after.command_id.as_deref(), Some("cmd-send"));
+        assert_eq!(after.message_id.as_deref(), Some("msg-cmd-send"));
+
+        // A genuinely newer auxiliary action after the settled send can still
+        // own and update the banner.
+        let newer_aux = store.begin_auxiliary_command();
+        assert!(store.apply_auxiliary_receipt(newer_aux, &aux_handle));
+        let updated = store.snapshot().command;
+        assert_eq!(updated.status, AppCommandStatus::Settled);
+        assert_eq!(updated.command_id.as_deref(), Some("cmd-queue"));
+    }
+
+    #[test]
+    fn bug076_auxiliary_failure_does_not_clear_inflight_interrupt_or_overwrite_newer_send() {
+        let mut store = opened();
+        store.begin_interrupt();
+        assert!(store.snapshot().composer.interrupting);
+        let aux_token = store.begin_auxiliary_command();
+        // A question/queue failure lands while the stop RPC is still running.
+        assert!(!store.fail_auxiliary_command(aux_token, &AppError::from_code("timeout"),));
+        assert!(
+            store.snapshot().composer.interrupting,
+            "an unrelated auxiliary failure must not clear the in-flight stop guard"
+        );
+        assert_eq!(store.snapshot().command.status, AppCommandStatus::Submitted);
+
+        // Only the interrupt's own failure clears interrupting and records the
+        // failed interrupt outcome when the interrupt still owns the banner.
+        store.fail_interrupt_command(&AppError::from_code("conflict"));
+        assert!(!store.snapshot().composer.interrupting);
+        assert_eq!(store.snapshot().command.status, AppCommandStatus::Rejected);
+        assert_eq!(
+            store
+                .snapshot()
+                .command
+                .error
+                .as_ref()
+                .map(|error| error.code),
+            Some(ErrorCode::Conflict)
+        );
+
+        // An older auxiliary failure after a newer send never overwrites the
+        // send banner nor clears any stop state.
+        let aux_token = store.begin_auxiliary_command();
+        let _client = store.begin_send("newer", 20, AppDeliveryChoice::Send);
+        assert!(!store.fail_auxiliary_command(aux_token, &AppError::from_code("timeout"),));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.command.status, AppCommandStatus::Submitted);
+        assert!(snapshot.command.error.is_none());
     }
 
     #[test]

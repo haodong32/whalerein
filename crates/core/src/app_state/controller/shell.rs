@@ -819,14 +819,19 @@ impl AppController {
         self.shared.reset_identity_scope();
         // Attachment bytes live outside the cache database, so the reset also
         // sweeps Core's own cache directory: a signed-out identity must not
-        // leave verified images behind.
-        let _ = self.shared.backend.clear_cached_attachments();
+        // leave verified images behind. The sweep runs even though revocation
+        // has already written its confirmed marker and unlinked the cache DB;
+        // retain its result so a failure is reported after the identity reset
+        // instead of silently claiming a clean reset.
+        let cache_sweep = self.shared.backend.clear_cached_attachments();
         let _ = self.shared.backend.stop_host_monitor().await;
         self.cancel_wait();
         self.clear_last_session().await;
         let dropped_uploads = self.shared.update(|state| state.reset_identity());
         conversation::delete_staged_uploads(&dropped_uploads);
-        self.refresh_shell().await
+        self.refresh_shell().await?;
+        cache_sweep.map_err(AppError::from)?;
+        Ok(())
     }
 
     async fn clear_last_session(&self) {
@@ -1018,6 +1023,7 @@ impl AppController {
         });
         runtime.attempt = Some(PairingAttempt {
             decision: Some(decision_sender),
+            approved: false,
             task,
         });
         Ok(())
@@ -1041,10 +1047,16 @@ impl AppController {
         };
         let sender = {
             let mut runtime = self.shared.pairing.lock().expect("pairing");
-            runtime
-                .attempt
-                .as_mut()
-                .and_then(|attempt| attempt.decision.take())
+            let Some(attempt) = runtime.attempt.as_mut() else {
+                return Err(AppError::new(ErrorCode::Conflict));
+            };
+            let Some(sender) = attempt.decision.take() else {
+                return Err(AppError::new(ErrorCode::Conflict));
+            };
+            if approved {
+                attempt.approved = true;
+            }
+            Some(sender)
         };
         let Some(sender) = sender else {
             return Err(AppError::new(ErrorCode::Conflict));
@@ -1055,8 +1067,22 @@ impl AppController {
     }
 
     /// Reject the pending prompt and abort the attempt.
+    ///
+    /// Once an approval has been handed to Core the backend may already be
+    /// committing the device grant; the decision deadline deliberately keeps
+    /// waiting for that commit. Cancelling now would abort it and publish a
+    /// false `cancelled` outcome while a pending/committed pairing survives in
+    /// Core, so refuse with `Conflict` and let `finish_pairing` report the real
+    /// result. Cancelling before any decision still rejects the prompt and
+    /// publishes `cancelled` as documented.
     pub(super) fn pairing_cancel(&self) -> AppResult<()> {
         let mut runtime = self.shared.pairing.lock().expect("pairing");
+        let Some(attempt) = runtime.attempt.as_ref() else {
+            return Ok(());
+        };
+        if attempt.approved {
+            return Err(AppError::new(ErrorCode::Conflict));
+        }
         let Some(attempt) = runtime.attempt.take() else {
             return Ok(());
         };
@@ -1234,7 +1260,32 @@ impl AppController {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
         let platform = if android { "android" } else { "ios" };
-        let (generation, has_pending_attempt) = self.begin_cloud_auth_checking_pending();
+        let (generation, has_pending_in_memory) = self.begin_cloud_auth_checking_pending();
+        // A cold restart projects a signed-out shell with no in-memory
+        // `auth_attempt`, but Core's durable native account state may still
+        // hold an earlier attempt whose exchange outcome was unknown. Query
+        // that durable state before starting anything; otherwise a new start
+        // would replace the only credential able to install or revoke the
+        // session Cloud may already have committed.
+        let has_pending_attempt = if has_pending_in_memory {
+            true
+        } else {
+            match self.shared.backend.cloud_auth_has_pending_attempt().await {
+                Ok(pending) => pending,
+                Err(error) => {
+                    let error = AppError::from(error);
+                    if !self.fail_cloud_auth(
+                        generation,
+                        crate::app_state::stores::cloud::SCOPE_AUTH,
+                        error.clone(),
+                        false,
+                    ) {
+                        return Ok(());
+                    }
+                    return Err(error);
+                }
+            }
+        };
         // An earlier attempt whose exchange outcome was unknown stays pending
         // in Core. Resolve it before starting a new attempt, which would
         // replace the only credential able to install or revoke the session
@@ -1311,11 +1362,26 @@ impl AppController {
             Ok(account) => self.finish_cloud_auth_account(generation, account).await,
             Err(error) => {
                 let error = AppError::from(error);
+                // Core retires a definitively dead pending attempt (expired,
+                // missing proof material, `/me` 401/403, rejected session).
+                // Reflect that in the projection instead of retaining an
+                // attempt credential that Core no longer has; uncertain
+                // failures keep both the projection and the durable attempt.
+                let definitively_retired = matches!(
+                    error.code,
+                    ErrorCode::Unauthorized
+                        | ErrorCode::AuthenticationRequired
+                        | ErrorCode::ProtocolIncompatible
+                        | ErrorCode::Revoked
+                ) && matches!(
+                    self.shared.backend.cloud_auth_has_pending_attempt().await,
+                    Ok(false)
+                );
                 if !self.fail_cloud_auth(
                     generation,
                     crate::app_state::stores::cloud::SCOPE_AUTH,
                     error.clone(),
-                    false,
+                    definitively_retired,
                 ) {
                     return Ok(());
                 }
@@ -1792,20 +1858,44 @@ impl AppController {
             let read_token = state.mutate_cloud(|cloud| cloud.fence_devices_read());
             (retried, read_token)
         });
-        if let Some(host_id) = retried {
-            // The projection already carries the scoped connect failure; the
-            // revocation itself was accepted.
-            self.connect_cloud(&host_id).await?;
-        }
+        // The confirmed removal and the held retry connect are two outcomes.
+        // A retry failure is already published inside `connect_cloud` under
+        // the connect scope (with `removal_retry` kept Waiting on quota and
+        // cleared on any other error); capture it instead of returning early so
+        // the fenced device-list refresh below always runs and the confirmed
+        // removal is reported as the success it is.
+        let retry_error = if let Some(host_id) = retried {
+            self.connect_cloud(&host_id).await.err()
+        } else {
+            None
+        };
         match self.shared.backend.cloud_devices().await {
             Ok((devices, limit, active_count)) => {
                 self.shared.commit(&token, |state| {
                     state.mutate_cloud(|cloud| {
                         if cloud.devices_read_applies(read_token) {
                             cloud.devices(devices, limit, active_count);
+                            if let Some(error) = retry_error.as_ref() {
+                                // A successful device listing clears the Cloud
+                                // error projection, but it does not mean the
+                                // independent retry connect succeeded: keep the
+                                // connect-scoped failure visible so shells can
+                                // surface it separately from the removal.
+                                cloud.fail(
+                                    crate::app_state::stores::cloud::SCOPE_CONNECT,
+                                    error.clone(),
+                                );
+                            }
                         }
                     });
                 });
+                // The confirmed removal and its fenced device refresh are now
+                // committed. Preserve the existing action-result contract: a
+                // failed held retry is still returned as the typed connect
+                // error, but only after the stale device list has been cleared.
+                if let Some(error) = retry_error {
+                    return Err(error);
+                }
                 Ok(())
             }
             Err(error) => {

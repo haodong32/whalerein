@@ -50,6 +50,13 @@ use whalerein_cloud_account::push::{
 /// Upper bound on one background sync leg inside the durable retry.
 const PUSH_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Upper bound on how long a synchronous identity-reset journal clear waits
+/// for `account.lock` before failing closed instead of saving a stale account
+/// snapshot. Locked journal mutations and flush settlements hold the lock only
+/// for one load/save pair, so this is reached only under pathological
+/// contention.
+const PUSH_STATE_CLEAR_LOCK_WAIT: Duration = Duration::from_secs(6);
+
 /// Per-event switches persisted with the desired registration.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredPreferences {
@@ -226,6 +233,32 @@ pub(super) struct PushState {
     live_activity: Option<DesiredLiveActivity>,
     #[serde(default)]
     live_activity_pending: bool,
+    /// Durable "reconcile owed" marker for the alert-registration leg.
+    ///
+    /// Set when a newer alert intent is written while an older flush for the
+    /// same profile/account/device is still in flight: that older request may
+    /// still land on Cloud after the newer one. The marker stays set until the
+    /// newest desired state has been re-asserted and no older claim remains, so
+    /// a dropped or cancelled older future (process death) still heals on the
+    /// next republish/retry/restart instead of reading as settled. Additive
+    /// with a default so journals written by earlier builds remain readable.
+    #[serde(default, skip_serializing_if = "is_false")]
+    registration_reconcile: bool,
+    /// Durable "reconcile owed" marker for the focused Live Activity leg.
+    #[serde(default, skip_serializing_if = "is_false")]
+    live_activity_reconcile: bool,
+    /// Arming hold for the alert-leg reconcile debt: the newest journal
+    /// revision whose write armed it. The first claim driving that revision is
+    /// the *arming claim*. Its success cannot clear the debt because an older
+    /// request observed at arming time may have been dropped without settling
+    /// since then and can still land on Cloud; it only releases this hold. A
+    /// later fresh claim (hold already absent) re-asserts the current intent
+    /// and clears the debt once no older tracked claim remains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registration_reconcile_hold: Option<u64>,
+    /// Arming hold for the Live Activity-leg reconcile debt (see above).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live_activity_reconcile_hold: Option<u64>,
     /// Failure code of the alert-registration leg, cleared when a newer alert
     /// intent replaces it or the leg settles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -265,13 +298,25 @@ impl PushState {
         }
         self.account_scope = Some(next_scope.to_owned());
         if !self.is_empty() {
-            if self.registration.is_some() || self.registration_pending {
+            if self.registration.is_some()
+                || self.registration_pending
+                || self.registration_reconcile
+            {
                 self.registration_pending = true;
             }
-            if self.live_activity.is_some() || self.live_activity_pending {
+            if self.live_activity.is_some()
+                || self.live_activity_pending
+                || self.live_activity_reconcile
+            {
                 self.live_activity_pending = true;
             }
         }
+        // Re-stamping bumps the revision: any arming hold from the previous
+        // session names a revision no claim can drive anymore. The fresh
+        // post-sign-in flush is itself a re-assertion issued after the debt was
+        // armed, so it may clear the debt once it succeeds.
+        self.registration_reconcile_hold = None;
+        self.live_activity_reconcile_hold = None;
         self.bump();
     }
 
@@ -297,8 +342,20 @@ impl PushState {
             && !self.registration_pending
             && self.live_activity.is_none()
             && !self.live_activity_pending
+            && !self.registration_reconcile
+            && !self.live_activity_reconcile
             && self.registration_error.is_none()
             && self.live_activity_error.is_none()
+    }
+
+    /// Whether either leg still owes Cloud a round trip. A reconciliation owed
+    /// after a supersession is pending work even though the newest intent may
+    /// already have settled locally.
+    fn has_pending_work(&self) -> bool {
+        self.registration_pending
+            || self.live_activity_pending
+            || self.registration_reconcile
+            || self.live_activity_reconcile
     }
 
     /// Whether the journal already records exactly this alert-registration
@@ -325,6 +382,12 @@ impl PushState {
             && self.live_activity.as_ref() == desired
             && self.live_activity_error.is_none()
     }
+}
+
+/// Serde helper: omit the durable reconcile markers while they are clear so a
+/// settled journal keeps the exact earlier serialized shape.
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// One in-flight flush, keyed by the exact journal revision it is driving.
@@ -398,7 +461,7 @@ fn projection(state: &PushState) -> PushRegistrationStatus {
                     live_activities_enabled: registration.preferences.live_activities_enabled,
                 },
             }),
-        sync_pending: state.registration_pending || state.live_activity_pending,
+        sync_pending: state.has_pending_work(),
         last_error_code: state
             .registration_error
             .clone()
@@ -446,6 +509,17 @@ enum Settlement {
     Reconcile,
 }
 
+/// Identity of the flush claim that drove one settlement attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SettlementClaim {
+    /// Journal revision this flush originally claimed (fixed for the whole
+    /// flush, even when a `Reconcile` loop re-sends at newer revisions).
+    revision: u64,
+    /// Whether this claim was the first to drive the revision that armed the
+    /// leg's reconcile debt. Its own success must keep the debt.
+    arms_reconcile: bool,
+}
+
 impl AccountClient {
     /// Read the persisted registration projection without any network call.
     ///
@@ -461,8 +535,75 @@ impl AccountClient {
         };
         if !session_matches {
             status.registration_ready = false;
+        } else if state.push.registration_reconcile && !self.reconcile_is_attended(&state.push) {
+            // The older round trip that forced this reconciliation was
+            // dropped without settling (task cancellation or process death):
+            // no in-memory callback remains to re-assert the newest state, so
+            // readiness must not suppress the local fallback notification
+            // while the durable journal still owes Cloud that reconciliation.
+            status.registration_ready = false;
         }
         Ok(status)
+    }
+
+    /// Whether an older in-flight flush claim for this profile and account is
+    /// still tracked for the journal's current revision. While one is alive
+    /// its settlement callback owns the reconciliation (and may still land
+    /// last on Cloud); once it is gone the durable marker alone is the signal.
+    fn reconcile_is_attended(&self, journal: &PushState) -> bool {
+        let Some(scope) = journal.account_scope.as_deref() else {
+            return false;
+        };
+        let runtime_dir = self.instance.runtime_dir();
+        in_flight_flushes()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keys()
+            .any(|key| {
+                key.runtime_dir == runtime_dir
+                    && key.scope == scope
+                    && key.revision < journal.revision
+            })
+    }
+
+    /// Whether a newer write for this profile/account/device supersedes an
+    /// older flush that is still in flight. The older request may land on
+    /// Cloud after the newer one, so the written leg owes a reconciliation.
+    fn older_flush_in_flight(&self, scope: &str, device_id: &str, revision: u64) -> bool {
+        let runtime_dir = self.instance.runtime_dir();
+        in_flight_flushes()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keys()
+            .any(|key| {
+                key.runtime_dir == runtime_dir
+                    && key.scope == scope
+                    && key.device_id == device_id
+                    && key.revision < revision
+            })
+    }
+
+    /// Whether an older in-flight flush claim for this profile/account remains
+    /// besides the claim that performed the settlement itself. A reconciliation
+    /// marker may only be cleared once no such older claim can still overwrite
+    /// Cloud with the superseded payload.
+    fn older_claim_remains(
+        &self,
+        scope: &str,
+        journal_revision: u64,
+        own_claim_revision: Option<u64>,
+    ) -> bool {
+        let runtime_dir = self.instance.runtime_dir();
+        in_flight_flushes()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keys()
+            .any(|key| {
+                key.runtime_dir == runtime_dir
+                    && key.scope == scope
+                    && key.revision < journal_revision
+                    && Some(key.revision) != own_claim_revision
+            })
     }
 
     /// The retained App-session credential plus the account scope it belongs
@@ -501,7 +642,9 @@ impl AccountClient {
                     let had_state = push.registration.is_some()
                         || push.live_activity.is_some()
                         || push.registration_pending
-                        || push.live_activity_pending;
+                        || push.live_activity_pending
+                        || push.registration_reconcile
+                        || push.live_activity_reconcile;
                     if push.account_scope.is_some() && had_state {
                         push.registration = None;
                         push.registration_pending = true;
@@ -541,8 +684,16 @@ impl AccountClient {
                     push.clear();
                     push.revision = previous_revision;
                 }
-                push.account_scope = Some(scope);
+                push.account_scope = Some(scope.clone());
                 let clearing = desired.is_none();
+                // A previous intent that is still pending may be an in-flight
+                // request whose future was dropped before settling (its claim
+                // is already gone, so the registry cannot see it). Dropping
+                // its desired state below must not lose that hazard.
+                let older_registration =
+                    push.registration_pending && push.registration.as_ref() != desired.as_ref();
+                let older_live_activity =
+                    push.live_activity_pending && push.live_activity.is_some();
                 push.registration = desired;
                 push.registration_pending = true;
                 push.registration_error = None;
@@ -552,13 +703,39 @@ impl AccountClient {
                     push.live_activity_error = None;
                 }
                 push.bump();
+                // A newer alert intent written while an older flush is still
+                // in flight may land on Cloud first and be overwritten by that
+                // older request afterwards. Remember the debt durably; the
+                // older claim's settlement or a later republish/retry clears
+                // it by re-asserting this newest desired state.
+                let newer_revision = push.revision;
+                let older_claim = self.older_flush_in_flight(&scope, device_id, newer_revision);
+                if older_claim || older_registration {
+                    push.registration_reconcile = true;
+                    push.registration_reconcile_hold = Some(newer_revision);
+                } else if push.registration_reconcile {
+                    // This write supersedes the earlier arming write without
+                    // arming anew; its own claim is a fresh re-assertion and
+                    // may clear the debt once it succeeds.
+                    push.registration_reconcile_hold = None;
+                }
+                if clearing && (older_claim || older_live_activity) {
+                    // Clearing the alert leg also dropped the sibling binding
+                    // locally and relies on the push-token DELETE to remove it
+                    // on Cloud; an older in-flight request could still
+                    // re-create it after that DELETE.
+                    push.live_activity_reconcile = true;
+                    push.live_activity_reconcile_hold = Some(newer_revision);
+                } else if clearing && push.live_activity_reconcile {
+                    push.live_activity_reconcile_hold = None;
+                }
                 true
             })
             .await?;
         if !wrote {
             let pending = {
                 let push = load_state(&self.secrets)?.push;
-                push.registration_pending || push.live_activity_pending
+                push.has_pending_work()
             };
             return if pending {
                 self.flush_push_registration(device_id).await
@@ -586,8 +763,9 @@ impl AccountClient {
         let Some((_, scope)) = self.push_credential()? else {
             if input.is_none() {
                 self.mutate_push(|push| {
-                    let had_live_activity =
-                        push.live_activity.is_some() || push.live_activity_pending;
+                    let had_live_activity = push.live_activity.is_some()
+                        || push.live_activity_pending
+                        || push.live_activity_reconcile;
                     if push.account_scope.is_some() && had_live_activity {
                         push.live_activity = None;
                         push.live_activity_pending = true;
@@ -597,6 +775,7 @@ impl AccountClient {
                         push.live_activity = None;
                         push.live_activity_pending = false;
                         push.live_activity_error = None;
+                        push.live_activity_reconcile = false;
                         push.bump();
                     }
                 })
@@ -617,18 +796,35 @@ impl AccountClient {
                     push.clear();
                     push.revision = previous_revision;
                 }
-                push.account_scope = Some(scope);
+                push.account_scope = Some(scope.clone());
+                // A still-pending previous Live Activity intent may be an
+                // in-flight request whose future was dropped before settling
+                // (already absent from the claim registry).
+                let older_live_activity =
+                    push.live_activity_pending && push.live_activity.as_ref() != desired.as_ref();
                 push.live_activity = desired;
                 push.live_activity_pending = true;
                 push.live_activity_error = None;
                 push.bump();
+                // Same supersession hazard as the alert leg: a newer binding
+                // written while an older bind/unbind is still in flight may be
+                // overwritten by that older request landing last.
+                let newer_revision = push.revision;
+                if self.older_flush_in_flight(&scope, device_id, newer_revision)
+                    || older_live_activity
+                {
+                    push.live_activity_reconcile = true;
+                    push.live_activity_reconcile_hold = Some(newer_revision);
+                } else if push.live_activity_reconcile {
+                    push.live_activity_reconcile_hold = None;
+                }
                 true
             })
             .await?;
         if !wrote {
             let pending = {
                 let push = load_state(&self.secrets)?.push;
-                push.registration_pending || push.live_activity_pending
+                push.has_pending_work()
             };
             return if pending {
                 self.flush_push_registration(device_id).await
@@ -646,7 +842,7 @@ impl AccountClient {
     ) -> CoreResult<PushRegistrationStatus> {
         let pending = {
             let push = load_state(&self.secrets)?.push;
-            push.registration_pending || push.live_activity_pending
+            push.has_pending_work()
         };
         if !pending {
             return self.push_status();
@@ -693,26 +889,65 @@ impl AccountClient {
     }
 
     /// Clear the focused Live Activity binding when its Host is removed.
+    ///
+    /// The Host match and the clear run inside one `account.lock` critical
+    /// section. Reading the journal outside the lock and then clearing
+    /// unconditionally would drop (and send the DELETE for) a binding that a
+    /// concurrent focus switch installed for another Host between the read and
+    /// the write.
+    ///
+    /// Like the set paths, the clear arms the durable reconcile debt when an
+    /// older in-flight Live Activity request for the removed Host may still
+    /// land on Cloud after this clear's DELETE: either a tracked older claim
+    /// or a still-pending binding whose flush future was dropped before it
+    /// settled. Otherwise that late PUT would re-create the removed Host's
+    /// binding while the journal says None + settled and re-issuing the clear
+    /// would be a no-op.
     pub(crate) async fn clear_live_activity_for_host(
         &self,
         device_id: &str,
         host_id: &str,
     ) -> CoreResult<PushRegistrationStatus> {
-        let matching = load_state(&self.secrets)?
-            .push
-            .live_activity
-            .as_ref()
-            .is_some_and(|binding| binding.host_id == host_id);
-        if !matching {
-            return self.push_status();
+        let wrote = self
+            .mutate_push_idempotent(|push| {
+                let matching = push
+                    .live_activity
+                    .as_ref()
+                    .is_some_and(|binding| binding.host_id == host_id);
+                if !matching {
+                    return false;
+                }
+                // A pending binding may be an in-flight PUT whose future was
+                // dropped without settling (its claim is already absent).
+                let older_pending_bind = push.live_activity_pending;
+                let scope = push.account_scope.clone();
+                push.live_activity = None;
+                push.live_activity_pending = true;
+                push.live_activity_error = None;
+                push.bump();
+                let newer_revision = push.revision;
+                let older_claim = scope.as_deref().is_some_and(|scope| {
+                    self.older_flush_in_flight(scope, device_id, newer_revision)
+                });
+                if older_claim || older_pending_bind {
+                    push.live_activity_reconcile = true;
+                    push.live_activity_reconcile_hold = Some(newer_revision);
+                } else if push.live_activity_reconcile {
+                    push.live_activity_reconcile_hold = None;
+                }
+                true
+            })
+            .await?;
+        if !wrote {
+            // Re-issuing the same Host-removal clear while the debt is still
+            // owed must re-assert the unbind rather than be a pure no-op.
+            let pending = load_state(&self.secrets)?.push.has_pending_work();
+            return if pending {
+                self.flush_push_registration(device_id).await
+            } else {
+                self.push_status()
+            };
         }
-        self.mutate_push(|push| {
-            push.live_activity = None;
-            push.live_activity_pending = true;
-            push.live_activity_error = None;
-            push.bump();
-        })
-        .await?;
         self.flush_push_registration(device_id).await
     }
 
@@ -803,15 +1038,13 @@ impl AccountClient {
             return self.push_status();
         };
         let journal = load_state(&self.secrets)?.push;
-        if (journal.registration_pending || journal.live_activity_pending)
-            && journal.account_scope.as_deref() != Some(scope.as_str())
-        {
+        if journal.has_pending_work() && journal.account_scope.as_deref() != Some(scope.as_str()) {
             // The journal belongs to another account; drop it instead of
             // applying it under the wrong workspace.
             self.clear_push_state_local()?;
             return self.push_status();
         }
-        if !journal.registration_pending && !journal.live_activity_pending {
+        if !journal.has_pending_work() {
             // Nothing to reconcile: a duplicate call that lost the race to the
             // flush that settled this intent performs no network I/O.
             return self.push_status();
@@ -826,6 +1059,15 @@ impl AccountClient {
             }
             return self.push_status();
         };
+        let claim_revision = _claim.0.revision;
+        // The first claim driving the revision whose write armed a leg's
+        // reconcile debt is that leg's *arming claim*: its own success keeps
+        // the debt (see `SettlementClaim`). Hold markers were read from the
+        // same journal snapshot the claim revision came from.
+        let arming_registration = journal.registration_reconcile
+            && journal.registration_reconcile_hold == Some(claim_revision);
+        let arming_live_activity = journal.live_activity_reconcile
+            && journal.live_activity_reconcile_hold == Some(claim_revision);
         let api = self.account_api()?;
         // Alert-registration leg. A superseded round trip can land on Cloud
         // after the newer one; settling it re-arms the current revision and
@@ -840,7 +1082,14 @@ impl AccountClient {
             if journal.account_scope.as_deref() != Some(scope.as_str()) {
                 break;
             }
-            if !journal.registration_pending {
+            // A reconcile-only leg (newest intent already settled locally,
+            // older request abandoned) still owes one re-asserting round trip.
+            // While an older claim besides ours is alive its settlement owns
+            // that reconciliation, so this flush must not spin re-sending.
+            if !journal.registration_pending
+                && (!journal.registration_reconcile
+                    || self.older_claim_remains(&scope, journal.revision, Some(claim_revision)))
+            {
                 break;
             }
             let revision = journal.revision;
@@ -861,7 +1110,18 @@ impl AccountClient {
                 .await
                 .unwrap_or(Err(AccountError::Timeout)),
             };
-            match self.settle_registration(revision, &scope, result).await? {
+            match self
+                .settle_registration(
+                    Some(SettlementClaim {
+                        revision: claim_revision,
+                        arms_reconcile: arming_registration,
+                    }),
+                    revision,
+                    &scope,
+                    result,
+                )
+                .await?
+            {
                 Settlement::Done => break,
                 Settlement::Reconcile => continue,
             }
@@ -876,7 +1136,10 @@ impl AccountClient {
             if journal.account_scope.as_deref() != Some(scope.as_str()) {
                 break;
             }
-            if !journal.live_activity_pending {
+            if !journal.live_activity_pending
+                && (!journal.live_activity_reconcile
+                    || self.older_claim_remains(&scope, journal.revision, Some(claim_revision)))
+            {
                 break;
             }
             let revision = journal.revision;
@@ -897,7 +1160,18 @@ impl AccountClient {
                 .await
                 .unwrap_or(Err(AccountError::Timeout)),
             };
-            match self.settle_live_activity(revision, &scope, result).await? {
+            match self
+                .settle_live_activity(
+                    Some(SettlementClaim {
+                        revision: claim_revision,
+                        arms_reconcile: arming_live_activity,
+                    }),
+                    revision,
+                    &scope,
+                    result,
+                )
+                .await?
+            {
                 Settlement::Done => break,
                 Settlement::Reconcile => continue,
             }
@@ -912,10 +1186,14 @@ impl AccountClient {
     /// A result computed from a superseded revision never settles the current
     /// intent. The older request may still have landed on Cloud after the
     /// newer one, so the current alert leg is re-armed and the caller
-    /// re-asserts the newest desired state. A journal dropped or re-stamped for
-    /// another account is never re-armed from an old round trip.
+    /// re-asserts the newest desired state. The durable reconcile marker is
+    /// only cleared once this settlement's own claim is the last older one
+    /// left, so an abandoned older future keeps the debt across restarts. A
+    /// journal dropped or re-stamped for another account is never re-armed
+    /// from an old round trip.
     async fn settle_registration(
         &self,
+        claim: Option<SettlementClaim>,
         revision: u64,
         scope: &str,
         result: Result<(), AccountError>,
@@ -930,13 +1208,33 @@ impl AccountClient {
             self.save(&state)?;
             return Ok(Settlement::Reconcile);
         }
-        if !state.push.registration_pending {
+        if !state.push.registration_pending && !state.push.registration_reconcile {
             return Ok(Settlement::Done);
         }
         match result {
             Ok(()) => {
                 state.push.registration_pending = false;
                 state.push.registration_error = None;
+                if !state.push.registration_reconcile {
+                    state.push.registration_reconcile_hold = None;
+                } else if claim.is_some_and(|claim| claim.arms_reconcile) {
+                    // This claim carried the write that armed the debt. An
+                    // older request observed at that write may have been
+                    // dropped without settling since (its claim is gone) and
+                    // can still land on Cloud after this success. Keep the
+                    // debt and release only the arming hold so a later fresh
+                    // re-assertion can clear it.
+                    state.push.registration_reconcile_hold = None;
+                } else if state.push.registration_reconcile_hold.is_none()
+                    && !self.older_claim_remains(
+                        scope,
+                        state.push.revision,
+                        claim.map(|claim| claim.revision),
+                    )
+                {
+                    state.push.registration_reconcile = false;
+                    state.push.registration_reconcile_hold = None;
+                }
             }
             Err(error @ (AccountError::Timeout | AccountError::Unavailable)) => {
                 state.push.registration_error = Some(sync_error_code(&error).to_owned());
@@ -950,10 +1248,14 @@ impl AccountClient {
                 // A definitive rejection can never converge by replaying it.
                 state.push.registration = None;
                 state.push.registration_pending = false;
+                state.push.registration_reconcile = false;
+                state.push.registration_reconcile_hold = None;
                 state.push.registration_error = Some(sync_error_code(&error).to_owned());
             }
             Err(error @ AccountError::Protocol) => {
                 state.push.registration_pending = false;
+                state.push.registration_reconcile = false;
+                state.push.registration_reconcile_hold = None;
                 state.push.registration_error = Some(sync_error_code(&error).to_owned());
             }
         }
@@ -965,6 +1267,7 @@ impl AccountClient {
     /// from, re-arming a superseded leg for reconciliation like the alert leg.
     async fn settle_live_activity(
         &self,
+        claim: Option<SettlementClaim>,
         revision: u64,
         scope: &str,
         result: Result<(), AccountError>,
@@ -979,13 +1282,30 @@ impl AccountClient {
             self.save(&state)?;
             return Ok(Settlement::Reconcile);
         }
-        if !state.push.live_activity_pending {
+        if !state.push.live_activity_pending && !state.push.live_activity_reconcile {
             return Ok(Settlement::Done);
         }
         match result {
             Ok(()) => {
                 state.push.live_activity_pending = false;
                 state.push.live_activity_error = None;
+                if !state.push.live_activity_reconcile {
+                    state.push.live_activity_reconcile_hold = None;
+                } else if claim.is_some_and(|claim| claim.arms_reconcile) {
+                    // Arming claim: the older request it superseded may have
+                    // been dropped without settling and can still land last.
+                    // Keep the debt; release only the hold.
+                    state.push.live_activity_reconcile_hold = None;
+                } else if state.push.live_activity_reconcile_hold.is_none()
+                    && !self.older_claim_remains(
+                        scope,
+                        state.push.revision,
+                        claim.map(|claim| claim.revision),
+                    )
+                {
+                    state.push.live_activity_reconcile = false;
+                    state.push.live_activity_reconcile_hold = None;
+                }
             }
             Err(error @ (AccountError::Timeout | AccountError::Unavailable)) => {
                 state.push.live_activity_error = Some(sync_error_code(&error).to_owned());
@@ -996,10 +1316,14 @@ impl AccountClient {
             Err(error @ (AccountError::NotFound | AccountError::InvalidInput(_))) => {
                 state.push.live_activity = None;
                 state.push.live_activity_pending = false;
+                state.push.live_activity_reconcile = false;
+                state.push.live_activity_reconcile_hold = None;
                 state.push.live_activity_error = Some(sync_error_code(&error).to_owned());
             }
             Err(error @ AccountError::Protocol) => {
                 state.push.live_activity_pending = false;
+                state.push.live_activity_reconcile = false;
+                state.push.live_activity_reconcile_hold = None;
                 state.push.live_activity_error = Some(sync_error_code(&error).to_owned());
             }
         }
@@ -1007,23 +1331,14 @@ impl AccountClient {
         Ok(Settlement::Done)
     }
 
-    /// Synchronous best-effort journal lock for identity-reset paths that are
-    /// not async (forget/revoke are already holding the profile locks).
-    fn lock_push_state_sync(&self) -> CoreResult<Option<ProfileLock>> {
-        let directory = self.instance.runtime_dir();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            match ProfileLock::try_acquire(&directory, "account.lock") {
-                Ok(lock) => return Ok(Some(lock)),
-                Err(error) if retryable_admission_error(&error) => {
-                    if Instant::now() >= deadline {
-                        return Ok(None);
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => return Ok(None),
-            }
-        }
+    /// Synchronous journal lock for identity-reset paths that are not async
+    /// (forget/revoke are already holding the profile locks). Fails closed
+    /// when the lock cannot be acquired within the bounded wait rather than
+    /// saving a cleared snapshot without serialization.
+    fn lock_push_state_sync(&self) -> CoreResult<ProfileLock> {
+        try_lock_push_state_for(&self.instance, PUSH_STATE_CLEAR_LOCK_WAIT).ok_or_else(|| {
+            CoreError::Conflict("account state is busy; push state was not cleared".into())
+        })
     }
 }
 
@@ -1039,16 +1354,46 @@ fn sync_error_code(error: &AccountError) -> &'static str {
     }
 }
 
+/// Bounded blocking acquisition of the account journal lock for synchronous
+/// identity-reset paths. Returns `None` when the lock stays unavailable, so
+/// callers fail closed instead of writing a whole-account snapshot unlocked.
+fn try_lock_push_state_for(instance: &Instance, wait: Duration) -> Option<ProfileLock> {
+    let directory = instance.runtime_dir();
+    let deadline = Instant::now() + wait;
+    loop {
+        match ProfileLock::try_acquire(&directory, "account.lock") {
+            Ok(lock) => return Some(lock),
+            Err(error) if retryable_admission_error(&error) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 /// Drop the persisted push journal for an identity that is being forgotten.
 ///
 /// `forget`/`revoke` are synchronous; the remote row is cleared by the Cloud
-/// device-revocation path, so this only removes the local journal.
+/// device-revocation path, so this only removes the local journal. The lock is
+/// held across the load/clear/save so an in-flight flush settlement that read
+/// the journal before this clear cannot save its stale snapshot afterwards
+/// (journal resurrection) and this whole-state save cannot overwrite a
+/// concurrent locked save. When the lock stays unavailable the clear fails
+/// closed and leaves the journal untouched for the caller's retry.
 pub(crate) fn clear_push_state_now(
     instance: Option<&Arc<Instance>>,
     secrets: &Arc<dyn SecretStore>,
 ) -> CoreResult<()> {
-    let Some(_instance) = instance else {
+    let Some(instance) = instance else {
         return Ok(());
+    };
+    let Some(_lock) = try_lock_push_state_for(instance, PUSH_STATE_CLEAR_LOCK_WAIT) else {
+        return Err(CoreError::Conflict(
+            "account state is busy; push state was not cleared".into(),
+        ));
     };
     let mut state = load_state(secrets)?;
     if state.push.is_empty() && state.push.account_scope.is_none() {
@@ -1159,6 +1504,157 @@ mod tests {
             })
             .unwrap();
         (client, secrets)
+    }
+
+    /// Barrier-capable secret store for deterministic interleavings between a
+    /// journal reader/writer and a concurrent operation.
+    struct GatedSecretStore {
+        inner: Arc<dyn SecretStore>,
+        gate: std::sync::Mutex<GateState>,
+        wake: std::sync::Condvar,
+    }
+
+    #[derive(Default)]
+    struct GateState {
+        block_load: bool,
+        load_entered: bool,
+        load_released: bool,
+        block_save: bool,
+        save_released: bool,
+        save_attempts: usize,
+    }
+
+    impl GatedSecretStore {
+        fn new(inner: Arc<dyn SecretStore>) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                gate: std::sync::Mutex::new(GateState::default()),
+                wake: std::sync::Condvar::new(),
+            })
+        }
+
+        fn arm_load(&self) {
+            let mut gate = self.gate.lock().unwrap();
+            gate.block_load = true;
+            gate.load_entered = false;
+            gate.load_released = false;
+        }
+
+        fn arm_save(&self) {
+            let mut gate = self.gate.lock().unwrap();
+            gate.block_save = true;
+            gate.save_released = false;
+            gate.save_attempts = 0;
+        }
+
+        async fn await_load(&self) {
+            loop {
+                if self.gate.lock().unwrap().load_entered {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        /// Blocking wait until at least `attempts` `save` calls have entered
+        /// the store. Returns `false` when the timeout elapses first. Polls on
+        /// the caller's thread so the barrier never depends on a runtime timer
+        /// while a test task is parked inside a gated save.
+        fn wait_for_save_attempts(&self, attempts: usize, timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let seen = self.gate.lock().unwrap().save_attempts;
+                if seen >= attempts {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn release_load(&self) {
+            let mut gate = self.gate.lock().unwrap();
+            gate.load_released = true;
+            self.wake.notify_all();
+        }
+
+        fn release_save(&self) {
+            let mut gate = self.gate.lock().unwrap();
+            gate.save_released = true;
+            self.wake.notify_all();
+        }
+
+        fn persisted_push(&self) -> PushState {
+            let bytes = self
+                .inner
+                .load(ACCOUNT_SESSION)
+                .unwrap()
+                .expect("account state");
+            let state: AccountState = serde_json::from_slice(&bytes).unwrap();
+            state.push
+        }
+    }
+
+    impl SecretStore for GatedSecretStore {
+        fn load(&self, key: &str) -> Result<Option<Vec<u8>>, crate::api::SecretError> {
+            // Read first, then pause: the paused caller has already observed
+            // the pre-pause journal and will act on that stale snapshot once
+            // released.
+            let value = self.inner.load(key)?;
+            let mut gate = self.gate.lock().unwrap();
+            if gate.block_load {
+                gate.block_load = false;
+                gate.load_entered = true;
+                self.wake.notify_all();
+                while !gate.load_released {
+                    gate = self.wake.wait(gate).unwrap();
+                }
+            }
+            drop(gate);
+            Ok(value)
+        }
+
+        fn save(&self, key: &str, value: &[u8]) -> Result<(), crate::api::SecretError> {
+            let mut gate = self.gate.lock().unwrap();
+            gate.save_attempts += 1;
+            if gate.block_save {
+                gate.block_save = false;
+                self.wake.notify_all();
+                while !gate.save_released {
+                    gate = self.wake.wait(gate).unwrap();
+                }
+            }
+            drop(gate);
+            self.inner.save(key, value)
+        }
+
+        fn delete(&self, key: &str) -> Result<(), crate::api::SecretError> {
+            self.inner.delete(key)
+        }
+    }
+
+    async fn client_with_gated_state(
+        root: &std::path::Path,
+        server: &MockServer,
+    ) -> (AccountClient, Arc<GatedSecretStore>) {
+        let instance = instance(root);
+        let store = GatedSecretStore::new(Arc::new(MemorySecretStore::new()));
+        let secrets: Arc<dyn SecretStore> = store.clone();
+        let mut client = AccountClient::for_instance(instance, secrets.clone(), true, None)
+            .await
+            .unwrap();
+        client.api = server.url();
+        client.issuer = server.url().join("oidc").unwrap();
+        let account = signed_in_account(&client);
+        client
+            .save(&AccountState {
+                active: Some(active_session(&client, account)),
+                ..AccountState::default()
+            })
+            .unwrap();
+        (client, store)
     }
 
     /// The real account scope string of one test client.
@@ -1728,7 +2224,7 @@ mod tests {
         assert_ne!(revision, newer_revision);
 
         let outcome = client
-            .settle_registration(revision, &scope(&client), Ok(()))
+            .settle_registration(None, revision, &scope(&client), Ok(()))
             .await
             .unwrap();
         assert_eq!(
@@ -2726,5 +3222,1100 @@ mod tests {
         client.clear_push_state_local().unwrap();
         let after = load_state(&secrets).unwrap().push;
         assert!(after.account_scope.is_none());
+    }
+
+    /// BUG-113: a Host-removal clear that matched Host A on its unlocked read
+    /// must re-check under the journal lock. If focus switched to Host B while
+    /// the clear was between its read and its locked mutation, the clear for A
+    /// must neither drop B's binding nor send the DELETE that removes B's
+    /// Cloud row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn host_removal_does_not_clear_a_concurrently_installed_binding() {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let requests_for_server = Arc::clone(&requests);
+        let server = MockServer::start(Arc::new(move |request| {
+            requests_for_server
+                .lock()
+                .unwrap()
+                .push((request.method.clone(), request.path.clone()));
+            MockResponse::empty(204)
+        }))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, store) = client_with_gated_state(root.path(), &server).await;
+        let client = Arc::new(client);
+        let binding = |host: &str, route: &str, activity: &str| LiveActivityRegistrationInput {
+            host_id: host.to_owned(),
+            route_key: route.repeat(32),
+            activity_token: Some(token(activity)),
+            started_at_unix_ms: 1_000,
+        };
+        let bound = client
+            .set_live_activity_registration("device-1", "", Some(binding("host-1", "a", "a1")))
+            .await
+            .unwrap();
+        assert_eq!(
+            bound
+                .live_activity
+                .as_ref()
+                .map(|live| live.host_id.as_str()),
+            Some("host-1")
+        );
+        requests.lock().unwrap().clear();
+
+        // Pause the clear after its matching read has observed Host A.
+        store.arm_load();
+        let clear = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move {
+                client
+                    .clear_live_activity_for_host("device-1", "host-1")
+                    .await
+            })
+        };
+        store.await_load().await;
+
+        // Does the paused clear already hold `account.lock`? A clear that
+        // re-checks under the lock (fixed) does, so the focus switch cannot
+        // interleave and is serialized after it. A clear that matched outside
+        // the lock (bug) leaves the lock free, so the focus switch settles
+        // entirely before the stale match is acted on.
+        let probe = crate::security::device::ProfileLock::try_acquire(
+            &client.instance.runtime_dir(),
+            "account.lock",
+        );
+        let read_under_lock = probe.is_err();
+        drop(probe);
+        let switched;
+        if read_under_lock {
+            store.release_load();
+            let _cleared = clear.await.unwrap().unwrap();
+            switched = client
+                .set_live_activity_registration("device-1", "", Some(binding("host-2", "b", "b2")))
+                .await
+                .unwrap();
+        } else {
+            // The user switched focus to Host B before the clear mutated.
+            switched = client
+                .set_live_activity_registration("device-1", "", Some(binding("host-2", "b", "b2")))
+                .await
+                .unwrap();
+            store.release_load();
+            let _cleared = clear.await.unwrap().unwrap();
+        }
+        assert_eq!(
+            switched
+                .live_activity
+                .as_ref()
+                .map(|live| live.host_id.as_str()),
+            Some("host-2"),
+            "the focus switch to Host B settles"
+        );
+        assert!(!switched.sync_pending);
+        let final_status = client.push_status().unwrap();
+        assert_eq!(
+            final_status
+                .live_activity
+                .as_ref()
+                .map(|live| live.host_id.as_str()),
+            Some("host-2"),
+            "Host A's removal must not drop the binding concurrently installed for Host B"
+        );
+        assert!(!final_status.sync_pending);
+        assert!(final_status.last_error_code.is_none());
+        let persisted = store.persisted_push();
+        assert_eq!(
+            persisted
+                .live_activity
+                .as_ref()
+                .map(|live| live.host_id.as_str()),
+            Some("host-2"),
+            "the journal keeps Host B's binding"
+        );
+        assert!(!persisted.live_activity_pending);
+        let sent = requests.lock().unwrap().clone();
+        let last_put = sent
+            .iter()
+            .rposition(|(method, path)| {
+                method == "PUT" && path == "/api/v1/devices/device-1/live-activity"
+            })
+            .expect("the focus switch's PUT is sent");
+        assert!(
+            !sent
+                .iter()
+                .skip(last_put + 1)
+                .any(|(method, _)| method == "DELETE"),
+            "Host A's clear must not send a DELETE that removes Host B's Cloud row after B's PUT: {sent:?}"
+        );
+    }
+
+    /// BUG-112: Cloud's definitive `403 host_not_authorized` Live Activity
+    /// refusal (BUG-022 fence) must drop the binding and settle as rejected,
+    /// not stay pending as an authentication failure that every retry repeats.
+    #[tokio::test]
+    async fn host_not_authorized_live_activity_refusal_is_definitive_and_not_retried() {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let requests_for_server = Arc::clone(&requests);
+        let server = MockServer::start(Arc::new(move |request| {
+            requests_for_server
+                .lock()
+                .unwrap()
+                .push((request.method.clone(), request.path.clone()));
+            if request.path.ends_with("/live-activity") {
+                MockResponse::json(
+                    403,
+                    &serde_json::json!({
+                        "code": "host_not_authorized",
+                        "error": "Host is not served by this node"
+                    }),
+                )
+            } else {
+                MockResponse::empty(204)
+            }
+        }))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, _secrets) = client_with_state(root.path(), &server).await;
+        let registered = client
+            .set_push_registration("device-1", Some(push_input(&token("aa"))))
+            .await
+            .unwrap();
+        assert!(registered.registration_ready);
+
+        let binding = LiveActivityRegistrationInput {
+            host_id: "host-1".to_owned(),
+            route_key: "a".repeat(32),
+            activity_token: Some(token("bb")),
+            started_at_unix_ms: 1_000,
+        };
+        let status = client
+            .set_live_activity_registration("device-1", "", Some(binding))
+            .await
+            .unwrap();
+        assert!(
+            !status.sync_pending,
+            "a Host authorization refusal is definitive and must not stay pending"
+        );
+        assert_eq!(status.last_error_code.as_deref(), Some("rejected"));
+        assert!(
+            status.live_activity.is_none(),
+            "the refused binding is dropped instead of retried"
+        );
+        assert!(
+            status.registration_ready,
+            "the alert-registration leg is unaffected by the refused Live Activity leg"
+        );
+        let before = requests.lock().unwrap().len();
+        assert_eq!(before, 2);
+
+        let retried = client.retry_push_registration("device-1").await.unwrap();
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            before,
+            "a definitive refusal must not be re-sent by retry/Resume"
+        );
+        assert!(!retried.sync_pending);
+        assert_eq!(retried.last_error_code.as_deref(), Some("rejected"));
+        assert!(retried.live_activity.is_none());
+        let persisted = load_state(&_secrets).unwrap().push;
+        assert!(persisted.live_activity.is_none());
+        assert!(!persisted.live_activity_pending);
+        assert_eq!(persisted.live_activity_error.as_deref(), Some("rejected"));
+    }
+
+    /// BUG-112 counterpart on the alert-registration route, which shares the
+    /// same response mapping: a `403 host_not_authorized` problem body is a
+    /// definitive rejection, not a retryable authentication failure.
+    #[tokio::test]
+    async fn host_not_authorized_push_registration_refusal_is_definitive_and_not_retried() {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let requests_for_server = Arc::clone(&requests);
+        let server = MockServer::start(Arc::new(move |request| {
+            requests_for_server
+                .lock()
+                .unwrap()
+                .push((request.method.clone(), request.path.clone()));
+            if request.path.ends_with("/push-token") {
+                MockResponse::json(
+                    403,
+                    &serde_json::json!({
+                        "code": "host_not_authorized",
+                        "error": "Host is not served by this node"
+                    }),
+                )
+            } else {
+                MockResponse::empty(204)
+            }
+        }))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, secrets) = client_with_state(root.path(), &server).await;
+
+        let status = client
+            .set_push_registration("device-1", Some(push_input(&token("ac"))))
+            .await
+            .unwrap();
+        assert!(
+            !status.sync_pending,
+            "a Host authorization refusal is definitive and must not stay pending"
+        );
+        assert_eq!(status.last_error_code.as_deref(), Some("rejected"));
+        assert!(
+            status.registration.is_none(),
+            "the refused registration is dropped instead of retried"
+        );
+        assert!(!status.registration_ready);
+        let before = requests.lock().unwrap().len();
+        assert_eq!(before, 1);
+
+        let retried = client.retry_push_registration("device-1").await.unwrap();
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            before,
+            "a definitive refusal must not be re-sent by retry/Resume"
+        );
+        assert!(!retried.sync_pending);
+        assert_eq!(retried.last_error_code.as_deref(), Some("rejected"));
+        assert!(retried.registration.is_none());
+        let persisted = load_state(&secrets).unwrap().push;
+        assert!(persisted.registration.is_none());
+        assert!(!persisted.registration_pending);
+        assert_eq!(persisted.registration_error.as_deref(), Some("rejected"));
+    }
+
+    /// BUG-111: the supersession re-arm must be durable. When the older
+    /// in-flight registration request's future is dropped (process death or
+    /// cancellation) after the newer intent settled locally, and that older
+    /// request still lands on Cloud last, the journal must remember that the
+    /// newest token still owes Cloud a reconciling PUT. After a restart the
+    /// identical foreground republish must re-PUT instead of being a zero-
+    /// request no-op, and must not claim ready while reconciliation is owed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dropped_superseded_registration_round_trip_is_reconciled_after_restart() {
+        let token_a = token("a7");
+        let token_b = token("b8");
+        let last_token = Arc::new(std::sync::Mutex::new(None::<String>));
+        let last_for_server = Arc::clone(&last_token);
+        let a_in_flight = Arc::new(tokio::sync::Notify::new());
+        let a_in_flight_for_server = Arc::clone(&a_in_flight);
+        let release_a = Arc::new(tokio::sync::Notify::new());
+        let release_a_for_server = Arc::clone(&release_a);
+        let a_landed = Arc::new(tokio::sync::Notify::new());
+        let a_landed_for_server = Arc::clone(&a_landed);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let requests_for_server = Arc::clone(&requests);
+        let token_a_for_server = token_a.clone();
+        let server = MockServer::start_async(Arc::new(move |request| {
+            let last = Arc::clone(&last_for_server);
+            let a_in_flight = Arc::clone(&a_in_flight_for_server);
+            let release_a = Arc::clone(&release_a_for_server);
+            let a_landed = Arc::clone(&a_landed_for_server);
+            let requests = Arc::clone(&requests_for_server);
+            let token_a = token_a_for_server.clone();
+            Box::pin(async move {
+                if request.method == "PUT" && request.path.ends_with("/push-token") {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&request.body).unwrap_or_default();
+                    let token = body["deviceToken"].as_str().unwrap_or("").to_owned();
+                    if token == token_a {
+                        // Hold the older request's application until the newer
+                        // registration has already been applied and answered.
+                        a_in_flight.notify_one();
+                        release_a.notified().await;
+                    }
+                    let landed = token == token_a;
+                    *last.lock().expect("last token") = Some(token);
+                    if landed {
+                        a_landed.notify_one();
+                    }
+                }
+                MockResponse::empty(204)
+            })
+        }))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, secrets) = client_with_state(root.path(), &server).await;
+        let client = Arc::new(client);
+
+        // Older intent A (token T1) is in flight at Cloud.
+        let first = {
+            let client = Arc::clone(&client);
+            let token = token_a.clone();
+            tokio::spawn(async move {
+                client
+                    .set_push_registration("device-1", Some(push_input(&token)))
+                    .await
+            })
+        };
+        a_in_flight.notified().await;
+
+        // Newer intent B (token T2) confirms locally while A is still open.
+        let newer = client
+            .set_push_registration("device-1", Some(push_input(&token_b)))
+            .await
+            .unwrap();
+        assert!(
+            newer.registration_ready,
+            "the newer registration confirms locally while the older round trip is still tracked"
+        );
+
+        // The process dies / the older future is cancelled before A's response
+        // is applied. Cloud still applies A's older payload last.
+        first.abort();
+        let _ = first.await;
+        release_a.notify_one();
+        a_landed.notified().await;
+        assert_eq!(
+            last_token.lock().expect("last token").as_deref(),
+            Some(token_a.as_str()),
+            "the abandoned older request landed on Cloud last"
+        );
+
+        // Restart: a fresh client over the same persisted journal has no
+        // in-memory settlement callback for A, only the durable journal.
+        let mut restarted =
+            AccountClient::for_instance(Arc::clone(&client.instance), secrets.clone(), true, None)
+                .await
+                .unwrap();
+        restarted.api = server.url();
+        restarted.issuer = server.url().join("oidc").unwrap();
+        let journal = load_state(&secrets).unwrap().push;
+        assert_eq!(
+            journal
+                .registration
+                .as_ref()
+                .map(|registration| registration.device_token.as_str()),
+            Some(token_b.as_str()),
+            "the journal records the newest desired token"
+        );
+        let owed = restarted.push_status().unwrap();
+        assert!(
+            owed.sync_pending,
+            "an abandoned older round trip leaves a durable reconciliation owed"
+        );
+        assert!(
+            !owed.registration_ready,
+            "readiness must not suppress local fallback while reconciliation is owed"
+        );
+        assert!(owed.last_error_code.is_none());
+
+        // iOS re-registers APNs on activation and republishes the same T2.
+        let before = requests.load(Ordering::SeqCst);
+        let republished = restarted
+            .set_push_registration("device-1", Some(push_input(&token_b)))
+            .await
+            .unwrap();
+        assert_eq!(
+            last_token.lock().expect("last token").as_deref(),
+            Some(token_b.as_str()),
+            "the identical republish must re-PUT and leave Cloud holding the newest token"
+        );
+        assert_eq!(
+            requests.load(Ordering::SeqCst) - before,
+            1,
+            "exactly one reconciling PUT is issued"
+        );
+        assert!(republished.registration_ready);
+        assert!(!republished.sync_pending);
+        assert!(republished.last_error_code.is_none());
+        let settled = load_state(&secrets).unwrap().push;
+        assert!(!settled.registration_pending);
+        assert!(!settled.registration_reconcile);
+        assert_eq!(
+            settled
+                .registration
+                .as_ref()
+                .map(|registration| registration.device_token.as_str()),
+            Some(token_b.as_str())
+        );
+
+        // Once reconciled, retries are a zero-request no-op again.
+        let after = requests.load(Ordering::SeqCst);
+        let retried = restarted.retry_push_registration("device-1").await.unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), after);
+        assert!(retried.registration_ready);
+        assert!(!retried.sync_pending);
+    }
+
+    /// BUG-111 symmetric Live Activity case: an older bind is abandoned before
+    /// its settlement but lands on Cloud after the newer bind, so the durable
+    /// journal owes a reconciling Live Activity PUT across restart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dropped_superseded_live_activity_round_trip_is_reconciled_after_restart() {
+        let token_a = token("c9");
+        let token_b = token("da");
+        let route_a = "a".repeat(32);
+        let route_b = "b".repeat(32);
+        let last_token = Arc::new(std::sync::Mutex::new(None::<String>));
+        let last_for_server = Arc::clone(&last_token);
+        let a_in_flight = Arc::new(tokio::sync::Notify::new());
+        let a_in_flight_for_server = Arc::clone(&a_in_flight);
+        let release_a = Arc::new(tokio::sync::Notify::new());
+        let release_a_for_server = Arc::clone(&release_a);
+        let a_landed = Arc::new(tokio::sync::Notify::new());
+        let a_landed_for_server = Arc::clone(&a_landed);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let requests_for_server = Arc::clone(&requests);
+        let token_a_for_server = token_a.clone();
+        let server = MockServer::start_async(Arc::new(move |request| {
+            let last = Arc::clone(&last_for_server);
+            let a_in_flight = Arc::clone(&a_in_flight_for_server);
+            let release_a = Arc::clone(&release_a_for_server);
+            let a_landed = Arc::clone(&a_landed_for_server);
+            let requests = Arc::clone(&requests_for_server);
+            let token_a = token_a_for_server.clone();
+            Box::pin(async move {
+                if request.method == "PUT" && request.path.ends_with("/live-activity") {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&request.body).unwrap_or_default();
+                    let token = body["activityToken"].as_str().unwrap_or("").to_owned();
+                    if token == token_a {
+                        a_in_flight.notify_one();
+                        release_a.notified().await;
+                    }
+                    let landed = token == token_a;
+                    *last.lock().expect("last token") = Some(token);
+                    if landed {
+                        a_landed.notify_one();
+                    }
+                }
+                MockResponse::empty(204)
+            })
+        }))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, secrets) = client_with_state(root.path(), &server).await;
+        let client = Arc::new(client);
+        let binding = |route: &str, activity: &str| LiveActivityRegistrationInput {
+            host_id: "host-1".to_owned(),
+            route_key: route.to_owned(),
+            activity_token: Some(token(activity)),
+            started_at_unix_ms: 1_000,
+        };
+        let binding_a = binding(&route_a, "c9");
+        let binding_b = binding(&route_b, "da");
+
+        let first = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move {
+                client
+                    .set_live_activity_registration("device-1", "", Some(binding_a))
+                    .await
+            })
+        };
+        a_in_flight.notified().await;
+
+        let newer = client
+            .set_live_activity_registration("device-1", "", Some(binding_b))
+            .await
+            .unwrap();
+        assert_eq!(
+            newer
+                .live_activity
+                .as_ref()
+                .map(|live| live.route_key.as_str()),
+            Some(route_b.as_str()),
+            "the newer binding confirms locally"
+        );
+
+        // The older bind's future is dropped before its response is applied,
+        // yet Cloud still applies the older binding last.
+        first.abort();
+        let _ = first.await;
+        release_a.notify_one();
+        a_landed.notified().await;
+        assert_eq!(
+            last_token.lock().expect("last token").as_deref(),
+            Some(token_a.as_str()),
+            "the abandoned older Live Activity request landed on Cloud last"
+        );
+
+        let mut restarted =
+            AccountClient::for_instance(Arc::clone(&client.instance), secrets.clone(), true, None)
+                .await
+                .unwrap();
+        restarted.api = server.url();
+        restarted.issuer = server.url().join("oidc").unwrap();
+        let owed = restarted.push_status().unwrap();
+        assert!(
+            owed.sync_pending,
+            "an abandoned older Live Activity round trip leaves a durable reconciliation owed"
+        );
+        assert_eq!(
+            owed.live_activity
+                .as_ref()
+                .map(|live| live.route_key.as_str()),
+            Some(route_b.as_str())
+        );
+        assert!(owed.last_error_code.is_none());
+
+        let before = requests.load(Ordering::SeqCst);
+        let republished = restarted
+            .set_live_activity_registration("device-1", "", Some(binding(&route_b, "da")))
+            .await
+            .unwrap();
+        assert_eq!(
+            last_token.lock().expect("last token").as_deref(),
+            Some(token_b.as_str()),
+            "the identical binding must re-PUT and leave Cloud holding the newest binding"
+        );
+        assert_eq!(
+            requests.load(Ordering::SeqCst) - before,
+            1,
+            "exactly one reconciling Live Activity PUT is issued"
+        );
+        assert!(!republished.sync_pending);
+        assert!(republished.last_error_code.is_none());
+        assert_eq!(
+            republished
+                .live_activity
+                .as_ref()
+                .map(|live| live.route_key.as_str()),
+            Some(route_b.as_str())
+        );
+        let settled = load_state(&secrets).unwrap().push;
+        assert!(!settled.live_activity_pending);
+        assert!(!settled.live_activity_reconcile);
+        assert_eq!(
+            settled
+                .live_activity
+                .as_ref()
+                .map(|live| live.route_key.as_str()),
+            Some(route_b.as_str())
+        );
+
+        let after = requests.load(Ordering::SeqCst);
+        let retried = restarted.retry_push_registration("device-1").await.unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), after);
+        assert!(!retried.sync_pending);
+    }
+
+    /// BUG-114: an in-flight flush settlement that loaded the pending journal
+    /// before sign-out/revocation cleanup must not save its stale snapshot
+    /// after the cleared journal and resurrect it. The clear must serialize on
+    /// the same `account.lock` (waiting for the settlement and clearing after
+    /// it), or fail closed instead of writing a cleared snapshot unsynchronized.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cleanup_during_an_in_flight_flush_settlement_does_not_resurrect_the_journal() {
+        let server = MockServer::start(Arc::new(|_request| MockResponse::empty(204))).await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, store) = client_with_gated_state(root.path(), &server).await;
+        let client = Arc::new(client);
+        let secrets: Arc<dyn SecretStore> = store.clone();
+        client
+            .set_push_registration("device-1", Some(push_input(&token("e4"))))
+            .await
+            .unwrap();
+
+        // Put the journal back into the pending state a transport failure
+        // leaves behind, so the next retry opens a flush and settles it.
+        let mut state = load_state(&secrets).unwrap();
+        assert!(!state.push.is_empty());
+        state.push.registration_pending = true;
+        client.save(&state).unwrap();
+
+        // Pause the settlement after it loaded the pending journal (while it
+        // holds `account.lock`) just before it saves the settled journal.
+        store.arm_save();
+        let retry = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move { client.retry_push_registration("device-1").await })
+        };
+        assert!(
+            store.wait_for_save_attempts(1, Duration::from_secs(2)),
+            "the flush settlement reaches its save and is paused there"
+        );
+
+        // Sign-out / revocation cleanup runs while the settlement is paused.
+        // A lock-free clear spins ~2s on the held lock and then still saves
+        // its cleared snapshot, after which the paused settlement overwrites
+        // it with the stale registered journal. A serialized clear cannot save
+        // until the settlement finishes.
+        let cleanup = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move { client.cleanup_push_registration(Some("device-1")).await })
+        };
+        let cleared_while_settlement_paused =
+            store.wait_for_save_attempts(2, Duration::from_millis(3_000));
+        store.release_save();
+        let _settled = retry.await.unwrap().unwrap();
+        cleanup.await.unwrap().unwrap();
+
+        let final_state = store.persisted_push();
+        assert!(
+            final_state.is_empty() && final_state.account_scope.is_none(),
+            "the identity-reset journal clear must win over an in-flight flush settlement \
+             (a second save happened while the settlement was paused: {cleared_while_settlement_paused}); \
+             final journal: registration={} pending={} scope={:?}",
+            final_state.registration.is_some(),
+            final_state.registration_pending,
+            final_state.account_scope,
+        );
+    }
+
+    /// D-PUSH-1 / BUG-111: the older in-flight registration request is dropped
+    /// BEFORE the newer request settles. The newer claim cannot clear the debt
+    /// just because the older claim disappeared: its request may still land on
+    /// Cloud last. The debt must survive a restart and heal on the next
+    /// identical republish with one reconciling PUT.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dropped_older_registration_round_trip_before_the_newer_settles_is_reconciled() {
+        let token_a = token("a9");
+        let token_b = token("ba");
+        let last_token = Arc::new(std::sync::Mutex::new(None::<String>));
+        let last_for_server = Arc::clone(&last_token);
+        let a_in_flight = Arc::new(tokio::sync::Notify::new());
+        let a_in_flight_for_server = Arc::clone(&a_in_flight);
+        let release_a = Arc::new(tokio::sync::Notify::new());
+        let release_a_for_server = Arc::clone(&release_a);
+        let a_landed = Arc::new(tokio::sync::Notify::new());
+        let a_landed_for_server = Arc::clone(&a_landed);
+        let c2_applied = Arc::new(tokio::sync::Notify::new());
+        let c2_applied_for_server = Arc::clone(&c2_applied);
+        let release_c2 = Arc::new(tokio::sync::Notify::new());
+        let release_c2_for_server = Arc::clone(&release_c2);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let requests_for_server = Arc::clone(&requests);
+        let t2_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let t2_held_for_server = Arc::clone(&t2_held);
+        let token_a_for_server = token_a.clone();
+        let server = MockServer::start_async(Arc::new(move |request| {
+            let last = Arc::clone(&last_for_server);
+            let a_in_flight = Arc::clone(&a_in_flight_for_server);
+            let release_a = Arc::clone(&release_a_for_server);
+            let a_landed = Arc::clone(&a_landed_for_server);
+            let c2_applied = Arc::clone(&c2_applied_for_server);
+            let release_c2 = Arc::clone(&release_c2_for_server);
+            let requests = Arc::clone(&requests_for_server);
+            let t2_held = Arc::clone(&t2_held_for_server);
+            let token_a = token_a_for_server.clone();
+            Box::pin(async move {
+                if request.method == "PUT" && request.path.ends_with("/push-token") {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&request.body).unwrap_or_default();
+                    let token = body["deviceToken"].as_str().unwrap_or("").to_owned();
+                    if token == token_a {
+                        // Older request: hold its application at Cloud until
+                        // after the newer request has settled locally.
+                        a_in_flight.notify_one();
+                        release_a.notified().await;
+                        *last.lock().expect("last token") = Some(token);
+                        a_landed.notify_one();
+                        return MockResponse::empty(204);
+                    }
+                    if !t2_held.swap(true, Ordering::SeqCst) {
+                        // First newer PUT: apply it at Cloud, then hold the
+                        // response so the test can drop the older task before
+                        // this newer claim settles.
+                        *last.lock().expect("last token") = Some(token);
+                        c2_applied.notify_one();
+                        release_c2.notified().await;
+                        return MockResponse::empty(204);
+                    }
+                    *last.lock().expect("last token") = Some(token);
+                }
+                MockResponse::empty(204)
+            })
+        }))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, secrets) = client_with_state(root.path(), &server).await;
+        let client = Arc::new(client);
+
+        let first = {
+            let client = Arc::clone(&client);
+            let token = token_a.clone();
+            tokio::spawn(async move {
+                client
+                    .set_push_registration("device-1", Some(push_input(&token)))
+                    .await
+            })
+        };
+        a_in_flight.notified().await;
+
+        let newer = {
+            let client = Arc::clone(&client);
+            let token = token_b.clone();
+            tokio::spawn(async move {
+                client
+                    .set_push_registration("device-1", Some(push_input(&token)))
+                    .await
+            })
+        };
+        c2_applied.notified().await;
+
+        // The older task is cancelled while its request is still held at Cloud
+        // and before the newer claim has settled.
+        first.abort();
+        let _ = first.await;
+        release_c2.notify_one();
+        let newer_status = newer.await.unwrap().unwrap();
+        assert!(
+            newer_status.sync_pending,
+            "the newer claim must not clear the debt just because the older claim was dropped"
+        );
+        assert!(
+            !newer_status.registration_ready,
+            "readiness must not be claimed while the dropped older request is unreconciled"
+        );
+        assert!(newer_status.last_error_code.is_none());
+        let owed_journal = load_state(&secrets).unwrap().push;
+        assert!(!owed_journal.registration_pending);
+        assert!(
+            owed_journal.registration_reconcile,
+            "the durable reconcile debt stays armed after the newer claim settles"
+        );
+
+        // The dropped older request still reaches Cloud last, leaving the
+        // stale token T1 there.
+        release_a.notify_one();
+        a_landed.notified().await;
+        assert_eq!(
+            last_token.lock().expect("last token").as_deref(),
+            Some(token_a.as_str()),
+            "the dropped older request landed on Cloud last"
+        );
+
+        // Restart: a fresh client over the same journal still owes the debt.
+        let mut restarted =
+            AccountClient::for_instance(Arc::clone(&client.instance), secrets.clone(), true, None)
+                .await
+                .unwrap();
+        restarted.api = server.url();
+        restarted.issuer = server.url().join("oidc").unwrap();
+        let owed = restarted.push_status().unwrap();
+        assert!(owed.sync_pending);
+        assert!(!owed.registration_ready);
+        assert!(owed.last_error_code.is_none());
+
+        // The next identical foreground republish re-asserts T2 and clears the
+        // debt with one fresh PUT.
+        let before = requests.load(Ordering::SeqCst);
+        let republished = restarted
+            .set_push_registration("device-1", Some(push_input(&token_b)))
+            .await
+            .unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst) - before, 1);
+        assert_eq!(
+            last_token.lock().expect("last token").as_deref(),
+            Some(token_b.as_str()),
+            "Cloud must hold the newest token after the reconciling PUT"
+        );
+        assert!(republished.registration_ready);
+        assert!(!republished.sync_pending);
+        assert!(republished.last_error_code.is_none());
+        let settled = load_state(&secrets).unwrap().push;
+        assert!(!settled.registration_pending);
+        assert!(!settled.registration_reconcile);
+
+        // Steady state: a following retry is a zero-request no-op.
+        let after = requests.load(Ordering::SeqCst);
+        let retried = restarted.retry_push_registration("device-1").await.unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), after);
+        assert!(retried.registration_ready);
+        assert!(!retried.sync_pending);
+    }
+
+    /// D-PUSH-1 / BUG-111 Live Activity mirror: the older in-flight bind is
+    /// dropped before the newer bind's claim settles. The debt must stay armed
+    /// and a later identical bind must re-PUT once and clear it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dropped_older_live_activity_round_trip_before_the_newer_settles_is_reconciled() {
+        let token_a = token("a1");
+        let token_b = token("b2");
+        let route_a = "a".repeat(32);
+        let route_b = "b".repeat(32);
+        let last_token = Arc::new(std::sync::Mutex::new(None::<String>));
+        let last_for_server = Arc::clone(&last_token);
+        let a_in_flight = Arc::new(tokio::sync::Notify::new());
+        let a_in_flight_for_server = Arc::clone(&a_in_flight);
+        let release_a = Arc::new(tokio::sync::Notify::new());
+        let release_a_for_server = Arc::clone(&release_a);
+        let a_landed = Arc::new(tokio::sync::Notify::new());
+        let a_landed_for_server = Arc::clone(&a_landed);
+        let c2_applied = Arc::new(tokio::sync::Notify::new());
+        let c2_applied_for_server = Arc::clone(&c2_applied);
+        let release_c2 = Arc::new(tokio::sync::Notify::new());
+        let release_c2_for_server = Arc::clone(&release_c2);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let requests_for_server = Arc::clone(&requests);
+        let t2_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let t2_held_for_server = Arc::clone(&t2_held);
+        let token_a_for_server = token_a.clone();
+        let server = MockServer::start_async(Arc::new(move |request| {
+            let last = Arc::clone(&last_for_server);
+            let a_in_flight = Arc::clone(&a_in_flight_for_server);
+            let release_a = Arc::clone(&release_a_for_server);
+            let a_landed = Arc::clone(&a_landed_for_server);
+            let c2_applied = Arc::clone(&c2_applied_for_server);
+            let release_c2 = Arc::clone(&release_c2_for_server);
+            let requests = Arc::clone(&requests_for_server);
+            let t2_held = Arc::clone(&t2_held_for_server);
+            let token_a = token_a_for_server.clone();
+            Box::pin(async move {
+                if request.method == "PUT" && request.path.ends_with("/live-activity") {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&request.body).unwrap_or_default();
+                    let token = body["activityToken"].as_str().unwrap_or("").to_owned();
+                    if token == token_a {
+                        a_in_flight.notify_one();
+                        release_a.notified().await;
+                        *last.lock().expect("last token") = Some(token);
+                        a_landed.notify_one();
+                        return MockResponse::empty(204);
+                    }
+                    if !t2_held.swap(true, Ordering::SeqCst) {
+                        *last.lock().expect("last token") = Some(token);
+                        c2_applied.notify_one();
+                        release_c2.notified().await;
+                        return MockResponse::empty(204);
+                    }
+                    *last.lock().expect("last token") = Some(token);
+                }
+                MockResponse::empty(204)
+            })
+        }))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, secrets) = client_with_state(root.path(), &server).await;
+        let client = Arc::new(client);
+        let binding = |route: &str, activity: &str| LiveActivityRegistrationInput {
+            host_id: "host-1".to_owned(),
+            route_key: route.to_owned(),
+            activity_token: Some(token(activity)),
+            started_at_unix_ms: 1_000,
+        };
+
+        let first = {
+            let client = Arc::clone(&client);
+            let input = binding(&route_a, "a1");
+            tokio::spawn(async move {
+                client
+                    .set_live_activity_registration("device-1", "", Some(input))
+                    .await
+            })
+        };
+        a_in_flight.notified().await;
+
+        let newer = {
+            let client = Arc::clone(&client);
+            let input = binding(&route_b, "b2");
+            tokio::spawn(async move {
+                client
+                    .set_live_activity_registration("device-1", "", Some(input))
+                    .await
+            })
+        };
+        c2_applied.notified().await;
+
+        first.abort();
+        let _ = first.await;
+        release_c2.notify_one();
+        let newer_status = newer.await.unwrap().unwrap();
+        assert!(
+            newer_status.sync_pending,
+            "the newer Live Activity claim must not clear the debt after the older claim was dropped"
+        );
+        assert_eq!(
+            newer_status
+                .live_activity
+                .as_ref()
+                .map(|live| live.route_key.as_str()),
+            Some(route_b.as_str())
+        );
+        assert!(newer_status.last_error_code.is_none());
+        let owed_journal = load_state(&secrets).unwrap().push;
+        assert!(!owed_journal.live_activity_pending);
+        assert!(owed_journal.live_activity_reconcile);
+
+        release_a.notify_one();
+        a_landed.notified().await;
+        assert_eq!(
+            last_token.lock().expect("last token").as_deref(),
+            Some(token_a.as_str()),
+            "the dropped older Live Activity request landed on Cloud last"
+        );
+
+        let mut restarted =
+            AccountClient::for_instance(Arc::clone(&client.instance), secrets.clone(), true, None)
+                .await
+                .unwrap();
+        restarted.api = server.url();
+        restarted.issuer = server.url().join("oidc").unwrap();
+        let owed = restarted.push_status().unwrap();
+        assert!(owed.sync_pending);
+        assert_eq!(
+            owed.live_activity
+                .as_ref()
+                .map(|live| live.route_key.as_str()),
+            Some(route_b.as_str())
+        );
+        assert!(owed.last_error_code.is_none());
+
+        let before = requests.load(Ordering::SeqCst);
+        let republished = restarted
+            .set_live_activity_registration("device-1", "", Some(binding(&route_b, "b2")))
+            .await
+            .unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst) - before, 1);
+        assert_eq!(
+            last_token.lock().expect("last token").as_deref(),
+            Some(token_b.as_str()),
+            "Cloud must hold the newest activity binding after the reconciling PUT"
+        );
+        assert!(!republished.sync_pending);
+        assert!(republished.last_error_code.is_none());
+        let settled = load_state(&secrets).unwrap().push;
+        assert!(!settled.live_activity_pending);
+        assert!(!settled.live_activity_reconcile);
+
+        let after = requests.load(Ordering::SeqCst);
+        let retried = restarted.retry_push_registration("device-1").await.unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), after);
+        assert!(!retried.sync_pending);
+    }
+
+    /// D-PUSH-2 / BUG-113: the Host-removal Live Activity clear must arm the
+    /// durable reconcile debt when an older in-flight bind for the removed Host
+    /// is still outstanding (alive or dropped). Otherwise that older PUT could
+    /// re-create the removed Host's Cloud binding after the clear's DELETE
+    /// while the local journal is None + settled and re-issuing the clear is a
+    /// no-op. With the debt armed, re-issuing the same clear (or retry) sends
+    /// another DELETE and heals Cloud even after a restart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dropped_older_live_activity_bind_for_a_removed_host_is_reconciled_after_clear() {
+        let token_a = token("ca");
+        let route_a = "c".repeat(32);
+        let a_in_flight = Arc::new(tokio::sync::Notify::new());
+        let a_in_flight_for_server = Arc::clone(&a_in_flight);
+        let release_a = Arc::new(tokio::sync::Notify::new());
+        let release_a_for_server = Arc::clone(&release_a);
+        let a_landed = Arc::new(tokio::sync::Notify::new());
+        let a_landed_for_server = Arc::clone(&a_landed);
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let deletes_for_server = Arc::clone(&deletes);
+        let last_action = Arc::new(std::sync::Mutex::new(None::<String>));
+        let last_for_server = Arc::clone(&last_action);
+        let server = MockServer::start_async(Arc::new(move |request| {
+            let a_in_flight = Arc::clone(&a_in_flight_for_server);
+            let release_a = Arc::clone(&release_a_for_server);
+            let a_landed = Arc::clone(&a_landed_for_server);
+            let deletes = Arc::clone(&deletes_for_server);
+            let last = Arc::clone(&last_for_server);
+            Box::pin(async move {
+                if request.method == "PUT" && request.path.ends_with("/live-activity") {
+                    // Hold the older bind's application at Cloud; it lands
+                    // only when released, potentially after the clear's DELETE.
+                    a_in_flight.notify_one();
+                    release_a.notified().await;
+                    *last.lock().expect("last action") = Some("PUT:host-1".to_owned());
+                    a_landed.notify_one();
+                } else if request.method == "DELETE" && request.path.ends_with("/live-activity") {
+                    deletes.fetch_add(1, Ordering::SeqCst);
+                    *last.lock().expect("last action") = Some("DELETE".to_owned());
+                }
+                MockResponse::empty(204)
+            })
+        }))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (client, secrets) = client_with_state(root.path(), &server).await;
+        let client = Arc::new(client);
+        let binding = LiveActivityRegistrationInput {
+            host_id: "host-1".to_owned(),
+            route_key: route_a,
+            activity_token: Some(token_a),
+            started_at_unix_ms: 1_000,
+        };
+
+        let older = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move {
+                client
+                    .set_live_activity_registration("device-1", "", Some(binding))
+                    .await
+            })
+        };
+        a_in_flight.notified().await;
+
+        // Host removal drops the in-flight bind task before it settles. Its
+        // Cloud request is still held and can land after the clear's DELETE.
+        older.abort();
+        let _ = older.await;
+        let cleared = client
+            .clear_live_activity_for_host("device-1", "host-1")
+            .await
+            .unwrap();
+        assert!(
+            cleared.live_activity.is_none(),
+            "the removed Host's binding is cleared locally"
+        );
+        assert!(
+            cleared.sync_pending,
+            "the clear must arm the durable reconcile debt while the older bind may still land"
+        );
+        assert_eq!(
+            deletes.load(Ordering::SeqCst),
+            1,
+            "the clear sends its DELETE once"
+        );
+        let owed_journal = load_state(&secrets).unwrap().push;
+        assert!(owed_journal.live_activity.is_none());
+        assert!(!owed_journal.live_activity_pending);
+        assert!(owed_journal.live_activity_reconcile);
+
+        // The dropped older PUT lands last and re-creates the removed Host's
+        // binding on Cloud while the local journal says None + settled.
+        release_a.notify_one();
+        a_landed.notified().await;
+        assert_eq!(
+            last_action.lock().expect("last action").as_deref(),
+            Some("PUT:host-1"),
+            "the older bind landed on Cloud after the clear's DELETE"
+        );
+
+        // Restart: the debt is durable, and re-issuing the same Host-removal
+        // clear is no longer a no-op: it sends a fresh DELETE and heals Cloud.
+        let mut restarted =
+            AccountClient::for_instance(Arc::clone(&client.instance), secrets.clone(), true, None)
+                .await
+                .unwrap();
+        restarted.api = server.url();
+        restarted.issuer = server.url().join("oidc").unwrap();
+        let owed = restarted.push_status().unwrap();
+        assert!(owed.sync_pending);
+        assert!(owed.live_activity.is_none());
+        assert!(owed.last_error_code.is_none());
+
+        let healed = restarted
+            .clear_live_activity_for_host("device-1", "host-1")
+            .await
+            .unwrap();
+        assert_eq!(
+            deletes.load(Ordering::SeqCst),
+            2,
+            "re-issuing the same clear must re-DELETE while reconciliation is owed"
+        );
+        assert_eq!(
+            last_action.lock().expect("last action").as_deref(),
+            Some("DELETE")
+        );
+        assert!(!healed.sync_pending);
+        assert!(healed.live_activity.is_none());
+        assert!(healed.last_error_code.is_none());
+        let settled = load_state(&secrets).unwrap().push;
+        assert!(!settled.live_activity_reconcile);
+        assert!(!settled.live_activity_pending);
+        assert!(settled.live_activity.is_none());
+
+        // Steady state after healing: another retry/clear sends nothing.
+        let after = deletes.load(Ordering::SeqCst);
+        let retried = restarted.retry_push_registration("device-1").await.unwrap();
+        assert_eq!(deletes.load(Ordering::SeqCst), after);
+        assert!(!retried.sync_pending);
     }
 }

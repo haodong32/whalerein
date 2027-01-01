@@ -343,6 +343,16 @@ async fn expect_no_content(response: reqwest::Response) -> Result<(), AccountErr
         .map(|problem| problem.code);
     Err(match code.as_deref() {
         Some("client_upgrade_required") => AccountError::Protocol,
+        // Cloud's Host-removal fence (BUG-022) refuses a push write for a Host
+        // whose removal is in progress or committed with this problem code.
+        // That is a definitive rejection of the push intent, not a dead or
+        // unauthorized App session: mapping it to `Unauthorized` would keep
+        // the journal pending as an authentication failure and replay the PUT
+        // on every foreground/retry while the session is perfectly valid.
+        // Bare 403 responses without this code keep the authentication arm.
+        Some("host_not_authorized") => AccountError::InvalidInput(
+            "the host is not authorized for this push registration".into(),
+        ),
         Some("device_not_found" | "client_not_found") => AccountError::NotFound,
         _ if status == StatusCode::UPGRADE_REQUIRED => AccountError::Protocol,
         _ if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN => {

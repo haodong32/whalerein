@@ -901,6 +901,14 @@ pub trait CoreBackend: Send + Sync + 'static {
     ) -> BoxFuture<'_, CoreResult<CloudAuthAttemptInfo>> {
         Box::pin(async { Err(crate::api::CoreError::Unsupported) })
     }
+    /// Whether durable local Core state holds a pending native auth attempt
+    /// that a cold restart must recover before starting a new one.
+    ///
+    /// Additive default: fake/read-only/scenario backends have no durable
+    /// pending attempt, so they keep their previous start behavior.
+    fn cloud_auth_has_pending_attempt(&self) -> BoxFuture<'_, CoreResult<bool>> {
+        Box::pin(async { Ok(false) })
+    }
     /// Recover a lost exchange from the pending attempt credential.
     fn cloud_auth_recover(&self) -> BoxFuture<'_, CoreResult<CloudAccountProfile>> {
         Box::pin(async { Err(crate::api::CoreError::Unsupported) })
