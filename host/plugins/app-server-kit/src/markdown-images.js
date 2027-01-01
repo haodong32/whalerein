@@ -9,6 +9,10 @@ const MAX_DEFAULT_ENTRIES = 256
 const MAX_DEFAULT_IMAGE_BYTES = 20 * 1024 * 1024
 const MAX_IMAGES_PER_MESSAGE = 16
 const STREAM_CHUNK_BYTES = 64 * 1024
+// Bounded prefix inspected for intrinsic dimensions while the whole file streams
+// through SHA-256. Large JPEG EXIF/ICC metadata can push SOF past 64 KiB; files
+// whose SOF/HEIF metadata lies beyond this window promote without dimensions.
+const INSPECT_HEADER_BYTES = 512 * 1024
 const OPEN_NOFOLLOW_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)
 const IS_WIN32 = process.platform === 'win32'
 
@@ -20,11 +24,11 @@ const IMAGE_EXTENSIONS = new Set([
   '.gif',
   '.heic',
   '.heif',
+  '.avif',
 ])
 
-const HEIC_BRANDS = new Set(['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1', 'avif'])
-
-const FENCE_OPEN = /^\s*(`{3,}|~{3,})/
+const HEIC_BRANDS = new Set(['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1'])
+const AVIF_BRANDS = new Set(['avif', 'avis'])
 
 /**
  * Verifies real binary raster image magic bytes so renamed non-image files
@@ -62,9 +66,313 @@ export function detectRasterMediaType(header) {
     header[4] === 0x66 && header[5] === 0x74 && header[6] === 0x79 && header[7] === 0x70
   ) {
     const brand = header.subarray(8, 12).toString('ascii')
+    if (AVIF_BRANDS.has(brand)) return 'image/avif'
+    // Generic HEIF major brands (`mif1`/`msf1`) are also used by AVIF files
+    // that list `avif` in their compatible-brands list.
+    if (brand === 'mif1' || brand === 'msf1') {
+      const ftypSize = header.readUInt32BE(0)
+      const limit = ftypSize >= 16 ? Math.min(ftypSize, header.length) : Math.min(16, header.length)
+      for (let offset = 16; offset + 4 <= limit; offset += 4) {
+        const compatible = header.toString('latin1', offset, offset + 4)
+        if (AVIF_BRANDS.has(compatible)) return 'image/avif'
+      }
+    }
     if (HEIC_BRANDS.has(brand)) return 'image/heic'
   }
   return null
+}
+
+const MAX_RASTER_DIMENSION = 0x7fffffff
+
+function normalizeRasterDimensions(width, height) {
+  if (!Number.isInteger(width) || !Number.isInteger(height)) return null
+  if (width <= 0 || height <= 0 || width > MAX_RASTER_DIMENSION || height > MAX_RASTER_DIMENSION) return null
+  return { width, height }
+}
+
+function readPngDimensions(header) {
+  if (header.length < 24) return null
+  if (header.toString('latin1', 12, 16) !== 'IHDR') return null
+  return normalizeRasterDimensions(header.readUInt32BE(16), header.readUInt32BE(20))
+}
+
+function readGifDimensions(header) {
+  if (header.length < 10) return null
+  return normalizeRasterDimensions(header.readUInt16LE(6), header.readUInt16LE(8))
+}
+
+const JPEG_SOF_MARKERS = new Set([
+  0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf,
+])
+
+/**
+ * Walks JPEG marker segments (skipping APPn/COM/DQT and other payloads by their
+ * declared length) until the first SOF carries the frame dimensions.
+ */
+function readJpegDimensions(header) {
+  let offset = 2
+  while (offset + 4 <= header.length) {
+    if (header[offset] !== 0xff) return null
+    let markerOffset = offset + 1
+    while (markerOffset < header.length && header[markerOffset] === 0xff) markerOffset += 1
+    if (markerOffset >= header.length) return null
+    const marker = header[markerOffset]
+    // EOI or start-of-scan before any SOF: no dimensions to read.
+    if (marker === 0xd9 || marker === 0xda) return null
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+      offset = markerOffset + 1
+      continue
+    }
+    if (markerOffset + 3 > header.length) return null
+    const segmentLength = header.readUInt16BE(markerOffset + 1)
+    if (segmentLength < 2) return null
+    if (JPEG_SOF_MARKERS.has(marker)) {
+      if (markerOffset + 8 > header.length) return null
+      const height = header.readUInt16BE(markerOffset + 4)
+      const width = header.readUInt16BE(markerOffset + 6)
+      return normalizeRasterDimensions(width, height)
+    }
+    offset = markerOffset + 1 + segmentLength
+  }
+  return null
+}
+
+function readWebpDimensions(header) {
+  const fourcc = header.toString('latin1', 12, 16)
+  if (fourcc === 'VP8X') {
+    if (header.length < 30 || header.readUInt32LE(16) < 10) return null
+    const width = 1 + (header[24] | (header[25] << 8) | (header[26] << 16))
+    const height = 1 + (header[27] | (header[28] << 8) | (header[29] << 16))
+    return normalizeRasterDimensions(width, height)
+  }
+  if (fourcc === 'VP8 ') {
+    if (header.length < 30 || header.readUInt32LE(16) < 10) return null
+    // Key-frame flag is bit 0 of the frame tag; then the 9d 01 2a start code.
+    if (
+      (header[20] & 1) !== 0 || header[23] !== 0x9d || header[24] !== 0x01 || header[25] !== 0x2a
+    ) {
+      return null
+    }
+    return normalizeRasterDimensions(header.readUInt16LE(26) & 0x3fff, header.readUInt16LE(28) & 0x3fff)
+  }
+  if (fourcc === 'VP8L') {
+    if (header.length < 25 || header.readUInt32LE(16) < 5 || header[20] !== 0x2f) return null
+    const bits = header.readUInt32LE(21)
+    // Bits 29-31 are the version; bit 28 is alpha_is_used and must not reject.
+    if ((bits >>> 29) !== 0) return null
+    return normalizeRasterDimensions((bits & 0x3fff) + 1, ((bits >>> 14) & 0x3fff) + 1)
+  }
+  return null
+}
+
+function readIsoBox(buffer, offset, limit) {
+  if (offset + 8 > limit) return null
+  const size32 = buffer.readUInt32BE(offset)
+  const type = buffer.toString('latin1', offset + 4, offset + 8)
+  let headerSize = 8
+  let size = size32
+  if (size32 === 1) {
+    if (offset + 16 > limit) return null
+    const large = buffer.readBigUInt64BE(offset + 8)
+    if (large > BigInt(Number.MAX_SAFE_INTEGER)) return null
+    size = Number(large)
+    headerSize = 16
+  } else if (size32 === 0) {
+    size = limit - offset
+  }
+  if (size < headerSize) return null
+  const declaredEnd = offset + size
+  return {
+    type,
+    start: offset,
+    headerSize,
+    end: Math.min(declaredEnd, limit),
+    complete: declaredEnd <= limit,
+  }
+}
+
+function findIsoBox(buffer, start, end, wantedType) {
+  let offset = start
+  while (offset + 8 <= end) {
+    const box = readIsoBox(buffer, offset, end)
+    if (!box) return null
+    if (box.type === wantedType) return box
+    if (!box.complete) return null
+    offset = box.end
+  }
+  return null
+}
+
+function readIsoPitm(buffer, box) {
+  const payload = box.start + box.headerSize
+  if (payload + 4 > box.end) return null
+  if (buffer[payload] === 0) {
+    if (payload + 6 > box.end) return null
+    return buffer.readUInt16BE(payload + 4)
+  }
+  if (payload + 8 > box.end) return null
+  return buffer.readUInt32BE(payload + 4)
+}
+
+function readIsoIspe(buffer, box) {
+  const payload = box.start + box.headerSize
+  if (payload + 12 > box.end) return null
+  return normalizeRasterDimensions(buffer.readUInt32BE(payload + 4), buffer.readUInt32BE(payload + 8))
+}
+
+function readIsoIrot(buffer, box) {
+  const payload = box.start + box.headerSize
+  if (payload + 1 > box.end) return null
+  const angle = buffer[payload]
+  return angle <= 3 ? angle : null
+}
+
+function readIsoClap(buffer, box) {
+  const payload = box.start + box.headerSize
+  if (payload + 32 > box.end) return null
+  const widthN = buffer.readInt32BE(payload)
+  const widthD = buffer.readInt32BE(payload + 4)
+  const heightN = buffer.readInt32BE(payload + 8)
+  const heightD = buffer.readInt32BE(payload + 12)
+  if (widthN <= 0 || widthD <= 0 || heightN <= 0 || heightD <= 0) return null
+  return { widthN, widthD, heightN, heightD }
+}
+
+function collectIsoIprp(buffer, iprp, properties, ipmaBoxes) {
+  let offset = iprp.start + iprp.headerSize
+  while (offset + 8 <= iprp.end) {
+    const box = readIsoBox(buffer, offset, iprp.end)
+    if (!box) return
+    if (box.type === 'ipco') {
+      let propOffset = box.start + box.headerSize
+      while (propOffset + 8 <= box.end) {
+        const property = readIsoBox(buffer, propOffset, box.end)
+        if (!property) break
+        properties.push(property)
+        if (!property.complete) break
+        propOffset = property.end
+      }
+    } else if (box.type === 'ipma') {
+      ipmaBoxes.push(box)
+    }
+    if (!box.complete) break
+    offset = box.end
+  }
+}
+
+function readIsoIpmaAssociations(buffer, box, primaryItemId) {
+  const payload = box.start + box.headerSize
+  if (payload + 8 > box.end) return null
+  const version = buffer[payload]
+  const flags = buffer.readUInt32BE(payload) & 0xffffff
+  let offset = payload + 4
+  const entryCount = buffer.readUInt32BE(offset)
+  offset += 4
+  const wideItem = version >= 1
+  const wideAssociation = (flags & 1) === 1
+  const itemBytes = wideItem ? 4 : 2
+  const associationBytes = wideAssociation ? 2 : 1
+  const indexes = []
+  for (let entry = 0; entry < entryCount; entry += 1) {
+    if (offset + itemBytes + 1 > box.end) return null
+    const itemId = wideItem ? buffer.readUInt32BE(offset) : buffer.readUInt16BE(offset)
+    offset += itemBytes
+    const count = buffer[offset]
+    offset += 1
+    if (offset + count * associationBytes > box.end) return null
+    for (let index = 0; index < count; index += 1) {
+      const raw = wideAssociation ? buffer.readUInt16BE(offset) : buffer[offset]
+      offset += associationBytes
+      const propertyIndex = raw & (wideAssociation ? 0x7fff : 0x7f)
+      if (itemId === primaryItemId && propertyIndex > 0) indexes.push(propertyIndex)
+    }
+  }
+  return indexes
+}
+
+/**
+ * Resolves the primary item's `ispe` property through `meta/pitm`, `iprp/ipco`
+ * and `iprp/ipma`, then applies its associated clean aperture (`clap`) and
+ * rotation (`irot`) so HEIC/AVIF report displayed intrinsic dimensions.
+ */
+function readIsoMetaDimensions(header) {
+  const meta = findIsoBox(header, 0, header.length, 'meta')
+  if (!meta) return null
+  let offset = meta.start + meta.headerSize + 4
+  if (offset > meta.end) return null
+  let primaryItemId = null
+  const properties = []
+  const ipmaBoxes = []
+  while (offset + 8 <= meta.end) {
+    const box = readIsoBox(header, offset, meta.end)
+    if (!box) break
+    if (box.type === 'pitm') {
+      const id = readIsoPitm(header, box)
+      if (id !== null) primaryItemId = id
+    } else if (box.type === 'iprp') {
+      collectIsoIprp(header, box, properties, ipmaBoxes)
+    }
+    if (!box.complete) break
+    offset = box.end
+  }
+  if (primaryItemId === null || properties.length === 0 || ipmaBoxes.length === 0) return null
+  const associatedIndexes = []
+  for (const ipma of ipmaBoxes) {
+    const indexes = readIsoIpmaAssociations(header, ipma, primaryItemId)
+    if (!indexes) return null
+    associatedIndexes.push(...indexes)
+  }
+  let dimensions = null
+  let cleanAperture = null
+  let rotation = 0
+  for (const propertyIndex of associatedIndexes) {
+    const property = properties[propertyIndex - 1]
+    if (!property) continue
+    if (property.type === 'ispe' && !dimensions) {
+      dimensions = readIsoIspe(header, property)
+    } else if (property.type === 'clap' && !cleanAperture) {
+      cleanAperture = readIsoClap(header, property)
+      if (!cleanAperture) return null
+    } else if (property.type === 'irot') {
+      const angle = readIsoIrot(header, property)
+      if (angle === null) return null
+      rotation = angle
+    }
+  }
+  if (!dimensions) return null
+  let { width, height } = dimensions
+  if (cleanAperture) {
+    const croppedWidth = cleanAperture.widthN / cleanAperture.widthD
+    const croppedHeight = cleanAperture.heightN / cleanAperture.heightD
+    if (
+      !Number.isInteger(croppedWidth) || !Number.isInteger(croppedHeight) ||
+      croppedWidth <= 0 || croppedHeight <= 0 || croppedWidth > width || croppedHeight > height
+    ) {
+      return null
+    }
+    width = croppedWidth
+    height = croppedHeight
+  }
+  if (rotation % 2 === 1) [width, height] = [height, width]
+  return normalizeRasterDimensions(width, height)
+}
+
+function extractRasterDimensions(header, mediaType) {
+  switch (mediaType) {
+    case 'image/png':
+      return readPngDimensions(header)
+    case 'image/gif':
+      return readGifDimensions(header)
+    case 'image/jpeg':
+      return readJpegDimensions(header)
+    case 'image/webp':
+      return readWebpDimensions(header)
+    case 'image/heic':
+    case 'image/avif':
+      return readIsoMetaDimensions(header)
+    default:
+      return null
+  }
 }
 
 const TABLE_SEPARATOR = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/
@@ -294,6 +602,8 @@ async function probeAndHashRasterImage(realPath, maxBytes, signal) {
     if (!info.isFile() || info.size <= 0 || info.size > maxBytes) return null
 
     const chunk = Buffer.allocUnsafe(Math.min(STREAM_CHUNK_BYTES, info.size + 1))
+    const header = Buffer.allocUnsafe(Math.min(INSPECT_HEADER_BYTES, info.size))
+    let headerBytes = 0
     const hash = createHash('sha256')
     let total = 0
     let mediaType = null
@@ -306,17 +616,25 @@ async function probeAndHashRasterImage(realPath, maxBytes, signal) {
         mediaType = detectRasterMediaType(chunk.subarray(0, bytesRead))
         if (!mediaType) return null
       }
+      if (headerBytes < header.length) {
+        const copyBytes = Math.min(bytesRead, header.length - headerBytes)
+        chunk.copy(header, headerBytes, 0, copyBytes)
+        headerBytes += copyBytes
+      }
       total += bytesRead
       if (total > maxBytes) return null
       hash.update(chunk.subarray(0, bytesRead))
     }
 
     if (total === 0 || total !== info.size || !mediaType) return null
+    const dimensions = extractRasterDimensions(header.subarray(0, headerBytes), mediaType)
     return {
       attachmentId: `sha256:${hash.digest('hex')}`,
       mediaType,
       size: info.size,
       mtimeMs: info.mtimeMs,
+      width: dimensions?.width,
+      height: dimensions?.height,
     }
   } finally {
     await handle.close()
@@ -349,6 +667,304 @@ async function readVerifiedImageAsync(realPath, maxBytes, expectedAttachmentId, 
   }
 }
 
+function expandTabs(line) {
+  if (!line.includes('\t')) return line
+  let expanded = ''
+  let column = 0
+  for (const ch of line) {
+    if (ch === '\t') {
+      const spaces = 4 - (column % 4)
+      expanded += ' '.repeat(spaces)
+      column += spaces
+    } else {
+      expanded += ch
+      column += 1
+    }
+  }
+  return expanded
+}
+
+function isBlankFrom(line, pos) {
+  for (let i = pos; i < line.length; i += 1) {
+    if (line[i] !== ' ') return false
+  }
+  return true
+}
+
+function matchBlockquoteMarker(line, pos) {
+  let i = pos
+  let spaces = 0
+  while (i < line.length && line[i] === ' ' && spaces < 3) {
+    i += 1
+    spaces += 1
+  }
+  if (line[i] !== '>') return -1
+  i += 1
+  if (line[i] === ' ') i += 1
+  return i
+}
+
+function matchFenceOpen(line, pos) {
+  let i = pos
+  let indent = 0
+  while (i < line.length && line[i] === ' ' && indent < 4) {
+    i += 1
+    indent += 1
+  }
+  if (indent > 3) return null
+  const ch = line[i]
+  if (ch !== '`' && ch !== '~') return null
+  let run = 0
+  while (i + run < line.length && line[i + run] === ch) run += 1
+  if (run < 3) return null
+  const info = line.slice(i + run)
+  if (ch === '`' && info.includes('`')) return null
+  return { char: ch, length: run }
+}
+
+function matchFenceClose(line, pos, char, length) {
+  let i = pos
+  let indent = 0
+  while (i < line.length && line[i] === ' ' && indent < 4) {
+    i += 1
+    indent += 1
+  }
+  if (indent > 3) return false
+  let run = 0
+  while (i + run < line.length && line[i + run] === char) run += 1
+  if (run < length) return false
+  let trailing = i + run
+  while (trailing < line.length && line[trailing] === ' ') trailing += 1
+  return trailing === line.length
+}
+
+function isAtxHeading(line, pos) {
+  let i = pos
+  let indent = 0
+  while (i < line.length && line[i] === ' ' && indent < 4) {
+    i += 1
+    indent += 1
+  }
+  if (indent > 3) return false
+  let hashes = 0
+  while (i + hashes < line.length && line[i + hashes] === '#') hashes += 1
+  if (hashes < 1 || hashes > 6) return false
+  return i + hashes === line.length || line[i + hashes] === ' '
+}
+
+function isThematicBreak(line, pos) {
+  let i = pos
+  let indent = 0
+  while (i < line.length && line[i] === ' ' && indent < 4) {
+    i += 1
+    indent += 1
+  }
+  if (indent > 3) return false
+  const ch = line[i]
+  if (ch !== '*' && ch !== '-' && ch !== '_') return false
+  let count = 0
+  for (; i < line.length; i += 1) {
+    if (line[i] === ch) count += 1
+    else if (line[i] !== ' ') return false
+  }
+  return count >= 3
+}
+
+function isSetextUnderline(line, pos) {
+  let i = pos
+  let indent = 0
+  while (i < line.length && line[i] === ' ' && indent < 4) {
+    i += 1
+    indent += 1
+  }
+  if (indent > 3) return false
+  const ch = line[i]
+  if (ch !== '=' && ch !== '-') return false
+  let count = 0
+  while (i < line.length && line[i] === ch) {
+    i += 1
+    count += 1
+  }
+  if (count < 1) return false
+  while (i < line.length && line[i] === ' ') i += 1
+  return i === line.length
+}
+
+/**
+ * Parses a CommonMark list marker at `pos`. Returns the item's content padding
+ * relative to its parent container's content start (`pos`), so list matching
+ * stays correct when a parent blockquote's marker width shifts between lines.
+ * An ordered list can only interrupt a paragraph when it starts at 1.
+ */
+function parseListMarker(line, pos, interruptingParagraph) {
+  let i = pos
+  let lead = 0
+  while (i < line.length && line[i] === ' ' && lead < 3) {
+    i += 1
+    lead += 1
+  }
+  if (i >= line.length) return null
+  let markerWidth = 1
+  const ch = line[i]
+  if (ch === '-' || ch === '+' || ch === '*') {
+    markerWidth = 1
+  } else if (ch >= '0' && ch <= '9') {
+    let digitsEnd = i
+    while (digitsEnd < line.length && line[digitsEnd] >= '0' && line[digitsEnd] <= '9' && digitsEnd - i < 9) {
+      digitsEnd += 1
+    }
+    const delimiter = line[digitsEnd]
+    if (delimiter !== '.' && delimiter !== ')') return null
+    if (interruptingParagraph && Number(line.slice(i, digitsEnd)) !== 1) return null
+    markerWidth = digitsEnd - i + 1
+  } else {
+    return null
+  }
+  const afterMarker = i + markerWidth
+  if (afterMarker < line.length && line[afterMarker] !== ' ') return null
+  let spaces = 0
+  let cursor = afterMarker
+  while (cursor < line.length && line[cursor] === ' ') {
+    spaces += 1
+    cursor += 1
+  }
+  if (cursor >= line.length) {
+    return { padding: lead + markerWidth + 1, blank: true }
+  }
+  if (spaces === 0) return null
+  const markerSpaces = spaces > 4 ? 1 : spaces
+  return { padding: lead + markerWidth + markerSpaces, blank: false }
+}
+
+function startsParagraphInterruptingBlock(line, pos) {
+  if (matchBlockquoteMarker(line, pos) !== -1) return true
+  if (matchFenceOpen(line, pos)) return true
+  if (isAtxHeading(line, pos) || isThematicBreak(line, pos)) return true
+  return parseListMarker(line, pos, true) !== null
+}
+
+/**
+ * Tracks the CommonMark block context needed to tell literal code blocks from
+ * prose: blockquotes (including nested/quoted fences), list item indentation,
+ * paragraphs (indented code cannot interrupt them), fenced and indented code.
+ * A `true` result means the line is literal code and must not be scanned for
+ * image references; when the context is ambiguous the line stays prose so a
+ * real image still renders rather than being silently skipped.
+ */
+export const MAX_TRACKED_CONTAINERS = 64
+
+export function createMarkdownBlockTracker() {
+  const containers = []
+  const stats = { containerVisits: 0 }
+  let leaf = null
+  return {
+    stats,
+    consume(rawLine) {
+      // CRLF input keeps `\r` on every line when the caller splits on `\n`;
+      // block structure must not see it as content.
+      const normalized = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
+      const line = expandTabs(normalized)
+      let pos = 0
+      let matched = 0
+      for (; matched < containers.length; matched += 1) {
+        stats.containerVisits += 1
+        const container = containers[matched]
+        if (container.type === 'blockquote') {
+          const next = matchBlockquoteMarker(line, pos)
+          if (next === -1) break
+          pos = next
+          continue
+        }
+        // A list item stays open across blank lines inside it; non-blank
+        // continuation requires indentation to the item's relative padding.
+        if (isBlankFrom(line, pos)) continue
+        const target = pos + container.padding
+        let cursor = pos
+        while (cursor < target && cursor < line.length && line[cursor] === ' ') cursor += 1
+        if (cursor !== target) break
+        pos = cursor
+      }
+      if (matched < containers.length) {
+        const blankAtMatched = isBlankFrom(line, pos)
+        // A paragraph may lazily continue without its container prefixes.
+        if (
+          leaf && leaf.type === 'paragraph' && !blankAtMatched &&
+          !startsParagraphInterruptingBlock(line, pos)
+        ) {
+          return false
+        }
+        containers.length = matched
+        leaf = null
+      }
+      // Blankness is measured after container markers are consumed: `>` and
+      // `> ` are blank lines inside a blockquote.
+      const blank = isBlankFrom(line, pos)
+      while (true) {
+        if (leaf && leaf.type === 'fenced') {
+          if (matchFenceClose(line, pos, leaf.char, leaf.length)) leaf = null
+          return true
+        }
+        if (leaf && leaf.type === 'indented') {
+          if (blank) return true
+          let indent = 0
+          while (pos + indent < line.length && line[pos + indent] === ' ' && indent < 4) indent += 1
+          if (indent >= 4) return true
+          leaf = null
+          continue
+        }
+        if (leaf && leaf.type === 'paragraph') {
+          if (blank) {
+            leaf = null
+            return false
+          }
+          if (isSetextUnderline(line, pos)) {
+            leaf = null
+            return false
+          }
+          if (!startsParagraphInterruptingBlock(line, pos)) return false
+          leaf = null
+        }
+        if (isBlankFrom(line, pos)) return false
+        const blockquoteNext = matchBlockquoteMarker(line, pos)
+        if (blockquoteNext !== -1) {
+          if (containers.length >= MAX_TRACKED_CONTAINERS) {
+            leaf = { type: 'paragraph' }
+            return false
+          }
+          containers.push({ type: 'blockquote' })
+          pos = blockquoteNext
+          continue
+        }
+        let indent = 0
+        while (pos + indent < line.length && line[pos + indent] === ' ' && indent < 4) indent += 1
+        if (indent >= 4) {
+          leaf = { type: 'indented' }
+          return true
+        }
+        const fence = matchFenceOpen(line, pos)
+        if (fence) {
+          leaf = { type: 'fenced', char: fence.char, length: fence.length }
+          return true
+        }
+        if (isAtxHeading(line, pos) || isThematicBreak(line, pos)) return false
+        const listItem = parseListMarker(line, pos, false)
+        if (listItem) {
+          if (containers.length >= MAX_TRACKED_CONTAINERS) {
+            leaf = { type: 'paragraph' }
+            return false
+          }
+          containers.push({ type: 'listItem', padding: listItem.padding })
+          pos += listItem.padding
+          if (listItem.blank || pos >= line.length) return false
+          continue
+        }
+        leaf = { type: 'paragraph' }
+        return false
+      }
+    },
+  }
+}
+
 /**
  * Session-scoped registry that asynchronously promotes local raster image
  * Markdown references (`![alt](path)`) in assistant replies into standard
@@ -369,7 +985,7 @@ export function createWorkspaceImageRegistry({
 } = {}) {
   /** @type {Map<string, { realPath: string, mediaType: string, bytes: number, name: string }>} */
   const entries = new Map()
-  /** @type {Map<string, { mtimeMs: number, size: number, mediaType: string, attachmentId: string }>} */
+  /** @type {Map<string, { mtimeMs: number, size: number, mediaType: string, attachmentId: string, width?: number, height?: number }>} */
   const digestCache = new Map()
 
   function remember(key, record) {
@@ -417,6 +1033,8 @@ export function createWorkspaceImageRegistry({
     let attachmentId
     let mediaType
     let size
+    let width
+    let height
     try {
       const handle = await openAsync(realTarget, OPEN_NOFOLLOW_FLAGS)
       let info
@@ -431,6 +1049,8 @@ export function createWorkspaceImageRegistry({
         attachmentId = cached.attachmentId
         mediaType = cached.mediaType
         size = cached.size
+        width = cached.width
+        height = cached.height
         rememberDigest(realTarget, cached)
       } else {
         const probed = await probeAndHashRasterImage(realTarget, maxBytes, signal)
@@ -438,6 +1058,8 @@ export function createWorkspaceImageRegistry({
         attachmentId = probed.attachmentId
         mediaType = probed.mediaType
         size = probed.size
+        width = probed.width
+        height = probed.height
         rememberDigest(realTarget, probed)
       }
     } catch (error) {
@@ -454,18 +1076,24 @@ export function createWorkspaceImageRegistry({
       name: fallbackName,
     })
 
+    const native = {
+      attachment_id: attachmentId,
+      media_type: mediaType,
+    }
+    if (width !== undefined && height !== undefined) {
+      native.width = width
+      native.height = height
+    }
+    native.bytes = size
+    native.name = fallbackName
+
     return {
       type: 'attachment',
       media_type: mediaType,
       name,
       size,
       available: true,
-      native: {
-        attachment_id: attachmentId,
-        media_type: mediaType,
-        bytes: size,
-        name: fallbackName,
-      },
+      native,
     }
   }
 
@@ -476,9 +1104,8 @@ export function createWorkspaceImageRegistry({
     let buffer = []
     let pendingTableAttachments = []
     let inTable = false
-    let fenceChar = null
-    let fenceLen = 0
     let promoted = false
+    const blockTracker = createMarkdownBlockTracker()
 
     const flushBuffer = () => {
       const joined = buffer.join('\n').trim()
@@ -507,23 +1134,10 @@ export function createWorkspaceImageRegistry({
     for (let idx = 0; idx < lines.length; idx += 1) {
       const line = lines[idx]
       const nextLine = idx + 1 < lines.length ? lines[idx + 1] : ''
-      if (fenceChar === null) {
-        const openMatch = line.match(FENCE_OPEN)
-        if (openMatch) {
-          if (inTable) {
-            inTable = false
-            flushTableAttachments()
-          }
-          fenceChar = openMatch[1][0]
-          fenceLen = openMatch[1].length
-          buffer.push(line)
-          continue
-        }
-      } else {
-        const closeRe = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`)
-        if (closeRe.test(line)) {
-          fenceChar = null
-          fenceLen = 0
+      if (blockTracker.consume(line)) {
+        if (inTable) {
+          inTable = false
+          flushTableAttachments()
         }
         buffer.push(line)
         continue

@@ -71,7 +71,6 @@ export async function createAppServer({ ctx, options = {} } = {}) {
   const attachments = createAttachments(null, { workspaceImages })
   sessions = createSessions({
     client: router.client,
-    directory: identity.profile_dir,
     live,
     approvals,
     models,
@@ -119,7 +118,7 @@ export async function createAppServer({ ctx, options = {} } = {}) {
       router.rememberSession(sid, workspaceDir)
     }
     try {
-      await sessions.handleEvent(nativeEvent)
+      await sessions.handleEvent(nativeEvent, workspaceDir)
     } catch {
       // Event projections must never crash the host process.
     }

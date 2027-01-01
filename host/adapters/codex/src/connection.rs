@@ -401,6 +401,7 @@ impl CodexConnection {
                 origin_attempt: None,
                 authored_at_unix_ms: 0,
                 message_id: format!("notice-{seq}"),
+                delivery_id: None,
                 role: "notice".into(),
                 blocks: vec![whalerein_hub::HistoryBlock::Notice(crate::NoticeContent {
                     category,
@@ -661,6 +662,7 @@ impl CodexConnection {
                 origin_attempt: None,
                 authored_at_unix_ms: 0,
                 message_id: format!("tool-start-{id}"),
+                delivery_id: None,
                 role: "tool".into(),
                 blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(activity)],
                 text: String::new(),
@@ -1443,6 +1445,14 @@ impl crate::AgentConnection for CodexConnection {
                 // protocol error would make the Hub journal an uncertain
                 // outcome that "may have created" a thread. Wording that
                 // proves no rejection class stays uncertain instead.
+                if error.is_oversized_reply() {
+                    // The native reply arrived, so the thread may exist even
+                    // though its oversized body could not be decoded.
+                    return Err(AdapterError::Protocol(format!(
+                        "thread/start was dispatched but its reply exceeded the frame limit; the native thread may have been created: {}",
+                        error.message
+                    )));
+                }
                 let code = crate::protocol::reject_code_for(&error.message);
                 if code == RejectCode::Internal {
                     Err(AdapterError::Protocol(error.message))
@@ -1712,9 +1722,11 @@ impl crate::AgentConnection for CodexConnection {
                             Ok(ExecutionOutcome::Confirmed(Receipt::new(response.turn_id)))
                         }
                     }
-                    Err(error) => Ok(rejected(
-                        crate::protocol::reject_code_for(&error.message),
-                        error.message,
+                    Err(error) => Ok(mutation_rpc_error(
+                        error,
+                        format!(
+                            "{method_name} was dispatched but its reply exceeded the frame limit; request {request_id} must not be resent"
+                        ),
                     )),
                 }
             }
@@ -1788,9 +1800,9 @@ impl crate::AgentConnection for CodexConnection {
                 };
                 match result {
                     Ok(_) => Ok(ExecutionOutcome::Confirmed(Receipt::new(turn.0))),
-                    Err(error) => Ok(rejected(
-                        crate::protocol::reject_code_for(&error.message),
-                        error.message,
+                    Err(error) => Ok(mutation_rpc_error(
+                        error,
+                        "turn/interrupt was dispatched but its reply exceeded the frame limit; the interrupt may have executed",
                     )),
                 }
             }
@@ -1845,9 +1857,9 @@ impl crate::AgentConnection for CodexConnection {
                             response.thread.id,
                         )))
                     }
-                    Err(error) => Ok(rejected(
-                        crate::protocol::reject_code_for(&error.message),
-                        error.message,
+                    Err(error) => Ok(mutation_rpc_error(
+                        error,
+                        "thread/fork was dispatched but its reply exceeded the frame limit; the native fork may have created a thread",
                     )),
                 }
             }
@@ -1929,9 +1941,9 @@ impl crate::AgentConnection for CodexConnection {
                             ))
                         }
                     }
-                    Err(error) => Ok(rejected(
-                        crate::protocol::reject_code_for(&error.message),
-                        error.message,
+                    Err(error) => Ok(mutation_rpc_error(
+                        error,
+                        "thread/resume selection was dispatched but its reply exceeded the frame limit; the native model change may have applied",
                     )),
                 }
             }
@@ -2233,6 +2245,7 @@ fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
                 origin_attempt: None,
                 authored_at_unix_ms: 0,
                 message_id: id.clone(),
+                delivery_id: None,
                 role: "user".into(),
                 blocks: vec![whalerein_hub::HistoryBlock::Text { text: text.clone() }],
                 text,
@@ -2242,6 +2255,7 @@ fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
             origin_attempt: None,
             authored_at_unix_ms: 0,
             message_id: id.clone(),
+            delivery_id: None,
             role: "assistant".into(),
             blocks: vec![whalerein_hub::HistoryBlock::Text { text: text.clone() }],
             text: text.clone(),
@@ -2260,6 +2274,7 @@ fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
                 origin_attempt: None,
                 authored_at_unix_ms: 0,
                 message_id: id.clone(),
+                delivery_id: None,
                 role: "tool".into(),
                 blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(
                     whalerein_hub::ToolActivity {
@@ -2299,6 +2314,7 @@ fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
                 origin_attempt: None,
                 authored_at_unix_ms: 0,
                 message_id: id.clone(),
+                delivery_id: None,
                 role: "tool".into(),
                 blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(
                     whalerein_hub::ToolActivity {
@@ -2340,6 +2356,7 @@ fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
                 origin_attempt: None,
                 authored_at_unix_ms: 0,
                 message_id: id.clone(),
+                delivery_id: None,
                 role: "tool".into(),
                 blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(
                     whalerein_hub::ToolActivity {
@@ -2375,6 +2392,7 @@ fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
                 origin_attempt: None,
                 authored_at_unix_ms: 0,
                 message_id: id.clone(),
+                delivery_id: None,
                 role: "tool".into(),
                 blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(
                     whalerein_hub::ToolActivity {
@@ -2399,6 +2417,7 @@ fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
             origin_attempt: None,
             authored_at_unix_ms: 0,
             message_id: id.clone(),
+            delivery_id: None,
             role: "assistant".into(),
             blocks: vec![whalerein_hub::HistoryBlock::Text { text: text.clone() }],
             text: text.clone(),
@@ -2412,6 +2431,7 @@ fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
                 origin_attempt: None,
                 authored_at_unix_ms: 0,
                 message_id: id.clone(),
+                delivery_id: None,
                 role: "assistant".into(),
                 blocks: vec![whalerein_hub::HistoryBlock::Reasoning { text: text.clone() }],
                 text,
@@ -2720,6 +2740,7 @@ fn tool_message(
         origin_attempt: None,
         authored_at_unix_ms: 0,
         message_id: id.to_string(),
+        delivery_id: None,
         role: "tool".into(),
         blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(
             whalerein_hub::ToolActivity {
@@ -2751,6 +2772,7 @@ fn notice_message(
         origin_attempt: None,
         authored_at_unix_ms: 0,
         message_id: id.to_string(),
+        delivery_id: None,
         role: "notice".into(),
         blocks: vec![whalerein_hub::HistoryBlock::Notice(
             whalerein_hub::NoticeContent {
@@ -3063,6 +3085,30 @@ fn mutation_failure(failure: RpcFailure, dispatched_detail: impl Into<String>) -
         ExecutionOutcome::Unknown {
             detail: dispatched_detail.into(),
         }
+    }
+}
+
+/// Classify an RPC `error` reply for an already-dispatched mutation.
+///
+/// A native JSON-RPC rejection stays a definite `Rejected`. The synthetic
+/// client-side `-32000 "Codex reply exceeds frame limit"` is generated only
+/// after the native reply arrived (both WebSocket and stdio isolate it as a
+/// per-request error), proving the native side may have executed the mutation;
+/// it must therefore be `Unknown` (retry-safe), matching `mutation_failure` for
+/// transport failures after dispatch.
+fn mutation_rpc_error(
+    error: crate::protocol::RpcError,
+    uncertain_detail: impl Into<String>,
+) -> ExecutionOutcome {
+    if error.is_oversized_reply() {
+        ExecutionOutcome::Unknown {
+            detail: uncertain_detail.into(),
+        }
+    } else {
+        rejected(
+            crate::protocol::reject_code_for(&error.message),
+            error.message,
+        )
     }
 }
 
@@ -3611,6 +3657,7 @@ mod tests {
                     origin_attempt: None,
                     authored_at_unix_ms: 0,
                     message_id: "m".into(),
+                    delivery_id: None,
                     role: "user".into(),
                     text: "t".into(),
                     blocks: Vec::new(),
@@ -4655,5 +4702,162 @@ mod tests {
             events.try_recv().is_err(),
             "an empty reasoning item must not emit a committed message"
         );
+    }
+
+    /// Both transports synthesize `-32000 "Codex reply exceeds frame limit"`
+    /// only after the native reply arrived, so the native request executed and
+    /// its reply was too large to decode. For an executed mutation that must
+    /// stay `Unknown` (retry-safe), never a definite `Rejected` as if the
+    /// native side refused it. This pins the WebSocket synthetic error path;
+    /// stdio produces the same synthetic RPC error through `LineReader`.
+    #[tokio::test]
+    async fn oversized_fork_reply_is_unknown_not_rejected() {
+        let (sender, mut frames) = mpsc::unbounded_channel();
+        let (inbound, receiver) = mpsc::unbounded_channel();
+        let connection = test_connection(
+            Box::new(CollectingWriter { sender }),
+            Box::new(ChannelReader { receiver }),
+        );
+        cached_thread(&connection, "s1", "idle", true, None).await;
+        let responder = tokio::spawn(async move {
+            while let Some(frame) = frames.recv().await {
+                assert_eq!(
+                    frame["method"],
+                    method::THREAD_FORK,
+                    "only thread/fork is dispatched for a cached idle thread: {frame}"
+                );
+                let response = serde_json::json!({
+                    "id": frame["id"],
+                    "error": {
+                        "code": -32000,
+                        "message": "Codex reply exceeds frame limit",
+                    },
+                });
+                if inbound.send(response).is_err() {
+                    break;
+                }
+            }
+        });
+        let outcome = connection
+            .execute(NativeCommand::Fork {
+                session: NativeSessionId("s1".into()),
+                from_turn: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            outcome.is_unknown(),
+            "an oversized fork reply means the native fork may have executed; it must be Unknown, got {outcome:?}"
+        );
+        responder.abort();
+    }
+
+    #[tokio::test]
+    async fn oversized_turn_start_reply_is_unknown_not_rejected() {
+        let (sender, mut frames) = mpsc::unbounded_channel();
+        let (inbound, receiver) = mpsc::unbounded_channel();
+        let connection = test_connection(
+            Box::new(CollectingWriter { sender }),
+            Box::new(ChannelReader { receiver }),
+        );
+        cached_thread(&connection, "s1", "idle", true, None).await;
+        let responder = tokio::spawn(async move {
+            while let Some(frame) = frames.recv().await {
+                assert_eq!(frame["method"], method::TURN_START, "{frame}");
+                if inbound
+                    .send(serde_json::json!({
+                        "id": frame["id"],
+                        "error": {
+                            "code": -32000,
+                            "message": "Codex reply exceeds frame limit",
+                        },
+                    }))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let outcome = connection
+            .execute(NativeCommand::Send {
+                request_id: "send-oversize".into(),
+                session: NativeSessionId("s1".into()),
+                input: TurnInput::Text("hello".into()),
+            })
+            .await
+            .unwrap();
+        assert!(
+            outcome.is_unknown(),
+            "an oversized turn/start reply means the native turn may have started; it must be Unknown, got {outcome:?}"
+        );
+        responder.abort();
+    }
+
+    #[tokio::test]
+    async fn oversized_interrupt_reply_is_unknown_not_rejected() {
+        let (sender, mut frames) = mpsc::unbounded_channel();
+        let (inbound, receiver) = mpsc::unbounded_channel();
+        let connection = test_connection(
+            Box::new(CollectingWriter { sender }),
+            Box::new(ChannelReader { receiver }),
+        );
+        cached_thread(&connection, "s1", "active", true, Some("turn-1")).await;
+        let responder = tokio::spawn(async move {
+            while let Some(frame) = frames.recv().await {
+                assert_eq!(frame["method"], method::TURN_INTERRUPT, "{frame}");
+                if inbound
+                    .send(serde_json::json!({
+                        "id": frame["id"],
+                        "error": {
+                            "code": -32000,
+                            "message": "Codex reply exceeds frame limit",
+                        },
+                    }))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let outcome = connection
+            .execute(NativeCommand::Interrupt {
+                session: NativeSessionId("s1".into()),
+                turn: Some(NativeTurnId("turn-1".into())),
+            })
+            .await
+            .unwrap();
+        assert!(
+            outcome.is_unknown(),
+            "an oversized turn/interrupt reply means the native interrupt may have executed; it must be Unknown, got {outcome:?}"
+        );
+        responder.abort();
+    }
+
+    #[test]
+    fn only_the_synthetic_oversize_error_is_uncertain_for_mutations() {
+        let oversize = crate::protocol::RpcError {
+            code: -32000,
+            message: "Codex reply exceeds frame limit".into(),
+            data: None,
+        };
+        assert!(matches!(
+            mutation_rpc_error(oversize, "dispatched"),
+            ExecutionOutcome::Unknown { detail } if detail == "dispatched"
+        ));
+        // A genuine native rejection with the same code but different wording
+        // stays a definite rejection; only the locally synthesized marker is
+        // proof that the native reply arrived but was discarded.
+        let native_reject = crate::protocol::RpcError {
+            code: -32000,
+            message: "native request failed".into(),
+            data: None,
+        };
+        assert!(matches!(
+            mutation_rpc_error(native_reject, "dispatched"),
+            ExecutionOutcome::Rejected {
+                code: RejectCode::Internal,
+                ..
+            }
+        ));
     }
 }

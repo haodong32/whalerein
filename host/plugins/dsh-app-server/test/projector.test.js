@@ -1884,10 +1884,12 @@ test('reply evidence maps observation into uncertain and input_required', () => 
     { state: 'input_required', kinds: ['approval'] })
   assert.deepEqual(replyEvidence(awaiting, 'command', { running: false }), { state: 'uncertain' })
   assert.deepEqual(replyEvidence([], 'command', { running: false }), { state: 'uncertain' })
-  assert.deepEqual(replyEvidence([], 'command', { running: true }), { state: 'pending' })
-  // An unobserved submission never reports input_required.
+  // `pending` means the source observed the submission; an unobserved id is
+  // not pending (and never input_required) even while the session runs.
+  assert.deepEqual(replyEvidence([], 'command', { running: true }), { state: 'uncertain' })
+  assert.deepEqual(replyEvidence([], 'command'), { state: 'pending' })
   assert.deepEqual(replyEvidence([], 'command', { running: true, pendingInput: ['approval'] }),
-    { state: 'pending' })
+    { state: 'uncertain' })
   // Empty pending input is not a reason to report input_required.
   assert.deepEqual(
     replyEvidence(awaiting, 'command', { running: true, pendingInput: null }),

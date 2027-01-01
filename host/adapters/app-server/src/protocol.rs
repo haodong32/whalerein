@@ -98,20 +98,20 @@ pub(crate) struct RpcError {
 
 /// One normalized RFC v1 history message.
 ///
-/// The message body is exactly the Hub `HistoryMessage` serde shape; an
-/// optional `delivery_id` is accepted and ignored because Hub types are keyed
-/// by `message_id` alone.
+/// The message body is exactly the Hub `HistoryMessage` serde shape. RFC v1
+/// carries the optional submission identity as a sibling `delivery_id`; it is
+/// folded into the Hub message so Hub can project it to clients for user rows.
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct WireMessage {
     #[serde(flatten)]
     pub message: HistoryMessage,
     #[serde(default)]
-    #[allow(dead_code)] // RFC v1 accepts it; Hub evidence uses `message_id`.
     pub delivery_id: Option<String>,
 }
 
 impl From<WireMessage> for HistoryMessage {
-    fn from(wire: WireMessage) -> Self {
+    fn from(mut wire: WireMessage) -> Self {
+        wire.message.delivery_id = wire.delivery_id;
         wire.message
     }
 }
@@ -442,7 +442,80 @@ mod tests {
         let message: HistoryMessage = wire.into();
         assert_eq!(message.message_id, "m1");
         assert_eq!(message.authored_at_unix_ms, 7);
+        assert_eq!(message.delivery_id.as_deref(), Some("d1"));
         assert_eq!(message.blocks.len(), 1);
+    }
+
+    #[test]
+    fn wire_delivery_id_survives_app_server_normalization() {
+        // RFC v1 `Message.delivery_id` is the submission identity Core uses to
+        // reconcile optimistic/outbox sends. It must survive the adapter's
+        // WireMessage -> Hub HistoryMessage normalization, not be flattened
+        // away. Serialization checks the shared Hub shape without depending on
+        // a Hub field that did not exist before the fix.
+        let user: WireMessage = serde_json::from_value(serde_json::json!({
+            "message_id": "m1",
+            "role": "user",
+            "authored_at_unix_ms": 7,
+            "text": "fixture",
+            "delivery_id": "d1",
+        }))
+        .unwrap();
+        let user: HistoryMessage = user.into();
+        let normalized = serde_json::to_value(&user).unwrap();
+        assert_eq!(
+            normalized
+                .get("delivery_id")
+                .and_then(serde_json::Value::as_str),
+            Some("d1"),
+            "RFC v1 delivery_id must survive adapter normalization: {normalized}"
+        );
+
+        // A present delivery_id is preserved on the adapter's history row even
+        // for non-user roles; Hub decides whether to project it to clients.
+        let assistant: WireMessage = serde_json::from_value(serde_json::json!({
+            "message_id": "m2",
+            "role": "assistant",
+            "authored_at_unix_ms": 8,
+            "text": "answer",
+            "delivery_id": "a1",
+        }))
+        .unwrap();
+        let assistant: HistoryMessage = assistant.into();
+        let normalized = serde_json::to_value(&assistant).unwrap();
+        assert_eq!(
+            normalized
+                .get("delivery_id")
+                .and_then(serde_json::Value::as_str),
+            Some("a1")
+        );
+
+        // Missing and explicit-null wire delivery_id stay absent/None.
+        for value in [
+            serde_json::json!({
+                "message_id": "m3",
+                "role": "user",
+                "authored_at_unix_ms": 9,
+                "text": "no delivery",
+            }),
+            serde_json::json!({
+                "message_id": "m4",
+                "role": "user",
+                "authored_at_unix_ms": 10,
+                "text": "null delivery",
+                "delivery_id": null,
+            }),
+        ] {
+            let wire: WireMessage = serde_json::from_value(value).unwrap();
+            let message: HistoryMessage = wire.into();
+            let normalized = serde_json::to_value(&message).unwrap();
+            assert!(
+                normalized
+                    .get("delivery_id")
+                    .is_none_or(serde_json::Value::is_null),
+                "missing delivery_id must stay absent: {normalized}"
+            );
+        }
     }
 
     #[test]

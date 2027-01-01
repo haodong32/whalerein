@@ -45,9 +45,18 @@ The default and only automatic transport is a Hub-owned child process:
   fresh child for an enabled Agent.
 - Explicitly configured external `unix://PATH` and `ws://IP:PORT` endpoints
   (WebSocket framing, same 16 MiB limit) and an explicit `stdio:` child remain
-  available as an advanced owner configuration. An oversized single reply is
-  reduced to a per-request JSON-RPC error carrying the same `id` so other
-  requests are not torn down.
+  available as an advanced owner configuration. On both the default stdio child
+  and WebSocket endpoints, an oversized single reply is drained without
+  buffering the over-limit body and reduced to a per-request JSON-RPC error
+  (`-32000`, `"Codex reply exceeds frame limit"`) carrying the same `id`, so
+  only that caller fails and other requests and watches are not torn down.
+  Oversized notifications and server-initiated requests are discarded without
+  killing the stream; an oversized non-RPC or malformed frame still closes the
+  connection. Because the synthetic error is produced only after the native
+  reply arrived, a dispatched mutation that receives it (for example
+  `thread/start`, `turn/start`, `turn/steer`, `turn/interrupt`, `thread/fork`
+  or `thread/resume` model selection) is reported as an uncertain outcome
+  (`Unknown`, retry-safe), never as a definite native rejection.
 - A JSON-RPC `"error": null` member means "no error"; `"result": null` is a
   valid successful result.
 
@@ -356,7 +365,9 @@ cargo test -p whalerein-hub-codex
   dedicated `ToolOutcome` and stays `Unknown`, identical to an unsettled item.
 - **Large-turn frame limit.** Because the protocol has no per-item history verb,
   history pages carry full turns. A single turn with enough persisted item
-  output to exceed the 16 MiB frame limit still fails the read; a future
+  output to exceed the 16 MiB frame limit still fails the read; on stdio that
+  oversized reply is isolated to the read (the body is drained and discarded)
+  so the connection and concurrent requests/watches stay alive. A future
   protocol revision with a working per-item verb would bound this.
 - **External endpoints are opt-in.** Only the local `stdio` profile is
   discovered automatically; a shared Unix/WebSocket App Server must be

@@ -37,7 +37,7 @@ export function bulkQuota({ limit = DEFAULT_LIMIT } = {}) {
  * @param {object} [options]
  * @param {Iterable<string>} options.methods bulk allowlist from the product spec
  * @param {number} [options.chunkSize] base64 chunk size
- * @param {number} [options.leaseMs] idle transfer lease
+ * @param {number} [options.leaseMs] idle transfer lease (re-armed on accepted read/write progress)
  * @param {number} [options.maxTransfers] concurrent transfers per connection
  * @param {number} [options.inlineLimit] largest inline reply before staging
  * @param {number} [options.maxSize] largest accepted transfer
@@ -64,11 +64,18 @@ export function bulkMethods(client, quota, invoke, {
     for (const id of transfers.keys()) close(id)
   })
 
+  function armLease(id, transfer) {
+    clearTimeout(transfer.timer)
+    transfer.timer = setTimeout(() => close(id), leaseMs).unref()
+  }
+
   function start(size, fields) {
     if (transfers.size >= maxTransfers) throw rpcError(ERROR.LIMIT_EXCEEDED, 'too many bulk transfers')
     quota.reserve(size)
     const id = randomUUID()
-    transfers.set(id, { size, offset: 0, timer: setTimeout(() => close(id), leaseMs).unref(), ...fields })
+    const transfer = { size, offset: 0, ...fields, timer: undefined }
+    transfers.set(id, transfer)
+    armLease(id, transfer)
     return id
   }
 
@@ -110,6 +117,7 @@ export function bulkMethods(client, quota, invoke, {
       }
       upload.chunks.push(chunk)
       upload.offset += chunk.length
+      armLease(id, upload)
       return { offset: upload.offset }
     },
     async 'bulk.exec'({ id, method, params }) {
@@ -132,6 +140,7 @@ export function bulkMethods(client, quota, invoke, {
       if (!Number.isSafeInteger(offset) || offset < 0 || offset >= reply.size) {
         throw rpcError(ERROR.INVALID_PARAMS, 'invalid bulk offset')
       }
+      armLease(id, reply)
       return { data: reply.data.subarray(offset, offset + chunkSize).toString('base64') }
     },
     'bulk.close'({ id }) {

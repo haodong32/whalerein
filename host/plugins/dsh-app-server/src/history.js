@@ -375,6 +375,9 @@ export function retainNewest(entries, limit, maxBytes, head, previousCursor) {
  *
  * `reverse` (default `true`) is the native backward-read mode: forward reads
  * pass `reverse: false` so trimming/byte budgets do not apply.
+ * `entries` may carry an already-folded forward page (one turn-folding pass
+ * over the native window, then sliced to `limit` by the caller); reverse
+ * pages always fold their own events.
  *
  * @returns {{messages: object[], next_cursor?: string, has_more: boolean,
  *   head_seq?: number, projection_id: string}}
@@ -395,6 +398,7 @@ export function buildHistoryPage({
   projectionWindows = false,
   previousCursor = null,
   reverse = true,
+  entries,
 }) {
   const effectiveLimit = Math.min(Math.max(limit ?? 1, 1), 500)
   const more = hasMore === true
@@ -406,7 +410,7 @@ export function buildHistoryPage({
   if (more && (nextCursor === undefined || nextCursor === null)) {
     throw new HistoryCursorError('DSH history did not provide a continuation')
   }
-  const messages = aggregateTurns(events, effectiveProjection)
+  const messages = entries ?? aggregateTurns(events, effectiveProjection)
   if (previous !== null) removeReplayed(messages, previous)
   let cursor = nextCursor ?? undefined
   let complete = !more
