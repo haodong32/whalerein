@@ -94,6 +94,15 @@ func TestDatabaseFailuresArePropagated(t *testing.T) {
 	if _, err := data.RotateUsageReportIncarnation(ctx); err == nil {
 		t.Fatal("usage incarnation rotation hid a database failure")
 	}
+	if _, _, err := data.PendingUsageReport(ctx); err == nil {
+		t.Fatal("pending usage report read hid a database failure")
+	}
+	if err := data.SavePendingUsageReport(ctx, PendingUsageReport{Incarnation: "abcdef12", Seq: 1}); err == nil {
+		t.Fatal("pending usage report save hid a database failure")
+	}
+	if err := data.DeletePendingUsageReport(ctx); err == nil {
+		t.Fatal("pending usage report delete hid a database failure")
+	}
 
 	if _, _, err := data.RevocationCursor(ctx); err == nil {
 		t.Fatal("revocation cursor hid a database failure")

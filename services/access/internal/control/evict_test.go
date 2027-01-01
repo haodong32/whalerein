@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestHeartbeatInvokesEvictHostsCallback(t *testing.T) {
@@ -24,12 +25,14 @@ func TestHeartbeatInvokesEvictHostsCallback(t *testing.T) {
 	defer srv.Close()
 
 	var evicted []string
+	var snapshotAt time.Time
 	client, err := New(Config{
 		BaseURL: srv.URL,
 		Token:   "node-token",
 		NodeID:  "node-a",
-		OnEvictHosts: func(_ context.Context, hostIDs []string) error {
+		OnEvictHosts: func(_ context.Context, hostIDs []string, at time.Time) error {
 			evicted = append(evicted, hostIDs...)
+			snapshotAt = at
 			return nil
 		},
 	})
@@ -46,5 +49,8 @@ func TestHeartbeatInvokesEvictHostsCallback(t *testing.T) {
 	}
 	if !reflect.DeepEqual(evicted, want) {
 		t.Fatalf("callback evicted = %v, want %v", evicted, want)
+	}
+	if snapshotAt.IsZero() {
+		t.Fatal("eviction callback did not receive the heartbeat snapshot time")
 	}
 }

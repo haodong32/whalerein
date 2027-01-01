@@ -106,15 +106,20 @@ func (s *Service) reconcileAfterMissingUpload(ctx context.Context, object store.
 		s.scheduleCleanup(object.ObjectID)
 		return store.PayloadObject{}, fmt.Errorf("%w: multipart upload no longer exists", ErrFailed)
 	}
-	if err := verifyProviderContent(object, head); err != nil {
-		s.scheduleCleanup(object.ObjectID)
-		return store.PayloadObject{}, err
+	if err := s.verifyStoredObject(ctx, object, head); err != nil {
+		if errors.Is(err, ErrFailed) {
+			s.scheduleCleanup(object.ObjectID)
+			return store.PayloadObject{}, err
+		}
+		return store.PayloadObject{}, ambiguousError("verify completed object")
 	}
 	return s.confirmObject(ctx, object, now)
 }
 
 // confirmCompleted verifies a successful completion before publication. The
-// provider receipt is not trusted for length: only HeadObject decides.
+// provider receipt is not trusted for length or content: HeadObject supplies
+// the provider's length answer and the actual stored bytes are streamed and
+// hashed before publication.
 func (s *Service) confirmCompleted(ctx context.Context, object store.PayloadObject, now time.Time) (store.PayloadObject, error) {
 	head, found, err := s.headObject(ctx, object.UploadKey)
 	if err != nil || !found {
@@ -122,25 +127,50 @@ func (s *Service) confirmCompleted(ctx context.Context, object store.PayloadObje
 		// not a definitive failure. Preserve the reservation and reconcile.
 		return store.PayloadObject{}, ambiguousError("verify completed object")
 	}
-	if err := verifyProviderContent(object, head); err != nil {
-		s.scheduleCleanup(object.ObjectID)
-		return store.PayloadObject{}, err
+	if err := s.verifyStoredObject(ctx, object, head); err != nil {
+		if errors.Is(err, ErrFailed) {
+			s.scheduleCleanup(object.ObjectID)
+			return store.PayloadObject{}, err
+		}
+		return store.PayloadObject{}, ambiguousError("verify completed object")
 	}
 	return s.confirmObject(ctx, object, now)
 }
 
-// verifyProviderContent requires the provider to prove both the reserved
-// length and the reserved ciphertext digest. A provider without digest
-// metadata cannot prove content and is rejected rather than published.
-func verifyProviderContent(object store.PayloadObject, head providerHead) error {
+// verifyStoredObject proves that the bytes the provider actually stores are the
+// reserved ciphertext: it streams the object body and requires its exact
+// length and SHA-256 to match the reservation. Access-written custom metadata
+// and provider ETags are not content evidence. A proven mismatch returns
+// ErrFailed (definitive, fence cleanup); a read/transport failure returns
+// ErrUnavailable so callers keep the reservation pending for reconciliation.
+func (s *Service) verifyStoredObject(ctx context.Context, object store.PayloadObject, head providerHead) error {
 	if head.Length != object.Length {
 		return fmt.Errorf("%w: %w", ErrFailed, ErrLengthMismatch)
 	}
-	if len(head.Digest) == 0 {
-		return fmt.Errorf("%w: provider has no content digest", ErrFailed)
+	length, digest, err := s.storedObjectDigest(ctx, object.UploadKey, object.Length)
+	if err != nil {
+		if classifyProviderError(err) == providerNotFound {
+			return fmt.Errorf("%w: provider object disappeared during content verification", ErrUnavailable)
+		}
+		return unavailableError("read stored object", err)
 	}
-	if !bytes.Equal(head.Digest, object.Digest) {
-		return fmt.Errorf("%w: provider content digest does not match the reservation", ErrFailed)
+	if err := matchStoredContent(object, head, length, digest); err != nil {
+		return err
+	}
+	s.rememberVerifiedContent(object.UploadKey, head.ETag, length, digest)
+	return nil
+}
+
+// matchStoredContent is the pure decision behind verifyStoredObject.
+func matchStoredContent(object store.PayloadObject, head providerHead, storedLength int64, storedDigest []byte) error {
+	if head.Length != object.Length || storedLength != object.Length {
+		return fmt.Errorf("%w: %w", ErrFailed, ErrLengthMismatch)
+	}
+	if len(storedDigest) == 0 {
+		return fmt.Errorf("%w: provider stored content has no digest", ErrFailed)
+	}
+	if !bytes.Equal(storedDigest, object.Digest) {
+		return fmt.Errorf("%w: stored ciphertext digest does not match the reservation", ErrFailed)
 	}
 	return nil
 }

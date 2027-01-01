@@ -351,7 +351,9 @@ func (r *Registry) remove(conn *Conn) bool {
 		if len(r.closedUsage) >= maxClosedUsageSamples {
 			r.closedUsage = r.closedUsage[1:]
 		}
-		r.closedUsage = append(r.closedUsage, conn.usage())
+		final := conn.usage()
+		final.Closed = true
+		r.closedUsage = append(r.closedUsage, final)
 	}
 	observer := r.presenceObserver
 	connectionObserver := r.connectionObserver
@@ -1349,16 +1351,16 @@ func (r *Registry) liveUsage() []UsageSample {
 	if r == nil {
 		return nil
 	}
+	// Snapshot the counters under the read lock so a concurrent close either
+	// records its final sequence after this reading or removes the connection
+	// before it is snapshotted; the meter therefore never sees the final
+	// Closed reading followed by an older live one.
 	r.mu.RLock()
-	conns := make([]*Conn, 0, len(r.conns))
+	out := make([]UsageSample, 0, len(r.conns))
 	for conn := range r.conns {
-		conns = append(conns, conn)
-	}
-	r.mu.RUnlock()
-	out := make([]UsageSample, 0, len(conns))
-	for _, conn := range conns {
 		out = append(out, conn.usage())
 	}
+	r.mu.RUnlock()
 	return out
 }
 

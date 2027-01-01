@@ -62,6 +62,7 @@ type fakeS3 struct {
 	partHangup         bool
 	failDelete         bool
 	failHead           bool
+	failGet            bool
 	failList           bool
 	failAbort          bool
 	completeHangup     bool
@@ -123,6 +124,27 @@ func (f *fakeS3) object(key string) ([]byte, bool) {
 	defer f.mu.Unlock()
 	body, ok := f.objects[key]
 	return append([]byte(nil), body...), ok
+}
+
+// setObjectBody replaces the bytes stored for one key without touching the
+// upload-time metadata, modelling a provider-side overwrite or same-length
+// wrong-body upload that metadata cannot detect. Real S3/COS assigns a new
+// ETag whenever an object is replaced.
+func (f *fakeS3) setObjectBody(key string, body []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	copied := append([]byte(nil), body...)
+	f.objects[key] = copied
+	sum := md5.Sum(copied)
+	f.etags[key] = `"` + hex.EncodeToString(sum[:]) + `"`
+}
+
+// removeObject deletes one stored object while leaving upload metadata intact,
+// modelling an object that vanishes between HeadObject and the content read.
+func (f *fakeS3) removeObject(key string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.objects, key)
 }
 
 func (f *fakeS3) setCompleteHook(hook func()) {
@@ -584,8 +606,15 @@ func (f *fakeS3) headObject(w http.ResponseWriter, r *http.Request, key string) 
 func (f *fakeS3) getObject(w http.ResponseWriter, r *http.Request, key string) {
 	f.mu.Lock()
 	f.getCalls++
+	failGet := f.failGet
 	f.mu.Unlock()
-	if !f.verifyPresign(r) {
+	if failGet {
+		writeS3Error(w, http.StatusInternalServerError, "InternalError")
+		return
+	}
+	// Presigned GET serves download plans; the adapter's own SigV4-authenticated
+	// GET is used for actual-content verification. Both are valid S3 access.
+	if !f.verifyAuth(r) && !f.verifyPresign(r) {
 		writeS3Error(w, http.StatusForbidden, "SignatureDoesNotMatch")
 		return
 	}

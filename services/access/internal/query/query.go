@@ -57,6 +57,14 @@ type Store interface {
 	MarkPayloadIssued(ctx context.Context, scope store.PayloadIssueScope, now time.Time) (bool, error)
 }
 
+// proofSessionReader is the optional durable policy read that tells the query
+// lane whether a managed App session has an App-session proof key. The concrete
+// node store implements it; a store that omits it leaves managed sessions
+// proof-required, which fails closed at the Host's dispatch gate.
+type proofSessionReader interface {
+	DeviceSessionHasProof(ctx context.Context, sessionID string) (bool, error)
+}
+
 // Connections reports the transport connection instances Access currently
 // observes. An old epoch or a replaced connection never satisfies a query.
 type Connections interface {
@@ -384,6 +392,24 @@ func (s *Service) forward(ctx context.Context, scope *waiter, request *whalerein
 	request.ConnectionRef = scope.Conn.String()
 	request.GrantGeneration = scope.Grant.GrantGeneration
 	request.EnrollmentGeneration = scope.Grant.EnrollmentGeneration
+	// Mirror the durable command lane: the client-supplied session/proof fields
+	// are never relayed. Access names the managed App session that admitted
+	// this query and enables the Host's proof_expected dispatch gate whenever
+	// that session has an App-session proof key, so the Host requires its
+	// installed, unexpired ScopedAuthority for this exact scope before dispatch.
+	// A missing proof reader or a lookup failure keeps the gate on (fail
+	// closed); only an explicit proof-less legacy session clears it. Standalone
+	// connections carry no session and always forward proof_expected=false.
+	request.DeviceSessionId = scope.DeviceSessionID
+	request.ProofExpected = false
+	if scope.DeviceSessionID != "" {
+		request.ProofExpected = true
+		if reader, ok := s.store.(proofSessionReader); ok {
+			if expected, proofErr := reader.DeviceSessionHasProof(ctx, scope.DeviceSessionID); proofErr == nil {
+				request.ProofExpected = expected
+			}
+		}
+	}
 	transport := request.GetTransport()
 	if transport == nil {
 		transport = &whalereinv1.RequestTransportMetadata{}

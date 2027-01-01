@@ -12,6 +12,12 @@ import (
 	"github.com/whalerein/whalerein/services/access/internal/ws"
 )
 
+// forwardBookkeepingTimeout bounds durable claim bookkeeping that must still
+// happen after the caller's forwarding context was cancelled. The writes are
+// small single-row updates; the bound only keeps a wedged database from
+// holding a request handler open indefinitely.
+const forwardBookkeepingTimeout = 5 * time.Second
+
 func (s *Service) ForwardDue(ctx context.Context) error {
 	ctx = store.WithDeviceSessionAuthority(ctx, s.cfg.SessionAuthorityRevision)
 	now := s.now()
@@ -33,8 +39,31 @@ func (s *Service) ForwardDue(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	for _, row := range rows {
+	// Claim bookkeeping must survive the caller's cancellation. When Submit
+	// triggers this batch, ctx carries the request-lane deadline; if it expires
+	// mid-batch, store transitions issued with the cancelled ctx would fail and
+	// leave the in-flight row claimed and every later row stranded until the
+	// claim lease elapsed. The values (device-session authority) are preserved
+	// while the cancellation is detached, bounded by a short timeout.
+	bookkeeping, cancelBookkeeping := context.WithTimeout(context.WithoutCancel(ctx), forwardBookkeepingTimeout)
+	defer cancelBookkeeping()
+	claimedUntil := now.Add(s.cfg.Lease)
+	// releaseUnattempted returns the batch tail [from:], whose publish was
+	// never attempted, to the pending queue at once. Rows already attempted in
+	// this batch are never released here: their outcome is owned by
+	// MarkPublished/MarkPublishFailure so a possibly delivered frame cannot be
+	// made immediately claimable twice.
+	releaseUnattempted := func(from int) {
+		for _, row := range rows[from:] {
+			if err := s.store.ReleaseForwardClaim(bookkeeping, row.RequestID, claimedUntil, now); err != nil {
+				s.logger.Warn("unattempted claimed request could not be released",
+					"request", s.masker.Request(row.RequestID), "error", err.Error())
+			}
+		}
+	}
+	for index, row := range rows {
 		if ctx.Err() != nil {
+			releaseUnattempted(index)
 			return nil
 		}
 		rowStarted := time.Now()
@@ -93,11 +122,12 @@ func (s *Service) ForwardDue(ctx context.Context) error {
 					// already have been published or retried, because only a
 					// first, never-published attempt can claim the request was
 					// not executed.
-					if _, applyErr := s.store.ApplyHostResult(ctx, store.HostResultUpdate{
+					if _, applyErr := s.store.ApplyHostResult(bookkeeping, store.HostResultUpdate{
 						RequestID: row.RequestID, HostID: row.HostID, DeviceID: row.DeviceID,
 						Status: whalereinv1.OnlineStatus_rejected, TransportPreflight: true, ErrorCode: code,
 						At: now,
 					}); applyErr != nil {
+						releaseUnattempted(index + 1)
 						return applyErr
 					}
 					s.metrics.ResultRejected()
@@ -109,7 +139,8 @@ func (s *Service) ForwardDue(ctx context.Context) error {
 				// publish-retry budget like the host-offline ambiguous path,
 				// so a persistent outage exhausts to unknown instead of
 				// terminalizing the first attempt as rejected.
-				if markErr := s.store.MarkPublishFailure(ctx, row.RequestID, now, s.cfg.RetryInterval, s.cfg.MaxAttempts); markErr != nil {
+				if markErr := s.store.MarkPublishFailure(bookkeeping, row.RequestID, now, s.cfg.RetryInterval, s.cfg.MaxAttempts); markErr != nil {
+					releaseUnattempted(index + 1)
 					return markErr
 				}
 				if retry {
@@ -136,7 +167,8 @@ func (s *Service) ForwardDue(ctx context.Context) error {
 			// until their deadline, matching the pairing evidence outbox;
 			// reporting host_offline would be final and discard that lifecycle.
 			if row.Kind == whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE || row.PublishedOnce || row.ForwardAttempts > 1 {
-				if markErr := s.store.MarkPublishFailure(ctx, row.RequestID, now, s.cfg.RetryInterval, s.cfg.MaxAttempts); markErr != nil {
+				if markErr := s.store.MarkPublishFailure(bookkeeping, row.RequestID, now, s.cfg.RetryInterval, s.cfg.MaxAttempts); markErr != nil {
+					releaseUnattempted(index + 1)
 					return markErr
 				}
 				if retry {
@@ -148,13 +180,14 @@ func (s *Service) ForwardDue(ctx context.Context) error {
 					"kind", row.Kind, "trace_id", row.TraceID)
 				continue
 			}
-			if _, applyErr := s.store.ApplyHostResult(ctx, store.HostResultUpdate{
+			if _, applyErr := s.store.ApplyHostResult(bookkeeping, store.HostResultUpdate{
 				RequestID: row.RequestID,
 				HostID:    row.HostID,
 				DeviceID:  row.DeviceID,
 				Status:    whalereinv1.OnlineStatus_host_offline,
 				At:        now,
 			}); applyErr != nil {
+				releaseUnattempted(index + 1)
 				return applyErr
 			}
 			s.logger.Info("host request closed while host offline",
@@ -199,7 +232,8 @@ func (s *Service) ForwardDue(ctx context.Context) error {
 				if errors.Is(err, ws.ErrMessageBudget) {
 					code = whalereinv1.ErrorCode_payload_too_large
 				}
-				if _, applyErr := s.store.ApplyHostResult(ctx, store.HostResultUpdate{RequestID: row.RequestID, HostID: row.HostID, DeviceID: row.DeviceID, Status: whalereinv1.OnlineStatus_rejected, TransportPreflight: true, ErrorCode: code, At: now}); applyErr != nil {
+				if _, applyErr := s.store.ApplyHostResult(bookkeeping, store.HostResultUpdate{RequestID: row.RequestID, HostID: row.HostID, DeviceID: row.DeviceID, Status: whalereinv1.OnlineStatus_rejected, TransportPreflight: true, ErrorCode: code, At: now}); applyErr != nil {
+					releaseUnattempted(index + 1)
 					return applyErr
 				}
 				if retry {
@@ -218,12 +252,14 @@ func (s *Service) ForwardDue(ctx context.Context) error {
 				"attempt", attempt,
 				"trace_id", row.TraceID, "bytes", len(row.RequestBody),
 				"error", err.Error())
-			if markErr := s.store.MarkPublishFailure(ctx, row.RequestID, now, s.cfg.RetryInterval, s.cfg.MaxAttempts); markErr != nil {
+			if markErr := s.store.MarkPublishFailure(bookkeeping, row.RequestID, now, s.cfg.RetryInterval, s.cfg.MaxAttempts); markErr != nil {
+				releaseUnattempted(index + 1)
 				return markErr
 			}
 			continue
 		}
-		if err := s.store.MarkPublished(ctx, row.RequestID, now, s.cfg.RetryInterval); err != nil {
+		if err := s.store.MarkPublished(bookkeeping, row.RequestID, now, s.cfg.RetryInterval); err != nil {
+			releaseUnattempted(index + 1)
 			return err
 		}
 		if retry {

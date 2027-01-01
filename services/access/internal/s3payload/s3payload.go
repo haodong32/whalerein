@@ -79,6 +79,10 @@ const (
 	// during periodic Cleanup passes while expired-object DeleteObject keeps
 	// running on every cleanup tick.
 	multipartSweepInterval = 10 * time.Minute
+	// maxVerifiedContentCache bounds the in-memory cache of provider objects
+	// whose actual stored bytes have already been SHA-256 verified against a
+	// specific (key, etag, length) tuple in this process.
+	maxVerifiedContentCache = 4096
 )
 
 var objectIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
@@ -144,8 +148,8 @@ type DownloadPlan struct {
 	Digest    []byte
 }
 
-// ObjectStat is the provider-backed length and recorded ciphertext digest of
-// one object. SHA256 is empty when the provider exposes no digest metadata, so
+// ObjectStat is the provider-backed stored length and actual stored ciphertext
+// SHA-256 of one object. SHA256 is empty when the provider exposes no digest metadata, so
 // the caller can distinguish "absent" from "unverifiable".
 type ObjectStat struct {
 	Length int64
@@ -153,10 +157,12 @@ type ObjectStat struct {
 	SHA256 []byte
 }
 
-// digestMetadataKey is the provider metadata key that records the ciphertext
-// SHA-256 at multipart creation. AWS-style providers expose it as
+// digestMetadataKey is the provider metadata key that records the reserved
+// ciphertext SHA-256 at multipart creation. AWS-style providers expose it as
 // x-amz-meta-whalerein-sha256 and COS as x-cos-meta-whalerein-sha256; the SDK
-// strips the provider prefix and hands the suffix back in Metadata.
+// strips the provider prefix and hands the suffix back in Metadata. The value
+// is self-attested by Access and is informational only: content verification
+// always hashes the actual stored bytes (storedObjectDigest).
 const digestMetadataKey = "whalerein-sha256"
 
 // ReserveInput is one S3 admission request. The identity fields are persisted
@@ -223,6 +229,12 @@ type Stats struct {
 	OldestExpiredBacklog  time.Duration
 }
 
+type verifiedContentEntry struct {
+	etag   string
+	length int64
+	digest []byte
+}
+
 // Service composes the store and one provider client. It is safe for concurrent
 // use: every lifecycle decision is fenced by a store state transition before
 // the corresponding provider call.
@@ -236,6 +248,8 @@ type Service struct {
 	destination     string
 	sweepMu         sync.Mutex
 	lastUploadSweep time.Time
+	verifiedMu      sync.Mutex
+	verified        map[string]verifiedContentEntry
 }
 
 // New validates the configuration and builds the SigV4 client. It deliberately
@@ -280,7 +294,52 @@ func New(ctx context.Context, cfg Config, st *store.Store, logger *slog.Logger) 
 		config:      normalized,
 		now:         normalized.Now,
 		destination: destinationOf(normalized),
+		verified:    make(map[string]verifiedContentEntry),
 	}, nil
+}
+
+func (s *Service) rememberVerifiedContent(key, etag string, length int64, digest []byte) {
+	if s == nil || key == "" || etag == "" || length < 0 || len(digest) != sha256.Size {
+		return
+	}
+	s.verifiedMu.Lock()
+	defer s.verifiedMu.Unlock()
+	if s.verified == nil {
+		s.verified = make(map[string]verifiedContentEntry)
+	}
+	if _, exists := s.verified[key]; !exists && len(s.verified) >= maxVerifiedContentCache {
+		for victim := range s.verified {
+			delete(s.verified, victim)
+			break
+		}
+	}
+	s.verified[key] = verifiedContentEntry{
+		etag:   etag,
+		length: length,
+		digest: append([]byte(nil), digest...),
+	}
+}
+
+func (s *Service) lookupVerifiedContent(key, etag string, length int64) ([]byte, bool) {
+	if s == nil || key == "" || etag == "" || length < 0 {
+		return nil, false
+	}
+	s.verifiedMu.Lock()
+	defer s.verifiedMu.Unlock()
+	entry, ok := s.verified[key]
+	if !ok || entry.etag != etag || entry.length != length {
+		return nil, false
+	}
+	return append([]byte(nil), entry.digest...), true
+}
+
+func (s *Service) forgetVerifiedContent(key string) {
+	if s == nil || key == "" {
+		return
+	}
+	s.verifiedMu.Lock()
+	delete(s.verified, key)
+	s.verifiedMu.Unlock()
 }
 
 // normalizeConfig applies defaults and rejects settings that would produce an

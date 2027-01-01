@@ -69,8 +69,13 @@ type Conn struct {
 	id    uint64
 	epoch string
 	// bytesIn and bytesOut are cumulative wire bytes in each direction.
-	bytesIn   atomic.Uint64
-	bytesOut  atomic.Uint64
+	bytesIn  atomic.Uint64
+	bytesOut atomic.Uint64
+	// usageSeq numbers the drains of this connection: 1 on the first reading,
+	// then one per later drain or the final closed reading. The meter uses it
+	// to tell a fresh connection from a reference whose baseline it no longer
+	// holds after an eviction or an earlier Access process.
+	usageSeq  atomic.Uint64
 	usageOnce atomic.Bool
 
 	send   chan Frame
@@ -759,8 +764,9 @@ const (
 )
 
 // UsageSample is one cumulative byte reading for one connection instance.
-// Reference names the instance; ConnSeq is always 1 because a new connection
-// starts a new reference and its counters start at zero.
+// Reference names the instance; ConnSeq starts at 1 for the first reading and
+// advances on every later drain of that connection. Closed marks the final
+// reading of a connection that has gone away.
 type UsageSample struct {
 	Kind      string
 	HostID    string
@@ -770,6 +776,7 @@ type UsageSample struct {
 	InBytes   uint64
 	OutBytes  uint64
 	ConnSeq   uint64
+	Closed    bool
 }
 
 // Ref names one live connection instance for revocation receipts.
@@ -805,7 +812,7 @@ func (c *Conn) usage() UsageSample {
 		Epoch:     c.epoch,
 		InBytes:   c.bytesIn.Load(),
 		OutBytes:  c.bytesOut.Load(),
-		ConnSeq:   1,
+		ConnSeq:   c.usageSeq.Add(1),
 	}
 }
 

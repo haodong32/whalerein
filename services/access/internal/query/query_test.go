@@ -29,6 +29,12 @@ type fakeStore struct {
 	issued   []store.PayloadIssueScope
 	issueOK  bool
 	issueErr error
+	// proofKeys models device_sessions.proof_public_key presence through the
+	// optional DeviceSessionHasProof reader the query lane uses to mark Host
+	// dispatch policy. A missing key behaves like an unknown session row.
+	proofKeys    map[string]bool
+	proofErr     error
+	proofLookups []string
 }
 
 func (f *fakeStore) AdmissionGrantFor(_ context.Context, hostID, deviceID string) (store.AdmissionGrant, error) {
@@ -62,6 +68,20 @@ func (f *fakeStore) MarkPayloadIssued(_ context.Context, scope store.PayloadIssu
 	}
 	f.issued = append(f.issued, scope)
 	return true, nil
+}
+
+func (f *fakeStore) DeviceSessionHasProof(_ context.Context, id string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.proofLookups = append(f.proofLookups, id)
+	if f.proofErr != nil {
+		return false, f.proofErr
+	}
+	expected, ok := f.proofKeys[id]
+	if !ok {
+		return false, store.ErrNotFound
+	}
+	return expected, nil
 }
 
 type fakeConnections struct {

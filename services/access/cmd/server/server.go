@@ -234,7 +234,18 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		if err != nil {
 			return fmt.Errorf("workspace block handler: %w", err)
 		}
-		evictor := hostEvictor{store: db, admission: admissionService, transport: wsServer}
+		evictor := hostEvictor{
+			store: db, admission: admissionService, transport: wsServer,
+			// A Host that attached here after the heartbeat snapshot that
+			// produced an eviction list is a fresh return and must survive its
+			// application. routeService is assigned below before serving.
+			fresh: func(hostID string, since time.Time) bool {
+				if routeService == nil {
+					return false
+				}
+				return routeService.FreshSince(hostID, since)
+			},
+		}
 		controlClient, err = control.New(control.Config{
 			BaseURL:      cfg.External.ControlURL,
 			Token:        cfg.External.NodeToken,

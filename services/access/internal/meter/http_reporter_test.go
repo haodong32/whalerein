@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/whalerein/whalerein/services/access/internal/store"
 )
 
 type fakeSequenceStore struct {
@@ -16,6 +18,9 @@ type fakeSequenceStore struct {
 	last        uint64
 	incarnation string
 	rotations   int
+	pending     *store.PendingUsageReport
+	advanceErr  error
+	deleteErr   error
 }
 
 func (f *fakeSequenceStore) UsageReportSequence(context.Context) (uint64, error) {
@@ -27,6 +32,9 @@ func (f *fakeSequenceStore) UsageReportSequence(context.Context) (uint64, error)
 func (f *fakeSequenceStore) AdvanceUsageReportSequence(_ context.Context, sequence uint64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.advanceErr != nil {
+		return f.advanceErr
+	}
 	if sequence > f.last {
 		f.last = sequence
 	}
@@ -49,6 +57,39 @@ func (f *fakeSequenceStore) RotateUsageReportIncarnation(context.Context) (strin
 	f.incarnation = "inc0000" + string(rune('1'+f.rotations))
 	f.last = 0
 	return f.incarnation, nil
+}
+
+// PendingUsageReport, SavePendingUsageReport and DeletePendingUsageReport make
+// the fake a durable outbox: a restarted reporter sharing this store sees the
+// batch a previous process persisted before its POST.
+func (f *fakeSequenceStore) PendingUsageReport(context.Context) (store.PendingUsageReport, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.pending == nil {
+		return store.PendingUsageReport{}, false, nil
+	}
+	copied := *f.pending
+	copied.Samples = append([]store.PendingUsageSample(nil), f.pending.Samples...)
+	return copied, true, nil
+}
+
+func (f *fakeSequenceStore) SavePendingUsageReport(_ context.Context, pending store.PendingUsageReport) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	copied := pending
+	copied.Samples = append([]store.PendingUsageSample(nil), pending.Samples...)
+	f.pending = &copied
+	return nil
+}
+
+func (f *fakeSequenceStore) DeletePendingUsageReport(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.deleteErr != nil {
+		return f.deleteErr
+	}
+	f.pending = nil
+	return nil
 }
 
 func usageBatchSamples() []UsageSample {

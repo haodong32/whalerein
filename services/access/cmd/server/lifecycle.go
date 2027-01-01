@@ -264,7 +264,7 @@ func runUsageCollection(ctx context.Context, server *ws.Server, usage *meter.Met
 				batch = append(batch, meter.Sample{
 					Kind: sample.Kind, HostID: sample.HostID, DeviceID: sample.DeviceID,
 					Epoch: sample.Epoch, InBytes: sample.InBytes, OutBytes: sample.OutBytes,
-					ConnSeq: sample.ConnSeq, Reference: sample.Reference,
+					ConnSeq: sample.ConnSeq, Reference: sample.Reference, Closed: sample.Closed,
 				})
 			}
 			usage.Observe(batch)

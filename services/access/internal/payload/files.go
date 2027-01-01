@@ -101,7 +101,18 @@ func (s *Service) Write(ctx context.Context, ref Ref, body io.Reader) error {
 	// Swap the staged entry only after validation. The superseded body (from a
 	// prior attempt) is removed only now, so concurrent duplicate PUTs leave
 	// exactly one managed ciphertext copy per reservation.
-	if previous := s.setStaged(object.ObjectID, tempPath); previous != "" && previous != tempPath {
+	superseded, installed := s.setStaged(object.ObjectID, tempPath)
+	if !installed {
+		// The object was cancelled or published while this attempt was
+		// uploading; do not re-install bytes after Cancel discarded the staged
+		// slot or behind a committed final file.
+		_ = os.Remove(tempPath)
+		if _, statErr := os.Stat(s.finalPath(object.ObjectID)); statErr == nil {
+			return ErrNotReady
+		}
+		return ErrExpired
+	}
+	for _, previous := range superseded {
 		_ = os.Remove(previous)
 	}
 	return nil
@@ -136,6 +147,8 @@ func (s *Service) Finish(ctx context.Context, ref Ref) (Object, error) {
 		if !object.ExpiresAt.After(now) {
 			return Object{}, ErrExpired
 		}
+		// Bytes staged by a late retry are redundant once the object is ready.
+		s.discardStaged(object.ObjectID)
 		return object, nil
 	}
 	if object.State != store.PayloadReserved {
@@ -145,7 +158,11 @@ func (s *Service) Finish(ctx context.Context, ref Ref) (Object, error) {
 		s.closeObject(ctx, object.ObjectID)
 		return Object{}, ErrExpired
 	}
-	tempPath, staged := s.stagedPath(object.ObjectID)
+	// Claim the staged path for the whole verify/rename window. A concurrent
+	// retry may install a newer verified body, but the path claimed here is not
+	// unlinked until this Finish releases it, and a failed verification clears
+	// only this exact path (never the retry's replacement).
+	tempPath, staged := s.claimStaged(object.ObjectID)
 	if !staged {
 		// A prior Finish may have renamed the file but failed to commit the
 		// metadata, or the process restarted after the rename.
@@ -154,23 +171,37 @@ func (s *Service) Finish(ctx context.Context, ref Ref) (Object, error) {
 		}
 		return Object{}, ErrNotStaged
 	}
+	completed := false
+	defer func() {
+		if !completed {
+			s.releaseStaged(object.ObjectID)
+		}
+	}()
+	finalPath := s.finalPath(object.ObjectID)
 	length, digest, err := fileDigest(tempPath)
 	if err != nil {
-		_ = os.Remove(tempPath)
-		s.clearStaged(object.ObjectID)
+		// A concurrent Finish for the same reservation may have renamed this
+		// claimed path before this call opened it. If the committed final
+		// object exists and verifies against the reservation, publication
+		// already succeeded: adopt the sibling result instead of reporting a
+		// raw filesystem error. The deferred releaseStaged still ends this
+		// Finish's claim, so claim counts and retired paths stay balanced.
+		if errors.Is(err, os.ErrNotExist) {
+			if published, ok := s.publishedBySibling(ctx, object, finalPath); ok {
+				return published, nil
+			}
+		}
+		s.discardFailedStaged(object.ObjectID, tempPath)
 		return Object{}, fmt.Errorf("verify staged payload: %w", sanitizeError(err))
 	}
 	if length != object.Length {
-		_ = os.Remove(tempPath)
-		s.clearStaged(object.ObjectID)
+		s.discardFailedStaged(object.ObjectID, tempPath)
 		return Object{}, fmt.Errorf("%w: got %d bytes, want %d", ErrLengthMismatch, length, object.Length)
 	}
 	if !bytes.Equal(digest, object.Digest) {
-		_ = os.Remove(tempPath)
-		s.clearStaged(object.ObjectID)
+		s.discardFailedStaged(object.ObjectID, tempPath)
 		return Object{}, ErrDigestMismatch
 	}
-	finalPath := s.finalPath(object.ObjectID)
 	if err := os.MkdirAll(filepath.Dir(finalPath), 0o750); err != nil {
 		return Object{}, fmt.Errorf("publish payload: %w", sanitizeError(err))
 	}
@@ -182,13 +213,57 @@ func (s *Service) Finish(ctx context.Context, ref Ref) (Object, error) {
 		return Object{}, fmt.Errorf("publish payload digest: %w", sanitizeError(err))
 	}
 	if err := os.Rename(tempPath, finalPath); err != nil {
+		// Two Finish calls for one reservation can both claim and verify the
+		// same staged path and race the rename. The winner publishes the
+		// object; the loser sees the claimed temp path disappear. Recognize
+		// that outcome only when the committed final object exists and matches
+		// the reservation, and return the same idempotent ready result. Every
+		// other rename error remains a real publish failure. This Finish's
+		// claim is still released by the deferred releaseStaged.
+		if errors.Is(err, os.ErrNotExist) {
+			if published, ok := s.publishedBySibling(ctx, object, finalPath); ok {
+				return published, nil
+			}
+		}
 		return Object{}, fmt.Errorf("publish payload: %w", sanitizeError(err))
 	}
 	if err := syncDirectory(filepath.Dir(finalPath)); err != nil {
 		return Object{}, fmt.Errorf("publish payload: %w", sanitizeError(err))
 	}
-	s.clearStaged(object.ObjectID)
+	// The rename committed this verified body. Any mapping a concurrent retry
+	// installed while verification was in flight is now superseded, so retire
+	// it together with any deferred older paths.
+	removals := s.completeStaged(object.ObjectID)
+	completed = true
+	for _, path := range removals {
+		_ = os.Remove(path)
+	}
 	return s.publishCommitted(ctx, object)
+}
+
+// publishedBySibling recognizes a Finish that lost the staged-open or rename
+// race to a concurrent Finish for the same reservation: the sibling already
+// moved the shared claimed path onto finalPath and published it. It adopts that
+// publication only when the committed final object exists and still hashes to
+// the reservation's exact length and ciphertext digest, returning the same
+// idempotent ready object. The caller keeps its in-flight claim so the deferred
+// releaseStaged balances finishing[] and retires any replacement staged path;
+// this helper never clears the staged map or claim state itself. A missing,
+// unreadable or mismatched final object returns ok=false so the caller keeps
+// its original staging/publish error.
+func (s *Service) publishedBySibling(ctx context.Context, object Object, finalPath string) (Object, bool) {
+	if _, err := os.Stat(finalPath); err != nil {
+		return Object{}, false
+	}
+	length, digest, err := fileDigest(finalPath)
+	if err != nil || length != object.Length || !bytes.Equal(digest, object.Digest) {
+		return Object{}, false
+	}
+	published, err := s.publishCommitted(ctx, object)
+	if err != nil {
+		return Object{}, false
+	}
+	return published, true
 }
 
 func (s *Service) publishCommitted(ctx context.Context, object Object) (Object, error) {

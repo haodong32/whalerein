@@ -1,7 +1,6 @@
 package s3payload
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -320,18 +319,30 @@ func (s *Service) Recover(ctx context.Context) error {
 			continue
 		}
 		if found {
-			if object.State == store.PayloadReserved && object.ExpiresAt.After(now) &&
-				head.Length == object.Length && len(head.Digest) > 0 && bytes.Equal(head.Digest, object.Digest) {
-				if _, err := s.confirmObject(ctx, object, now); err == nil {
-					repairs++
-					continue
-				} else {
-					errs = append(errs, err)
+			if object.State == store.PayloadReserved && object.ExpiresAt.After(now) {
+				// Publish only when the bytes the provider actually stores hash
+				// to the reserved ciphertext digest. Upload-time custom metadata
+				// is self-attested and is never content proof.
+				verifyErr := s.verifyStoredObject(ctx, object, head)
+				if verifyErr == nil {
+					if _, err := s.confirmObject(ctx, object, now); err == nil {
+						repairs++
+						continue
+					} else {
+						errs = append(errs, err)
+						continue
+					}
+				}
+				if !errors.Is(verifyErr, ErrFailed) {
+					// Stored bytes could not be read or the provider failed; keep
+					// the reservation pending for a later reconciliation rather
+					// than deleting on an unproven outcome.
+					errs = append(errs, verifyErr)
 					continue
 				}
 			}
-			// Expired, length-mismatched or otherwise disallowed completed bytes
-			// must be deleted, not published.
+			// Expired, wrong-length or wrong-content completed bytes must be
+			// deleted, not published.
 			s.scheduleCleanup(object.ObjectID)
 			continue
 		}
@@ -339,8 +350,13 @@ func (s *Service) Recover(ctx context.Context) error {
 			// Cleanup owns expired rows.
 			continue
 		}
-		if object.UpdatedAt.Add(s.config.UploadTimeout).After(now) {
-			// The upload window is still open; a receiver may be mid-part.
+		if s.uploadDeadline(object).After(now) {
+			// The upload window is still open. For a prepared S3 upload the row's
+			// updated_at is written once when the provider upload id is recorded
+			// and direct part PUTs never advance it, so the fence must cover the
+			// presigned part grant lifetime as well as the configured upload
+			// timeout; otherwise a slow legitimate multi-part upload would be
+			// fenced while its grants are still valid.
 			continue
 		}
 		// A stale reservation without a visible object cannot become ready.
@@ -373,6 +389,26 @@ func (s *Service) Recover(ctx context.Context) error {
 		s.logger.Info("s3 payload recovered", "repairs", repairs)
 	}
 	return errors.Join(errs...)
+}
+
+// uploadDeadline is the earliest instant Recover may fence a reserved S3 row
+// that has a recorded provider upload id. The reservation's updated_at marks
+// when the upload was prepared; grants issued for its parts stay valid for
+// min(PresignTTL, remaining object lifetime), while direct part PUTs to the
+// provider do not touch SQLite. The effective deadline therefore covers both
+// the configured upload timeout and the full configured grant window, clamped
+// by the object's own expiry. Rows without an upload id never issued grants and
+// keep the plain UploadTimeout fence in the unprepared query.
+func (s *Service) uploadDeadline(object store.PayloadObject) time.Time {
+	deadline := object.UpdatedAt.Add(s.config.UploadTimeout)
+	grantDeadline := object.UpdatedAt.Add(s.config.PresignTTL)
+	if grantDeadline.After(object.ExpiresAt) {
+		grantDeadline = object.ExpiresAt
+	}
+	if grantDeadline.After(deadline) {
+		deadline = grantDeadline
+	}
+	return deadline
 }
 
 func (s *Service) shouldSweepIncompleteUploads(now time.Time) bool {

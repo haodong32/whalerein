@@ -27,6 +27,7 @@ type fixture struct {
 	fake    *fakeS3
 	db      *storetest.DB
 	store   *store.Store
+	cfg     s3payload.Config
 	service *s3payload.Service
 	now     time.Time
 }
@@ -60,8 +61,18 @@ func newFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatalf("new s3 payload service: %v", err)
 	}
+	f.cfg = cfg
 	f.service = service
 	return f
+}
+
+func (f *fixture) restartService() {
+	f.t.Helper()
+	service, err := s3payload.New(context.Background(), f.cfg, f.store, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		f.t.Fatalf("restart s3 payload service: %v", err)
+	}
+	f.service = service
 }
 
 func objectID(seed int) string { return fmt.Sprintf("%032x", seed) }
@@ -967,7 +978,10 @@ func TestRecoverStaleReservationAbortsAndReleases(t *testing.T) {
 	f := newFixture(t)
 	body := []byte("hello")
 	_, _ = f.reserve(27, body)
-	f.now = f.now.Add(time.Minute)
+	// S3 part grants live for presign_ttl (10m in this fixture), longer than
+	// upload_timeout (5s). Recover must keep the row reserved while the grant
+	// window is open and fence it only once that window has elapsed.
+	f.now = f.now.Add(10*time.Minute + time.Second)
 	if err := f.service.Recover(context.Background()); err != nil {
 		t.Fatalf("recover: %v", err)
 	}

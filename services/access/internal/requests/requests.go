@@ -55,6 +55,7 @@ type Store interface {
 	GetRequest(ctx context.Context, requestID string) (store.Request, error)
 	ReleaseRequest(ctx context.Context, scope store.ReleaseScope) (store.ReleaseOutcome, error)
 	ClaimDueRequests(ctx context.Context, now time.Time, limit int, lease time.Duration) ([]store.Request, error)
+	ReleaseForwardClaim(ctx context.Context, requestID string, claimedUntil, now time.Time) error
 	RequeueDuePublished(ctx context.Context, now time.Time, maxAttempts int) (int64, error)
 	MarkPublished(ctx context.Context, requestID string, now time.Time, retryAfter time.Duration) error
 	MarkPublishFailure(ctx context.Context, requestID string, now time.Time, retryAfter time.Duration, maxAttempts int) error

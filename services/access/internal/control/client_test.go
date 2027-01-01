@@ -365,7 +365,7 @@ func TestRunClampsTheReportedIntervalAndStopsDuringTriggerDebounce(t *testing.T)
 	client, err := New(Config{
 		BaseURL: srv.URL, Token: "tok-1", NodeID: "node-1", Interval: time.Hour,
 		Health:       func(context.Context) Health { healthCalls++; return Health{Ready: true} },
-		OnEvictHosts: func(context.Context, []string) error { return evictErr },
+		OnEvictHosts: func(context.Context, []string, time.Time) error { return evictErr },
 		OnSuccess:    func(time.Time) {},
 	})
 	if err != nil {

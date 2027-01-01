@@ -143,24 +143,28 @@ type PresenceReader interface {
 
 // Config configures the stateless control client.
 type Config struct {
-	BaseURL      string
-	Token        string
-	NodeID       string
-	Incarnation  string
-	RegionID     string
-	HTTPSURL     string
-	WSURL        string
-	Version      string
-	Capacity     uint32
-	Interval     time.Duration
-	Timeout      time.Duration
-	HTTP         *http.Client
-	Now          func() time.Time
-	Health       func(context.Context) Health
-	Store        SnapshotStore
-	Presence     PresenceReader
-	Blocks       *blocks.BlockHandler
-	OnEvictHosts func(context.Context, []string) error
+	BaseURL     string
+	Token       string
+	NodeID      string
+	Incarnation string
+	RegionID    string
+	HTTPSURL    string
+	WSURL       string
+	Version     string
+	Capacity    uint32
+	Interval    time.Duration
+	Timeout     time.Duration
+	HTTP        *http.Client
+	Now         func() time.Time
+	Health      func(context.Context) Health
+	Store       SnapshotStore
+	Presence    PresenceReader
+	Blocks      *blocks.BlockHandler
+	// OnEvictHosts applies Central's stale-route eviction list. snapshotAt is
+	// the local clock when the heartbeat state snapshot was taken: the list was
+	// computed by Central from that snapshot, so a Host whose local route attach
+	// is newer than snapshotAt (or still in flight/queued) must not be evicted.
+	OnEvictHosts func(context.Context, []string, time.Time) error
 	OnSuccess    func(time.Time)
 	Logger       *slog.Logger
 }
@@ -312,6 +316,11 @@ func (c *Client) Heartbeat(ctx context.Context) (HeartbeatResponse, error) {
 		Capacity:    c.cfg.Capacity,
 		Draining:    c.draining.Load(),
 	}
+	// Record when this heartbeat's local state snapshot is taken. Central
+	// computes EvictHostIDs from the state reported below at commit time; a
+	// Host that attaches to this node after this instant is a newer return than
+	// the eviction decision and must survive its application.
+	snapshotAt := c.cfg.Now().UTC()
 	if c.cfg.Health != nil {
 		req.Health = c.cfg.Health(ctx)
 	}
@@ -332,7 +341,7 @@ func (c *Client) Heartbeat(ctx context.Context) (HeartbeatResponse, error) {
 		}
 	}
 	if c.cfg.OnEvictHosts != nil && len(resp.EvictHostIDs) > 0 {
-		if err := c.cfg.OnEvictHosts(ctx, resp.EvictHostIDs); err != nil {
+		if err := c.cfg.OnEvictHosts(ctx, resp.EvictHostIDs, snapshotAt); err != nil {
 			c.logger.Warn("control heartbeat host eviction failed", "error", err.Error())
 		}
 	}
