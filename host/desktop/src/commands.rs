@@ -2410,6 +2410,51 @@ mod command_tests {
         assert_eq!(logs_directory(&state).unwrap(), logs);
     }
 
+    #[test]
+    fn startup_errors_can_still_open_prior_logs_without_a_runtime() {
+        let _guard = crate::test_support::env_lock();
+        for case in ["corrupt-installation-id", "corrupt-identity-seed"] {
+            let app = MockApp::new();
+            let dir = app.state_dir();
+            std::fs::create_dir_all(&dir).unwrap();
+            // A previous successful run left logs under <data_dir>/host/logs.
+            let logs = dir.join("host").join("logs");
+            std::fs::create_dir_all(&logs).unwrap();
+            match case {
+                "corrupt-installation-id" => {
+                    std::fs::write(dir.join("installation-id"), b"   \n").unwrap();
+                }
+                _ => {
+                    std::fs::write(dir.join("installation-id"), b"seed-error-installation\n")
+                        .unwrap();
+                    std::fs::write(dir.join("host-identity-seed-v1"), b"short").unwrap();
+                }
+            }
+            std::env::set_var("WHALEREIN_HUB_STATE_DIR", &dir);
+            crate::state::initialize(&app.handle()).expect("startup reports the damage");
+            std::env::remove_var("WHALEREIN_HUB_STATE_DIR");
+
+            let state = app.state();
+            assert!(state.runtime().is_err(), "{case}: runtime stays absent");
+            assert!(
+                state.service_settings().error.is_some(),
+                "{case}: the startup error still reaches Settings"
+            );
+            assert_eq!(
+                logs_directory(&state).expect("startup failure can still open prior logs"),
+                logs,
+                "{case}: the logs folder resolves from the recorded data dir"
+            );
+            std::fs::remove_dir_all(&logs).unwrap();
+            assert_eq!(
+                logs_directory(&state).unwrap_err().message,
+                "The Hub logs folder is unavailable.",
+                "{case}: a missing folder is unavailable, not the startup error"
+            );
+            tauri::async_runtime::block_on(state.shutdown_gracefully());
+        }
+    }
+
     #[tokio::test]
     async fn quit_with_no_devices_runs_the_bounded_shutdown_then_exits() {
         let (app, _runtime) = crate::test_support::standalone_app().await;

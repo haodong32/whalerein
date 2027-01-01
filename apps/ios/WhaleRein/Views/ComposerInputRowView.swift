@@ -16,6 +16,7 @@ struct ComposerInputRowView: View {
     let intake: ComposerAttachmentIntake
     @Binding var previewingItem: ComposerDraftItem?
     @Binding var showsRemoteBrowser: Bool
+    @Binding var remoteBrowserSeedsDraftCards: Bool
 
     @State private var feedback = 0
 
@@ -101,7 +102,11 @@ struct ComposerInputRowView: View {
                 footerActionTitle: completion.footerActionTitle,
                 onSelect: { bridge.applyComposerCompletion($0.id) },
                 onFooterAction: completion.footerActionTitle == nil ? nil : {
-                    bridge.openRemoteBrowserForSession(mode: .multiSelectReference)
+                    bridge.openRemoteBrowserForSession(
+                        mode: .multiSelectReference,
+                        seedFromDraftCards: false
+                    )
+                    remoteBrowserSeedsDraftCards = false
                     showsRemoteBrowser = true
                 },
                 onDismiss: { bridge.dismissComposerCompletion() }

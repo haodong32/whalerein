@@ -12,12 +12,12 @@ struct AttachmentThumbnail: View {
     var cornerRadius: CGFloat = 8
 
     @Environment(\.displayScale) private var displayScale
-    @State private var decoded: UIImage?
+    @State private var loader: RetryingImageLoader?
 
     var body: some View {
         Group {
-            if let decoded {
-                Image(uiImage: decoded)
+            if let image = loader?.image {
+                Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
             } else {
@@ -27,14 +27,21 @@ struct AttachmentThumbnail: View {
         .frame(width: pointSize, height: pointSize)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
         .task(id: url) {
-            decoded = nil
-            let image = await ImagePipeline.shared.displayImage(
-                at: url,
-                fitting: pointSize,
-                scale: displayScale
+            let loader = RetryingImageLoader(
+                url: url,
+                cached: {
+                    ImagePipeline.shared.cachedImage(at: url, fitting: pointSize, scale: displayScale)
+                },
+                decode: {
+                    await ImagePipeline.shared.displayImage(
+                        at: url,
+                        fitting: pointSize,
+                        scale: displayScale
+                    )
+                }
             )
-            guard !Task.isCancelled else { return }
-            decoded = image
+            self.loader = loader
+            await loader.load()
         }
         .accessibilityHidden(true)
     }

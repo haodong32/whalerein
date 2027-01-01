@@ -87,7 +87,10 @@ def test_commit_check_rejects_private_key_material_in_message():
         "fix(repo): strip git commit verbose diff below scissors\n\n"
         "# ------------------------ >8 ------------------------\n"
         "diff --git a/test.py b/test.py\n"
-        f"+{pem_header}\n"
+        "--- a/test.py\n"
+        "+++ b/test.py\n"
+        "@@ -1 +1 @@\n"
+        "+print('benign verbose diff')\n"
     )
     assert commitmsg.message_errors(verbose_scissors) == []
     # `git commit -F` defaults to `--cleanup=whitespace` and `--cleanup=verbatim`
@@ -95,6 +98,26 @@ def test_commit_check_rejects_private_key_material_in_message():
     # message even though format checks ignore comment lines.
     commented = f"fix(repo): keep the reviewed message intact\n\n# {pem_header}\n"
     assert any("private key" in item for item in commitmsg.message_errors(commented))
+
+
+def test_commit_check_rejects_private_key_after_scissors_marker():
+    # `git commit -F msg.txt` defaults to cleanup=whitespace and
+    # `--cleanup=verbatim` stores everything after the scissors line. Any PEM
+    # block there reaches the commit object, so the message scan must cover it.
+    pem_header = "-----BEGIN " + "PRIVATE KEY-----"
+    for body in (
+        pem_header,
+        f"# {pem_header}",
+        f"+{pem_header}",
+    ):
+        text = (
+            "fix(repo): keep the reviewed message intact\n\n"
+            "# ------------------------ >8 ------------------------\n"
+            f"{body}\n"
+            "fixture-key-body\n"
+            "-----END PRIVATE KEY-----\n"
+        )
+        assert any("private key" in item for item in commitmsg.message_errors(text)), body
 
 
 def test_commit_check_rejects_sensitive_staged_paths_and_added_key_blocks():
@@ -114,3 +137,34 @@ def test_commit_check_rejects_sensitive_staged_paths_and_added_key_blocks():
     )
     assert commitmsg.staged_errors(["note.txt"], patch) == ["staged diff contains a private key"]
     assert commitmsg.staged_errors(["note.txt"], "------BEGIN PRIVATE KEY-----\n") == []
+
+
+def test_hook_reports_a_key_in_message_and_staged_diff_only_once(tmp_path, monkeypatch, capsys):
+    pem_header = "-----BEGIN " + "PRIVATE KEY-----"
+    message = tmp_path / "msg.txt"
+    message.write_text(f"fix(repo): rotate the fixture key\n\n{pem_header}\nfixture-key-body\n")
+    monkeypatch.setattr(
+        commitmsg,
+        "read_staged",
+        lambda root: (["note.txt"], f"+{pem_header}\n"),
+    )
+    assert commitmsg.main([str(message)]) == 1
+    err = capsys.readouterr().err
+    assert "staged diff contains a private key" in err
+    assert "commit message contains a private key" not in err
+
+
+def test_hook_reports_a_key_only_in_the_message(tmp_path, monkeypatch, capsys):
+    pem_header = "-----BEGIN " + "PRIVATE KEY-----"
+    message = tmp_path / "msg.txt"
+    message.write_text(
+        "fix(repo): rotate the fixture key\n\n"
+        "# ------------------------ >8 ------------------------\n"
+        f"{pem_header}\n"
+        "fixture-key-body\n"
+    )
+    monkeypatch.setattr(commitmsg, "read_staged", lambda root: ([], ""))
+    assert commitmsg.main([str(message)]) == 1
+    err = capsys.readouterr().err
+    assert "commit message contains a private key" in err
+    assert "staged diff contains a private key" not in err

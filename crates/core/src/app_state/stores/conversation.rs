@@ -123,6 +123,16 @@ struct Send {
     attachments: SendAttachments,
 }
 
+/// Which locally dispatched operation owns the shared composer command banner.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CommandOwnerKind {
+    #[default]
+    None,
+    Send,
+    Interrupt,
+    Auxiliary,
+}
+
 /// Upper bound on stops carried across conversation switches while their send
 /// proof is still outstanding.
 const CARRIED_DEFERRED_STOPS: usize = 8;
@@ -280,10 +290,23 @@ pub(crate) struct ConversationStore {
     resolved_approvals: Vec<(String, i64)>,
     resolved_questions: Vec<(String, u64)>,
     command: AppCommandView,
+    /// Local ownership of the shared composer command banner. A newer send or
+    /// interrupt supersedes an older auxiliary approval/question/queue receipt
+    /// so a slow non-send outcome can never overwrite the newer banner.
+    command_owner_kind: CommandOwnerKind,
+    command_owner_seq: u64,
+    next_command_seq: u64,
     quota: Option<QuotaState>,
     history: HistoryView,
     history_continuation: Option<String>,
     history_projection: Option<String>,
+    /// Monotone identity for one in-flight LoadOlderHistory request.
+    history_epoch: u64,
+    /// Active older-page request: `(token, expected_continuation,
+    /// expected_projection)`. Invalidated by any authoritative history
+    /// replacement or cached reload so a late response cannot splice across a
+    /// replaced window or resurrect cleared rows.
+    older_history_request: Option<(u64, Option<String>, Option<String>)>,
     /// The initial history baseline never loaded (no cached window). Live
     /// events may prove the watch is attached, but only a history snapshot or
     /// an explicit cached-history reload may clear the failure and make the
@@ -293,6 +316,12 @@ pub(crate) struct ConversationStore {
     /// open/reconnect lifecycle. `Live` with this false is `Syncing`: the link
     /// is healthy and the page is still aligning content.
     history_aligned: bool,
+    /// True once this open lifecycle has installed a committed baseline
+    /// (cached history or a history snapshot). Outbox submissions capture the
+    /// visible committed user ids as their "already present" baseline only
+    /// when this is true; an empty timeline before any baseline is unknown, not
+    /// proof that older same-text history is new.
+    baseline_established: bool,
     /// True while a foreground resume reattaches an open conversation over an
     /// already-connected Host transport (short background trip). Projects
     /// `Syncing` instead of `Reconnecting` while `WatchReady` is in flight.
@@ -309,6 +338,25 @@ pub(crate) struct ConversationStore {
     /// Terminal phase of the most recent finished turn, until a new turn starts.
     last_turn_phase: Option<SessionActivityPhase>,
     client_counter: u64,
+    /// Monotone counter bumped whenever the transcript window changes. Cheap
+    /// attachment-path hydration is gated on `(attachments_revision,
+    /// timeline_revision, open_generation)` so a draft/cursor edit never walks
+    /// the timeline while a history replacement, live commit or localized
+    /// path hydration still updates in the same transition.
+    timeline_revision: u64,
+    /// Key of the last gated attachment hydration pass.
+    hydrated_attachment_key: Option<(u64, u64, u64)>,
+    /// Display-reconciliation cache key: `(session_list revision,
+    /// session_management revision, shell revision, open session)`. When all
+    /// inputs are unchanged a keystroke skips the visible-row lookup and the
+    /// inventory-wide next-attention scan.
+    display_reconcile_key: Option<(u64, u64, u64, Option<SessionRef>)>,
+    /// Test-only operation counters used by the PERF-1/PERF-3 regressions.
+    /// They are per-store so parallel tests cannot contaminate each other.
+    #[cfg(test)]
+    snapshot_calls: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    hydration_item_visits: std::sync::atomic::AtomicUsize,
 }
 
 impl Default for ConversationStore {
@@ -351,12 +399,18 @@ impl Default for ConversationStore {
             resolved_approvals: Vec::new(),
             resolved_questions: Vec::new(),
             command: AppCommandView::default(),
+            command_owner_kind: CommandOwnerKind::None,
+            command_owner_seq: 0,
+            next_command_seq: 0,
             quota: None,
             history: HistoryView::default(),
             history_continuation: None,
             history_projection: None,
+            history_epoch: 0,
+            older_history_request: None,
             history_availability: HistoryAvailability::Available,
             history_aligned: false,
+            baseline_established: false,
             reconnecting_with_live_transport: false,
             watch: WatchView::default(),
             wait: WaitView::default(),
@@ -364,6 +418,13 @@ impl Default for ConversationStore {
             activity: None,
             last_turn_phase: None,
             client_counter: 0,
+            timeline_revision: 0,
+            hydrated_attachment_key: None,
+            display_reconcile_key: None,
+            #[cfg(test)]
+            snapshot_calls: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            hydration_item_visits: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -371,6 +432,26 @@ impl Default for ConversationStore {
 impl ConversationStore {
     pub(crate) fn revision(&self) -> u64 {
         self.revision
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_perf_counters(&self) {
+        self.snapshot_calls
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        self.hydration_item_visits
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn perf_snapshot_calls(&self) -> usize {
+        self.snapshot_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn perf_hydration_visits(&self) -> usize {
+        self.hydration_item_visits
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn bump(&mut self) {
@@ -401,6 +482,7 @@ impl ConversationStore {
             return false;
         }
         prepend_history(&mut self.timeline, incoming);
+        self.timeline_revision = self.timeline_revision.wrapping_add(1);
         true
     }
 
@@ -436,6 +518,7 @@ impl ConversationStore {
         }
         if dropped > 0 {
             self.timeline.drain(0..dropped);
+            self.timeline_revision = self.timeline_revision.wrapping_add(1);
         }
         // A trimmed head no longer matches the paging continuation, and a
         // single item above the byte budget blocks every further page, so
@@ -619,7 +702,9 @@ impl ConversationStore {
     /// layer (`Syncing`) is specific to this page. A cached history window is
     /// not alignment: `complete` is false only until the first authoritative
     /// history baseline installs.
-    fn connection_presentation(&self) -> crate::app_state::snapshot::SessionConnectionPresentation {
+    pub(crate) fn connection_presentation(
+        &self,
+    ) -> crate::app_state::snapshot::SessionConnectionPresentation {
         use crate::app_state::snapshot::SessionConnectionPresentation as Presentation;
         match self.availability {
             ConversationAvailability::Live
@@ -652,7 +737,31 @@ impl ConversationStore {
         }
     }
 
+    /// O(1) check used by live delta handling without cloning the transcript.
+    pub(crate) fn has_queued_items(&self) -> bool {
+        self.queue
+            .as_ref()
+            .is_some_and(|queue| !queue.items.is_empty())
+    }
+
+    /// Cheap projection for session-list live status, avoiding a full
+    /// `ConversationSnapshot` clone on live events and send/recovery paths.
+    /// Returns `(running, needs_confirmation, queued_prompts)`.
+    pub(crate) fn live_session_status(&self) -> (bool, bool, Option<u32>) {
+        let running = self.availability == ConversationAvailability::Live && self.running();
+        let needs_confirmation = self.approvals.iter().any(|approval| {
+            approval
+                .state
+                .eq_ignore_ascii_case("APPROVAL_STATE_PENDING")
+        }) || self.questions.batches.iter().any(|batch| batch.answerable);
+        let queued_prompts = self.queue.as_ref().map(|queue| queue.items.len() as u32);
+        (running, needs_confirmation, queued_prompts)
+    }
+
     pub(crate) fn snapshot(&self) -> ConversationSnapshot {
+        #[cfg(test)]
+        self.snapshot_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let projection = CapabilityProjection::from_session(self.capabilities.as_ref());
         let is_live = self.availability == ConversationAvailability::Live;
         let running = is_live && self.running();
@@ -751,7 +860,58 @@ impl ConversationStore {
     /// before the shell sees the snapshot, so an inline image renders on the
     /// first frame after a relaunch or history refresh. Returns true when a
     /// block changed, which republishes the conversation.
+    #[cfg(test)]
     pub(crate) fn hydrate_attachment_paths(
+        &mut self,
+        session: &SessionRef,
+        resolve: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
+        self.hydrate_attachment_paths_uncached(session, resolve)
+    }
+
+    /// Whether a gated hydration pass must run for `session`. O(1): true only
+    /// when the attachment store revision, transcript revision or open
+    /// conversation changed since the last pass.
+    pub(crate) fn needs_attachment_hydration(
+        &self,
+        session: &SessionRef,
+        attachments_revision: u64,
+    ) -> bool {
+        self.session.as_ref() == Some(session)
+            && self.hydrated_attachment_key
+                != Some((
+                    attachments_revision,
+                    self.timeline_revision,
+                    self.open_generation,
+                ))
+    }
+
+    /// Gated hydration used by the per-mutation reconciler: unchanged
+    /// attachment store and transcript cost one key comparison, while any
+    /// change still walks and publishes in the same transition.
+    pub(crate) fn hydrate_attachment_paths_gated(
+        &mut self,
+        session: &SessionRef,
+        attachments_revision: u64,
+        resolve: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
+        if self.session.as_ref() != Some(session) {
+            return false;
+        }
+        let key = (
+            attachments_revision,
+            self.timeline_revision,
+            self.open_generation,
+        );
+        if self.hydrated_attachment_key == Some(key) {
+            return false;
+        }
+        let changed = self.hydrate_attachment_paths_uncached(session, resolve);
+        self.hydrated_attachment_key = Some(key);
+        changed
+    }
+
+    fn hydrate_attachment_paths_uncached(
         &mut self,
         session: &SessionRef,
         resolve: &dyn Fn(&str) -> Option<String>,
@@ -759,6 +919,9 @@ impl ConversationStore {
         if self.session.as_ref() != Some(session) {
             return false;
         }
+        #[cfg(test)]
+        self.hydration_item_visits
+            .fetch_add(self.timeline.len(), std::sync::atomic::Ordering::SeqCst);
         let mut changed = false;
         for item in &mut self.timeline {
             for block in &mut item.blocks {
@@ -862,6 +1025,33 @@ impl ConversationStore {
     /// the proof and any armed stop claim are atomic. Returns `false` when the
     /// submission is genuinely still unconfirmed so the caller reports the
     /// original failure.
+    /// Settle a hydrated send row whose submission was already proved by a
+    /// carried live-commit proof (the receipt may time out/fail afterwards).
+    /// The carried stop itself stays responsible for any interrupt dispatch.
+    pub(crate) fn converge_send_from_carried_proof(&mut self, client_id: &str) -> bool {
+        let proved = self
+            .carried_deferred_stops
+            .iter()
+            .any(|carried| carried.client_id == client_id && carried.live_committed);
+        if !proved {
+            return false;
+        }
+        let Some(index) = self.send_index(client_id) else {
+            return false;
+        };
+        if !matches!(
+            self.sends[index].state,
+            SendState::Settled | SendState::Accepted
+        ) {
+            self.sends[index].state = SendState::Settled;
+        }
+        self.sends[index].receipt_pending = false;
+        self.sends[index].optimistic = false;
+        self.claim_turn(index);
+        self.bump();
+        true
+    }
+
     pub(crate) fn converge_send_after_live_commit(&mut self, client_id: &str) -> bool {
         if let Some(index) = self.send_index(client_id) {
             if !matches!(
@@ -989,12 +1179,18 @@ impl ConversationStore {
         self.resolved_approvals.clear();
         self.resolved_questions.clear();
         self.command = AppCommandView::default();
+        self.command_owner_kind = CommandOwnerKind::None;
         self.quota = None;
         self.history = HistoryView::default();
         self.history_continuation = None;
         self.history_projection = None;
+        self.older_history_request = None;
         self.history_availability = HistoryAvailability::Available;
         self.history_aligned = false;
+        self.baseline_established = false;
+        self.timeline_revision = self.timeline_revision.wrapping_add(1);
+        self.hydrated_attachment_key = None;
+        self.display_reconcile_key = None;
         self.reconnecting_with_live_transport = false;
         self.watch = WatchView {
             live: true,
@@ -1051,6 +1247,34 @@ impl ConversationStore {
             self.display = display;
             self.bump();
         }
+    }
+
+    /// Whether the reconciled display for `key` is still valid.
+    pub(crate) fn display_reconcile_is_current(
+        &self,
+        key: &(u64, u64, u64, Option<SessionRef>),
+    ) -> bool {
+        self.display_reconcile_key.as_ref() == Some(key)
+    }
+
+    /// Store the reconciled display together with the input revisions it was
+    /// derived from. Updating the cache key alone never bumps the revision.
+    pub(crate) fn set_display_reconciled(
+        &mut self,
+        display: ConversationDisplay,
+        key: (u64, u64, u64, Option<SessionRef>),
+    ) {
+        let changed = self.display != display;
+        self.display = display;
+        self.display_reconcile_key = Some(key);
+        if changed {
+            self.bump();
+        }
+    }
+
+    /// Forget the reconciled display cache when no session is open.
+    pub(crate) fn clear_display_reconcile_key(&mut self) {
+        self.display_reconcile_key = None;
     }
 
     /// Project a terminal availability transition while keeping any cached
@@ -1339,18 +1563,35 @@ impl ConversationStore {
     }
 
     /// Remove one draft attachment or remote reference by id.
+    #[cfg(test)]
     pub(crate) fn remove_draft_item(&mut self, id: &str) -> bool {
-        let before_uploads = self.draft_local_uploads.len();
-        self.draft_local_uploads.retain(|upload| upload.id != id);
+        self.remove_draft_item_with_uploads(id).0
+    }
+
+    /// Remove one draft chip and return the local uploads that were detached
+    /// from the draft (their staged bytes may now be released once no durable
+    /// outbox entry references them).
+    pub(crate) fn remove_draft_item_with_uploads(
+        &mut self,
+        id: &str,
+    ) -> (bool, Vec<AppDraftLocalUpload>) {
+        let mut removed_uploads = Vec::new();
+        self.draft_local_uploads.retain(|upload| {
+            if upload.id == id {
+                removed_uploads.push(upload.clone());
+                false
+            } else {
+                true
+            }
+        });
         let before_refs = self.draft_remote_refs.len();
         self.draft_remote_refs
             .retain(|remote_ref| remote_ref.id != id);
-        let removed = before_uploads != self.draft_local_uploads.len()
-            || before_refs != self.draft_remote_refs.len();
+        let removed = !removed_uploads.is_empty() || before_refs != self.draft_remote_refs.len();
         if removed {
             self.bump();
         }
-        removed
+        (removed, removed_uploads)
     }
 
     /// Append remote references selected in the browser picker.
@@ -1497,50 +1738,6 @@ impl ConversationStore {
                 .any(|send| !send.attachments.local_uploads.is_empty())
     }
 
-    /// Match pending sent uploads against committed user messages already in
-    /// the timeline (e.g. after a reconnect `HistorySnapshot` replaces live
-    /// commit delivery).
-    pub(crate) fn collect_sent_upload_seeds_from_timeline(
-        &mut self,
-    ) -> Vec<(AppDraftLocalUpload, String, String, String)> {
-        if !self.has_pending_sent_uploads() {
-            return Vec::new();
-        }
-        let candidates: Vec<(String, String, String, String)> = self
-            .timeline
-            .iter()
-            .rev()
-            .filter(|item| item.role == ItemRole::User && item.state == ItemState::Committed)
-            .flat_map(|item| item.blocks.iter())
-            .filter_map(|block| match &block.payload {
-                BlockPayload::Attachment {
-                    media_type,
-                    name,
-                    reference,
-                    cache_key,
-                    local_path: None,
-                    ..
-                } => Some((
-                    name.clone(),
-                    media_type.clone(),
-                    cache_key.clone(),
-                    reference.clone(),
-                )),
-                _ => None,
-            })
-            .collect();
-        let mut seeds = Vec::new();
-        for (name, media_type, cache_key, reference) in candidates {
-            if !self.has_pending_sent_uploads() {
-                break;
-            }
-            if let Some(upload) = self.take_matching_sent_upload(&name, &media_type) {
-                seeds.push((upload, cache_key, reference, media_type));
-            }
-        }
-        seeds
-    }
-
     /// Restore a failed submission's attachments back into an empty composer
     /// tray, optionally marking local uploads as failed or staged.
     pub(crate) fn restore_draft_attachments(
@@ -1641,6 +1838,92 @@ impl ConversationStore {
         None
     }
 
+    /// Remove one pending/sent upload by its staging path, so a later seed
+    /// cannot pick the same bytes twice.
+    pub(crate) fn take_upload_by_staging_path(
+        &mut self,
+        staging_path: &str,
+    ) -> Option<AppDraftLocalUpload> {
+        if let Some(index) = self
+            .pending_sent_uploads
+            .iter()
+            .position(|upload| upload.staging_path == staging_path)
+        {
+            return Some(self.pending_sent_uploads.remove(index));
+        }
+        for send in self.sends.iter_mut().rev() {
+            if let Some(index) = send
+                .attachments
+                .local_uploads
+                .iter()
+                .position(|upload| upload.staging_path == staging_path)
+            {
+                return Some(send.attachments.local_uploads.remove(index));
+            }
+        }
+        None
+    }
+
+    /// Build cache seeds only for the committed messages that actually proved
+    /// retired outbox entries. A history baseline can contain older attachment
+    /// messages; they must never consume a newer submission's staged upload
+    /// (and thereby seed the wrong cache key or delete its only local bytes).
+    pub(crate) fn take_sent_upload_seeds_for_retired(
+        &mut self,
+        retired: &[crate::app_state::stores::outbox::RetiredOutboxEntry],
+        committed_messages: &[ConversationMessage],
+    ) -> Vec<(AppDraftLocalUpload, String, String, String)> {
+        let mut seeds = Vec::new();
+        for retired in retired {
+            let Some(message) = committed_messages
+                .iter()
+                .find(|message| message.message_id == retired.committed_message_id)
+            else {
+                continue;
+            };
+            let mut uploads = retired.entry.attachments.local_uploads.clone();
+            for block in &message.blocks {
+                let Some(crate::conversation::content_block::Content::Attachment(attachment)) =
+                    block.content.as_ref()
+                else {
+                    continue;
+                };
+                let is_image = crate::api::is_image_media_type(&attachment.media_type);
+                let position = uploads
+                    .iter()
+                    .position(|upload| {
+                        upload.name == attachment.name && upload.media_type == attachment.media_type
+                    })
+                    .or_else(|| {
+                        uploads
+                            .iter()
+                            .position(|upload| upload.name == attachment.name)
+                    })
+                    .or_else(|| {
+                        is_image.then(|| {
+                            uploads.iter().position(|upload| {
+                                crate::api::is_image_media_type(&upload.media_type)
+                            })
+                        })?
+                    });
+                let Some(position) = position else {
+                    continue;
+                };
+                let picked = uploads.remove(position);
+                let upload = self
+                    .take_upload_by_staging_path(&picked.staging_path)
+                    .unwrap_or(picked);
+                seeds.push((
+                    upload,
+                    attachment.cache_key.clone(),
+                    attachment.attachment_ref.clone(),
+                    attachment.media_type.clone(),
+                ));
+            }
+        }
+        seeds
+    }
+
     /// Clear the composer after the Host accepted a submission.
     ///
     /// Returns the staged uploads whose temporary files the controller must
@@ -1711,7 +1994,9 @@ impl ConversationStore {
             return;
         }
         self.open_generation = self.open_generation.wrapping_add(1);
-        self.approvals_loaded = false;
+        // Known approvals survive backgrounding/reconnect; the next paged
+        // observation attaches with an unloaded baseline that is not
+        // authoritative, so keeping the loaded marker avoids clearing them.
         self.history_aligned = false;
         self.reconnecting_with_live_transport = false;
         self.availability = ConversationAvailability::Reconnecting;
@@ -1740,7 +2025,8 @@ impl ConversationStore {
     ) -> Option<(SessionRef, u64)> {
         let session = self.session.clone()?;
         self.open_generation = self.open_generation.wrapping_add(1);
-        self.approvals_loaded = false;
+        // Keep the last authoritative approvals-known marker across reconnect;
+        // an unloaded baseline State must not erase the retained prompt.
         self.history_aligned = false;
         self.reconnecting_with_live_transport = transport_connected;
         self.paused = false;
@@ -1994,25 +2280,25 @@ impl ConversationStore {
                     RunPhase::Idle | RunPhase::SourceUnavailable | RunPhase::Unspecified
                 );
                 let approvals_loaded = self.approvals_loaded || state.approvals_loaded;
-                let approvals: Vec<ApprovalInfo> =
-                    if state.approvals_loaded || !self.approvals_loaded {
-                        state
-                            .approvals
-                            .iter()
-                            .filter(|approval| {
-                                !self.approval_resolved(&approval.approval_id, approval.version)
-                            })
-                            .map(approval_info)
-                            .collect()
-                    } else {
-                        // An authoritative load already established the pending
-                        // set. A fresh or resumed observation attaches with an
-                        // empty approval cache while its bounded ApprovalList
-                        // read is in flight (or retrying); that baseline State
-                        // is not authoritative and must not silently clear a
-                        // known approval prompt.
-                        self.approvals.clone()
-                    };
+                let approvals: Vec<ApprovalInfo> = if state.approvals_loaded {
+                    state
+                        .approvals
+                        .iter()
+                        .filter(|approval| {
+                            !self.approval_resolved(&approval.approval_id, approval.version)
+                        })
+                        .map(approval_info)
+                        .collect()
+                } else {
+                    // Only an authoritative ApprovalList-bearing State may
+                    // replace the pending set. A fresh or resumed observation
+                    // (including after pause/reconnect, where the loaded marker
+                    // is kept) attaches with an empty approval cache while its
+                    // bounded read is in flight or retrying; that baseline must
+                    // not silently clear a known approval prompt. A real
+                    // authoritative empty State still clears a resolved prompt.
+                    self.approvals.clone()
+                };
                 let recovered_live = self.restore_live_on_event();
                 let before_running = self.running();
                 let before_working = self.working();
@@ -2180,12 +2466,17 @@ impl ConversationStore {
                     reconcile_optimistic(&mut self.timeline, item.clone(), delivery_id)
                 {
                     self.settle_send(&client_id);
+                    // A hydrated carried send can reconcile its optimistic
+                    // bubble here while its carried stop is still armed; the
+                    // live commit is proof for that stop too.
+                    self.mark_carried_live_commit(Some(&client_id), text_of(&item));
                 } else {
                     if item.role == crate::app_state::snapshot::ItemRole::User {
                         self.mark_carried_live_commit(delivery_id, text_of(&item));
                     }
                     insert_committed(&mut self.timeline, item.clone());
                 }
+                self.timeline_revision = self.timeline_revision.wrapping_add(1);
                 deltas.push(LiveDelta::MessageCommitted {
                     session: session.clone(),
                     item,
@@ -2390,6 +2681,12 @@ impl ConversationStore {
             self.cap_window();
             return;
         }
+        self.baseline_established = true;
+        // Any accepted history snapshot replaces/repairs the committed window;
+        // an older-page response requested against the previous window is now
+        // stale and must not be spliced onto this one.
+        self.invalidate_older_history();
+        self.timeline_revision = self.timeline_revision.wrapping_add(1);
         self.history_projection = Some(snapshot.page.projection.clone());
         if !preserved_prefix {
             self.history_continuation = snapshot
@@ -2483,13 +2780,55 @@ impl ConversationStore {
 
     // -- history ------------------------------------------------------------
 
-    pub(crate) fn begin_older_history(&mut self) {
+    /// Begin one older-page read and return its fence token.
+    ///
+    /// The token is bound to the current continuation/projection window; any
+    /// authoritative replacement, cached reload, or reopen/close invalidates it
+    /// so a late response is dropped instead of being spliced onto a different
+    /// window.
+    pub(crate) fn begin_older_history(&mut self) -> u64 {
+        self.history_epoch = self.history_epoch.wrapping_add(1);
+        let token = self.history_epoch;
+        self.older_history_request = Some((
+            token,
+            self.history_continuation.clone(),
+            self.history_projection.clone(),
+        ));
         self.history.loading = true;
         self.history.error = None;
         self.bump();
+        token
     }
 
-    pub(crate) fn apply_older_page(&mut self, page: &HistoryPage) {
+    /// Drop any in-flight older-page request whose window was replaced.
+    fn invalidate_older_history(&mut self) {
+        if self.older_history_request.take().is_some() {
+            self.history.loading = false;
+        }
+    }
+
+    /// Apply one older page only while `token` still owns the current window
+    /// and the page matches its continuation/projection. Returns true when the
+    /// page was accepted; a stale/foreign response is ignored without touching
+    /// the window or its continuation.
+    pub(crate) fn apply_older_page(&mut self, token: u64, page: &HistoryPage) -> bool {
+        let Some((active_token, expected_continuation, expected_projection)) =
+            self.older_history_request.take()
+        else {
+            return false;
+        };
+        let projection_matches = self
+            .history_projection
+            .as_deref()
+            .is_none_or(|projection| projection == page.projection);
+        if active_token != token
+            || self.history_continuation != expected_continuation
+            || self.history_projection != expected_projection
+            || !projection_matches
+        {
+            self.history.loading = false;
+            return false;
+        }
         let incoming: Vec<TimelineItem> = page
             .messages
             .iter()
@@ -2497,7 +2836,8 @@ impl ConversationStore {
             .collect();
         if !self.prepend_within_window(incoming) {
             self.cap_window();
-            return;
+            self.history.loading = false;
+            return false;
         }
         self.history_continuation = page
             .continuation
@@ -2508,12 +2848,21 @@ impl ConversationStore {
         self.history.loading = false;
         self.history.error = None;
         self.bump();
+        true
     }
 
-    pub(crate) fn fail_older_history(&mut self, error: AppError) {
+    pub(crate) fn fail_older_history(&mut self, token: u64, error: AppError) -> bool {
+        let Some((active_token, _, _)) = self.older_history_request.take() else {
+            return false;
+        };
+        if active_token != token {
+            self.history.loading = false;
+            return false;
+        }
         self.history.loading = false;
         self.history.error = Some(error);
         self.bump();
+        true
     }
 
     /// Replace the visible window with the local transcript cache.
@@ -2531,6 +2880,8 @@ impl ConversationStore {
             incoming,
             EmptyReplacement::PreserveCommitted,
         );
+        self.timeline_revision = self.timeline_revision.wrapping_add(1);
+        self.older_history_request = None;
         if let Some(session) = self.session.clone() {
             self.reconcile_carried_stops_with_messages(&session, messages);
         }
@@ -2542,7 +2893,9 @@ impl ConversationStore {
         self.history.error = None;
         self.history_continuation = None;
         self.history_projection = None;
+        self.older_history_request = None;
         self.history_availability = HistoryAvailability::Available;
+        self.baseline_established = true;
         self.status = LoadStatus::Ready;
         self.error = None;
         // The window and the cache marker always change together, so publish
@@ -2635,6 +2988,7 @@ impl ConversationStore {
             error: None,
             reply_error: None,
         };
+        self.claim_command_owner(CommandOwnerKind::Send);
         // A new attempt supersedes the previous quota block; it is set again
         // only if Access refuses this submission as well.
         self.quota = None;
@@ -2658,6 +3012,7 @@ impl ConversationStore {
             Some(index) => self.sends[index] = send,
             None => self.sends.push(send),
         }
+        self.timeline_revision = self.timeline_revision.wrapping_add(1);
         self.bump();
         client_id
     }
@@ -2698,6 +3053,7 @@ impl ConversationStore {
             }
         }
         if removed {
+            self.timeline_revision = self.timeline_revision.wrapping_add(1);
             self.bump();
         }
         orphaned
@@ -2719,6 +3075,7 @@ impl ConversationStore {
             status: AppCommandStatus::Submitted,
             ..AppCommandView::default()
         };
+        self.claim_command_owner(CommandOwnerKind::Interrupt);
         self.interrupting = true;
         self.bump();
     }
@@ -2951,21 +3308,18 @@ impl ConversationStore {
     /// entry stays as proof (marked `stop_dispatched`) until a command-lane
     /// outcome consumes it, so that outcome converges instead of reporting a
     /// failed send and no second interrupt can be dispatched.
-    pub(crate) fn claim_live_committed_carried_stop_for_current(&mut self) -> bool {
-        let Some(session) = self.session.clone() else {
-            return false;
-        };
+    pub(crate) fn claim_live_committed_carried_stop_for_current(&mut self) -> Option<String> {
+        let session = self.session.clone()?;
         if self.interrupting {
-            return false;
+            return None;
         }
-        let Some(index) = self.carried_deferred_stops.iter().position(|carried| {
+        let index = self.carried_deferred_stops.iter().position(|carried| {
             carried.session == session && carried.live_committed && !carried.stop_dispatched
-        }) else {
-            return false;
-        };
+        })?;
         self.carried_deferred_stops[index].stop_dispatched = true;
+        let client_id = self.carried_deferred_stops[index].client_id.clone();
         self.begin_interrupt();
-        true
+        Some(client_id)
     }
 
     /// Consume a carried stop whose live commit already proved its submission,
@@ -3078,11 +3432,22 @@ impl ConversationStore {
         if self.interrupting {
             return false;
         }
+        // An armed carried stop already owns a manual stop for this reopened
+        // conversation's in-flight send. Hydrating that send without its own
+        // stop flag must not turn the user's Stop tap into another deferred
+        // arm: dispatch now and let `begin_interrupt` consume the carried stop.
+        let carried_stop_armed = self.session.as_ref().is_some_and(|session| {
+            self.carried_deferred_stops
+                .iter()
+                .any(|carried| &carried.session == session && !carried.stop_dispatched)
+        });
         let mut deferred = false;
-        for send in &mut self.sends {
-            if send.state == SendState::Queued && send.delivery != AppDeliveryChoice::Queue {
-                send.interrupt_after_send = true;
-                deferred = true;
+        if !carried_stop_armed {
+            for send in &mut self.sends {
+                if send.state == SendState::Queued && send.delivery != AppDeliveryChoice::Queue {
+                    send.interrupt_after_send = true;
+                    deferred = true;
+                }
             }
         }
         if deferred {
@@ -3101,7 +3466,13 @@ impl ConversationStore {
     /// confirmation and read error stay on the retained-operation projection.
     pub(crate) fn finish_interrupt(&mut self, handle: &CommandHandle) {
         self.interrupting = false;
-        self.apply_command_receipt(handle);
+        if self.command_owner_kind == CommandOwnerKind::Interrupt {
+            self.apply_command_receipt(handle);
+        } else {
+            // A newer send claimed the banner while the stop RPC was in flight;
+            // its banner must not be replaced by the older interrupt receipt.
+            self.bump();
+        }
         if matches!(
             command_status(handle.status),
             AppCommandStatus::Accepted | AppCommandStatus::Settled
@@ -3118,6 +3489,10 @@ impl ConversationStore {
             // A submission this store no longer tracks owns no row and no turn.
             return;
         };
+        // Receipts may rename, commit, fail or drop an optimistic row; bump
+        // the transcript revision conservatively so attachment hydration can
+        // never stay stale for a block promoted in place.
+        self.timeline_revision = self.timeline_revision.wrapping_add(1);
         self.sends[index].receipt_pending = false;
         let delivery = Some(self.sends[index].delivery);
         let newest = self.is_newest_submission(client_id);
@@ -3299,9 +3674,101 @@ impl ConversationStore {
         self.bump();
     }
 
+    fn claim_command_owner(&mut self, kind: CommandOwnerKind) -> u64 {
+        self.next_command_seq = self.next_command_seq.wrapping_add(1);
+        let token = self.next_command_seq;
+        self.command_owner_seq = token;
+        self.command_owner_kind = kind;
+        token
+    }
+
+    /// Claim local banner ownership for a non-send auxiliary command
+    /// (approval/question/queue action) before its RPC is dispatched. Returns
+    /// the owner token its receipt/failure must present to update the banner.
+    pub(crate) fn begin_auxiliary_command(&mut self) -> u64 {
+        self.next_command_seq = self.next_command_seq.wrapping_add(1);
+        let token = self.next_command_seq;
+        // A non-send receipt may own the shared banner only when no send or
+        // interrupt currently owns it in flight. When one is active, the
+        // auxiliary action still gets a token (and still removes its approval/
+        // question row on success), but its receipt/failure must not replace
+        // the active send/interrupt banner.
+        let banner_busy = self.interrupting
+            || matches!(self.command.status, AppCommandStatus::Submitted)
+            || self
+                .sends
+                .iter()
+                .any(|send| matches!(send.state, SendState::Queued) || send.receipt_pending);
+        if !banner_busy {
+            self.command_owner_seq = token;
+            self.command_owner_kind = CommandOwnerKind::Auxiliary;
+        }
+        token
+    }
+
+    /// Whether `token` still owns a non-send auxiliary banner update.
+    fn auxiliary_owner_matches(&self, token: u64) -> bool {
+        self.command_owner_kind == CommandOwnerKind::Auxiliary && self.command_owner_seq == token
+    }
+
+    /// Apply an auxiliary receipt only while `token` still owns the banner.
+    /// A send or interrupt that claimed ownership after this auxiliary action
+    /// began is newer information and keeps its banner.
+    pub(crate) fn apply_auxiliary_receipt(&mut self, token: u64, handle: &CommandHandle) -> bool {
+        if !self.auxiliary_owner_matches(token) {
+            return false;
+        }
+        self.command = AppCommandView {
+            status: command_status(handle.status),
+            command_id: Some(handle.command_id.clone()).filter(|id| !id.is_empty()),
+            request_id: Some(handle.request_id.clone()).filter(|id| !id.is_empty()),
+            message_id: handle.message_id.clone(),
+            delivery: self.command.delivery,
+            error: command_handle_failure(handle),
+            reply_error: None,
+        };
+        self.bump();
+        true
+    }
+
+    /// Apply an auxiliary failure only while `token` still owns the banner.
+    /// Never clears `interrupting`: only the interrupt RPC owns that flag.
+    pub(crate) fn fail_auxiliary_command(&mut self, token: u64, error: &AppError) -> bool {
+        if !self.auxiliary_owner_matches(token) {
+            return false;
+        }
+        self.command.status = if matches!(error.code, ErrorCode::UnknownResult | ErrorCode::Timeout)
+        {
+            AppCommandStatus::Uncertain
+        } else {
+            AppCommandStatus::Rejected
+        };
+        self.command.error = Some(error.clone());
+        self.bump();
+        true
+    }
+
+    /// Failure of the interrupt RPC itself: only this path clears
+    /// `interrupting`, and it only replaces the banner while the interrupt
+    /// still owns it (a newer send that started meanwhile keeps its banner).
+    pub(crate) fn fail_interrupt_command(&mut self, error: &AppError) {
+        self.interrupting = false;
+        if self.command_owner_kind == CommandOwnerKind::Interrupt {
+            self.command.status =
+                if matches!(error.code, ErrorCode::UnknownResult | ErrorCode::Timeout) {
+                    AppCommandStatus::Uncertain
+                } else {
+                    AppCommandStatus::Rejected
+                };
+            self.command.error = Some(error.clone());
+        }
+        self.bump();
+    }
+
     /// Insert the canonical recovered reply and clear any unread marker.
     pub(crate) fn apply_recovered_reply(&mut self, message: &ConversationMessage) {
         insert_committed(&mut self.timeline, item_from_message(message, None));
+        self.timeline_revision = self.timeline_revision.wrapping_add(1);
         self.command.reply_error = None;
         self.bump();
     }
@@ -3378,8 +3845,10 @@ impl ConversationStore {
         self.bump();
     }
 
+    #[cfg(test)]
     pub(crate) fn fail_command(&mut self, error: &AppError) {
-        self.interrupting = false;
+        // Legacy/general failure helper: never clears `interrupting`; only
+        // `fail_interrupt_command` owns that flag.
         self.command.status = if matches!(error.code, ErrorCode::UnknownResult | ErrorCode::Timeout)
         {
             AppCommandStatus::Uncertain
@@ -3513,6 +3982,33 @@ impl ConversationStore {
         }
     }
 
+    /// Committed user message ids currently visible as this lifecycle's
+    /// baseline, bounded to the newest window. `None` while no baseline has
+    /// installed yet, so a submission cannot mistake unknown older history for
+    /// proof of its own commit.
+    pub(crate) fn baseline_user_messages(&self) -> Option<Vec<String>> {
+        if !self.baseline_established {
+            return None;
+        }
+        const BASELINE_USER_WINDOW: usize = 64;
+        let ids: Vec<String> = self
+            .timeline
+            .iter()
+            .filter(|item| !is_optimistic(item) && item.role == ItemRole::User)
+            .map(|item| item.item_id.clone())
+            .collect();
+        let start = ids.len().saturating_sub(BASELINE_USER_WINDOW);
+        Some(ids[start..].to_vec())
+    }
+
+    /// Whether a live committed echo already settled this submission while its
+    /// command receipt was still outstanding.
+    pub(crate) fn send_settled_by_commit(&self, client_id: &str) -> bool {
+        self.sends
+            .iter()
+            .any(|send| send.id == client_id && matches!(send.state, SendState::Settled))
+    }
+
     pub(crate) fn sync_client_counter(&mut self, min_sequence: u64) {
         self.client_counter = self.client_counter.max(min_sequence);
     }
@@ -3521,6 +4017,107 @@ impl ConversationStore {
         self.send_index(client_id)
             .map(|index| self.sends[index].sequence)
             .unwrap_or(self.client_counter)
+    }
+
+    /// Reconcile the open conversation with outbox entries that a committed
+    /// message proof retired.
+    ///
+    /// A committed user message is proof for its own submission regardless of
+    /// whether the local row was still pending, hydrated from disk, or had been
+    /// marked failed/uncertain by a flaky command lane. This heals both lanes
+    /// in one transition:
+    /// - a hydrated or optimistic bubble for the submission is replaced by (or
+    ///   dropped in favor of) the committed row, so history never shows a
+    ///   permanent Pending or phantom Failed/Uncertain duplicate;
+    /// - the tracked send settles and, when it is the newest submission, the
+    ///   command banner converges to Settled instead of staying Rejected or
+    ///   Uncertain;
+    /// - the committed item is present exactly once and re-sorted to its
+    ///   authored position.
+    pub(crate) fn reconcile_outbox_commits(
+        &mut self,
+        retired: &[crate::app_state::stores::outbox::RetiredOutboxEntry],
+        committed_messages: &[ConversationMessage],
+    ) {
+        let mut changed = false;
+        let mut timeline_changed = false;
+        for retired in retired {
+            let entry = &retired.entry;
+            let Some(message) = committed_messages
+                .iter()
+                .find(|message| message.message_id == retired.committed_message_id)
+            else {
+                continue;
+            };
+            let committed_item = item_from_message(message, None);
+            let committed_id = committed_item.item_id.clone();
+            let has_committed = self
+                .timeline
+                .iter()
+                .any(|item| !is_optimistic(item) && item.item_id == committed_id);
+            if let Some(position) = self
+                .timeline
+                .iter()
+                .position(|item| item.client_id.as_deref() == Some(entry.client_id.as_str()))
+            {
+                if has_committed {
+                    self.timeline.remove(position);
+                } else {
+                    let mut replacement = committed_item.clone();
+                    replacement.client_id = None;
+                    replacement.operation_id = None;
+                    self.timeline[position] = replacement;
+                    crate::app_state::timeline::resort(&mut self.timeline);
+                }
+                changed = true;
+                timeline_changed = true;
+            } else if !has_committed {
+                crate::app_state::timeline::insert_committed(&mut self.timeline, committed_item);
+                changed = true;
+                timeline_changed = true;
+            }
+            let Some(index) = self.send_index(&entry.client_id) else {
+                continue;
+            };
+            if matches!(
+                self.sends[index].state,
+                SendState::Queued | SendState::Failed | SendState::Rejected
+            ) {
+                self.sends[index].state = SendState::Settled;
+                self.sends[index].receipt_pending = false;
+                changed = true;
+            }
+            if self.sends[index].optimistic {
+                self.sends[index].optimistic = false;
+                changed = true;
+            }
+            let newest = self.is_newest_submission(&entry.client_id);
+            let delivery = Some(self.sends[index].delivery);
+            let operation_id = self.sends[index].operation_id.clone();
+            self.claim_turn(index);
+            if newest && self.command.status != AppCommandStatus::Settled {
+                self.command = AppCommandView {
+                    status: AppCommandStatus::Settled,
+                    command_id: self.command.command_id.clone(),
+                    request_id: self.command.request_id.clone().or(operation_id),
+                    message_id: self
+                        .command
+                        .message_id
+                        .clone()
+                        .or_else(|| Some(committed_id.clone())),
+                    delivery: delivery.or(self.command.delivery),
+                    error: None,
+                    reply_error: self.command.reply_error.clone(),
+                };
+                changed = true;
+            }
+        }
+        if timeline_changed {
+            self.timeline_revision = self.timeline_revision.wrapping_add(1);
+        }
+        if changed {
+            self.bump();
+        }
     }
 
     /// Re-project durable outbox entries belonging to the just-opened session
@@ -3535,15 +4132,20 @@ impl ConversationStore {
             return;
         }
         let mut changed = false;
+        let mut bubble_added = false;
         for entry in entries {
             self.client_counter = self.client_counter.max(entry.sequence);
-            if self.sends.iter().any(|send| send.id == entry.client_id)
-                || self.carried_deferred_stops.iter().any(|carried| {
-                    carried.session == entry.session && carried.client_id == entry.client_id
-                })
-            {
+            if self.sends.iter().any(|send| send.id == entry.client_id) {
                 continue;
             }
+            // A carried deferred stop owns the stop decision for this send, but
+            // the in-flight submission itself must still project its pending
+            // bubble/send row after switch-back. Hydrate it as ordinary
+            // optimistic state without re-arming a second stop flag so the
+            // carried entry remains the single stop owner.
+            let carried_owned = self.carried_deferred_stops.iter().any(|carried| {
+                carried.session == entry.session && carried.client_id == entry.client_id
+            });
             let (state, receipt_pending, optimistic) = match &entry.state {
                 crate::app_state::stores::outbox::OutboxState::Sending => (
                     SendState::Queued,
@@ -3566,7 +4168,7 @@ impl ConversationStore {
                 operation_id: Some(entry.operation_id.clone()),
                 text: entry.text.clone(),
                 delivery: entry.delivery,
-                interrupt_after_send: entry.interrupt_after_send,
+                interrupt_after_send: entry.interrupt_after_send && !carried_owned,
                 receipt_pending,
                 state,
                 optimistic,
@@ -3588,6 +4190,7 @@ impl ConversationStore {
                 item.state = entry.timeline_item_state();
                 item.operation_id = Some(entry.operation_id.clone());
                 self.timeline.push(item);
+                bubble_added = true;
             }
             if matches!(
                 entry.state,
@@ -3622,6 +4225,9 @@ impl ConversationStore {
                 error,
                 reply_error: None,
             };
+        }
+        if bubble_added {
+            self.timeline_revision = self.timeline_revision.wrapping_add(1);
         }
         if changed {
             crate::app_state::timeline::resort(&mut self.timeline);
@@ -3667,11 +4273,18 @@ impl ConversationStore {
         self.resolved_approvals.clear();
         self.resolved_questions.clear();
         self.command = AppCommandView::default();
+        self.command_owner_kind = CommandOwnerKind::None;
         self.quota = None;
         self.history = HistoryView::default();
         self.history_continuation = None;
         self.history_projection = None;
+        self.older_history_request = None;
         self.history_availability = HistoryAvailability::Available;
+        self.history_aligned = false;
+        self.baseline_established = false;
+        self.timeline_revision = self.timeline_revision.wrapping_add(1);
+        self.hydrated_attachment_key = None;
+        self.display_reconcile_key = None;
         self.watch = WatchView::default();
         self.wait = WaitView::default();
         self.activity = None;
@@ -3992,4691 +4605,5 @@ impl ConversationStore {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::api::{
-        PendingQueue, PendingQueueBlock, PendingQueueItem, QuestionBatchInfo, QuestionItemInfo,
-        QuestionOptionInfo, QuestionStamp,
-    };
-    use crate::app_state::snapshot::{AppQuestionFreshness as ViewFreshness, PreviewKind};
-    use crate::conversation::{
-        content_block, Approval, ApprovalDecision, ApprovalState, ConversationMessage, MessageRole,
-        SessionState, ToolActivity, ToolActivityId, ToolOutcome, ToolStage, ToolState,
-    };
-
-    fn session() -> SessionRef {
-        SessionRef::new("host", "session")
-    }
-
-    fn key() -> crate::api::SessionKey {
-        session().key()
-    }
-
-    fn event(payload: SessionEventPayload) -> SessionEvent {
-        SessionEvent {
-            session: key(),
-            observation_id: "obs".into(),
-            generation: 1,
-            delivery: None,
-            preview_range: None,
-            payload,
-        }
-    }
-
-    fn conversation(update: ViewUpdate) -> SessionEvent {
-        event(SessionEventPayload::Conversation(update))
-    }
-
-    fn approval() -> Approval {
-        Approval {
-            approval_id: "approval-1".into(),
-            session_id: "session".into(),
-            tool_name: "shell".into(),
-            call_id: "call-1".into(),
-            reason: "run".into(),
-            digest: vec![0; 32],
-            version: 2,
-            expires_at_unix_ms: 10,
-            state: ApprovalState::Pending,
-            decision: ApprovalDecision::Unspecified,
-            instance_id: "agent".into(),
-            review_action: "ls".into(),
-            review_target: "dir".into(),
-            review_impact: "read".into(),
-            review_availability: "complete".into(),
-        }
-    }
-
-    fn state(running: bool, approvals: Vec<Approval>) -> SessionState {
-        SessionState {
-            session: Some(key()),
-            live_epoch: "epoch".into(),
-            revision: 1,
-            history_head: String::new(),
-            projection_id: "projection".into(),
-            run_phase: if running {
-                RunPhase::Running
-            } else {
-                RunPhase::Idle
-            },
-            approvals,
-            approvals_loaded: true,
-        }
-    }
-
-    fn message(id: &str, text: &str, role: MessageRole, at: i64) -> ConversationMessage {
-        ConversationMessage {
-            message_id: id.into(),
-            role,
-            blocks: vec![crate::conversation::ContentBlock {
-                block_id: format!("{id}-b"),
-                content: Some(content_block::Content::Text(content_block::TextContent {
-                    text: text.into(),
-                })),
-            }],
-            authored_at_unix_ms: at,
-            delivery_id: None,
-        }
-    }
-
-    fn history_page(messages: Vec<ConversationMessage>, continuation: Option<&str>) -> HistoryPage {
-        HistoryPage {
-            source: HistorySource::Online,
-            projection: "p".into(),
-            complete: false,
-            messages,
-            activities: Vec::new(),
-            continuation: continuation.map(|value| value.parse().expect("continuation")),
-        }
-    }
-
-    fn opened() -> ConversationStore {
-        let mut store = ConversationStore::default();
-        store.open(&session());
-        store.apply_capabilities(
-            Some(SessionCapabilities {
-                delivery_modes: vec!["ENQUEUE_AFTER_RUN".into(), "STEER".into()],
-                interrupt: true,
-                ..SessionCapabilities::default()
-            }),
-            false,
-        );
-        store
-    }
-
-    #[test]
-    fn discard_local_item_removes_only_optimistic_rows() {
-        let mut store = opened();
-        let _ = store.begin_send("failed", 1, AppDeliveryChoice::Send);
-        let item_id = store.snapshot().timeline[0].item_id.clone();
-        store.discard_local_item(&item_id);
-        assert!(store.snapshot().timeline.is_empty());
-
-        store.timeline.push(item_from_message(
-            &message("server-1", "committed", MessageRole::Assistant, 2),
-            None,
-        ));
-        store.discard_local_item("server-1");
-        assert_eq!(store.snapshot().timeline.len(), 1);
-    }
-
-    #[test]
-    fn snapshot_projects_the_work_only_marker_without_folding_the_timeline() {
-        let mut store = opened();
-        let work_only = ConversationMessage {
-            message_id: "work-1".into(),
-            role: MessageRole::Assistant,
-            blocks: vec![crate::conversation::ContentBlock {
-                block_id: "work-1-r".into(),
-                content: Some(content_block::Content::Reasoning(
-                    content_block::ReasoningContent {
-                        text: "checking".into(),
-                    },
-                )),
-            }],
-            authored_at_unix_ms: 2,
-            delivery_id: None,
-        };
-        store.timeline.push(item_from_message(&work_only, None));
-        store.timeline.push(item_from_message(
-            &message("answer-1", "done", MessageRole::Assistant, 3),
-            None,
-        ));
-        store
-            .timeline
-            .push(optimistic_user_item("local-1", "next", 4));
-
-        let snapshot = store.snapshot();
-        let markers: Vec<bool> = snapshot
-            .timeline
-            .iter()
-            .map(|item| item.is_work_only)
-            .collect();
-        assert_eq!(
-            markers,
-            vec![true, false, false],
-            "every snapshot item carries the pure classification"
-        );
-        assert_eq!(
-            snapshot
-                .timeline
-                .iter()
-                .map(|item| item.item_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["work-1", "answer-1", "local-1"],
-            "the snapshot timeline keeps the raw unfolded order"
-        );
-    }
-
-    #[test]
-    fn connection_presentation_separates_sync_from_transport() {
-        use crate::app_state::snapshot::SessionConnectionPresentation as Presentation;
-
-        let mut store = opened();
-        assert_eq!(
-            store.snapshot().connection_presentation,
-            Presentation::Syncing,
-            "a live watch with no history baseline is still aligning"
-        );
-        store.apply_event(&conversation(ViewUpdate::State(state(false, Vec::new()))));
-        assert_eq!(
-            store.snapshot().connection_presentation,
-            Presentation::Syncing,
-            "the watch baseline alone does not finish history alignment"
-        );
-
-        let mut page = history_page(vec![message("m1", "hi", MessageRole::Assistant, 1)], None);
-        page.complete = true;
-        store.apply_event(&event(SessionEventPayload::HistorySnapshot(
-            crate::api::HistorySnapshot {
-                page,
-                continuity: crate::api::HistoryContinuity::Replacement,
-            },
-        )));
-        assert_eq!(
-            store.snapshot().connection_presentation,
-            Presentation::Healthy { agent_count: None },
-            "installing the authoritative history baseline finishes the sync"
-        );
-
-        store.pause();
-        assert_eq!(
-            store.snapshot().connection_presentation,
-            Presentation::Reconnecting,
-            "a paused page reports the transport layer, not syncing"
-        );
-
-        assert!(store.begin_reconnect_with_transport(true).is_some());
-        assert_eq!(
-            store.snapshot().connection_presentation,
-            Presentation::Syncing,
-            "resuming over an already-connected transport skips Reconnecting and enters Syncing directly"
-        );
-    }
-
-    #[test]
-    fn an_unloaded_conversation_does_not_advertise_older_history() {
-        let mut store = ConversationStore::default();
-        store.open(&session());
-        let snapshot = store.snapshot();
-        // No page (and therefore no continuation) exists yet, so the shell
-        // must not render an actionable "load older" affordance.
-        assert!(!snapshot.history.has_more);
-        assert!(!snapshot.history.can_load_older);
-    }
-
-    #[test]
-    fn open_and_close_reset_the_projection() {
-        let mut store = opened();
-        assert_eq!(store.snapshot().status, LoadStatus::Loading);
-        assert!(store.snapshot().watch.live);
-        store.begin_send("hello", 5, AppDeliveryChoice::Queue);
-        store.close();
-        let snapshot = store.snapshot();
-        assert!(snapshot.session.is_none());
-        assert!(snapshot.timeline.is_empty());
-        assert_eq!(snapshot.status, LoadStatus::Idle);
-        assert!(!snapshot.watch.live);
-        assert_eq!(store.session(), None);
-        assert_eq!(store.capabilities(), None);
-        assert!(!store.running());
-    }
-
-    #[test]
-    fn state_updates_running_and_approvals() {
-        let mut store = opened();
-        let deltas = store.apply_event(&conversation(ViewUpdate::State(state(
-            true,
-            vec![approval()],
-        ))));
-        assert_eq!(deltas.len(), 1);
-        assert!(matches!(deltas[0], LiveDelta::ApprovalsChanged { .. }));
-        let snapshot = store.snapshot();
-        assert!(snapshot.composer.can_interrupt);
-        assert_eq!(snapshot.approvals.len(), 1);
-        assert_eq!(snapshot.approvals[0].state, "APPROVAL_STATE_PENDING");
-        assert!(store.approval("approval-1").is_some());
-        assert_eq!(store.approval("approval-1").expect("approval").version, 2);
-        assert!(store.remove_approval("approval-1"));
-        assert!(!store.remove_approval("approval-1"));
-        assert!(store.running());
-    }
-
-    #[test]
-    fn preview_and_tool_updates_emit_deltas() {
-        let mut store = opened();
-        let attempt = crate::conversation::AttemptRef {
-            live_epoch: "epoch".into(),
-            attempt_id: "attempt".into(),
-        };
-        let deltas = store.apply_event(&conversation(ViewUpdate::Preview {
-            attempt: attempt.clone(),
-            block_id: "b1".into(),
-            kind: crate::conversation::BlockKind::Text,
-            text: "Hello".into(),
-            replace: false,
-            incomplete: false,
-        }));
-        assert!(matches!(deltas[0], LiveDelta::TextDelta { ref chunk, .. } if chunk == "Hello"));
-        let deltas = store.apply_event(&conversation(ViewUpdate::Preview {
-            attempt: attempt.clone(),
-            block_id: "r1".into(),
-            kind: crate::conversation::BlockKind::Reasoning,
-            text: "think".into(),
-            replace: true,
-            incomplete: true,
-        }));
-        assert!(matches!(deltas[0], LiveDelta::ReasoningDelta { .. }));
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.preview.blocks.len(), 2);
-        assert_eq!(snapshot.preview.blocks[1].kind, PreviewKind::Reasoning);
-        assert!(snapshot.preview.incomplete);
-
-        let activity = ToolActivity {
-            id: ToolActivityId {
-                call_id: "call".into(),
-            },
-            name: "read".into(),
-            summary: None,
-            order: 1,
-            state: ToolState::Running,
-            stages: vec![ToolStage::Execution],
-            progress: Some("1/2".into()),
-            failure_code: None,
-            result: Vec::new(),
-            outcome: ToolOutcome::Unspecified,
-            attempt: Some(attempt),
-            call_missing: false,
-            questions: Vec::new(),
-        };
-        let deltas = store.apply_event(&conversation(ViewUpdate::ToolActivity(activity)));
-        assert!(matches!(deltas[0], LiveDelta::ToolDelta { .. }));
-        assert_eq!(store.snapshot().preview.tools.len(), 1);
-    }
-
-    #[test]
-    fn committed_messages_reconcile_an_optimistic_bubble() {
-        let mut store = opened();
-        let client = store.begin_send("hello", 10, AppDeliveryChoice::Queue);
-        let mut committed = message("m1", "hello", MessageRole::User, 11);
-        committed.delivery_id = Some(client.clone());
-        let deltas = store.apply_event(&conversation(ViewUpdate::Message {
-            message: committed,
-            origin: None,
-            preview_prefix: None,
-        }));
-        assert!(deltas
-            .iter()
-            .any(|delta| matches!(delta, LiveDelta::MessageCommitted { .. })));
-        let snapshot = store.snapshot();
-        let item = snapshot.timeline.last().expect("item");
-        assert_eq!(item.item_id, "m1");
-        assert_eq!(item.state, ItemState::Committed);
-        assert!(item.client_id.is_none());
-    }
-
-    #[test]
-    fn history_replacement_and_older_pages_merge() {
-        let mut store = opened();
-        store.apply_event(&event(SessionEventPayload::HistorySnapshot(
-            HistorySnapshot {
-                page: crate::history::HistoryPage {
-                    source: crate::history::HistorySource::Online,
-                    projection: "p".into(),
-                    complete: false,
-                    messages: vec![message("m1", "one", MessageRole::User, 1)],
-                    activities: Vec::new(),
-                    continuation: None,
-                },
-                continuity: HistoryContinuity::Replacement,
-            },
-        )));
-        assert_eq!(store.snapshot().timeline.len(), 1);
-        assert_eq!(store.snapshot().status, LoadStatus::Ready);
-        store.begin_older_history();
-        store.apply_older_page(&crate::history::HistoryPage {
-            source: crate::history::HistorySource::Cache,
-            projection: "p".into(),
-            complete: true,
-            messages: vec![message("m0", "zero", MessageRole::User, 0)],
-            activities: Vec::new(),
-            continuation: None,
-        });
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.timeline.len(), 2);
-        assert!(snapshot.history.complete);
-        assert!(!snapshot.history.has_more);
-        store.begin_older_history();
-        store.fail_older_history(AppError::from_code("timeout"));
-        assert!(store.snapshot().history.error.is_some());
-        assert_eq!(store.history_continuation(), None);
-    }
-
-    #[test]
-    fn older_pages_stop_at_the_window_bound() {
-        let mut store = opened();
-        for page in 0..10 {
-            let messages = (0..100)
-                .map(|index| {
-                    let at = i64::from(page * 100 + index);
-                    message(&format!("p{page}-m{index}"), "body", MessageRole::User, at)
-                })
-                .collect();
-            store.begin_older_history();
-            store.apply_older_page(&history_page(messages, Some(&format!("c{page}"))));
-        }
-
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.timeline.len(), WINDOW_MAX_ITEMS);
-        assert!(!snapshot.history.window_capped);
-        assert!(snapshot.history.can_load_older);
-
-        store.begin_older_history();
-        store.apply_older_page(&history_page(
-            vec![message("older", "body", MessageRole::User, -1)],
-            Some("c10"),
-        ));
-
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.timeline.len(), WINDOW_MAX_ITEMS);
-        assert!(snapshot.history.window_capped);
-        assert!(!snapshot.history.can_load_older);
-        assert!(!snapshot.history.loading);
-        // A refused page must not advance the continuation, or the next page
-        // would splice in front of a head that is no longer in the window.
-        assert_eq!(store.history_continuation().as_deref(), Some("c9"));
-    }
-
-    #[test]
-    fn a_replacement_page_restores_paging() {
-        let mut store = opened();
-        store.history.window_capped = true;
-
-        store.apply_event(&event(SessionEventPayload::HistorySnapshot(
-            HistorySnapshot {
-                page: history_page(vec![message("m1", "one", MessageRole::User, 1)], Some("c1")),
-                continuity: HistoryContinuity::Replacement,
-            },
-        )));
-
-        let snapshot = store.snapshot();
-        assert!(!snapshot.history.window_capped);
-        assert!(snapshot.history.can_load_older);
-    }
-
-    #[test]
-    fn live_commits_evict_the_oldest_inside_the_bound() {
-        let mut store = opened();
-        let messages = (0..WINDOW_MAX_ITEMS)
-            .map(|index| {
-                message(
-                    &format!("m{index}"),
-                    "body",
-                    MessageRole::User,
-                    i64::try_from(index).unwrap_or(0),
-                )
-            })
-            .collect();
-        store.apply_event(&event(SessionEventPayload::HistorySnapshot(
-            HistorySnapshot {
-                page: history_page(messages, Some("c0")),
-                continuity: HistoryContinuity::Replacement,
-            },
-        )));
-        assert_eq!(store.snapshot().timeline.len(), WINDOW_MAX_ITEMS);
-
-        for index in 0..3 {
-            store.apply_event(&conversation(ViewUpdate::Message {
-                message: message(
-                    &format!("live{index}"),
-                    "reply",
-                    MessageRole::Assistant,
-                    i64::try_from(WINDOW_MAX_ITEMS + index).unwrap_or(0),
-                ),
-                origin: None,
-                preview_prefix: None,
-            }));
-        }
-
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.timeline.len(), WINDOW_MAX_ITEMS);
-        assert_eq!(
-            snapshot.timeline.first().map(|item| item.item_id.as_str()),
-            Some("m3")
-        );
-        assert_eq!(
-            snapshot.timeline.last().map(|item| item.item_id.as_str()),
-            Some("live2")
-        );
-        assert!(snapshot.history.window_capped);
-        assert!(!snapshot.history.can_load_older);
-    }
-
-    #[test]
-    fn the_byte_budget_bounds_large_pages() {
-        let mut store = opened();
-        let body = "x".repeat(256 * 1024);
-        let messages = (0..20)
-            .map(|index| {
-                message(
-                    &format!("b{index}"),
-                    &body,
-                    MessageRole::Assistant,
-                    i64::from(index),
-                )
-            })
-            .collect();
-        store.apply_event(&event(SessionEventPayload::HistorySnapshot(
-            HistorySnapshot {
-                page: history_page(messages, None),
-                continuity: HistoryContinuity::Replacement,
-            },
-        )));
-
-        let snapshot = store.snapshot();
-        assert!(snapshot.timeline.len() < 20);
-        assert_eq!(
-            snapshot.timeline.last().map(|item| item.item_id.as_str()),
-            Some("b19")
-        );
-        assert!(snapshot.history.window_capped);
-    }
-
-    #[test]
-    fn a_single_oversized_message_is_kept() {
-        let mut store = opened();
-        let body = "x".repeat(WINDOW_MAX_TEXT_BYTES + 1);
-        store.apply_event(&event(SessionEventPayload::HistorySnapshot(
-            HistorySnapshot {
-                page: history_page(
-                    vec![message("huge", &body, MessageRole::Assistant, 1)],
-                    None,
-                ),
-                continuity: HistoryContinuity::Replacement,
-            },
-        )));
-
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.timeline.len(), 1);
-        assert_eq!(snapshot.timeline[0].item_id, "huge");
-        assert!(snapshot.history.window_capped);
-    }
-
-    #[test]
-    fn window_capped_only_appears_in_the_projection_when_set() {
-        let mut store = opened();
-        let value = serde_json::to_value(store.snapshot().history).expect("history json");
-        assert!(value.get("window_capped").is_none());
-
-        store.history.window_capped = true;
-        let value = serde_json::to_value(store.snapshot().history).expect("history json");
-        assert_eq!(value["window_capped"], serde_json::Value::Bool(true));
-    }
-
-    #[test]
-    fn question_events_project_batches_and_details() {
-        let mut store = opened();
-        let view = QuestionView::current(
-            QuestionStamp {
-                observation_epoch: "e".into(),
-                revision: 1,
-            },
-            vec![QuestionBatchInfo {
-                session_id: "session".into(),
-                batch_id: "batch".into(),
-                source_epoch: "e".into(),
-                version: 1,
-                digest: vec![0; 32],
-                phase: "QUESTION_OPEN".into(),
-                questions: vec![QuestionItemInfo {
-                    id: "q1".into(),
-                    question: "Continue?".into(),
-                    detail: Some("detail".into()),
-                    header: Some("Header".into()),
-                    options: vec![QuestionOptionInfo {
-                        label: "Yes".into(),
-                        description: Some("ok".into()),
-                    }],
-                    multi_select: true,
-                    intent: None,
-                }],
-                answerable: true,
-                content_unavailable: false,
-            }],
-        );
-        let deltas = store.apply_event(&event(SessionEventPayload::Questions(view)));
-        assert!(matches!(
-            deltas[0],
-            LiveDelta::QuestionsChanged { batches: 1, .. }
-        ));
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.questions.freshness, ViewFreshness::Current);
-        let batch = &snapshot.questions.batches[0];
-        assert_eq!(batch.batch_id, "batch");
-        assert_eq!(batch.questions[0].header.as_deref(), Some("Header"));
-        assert!(batch.questions[0].multi_select);
-        assert!(store.question_batch("batch").is_some());
-        assert!(store.question_batch("missing").is_none());
-    }
-
-    #[test]
-    fn a_loading_question_baseline_does_not_erase_an_accepted_batch() {
-        let mut store = opened();
-        store.status = LoadStatus::Ready;
-        let stamp = QuestionStamp {
-            observation_epoch: "observation".into(),
-            revision: 1,
-        };
-        store.apply_event(&event(SessionEventPayload::Questions(
-            QuestionView::current(
-                stamp,
-                vec![QuestionBatchInfo {
-                    session_id: "session".into(),
-                    batch_id: "batch".into(),
-                    source_epoch: "observation".into(),
-                    version: 1,
-                    digest: vec![0; 32],
-                    phase: "QUESTION_OPEN".into(),
-                    questions: vec![QuestionItemInfo {
-                        id: "q1".into(),
-                        question: "Continue?".into(),
-                        detail: None,
-                        header: None,
-                        options: Vec::new(),
-                        multi_select: false,
-                        intent: None,
-                    }],
-                    answerable: true,
-                    content_unavailable: false,
-                }],
-            ),
-        )));
-        assert_eq!(store.snapshot().questions.batches.len(), 1);
-        assert!(matches!(
-            store.activity_inputs(),
-            Some(ActivityInputs {
-                phase: SessionActivityPhase::AwaitingQuestion,
-                ..
-            })
-        ));
-
-        // A fresh observation attaches with a non-authoritative `loading`
-        // baseline before its bounded question read returns. Only `Current`
-        // may establish an empty pending collection, so the accepted batch
-        // and its attention state must survive.
-        store.apply_event(&event(SessionEventPayload::Questions(
-            QuestionView::loading(),
-        )));
-        assert_eq!(
-            store.snapshot().questions.batches.len(),
-            1,
-            "a non-authoritative question view must not erase an accepted batch"
-        );
-        assert!(matches!(
-            store.activity_inputs(),
-            Some(ActivityInputs {
-                phase: SessionActivityPhase::AwaitingQuestion,
-                ..
-            })
-        ));
-
-        // An unavailable re-attach that carries no accepted state must not
-        // wipe it either: the outage can outlast the re-attach attempt.
-        store.apply_event(&event(SessionEventPayload::Questions(
-            QuestionView::unavailable(None, Vec::new(), "host_offline"),
-        )));
-        assert_eq!(store.snapshot().questions.batches.len(), 1);
-
-        // An Agent that does not support questions cannot answer them: the
-        // stale batch must not remain actionable.
-        store.apply_event(&event(SessionEventPayload::Questions(
-            QuestionView::unsupported("unsupported"),
-        )));
-        assert!(store.snapshot().questions.batches.is_empty());
-    }
-
-    #[test]
-    fn same_batch_id_with_a_changed_guard_gets_a_new_guard_token() {
-        fn batch(version: u64, source_epoch: &str, digest_byte: u8) -> QuestionBatchInfo {
-            QuestionBatchInfo {
-                session_id: "session".into(),
-                batch_id: "batch".into(),
-                source_epoch: source_epoch.into(),
-                version,
-                digest: vec![digest_byte; 32],
-                phase: "QUESTION_OPEN".into(),
-                questions: vec![QuestionItemInfo {
-                    id: "q1".into(),
-                    question: "Continue?".into(),
-                    detail: None,
-                    header: None,
-                    options: Vec::new(),
-                    multi_select: false,
-                    intent: None,
-                }],
-                answerable: true,
-                content_unavailable: false,
-            }
-        }
-
-        fn view(batch: QuestionBatchInfo) -> QuestionView {
-            QuestionView::current(
-                QuestionStamp {
-                    observation_epoch: "observation".into(),
-                    revision: 1,
-                },
-                vec![batch],
-            )
-        }
-
-        fn token(store: &crate::app_state::stores::conversation::ConversationStore) -> String {
-            let snapshot = store.snapshot();
-            let batch = &snapshot.questions.batches[0];
-            assert_eq!(batch.batch_id, "batch");
-            assert!(!batch.guard_token.is_empty());
-            batch.guard_token.clone()
-        }
-
-        let mut store = opened();
-        store.apply_event(&event(SessionEventPayload::Questions(view(batch(
-            1, "epoch-a", 0,
-        )))));
-        let version_one = token(&store);
-
-        store.apply_event(&event(SessionEventPayload::Questions(view(batch(
-            2, "epoch-a", 0,
-        )))));
-        let version_two = token(&store);
-        assert_ne!(
-            version_two, version_one,
-            "a batch version change under the same batch_id must invalidate edited UI state"
-        );
-
-        store.apply_event(&event(SessionEventPayload::Questions(view(batch(
-            2, "epoch-b", 0,
-        )))));
-        let epoch_changed = token(&store);
-        assert_ne!(
-            epoch_changed, version_two,
-            "a source epoch change under the same batch_id must invalidate edited UI state"
-        );
-
-        store.apply_event(&event(SessionEventPayload::Questions(view(batch(
-            2, "epoch-b", 1,
-        )))));
-        let digest_changed = token(&store);
-        assert_ne!(
-            digest_changed, epoch_changed,
-            "a digest change under the same batch_id must invalidate edited UI state"
-        );
-
-        store.apply_event(&event(SessionEventPayload::Questions(view(batch(
-            2, "epoch-b", 1,
-        )))));
-        assert_eq!(
-            token(&store),
-            digest_changed,
-            "an unchanged guard must keep the same token"
-        );
-    }
-
-    #[test]
-    fn unsupported_question_freshness_and_unavailable_history_are_projected() {
-        let mut store = opened();
-        store.apply_event(&event(SessionEventPayload::Questions(
-            QuestionView::unsupported("unsupported_capability"),
-        )));
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.questions.freshness, ViewFreshness::Unsupported);
-        assert!(snapshot.questions.error.is_some());
-        let deltas = store.apply_event(&event(SessionEventPayload::HistoryUnavailable {
-            code: "timeout".into(),
-        }));
-        assert!(matches!(deltas[0], LiveDelta::Notice { .. }));
-        let snapshot = store.snapshot();
-        assert_eq!(
-            snapshot.history.error.expect("error").code,
-            ErrorCode::Timeout
-        );
-        assert_eq!(snapshot.status, LoadStatus::Failed);
-        assert_eq!(snapshot.availability, ConversationAvailability::Unavailable);
-        assert!(!snapshot.composer.can_send);
-        assert!(!snapshot.composer.can_select_model);
-    }
-
-    #[test]
-    fn offline_history_keeps_a_cached_window_and_maps_availability() {
-        let mut store = opened();
-        store.apply_cached_history(&[message(
-            "cached-1",
-            "local history",
-            MessageRole::Assistant,
-            1,
-        )]);
-        store.apply_event(&event(SessionEventPayload::HistoryUnavailable {
-            code: "host_offline".into(),
-        }));
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.status, LoadStatus::Ready);
-        assert!(snapshot.history.cached);
-        assert_eq!(snapshot.availability, ConversationAvailability::HostOffline);
-        assert!(!snapshot.composer.can_send);
-
-        store.apply_event(&event(SessionEventPayload::HistoryUnavailable {
-            code: "conflict".into(),
-        }));
-        assert_eq!(
-            store.snapshot().availability,
-            ConversationAvailability::AgentOffline
-        );
-    }
-
-    #[test]
-    fn cached_history_snapshot_does_not_promote_connecting_to_live() {
-        let mut store = opened();
-        assert_eq!(
-            store.snapshot().availability,
-            ConversationAvailability::Live
-        );
-
-        store.apply_event(&event(SessionEventPayload::HistorySnapshot(
-            HistorySnapshot {
-                page: HistoryPage {
-                    source: HistorySource::Cache,
-                    projection: "p1".into(),
-                    complete: true,
-                    messages: vec![message("cached-1", "local", MessageRole::Assistant, 1)],
-                    activities: Vec::new(),
-                    continuation: None,
-                },
-                continuity: HistoryContinuity::Replacement,
-            },
-        )));
-        let cached = store.snapshot();
-        assert_eq!(cached.status, LoadStatus::Ready);
-        assert!(cached.history.cached);
-        assert_eq!(cached.availability, ConversationAvailability::Live);
-        assert!(cached.composer.can_send);
-
-        store.apply_event(&conversation(ViewUpdate::State(state(false, Vec::new()))));
-        let after_state = store.snapshot();
-        assert_eq!(after_state.availability, ConversationAvailability::Live);
-        assert!(
-            after_state.history.cached,
-            "a live event must not claim the visible cached window is online history"
-        );
-
-        store.apply_event(&event(SessionEventPayload::HistorySnapshot(
-            HistorySnapshot {
-                page: HistoryPage {
-                    source: HistorySource::Online,
-                    projection: "p1".into(),
-                    complete: true,
-                    messages: vec![message("online-1", "live", MessageRole::Assistant, 2)],
-                    activities: Vec::new(),
-                    continuation: None,
-                },
-                continuity: HistoryContinuity::Replacement,
-            },
-        )));
-        let live = store.snapshot();
-        assert_eq!(live.status, LoadStatus::Ready);
-        assert!(!live.history.cached);
-        assert_eq!(live.availability, ConversationAvailability::Live);
-        assert!(live.composer.can_send);
-    }
-
-    #[test]
-    fn online_continuous_baseline_clears_cached_provenance() {
-        let mut store = opened();
-        store.apply_cached_history(&[message(
-            "cached-1",
-            "local history",
-            MessageRole::Assistant,
-            1,
-        )]);
-        assert!(store.snapshot().history.cached);
-
-        store.apply_event(&event(SessionEventPayload::HistorySnapshot(
-            HistorySnapshot {
-                page: HistoryPage {
-                    source: HistorySource::Online,
-                    projection: "p1".into(),
-                    complete: true,
-                    messages: vec![message("online-1", "live", MessageRole::Assistant, 2)],
-                    activities: Vec::new(),
-                    continuation: None,
-                },
-                // A cache-at-head open publishes its online baseline as a
-                // continuous repair merge rather than a replacement.
-                continuity: HistoryContinuity::Continuous,
-            },
-        )));
-
-        let snapshot = store.snapshot();
-        assert!(
-            !snapshot.history.cached,
-            "an accepted online baseline must end cached provenance"
-        );
-        assert!(snapshot.history.complete);
-        assert!(snapshot.composer.can_send);
-    }
-
-    #[test]
-    fn a_stale_state_event_does_not_revive_a_resolved_approval() {
-        let mut store = opened();
-        let approval = approval();
-        store.apply_event(&conversation(ViewUpdate::State(state(
-            false,
-            vec![approval.clone()],
-        ))));
-        assert_eq!(store.snapshot().approvals.len(), 1);
-        assert!(store.remove_approval("approval-1"));
-        assert!(store.snapshot().approvals.is_empty());
-
-        // A State snapshot queued before the approval command settled arrives
-        // after the local success path removed the card.
-        store.apply_event(&conversation(ViewUpdate::State(state(
-            false,
-            vec![approval],
-        ))));
-        assert!(
-            store.snapshot().approvals.is_empty(),
-            "an older State snapshot must not resurrect a resolved approval"
-        );
-    }
-
-    #[test]
-    fn an_unloaded_state_does_not_erase_a_known_pending_approval() {
-        let mut store = opened();
-        store.apply_event(&conversation(ViewUpdate::State(state(
-            true,
-            vec![approval()],
-        ))));
-        assert_eq!(store.snapshot().approvals.len(), 1);
-
-        // A fresh or resumed observation attaches with an empty approval cache
-        // and a bounded ApprovalList read that is still in flight (or being
-        // retried). Its baseline State is therefore not authoritative about the
-        // pending set and must not silently clear the known approval prompt.
-        let unloaded = SessionState {
-            approvals_loaded: false,
-            ..state(true, Vec::new())
-        };
-        let deltas = store.apply_event(&conversation(ViewUpdate::State(unloaded)));
-        assert_eq!(
-            store.snapshot().approvals.len(),
-            1,
-            "a retried approval read must not erase a known pending approval"
-        );
-        assert!(matches!(
-            deltas
-                .iter()
-                .find(|delta| matches!(delta, LiveDelta::ApprovalsChanged { .. })),
-            Some(LiveDelta::ApprovalsChanged { approvals, .. }) if approvals.len() == 1
-        ));
-    }
-
-    #[test]
-    fn a_stale_questions_event_does_not_revive_an_answered_batch() {
-        let mut store = opened();
-        let view = QuestionView::current(
-            QuestionStamp {
-                observation_epoch: "e".into(),
-                revision: 1,
-            },
-            vec![QuestionBatchInfo {
-                session_id: "session".into(),
-                batch_id: "batch".into(),
-                source_epoch: "e".into(),
-                version: 1,
-                digest: vec![0; 32],
-                phase: "QUESTION_OPEN".into(),
-                questions: vec![QuestionItemInfo {
-                    id: "q1".into(),
-                    question: "Continue?".into(),
-                    detail: None,
-                    header: None,
-                    options: Vec::new(),
-                    multi_select: false,
-                    intent: None,
-                }],
-                answerable: true,
-                content_unavailable: false,
-            }],
-        );
-        store.apply_event(&event(SessionEventPayload::Questions(view.clone())));
-        assert_eq!(store.snapshot().questions.batches.len(), 1);
-        assert!(store.remove_question("batch"));
-        assert!(store.snapshot().questions.batches.is_empty());
-
-        store.apply_event(&event(SessionEventPayload::Questions(view)));
-        assert!(
-            store.snapshot().questions.batches.is_empty(),
-            "a question collection queued before settlement must not resurrect the batch"
-        );
-    }
-
-    fn replacement_snapshot(
-        source: HistorySource,
-        complete: bool,
-        messages: Vec<ConversationMessage>,
-    ) -> SessionEvent {
-        event(SessionEventPayload::HistorySnapshot(HistorySnapshot {
-            page: HistoryPage {
-                source,
-                projection: "p".into(),
-                complete,
-                messages,
-                activities: Vec::new(),
-                continuation: None,
-            },
-            continuity: HistoryContinuity::Replacement,
-        }))
-    }
-
-    #[test]
-    fn online_complete_empty_replacement_clears_committed_rows_and_keeps_optimistic() {
-        let mut store = opened();
-        store.apply_cached_history(&[message(
-            "cached-1",
-            "local history",
-            MessageRole::Assistant,
-            1,
-        )]);
-        store.begin_send("pending", 2, AppDeliveryChoice::Send);
-
-        store.apply_event(&replacement_snapshot(
-            HistorySource::Online,
-            true,
-            Vec::new(),
-        ));
-
-        let timeline = store.snapshot().timeline;
-        assert_eq!(timeline.len(), 1);
-        assert_eq!(timeline[0].state, ItemState::Pending);
-        assert!(
-            timeline.iter().all(|item| item.item_id != "cached-1"),
-            "an authoritative online complete empty replacement clears committed rows"
-        );
-    }
-
-    #[test]
-    fn cache_empty_replacement_preserves_the_committed_window() {
-        let mut store = opened();
-        store.apply_cached_history(&[message(
-            "cached-1",
-            "local history",
-            MessageRole::Assistant,
-            1,
-        )]);
-
-        store.apply_event(&replacement_snapshot(
-            HistorySource::Cache,
-            true,
-            Vec::new(),
-        ));
-
-        assert!(
-            store
-                .snapshot()
-                .timeline
-                .iter()
-                .any(|item| item.item_id == "cached-1"),
-            "a cache page must never wipe the visible transcript"
-        );
-    }
-
-    #[test]
-    fn incomplete_online_empty_replacement_preserves_the_committed_window() {
-        let mut store = opened();
-        store.apply_cached_history(&[message(
-            "cached-1",
-            "local history",
-            MessageRole::Assistant,
-            1,
-        )]);
-
-        store.apply_event(&replacement_snapshot(
-            HistorySource::Online,
-            false,
-            Vec::new(),
-        ));
-
-        assert!(
-            store
-                .snapshot()
-                .timeline
-                .iter()
-                .any(|item| item.item_id == "cached-1"),
-            "an incomplete online page is not authoritative enough to clear the window"
-        );
-    }
-
-    #[test]
-    fn a_live_event_clears_a_failed_conversation_status() {
-        let mut store = opened();
-        store.apply_event(&event(SessionEventPayload::HistoryUnavailable {
-            code: "host_offline".into(),
-        }));
-        assert_eq!(store.snapshot().status, LoadStatus::Failed);
-
-        store.apply_event(&conversation(ViewUpdate::State(state(false, Vec::new()))));
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.availability, ConversationAvailability::Live);
-        assert!(snapshot.error.is_none());
-        assert_ne!(
-            snapshot.status,
-            LoadStatus::Failed,
-            "a live event proves the watch is attached; a stale failed status must not survive"
-        );
-    }
-
-    #[test]
-    fn a_current_question_event_restores_live_availability() {
-        let mut store = opened();
-        store.apply_event(&event(SessionEventPayload::HistoryUnavailable {
-            code: "host_offline".into(),
-        }));
-        assert_eq!(
-            store.snapshot().availability,
-            ConversationAvailability::HostOffline
-        );
-
-        store.apply_event(&event(SessionEventPayload::Questions(
-            QuestionView::current(
-                QuestionStamp {
-                    observation_epoch: "e".into(),
-                    revision: 2,
-                },
-                Vec::new(),
-            ),
-        )));
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.availability, ConversationAvailability::Live);
-        assert!(
-            snapshot.error.is_none(),
-            "a current question collection proves the observation is attached"
-        );
-    }
-
-    #[test]
-    fn an_initial_history_failure_survives_live_events_until_history_recovers() {
-        let mut store = opened();
-        store.apply_event(&event(SessionEventPayload::HistoryUnavailable {
-            code: "unavailable".into(),
-        }));
-        let failed = store.snapshot();
-        assert_eq!(failed.status, LoadStatus::Failed);
-        assert_eq!(failed.error.expect("error").code, ErrorCode::Unavailable);
-        assert_eq!(
-            failed.history.error.expect("history error").code,
-            ErrorCode::Unavailable
-        );
-        assert_eq!(failed.availability, ConversationAvailability::AgentOffline);
-        assert!(failed.timeline.is_empty());
-
-        // Live connectivity proves the watch is attached, but it does not
-        // supply the missing initial history baseline.
-        store.apply_event(&conversation(ViewUpdate::State(state(false, Vec::new()))));
-        store.apply_event(&event(SessionEventPayload::Questions(
-            QuestionView::current(
-                QuestionStamp {
-                    observation_epoch: "e".into(),
-                    revision: 2,
-                },
-                Vec::new(),
-            ),
-        )));
-        store.apply_event(&conversation(ViewUpdate::Message {
-            message: message("m-live", "live follow-up", MessageRole::Assistant, 20),
-            origin: None,
-            preview_prefix: None,
-        }));
-        let still_failed = store.snapshot();
-        assert_eq!(
-            still_failed.status,
-            LoadStatus::Failed,
-            "live traffic must not promote an unloaded history to ready"
-        );
-        assert_eq!(
-            still_failed.error.expect("retained error").code,
-            ErrorCode::Unavailable
-        );
-        assert_eq!(
-            still_failed
-                .history
-                .error
-                .expect("retained history error")
-                .code,
-            ErrorCode::Unavailable
-        );
-        assert_eq!(
-            still_failed.availability,
-            ConversationAvailability::AgentOffline,
-            "history availability must stay distinct from live connectivity"
-        );
-
-        // A real history baseline recovers the conversation.
-        store.apply_event(&event(SessionEventPayload::HistorySnapshot(
-            HistorySnapshot {
-                page: HistoryPage {
-                    source: HistorySource::Online,
-                    projection: "p1".into(),
-                    complete: true,
-                    messages: vec![message(
-                        "m-history",
-                        "recovered history",
-                        MessageRole::Assistant,
-                        10,
-                    )],
-                    activities: Vec::new(),
-                    continuation: None,
-                },
-                continuity: HistoryContinuity::Replacement,
-            },
-        )));
-        let recovered = store.snapshot();
-        assert_eq!(recovered.status, LoadStatus::Ready);
-        assert!(recovered.error.is_none());
-        assert!(recovered.history.error.is_none());
-        assert_eq!(recovered.availability, ConversationAvailability::Live);
-        assert!(!recovered.history.cached);
-        assert!(recovered
-            .timeline
-            .iter()
-            .any(|item| item.item_id == "m-history"));
-    }
-
-    #[test]
-    fn an_explicit_cached_history_reload_recovers_an_initial_history_failure() {
-        let mut store = opened();
-        store.apply_event(&event(SessionEventPayload::HistoryUnavailable {
-            code: "timeout".into(),
-        }));
-        assert_eq!(store.snapshot().status, LoadStatus::Failed);
-
-        store.apply_cached_history(&[message(
-            "cached-1",
-            "local history",
-            MessageRole::Assistant,
-            1,
-        )]);
-        let recovered = store.snapshot();
-        assert_eq!(recovered.status, LoadStatus::Ready);
-        assert!(recovered.error.is_none());
-        assert!(recovered.history.error.is_none());
-        assert!(recovered.history.cached);
-        assert!(recovered
-            .timeline
-            .iter()
-            .any(|item| item.item_id == "cached-1"));
-    }
-
-    #[test]
-    fn history_failure_retention_and_authority_mapping_hold_for_each_reason() {
-        // HostOffline-group interruptions are recovered by a live event (the
-        // watch is attached again). Every other initial baseline failure,
-        // including authority closure, must survive live traffic so a revoked
-        // session never looks like a recoverable empty conversation.
-        for (code, availability, retains_failure) in [
-            ("unavailable", ConversationAvailability::AgentOffline, true),
-            ("timeout", ConversationAvailability::Unavailable, true),
-            ("conflict", ConversationAvailability::AgentOffline, true),
-            (
-                "authority_closed",
-                ConversationAvailability::SessionDeleted,
-                true,
-            ),
-            (
-                "session_deleted",
-                ConversationAvailability::SessionDeleted,
-                true,
-            ),
-            ("host_offline", ConversationAvailability::HostOffline, false),
-            ("not_paired", ConversationAvailability::HostOffline, false),
-            (
-                "observation_interrupted",
-                ConversationAvailability::HostOffline,
-                false,
-            ),
-        ] {
-            let mut store = opened();
-            store.apply_event(&event(SessionEventPayload::HistoryUnavailable {
-                code: code.into(),
-            }));
-            let failed = store.snapshot();
-            assert_eq!(failed.status, LoadStatus::Failed, "{code}");
-            assert_eq!(
-                failed.availability, availability,
-                "{code} mapped to the wrong availability"
-            );
-            assert!(failed.history.error.is_some(), "{code}");
-
-            store.apply_event(&conversation(ViewUpdate::State(state(false, Vec::new()))));
-            let after_live = store.snapshot();
-            if retains_failure {
-                assert_eq!(
-                    after_live.status,
-                    LoadStatus::Failed,
-                    "{code}: live traffic must not hide an unloaded history baseline"
-                );
-                assert!(
-                    after_live.error.is_some() && after_live.history.error.is_some(),
-                    "{code}: live traffic must not clear the history failure"
-                );
-                assert_eq!(
-                    after_live.availability, availability,
-                    "{code}: live traffic must not overwrite the authority availability"
-                );
-            } else {
-                assert_ne!(
-                    after_live.status,
-                    LoadStatus::Failed,
-                    "{code}: a live event recovers a transport interruption"
-                );
-                assert!(
-                    after_live.error.is_none() && after_live.history.error.is_none(),
-                    "{code}: a live event clears the transport interruption"
-                );
-                assert_eq!(
-                    after_live.availability,
-                    ConversationAvailability::Live,
-                    "{code}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn queue_projection_flattens_blocks_and_actions() {
-        let mut store = opened();
-        let token = store.begin_queue();
-        assert_eq!(store.snapshot().queue_status, LoadStatus::Loading);
-        store.apply_queue(
-            token,
-            &PendingQueue {
-                session_id: "session".into(),
-                available: true,
-                running: true,
-                items: vec![PendingQueueItem {
-                    item_id: "item".into(),
-                    placement: "QUEUE_PLACEMENT_BACK".into(),
-                    delivery_id: Some("d".into()),
-                    blocks: vec![
-                        PendingQueueBlock::Text {
-                            text: "hello".into(),
-                        },
-                        PendingQueueBlock::Attachment {
-                            media_type: "image/png".into(),
-                            name: "a.png".into(),
-                            size: 3,
-                            available: true,
-                        },
-                        PendingQueueBlock::Unavailable,
-                    ],
-                    actions: vec![
-                        "QUEUE_ACTION_EDIT".into(),
-                        "QUEUE_ACTION_REMOVE".into(),
-                        "QUEUE_ACTION_PROMOTE".into(),
-                        "OTHER".into(),
-                    ],
-                }],
-            },
-        );
-        let snapshot = store.snapshot();
-        assert!(store.queue_available());
-        let queue = snapshot.queue.expect("queue");
-        assert!(queue.running);
-        assert_eq!(queue.items[0].text, "hello");
-        assert_eq!(queue.items[0].attachments[0].name, "a.png");
-        assert_eq!(queue.items[0].actions.len(), 3);
-        assert_eq!(
-            queue.items[0].actions,
-            vec![
-                QueueItemAction::Edit,
-                QueueItemAction::Remove,
-                QueueItemAction::Promote
-            ]
-        );
-        let token = store.begin_queue();
-        store.fail_queue(token, AppError::from_code("conflict"));
-        assert!(store.snapshot().queue_error.is_some());
-    }
-
-    #[test]
-    fn a_stale_queue_refresh_token_cannot_overwrite_the_newest_queue() {
-        let mut store = opened();
-        let stale = store.begin_queue();
-        let newest = store.begin_queue();
-        store.apply_queue(
-            newest,
-            &PendingQueue {
-                session_id: "session".into(),
-                available: true,
-                running: false,
-                items: vec![PendingQueueItem {
-                    item_id: "new".into(),
-                    placement: "QUEUE_PLACEMENT_BACK".into(),
-                    delivery_id: None,
-                    blocks: vec![PendingQueueBlock::Text { text: "new".into() }],
-                    actions: Vec::new(),
-                }],
-            },
-        );
-        assert_eq!(
-            store.snapshot().queue.as_ref().expect("queue").items[0].text,
-            "new"
-        );
-        // The stale response and its failure both arrive last.
-        store.apply_queue(
-            stale,
-            &PendingQueue {
-                session_id: "session".into(),
-                available: true,
-                running: false,
-                items: vec![PendingQueueItem {
-                    item_id: "old".into(),
-                    placement: "QUEUE_PLACEMENT_BACK".into(),
-                    delivery_id: None,
-                    blocks: vec![PendingQueueBlock::Text { text: "old".into() }],
-                    actions: Vec::new(),
-                }],
-            },
-        );
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.queue.expect("queue").items[0].text, "new");
-        assert_eq!(snapshot.queue_status, LoadStatus::Ready);
-        store.fail_queue(stale, AppError::from_code("timeout"));
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.queue_status, LoadStatus::Ready);
-        assert!(snapshot.queue_error.is_none());
-    }
-
-    #[test]
-    fn a_failed_send_rpc_after_a_live_commit_converges_and_keeps_the_deferred_interrupt() {
-        let mut store = opened();
-        let client_id = store.begin_send("hello", 10, AppDeliveryChoice::Send);
-        // The user taps stop before the send RPC answers: the interrupt defers.
-        assert!(!store.request_interrupt());
-        // The Host commits the user message live before the RPC errors out.
-        store.apply_event(&conversation(ViewUpdate::Message {
-            message: message("m-user", "hello", MessageRole::User, 11),
-            origin: None,
-            preview_prefix: None,
-        }));
-        assert!(
-            store.converge_send_after_live_commit(&client_id),
-            "a live-committed send converges"
-        );
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.command.status, AppCommandStatus::Settled);
-        assert!(!snapshot
-            .timeline
-            .iter()
-            .any(|item| item.state == ItemState::Pending));
-        assert!(
-            store.claim_deferred_interrupt(),
-            "the converged deferred interrupt is claimed"
-        );
-        assert!(
-            !store.claim_deferred_interrupt(),
-            "the deferred interrupt is claimed once"
-        );
-        assert!(store.snapshot().composer.interrupting);
-        // The claim consumed the armed stop; another convergence leaves none.
-        assert!(store.converge_send_after_live_commit(&client_id));
-        assert!(!store.claim_deferred_interrupt());
-    }
-
-    #[test]
-    fn a_claim_does_not_steal_a_deferred_stop_from_an_in_flight_send() {
-        let mut store = opened();
-        let client_id = store.begin_send("hello", 10, AppDeliveryChoice::Send);
-        // The user stops while the send is in flight: the stop is deferred and
-        // no proof-driven claim may take it before the send is proven.
-        assert!(!store.request_interrupt());
-        assert!(
-            !store.claim_deferred_interrupt(),
-            "an in-flight send keeps the deferred stop unclaimed"
-        );
-        assert!(!store.snapshot().composer.interrupting);
-
-        // The accepted receipt proves the send; the claim succeeds once.
-        store.apply_send_receipt(
-            &client_id,
-            &CommandHandle {
-                command_id: "cmd-1".into(),
-                request_id: "req-1".into(),
-                status: OnlineStatus::Succeeded,
-                message_id: Some("m-user".into()),
-                delivery_id: None,
-                model_selection: None,
-                lifecycle_receipt: None,
-                question_receipt: None,
-            },
-        );
-        assert!(store.claim_deferred_interrupt());
-        assert!(!store.claim_deferred_interrupt());
-        assert!(store.snapshot().composer.interrupting);
-        // A second user stop tap while the claimed RPC is in flight is ignored.
-        assert!(!store.request_interrupt());
-    }
-
-    #[test]
-    fn an_unconfirmed_send_rpc_failure_still_reports_the_failure() {
-        let mut store = opened();
-        let client_id = store.begin_send("hello", 10, AppDeliveryChoice::Send);
-        assert!(
-            !store.converge_send_after_live_commit(&client_id),
-            "without live proof the caller must report the original failure"
-        );
-    }
-
-    #[test]
-    fn send_receipts_and_failures_move_the_command_lifecycle() {
-        let mut store = opened();
-        let client = store.begin_send("hello", 3, AppDeliveryChoice::Queue);
-        let mut handle = CommandHandle {
-            request_id: "r".into(),
-            command_id: "c".into(),
-            status: OnlineStatus::Succeeded,
-            message_id: Some("m1".into()),
-            delivery_id: None,
-            model_selection: None,
-            lifecycle_receipt: None,
-            question_receipt: None,
-        };
-        store.apply_send_receipt(&client, &handle);
-        assert_eq!(store.command_status(), AppCommandStatus::Settled);
-        assert_eq!(store.snapshot().timeline[0].item_id, "m1");
-
-        let client = store.begin_send("again", 4, AppDeliveryChoice::Queue);
-        store.fail_send(&client, &AppError::from_code("conflict"));
-        assert_eq!(store.command_status(), AppCommandStatus::Rejected);
-        assert_eq!(store.snapshot().timeline[1].state, ItemState::Failed);
-
-        let client = store.begin_send("maybe", 5, AppDeliveryChoice::Queue);
-        store.fail_send(&client, &AppError::from_code("unknown"));
-        assert_eq!(store.command_status(), AppCommandStatus::Uncertain);
-        assert_eq!(store.snapshot().timeline[2].state, ItemState::Uncertain);
-
-        store.begin_interrupt();
-        handle.status = OnlineStatus::HostAccepted;
-        store.apply_command_receipt(&handle);
-        assert_eq!(store.command_status(), AppCommandStatus::Accepted);
-        store.fail_command(&AppError::from_code("timeout"));
-        assert_eq!(store.command_status(), AppCommandStatus::Uncertain);
-        store.fail_command(&AppError::from_code("conflict"));
-        assert_eq!(store.command_status(), AppCommandStatus::Rejected);
-    }
-
-    #[test]
-    fn a_rejected_command_receipt_records_its_failure_code() {
-        let mut store = opened();
-        let mut handle = CommandHandle {
-            request_id: "r".into(),
-            command_id: "c".into(),
-            status: OnlineStatus::Rejected,
-            message_id: None,
-            delivery_id: None,
-            model_selection: None,
-            lifecycle_receipt: None,
-            question_receipt: None,
-        };
-        store.apply_command_receipt(&handle);
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.command.status, AppCommandStatus::Rejected);
-        assert_eq!(
-            snapshot.command.error.as_ref().map(|error| error.code),
-            Some(ErrorCode::HostRejected)
-        );
-
-        handle.status = OnlineStatus::HostOffline;
-        store.apply_command_receipt(&handle);
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.command.status, AppCommandStatus::Rejected);
-        assert_eq!(
-            snapshot.command.error.as_ref().map(|error| error.code),
-            Some(ErrorCode::HostOffline)
-        );
-    }
-
-    #[test]
-    fn a_late_failure_does_not_unsettle_a_confirmed_send() {
-        let mut store = opened();
-        let client = store.begin_send("hello", 3, AppDeliveryChoice::Queue);
-        let handle = CommandHandle {
-            request_id: "r".into(),
-            command_id: "c".into(),
-            status: OnlineStatus::Succeeded,
-            message_id: Some("m1".into()),
-            delivery_id: None,
-            model_selection: None,
-            lifecycle_receipt: None,
-            question_receipt: None,
-        };
-        store.apply_send_receipt(&client, &handle);
-        assert_eq!(store.command_status(), AppCommandStatus::Settled);
-
-        store.fail_send(&client, &AppError::from_code("timeout"));
-        assert_eq!(store.command_status(), AppCommandStatus::Settled);
-        assert_eq!(store.snapshot().timeline[0].state, ItemState::Committed);
-    }
-
-    #[test]
-    fn a_late_acceptance_does_not_overwrite_a_settled_command() {
-        let mut store = opened();
-        let older = store.begin_send("first", 3, AppDeliveryChoice::Steer);
-        let newer = store.begin_send("second", 4, AppDeliveryChoice::Steer);
-        store.apply_send_receipt(
-            &newer,
-            &CommandHandle {
-                request_id: "req-new".into(),
-                command_id: "cmd-new".into(),
-                status: OnlineStatus::Succeeded,
-                message_id: Some("m-new".into()),
-                delivery_id: None,
-                model_selection: None,
-                lifecycle_receipt: None,
-                question_receipt: None,
-            },
-        );
-        assert_eq!(store.command_status(), AppCommandStatus::Settled);
-
-        // An older concurrent send can report HostAccepted after the newer
-        // one has already settled. That receipt belongs to the older bubble
-        // and must not replace the settled command banner.
-        store.apply_send_receipt(
-            &older,
-            &CommandHandle {
-                request_id: "req-old".into(),
-                command_id: "cmd-old".into(),
-                status: OnlineStatus::HostAccepted,
-                message_id: None,
-                delivery_id: None,
-                model_selection: None,
-                lifecycle_receipt: None,
-                question_receipt: None,
-            },
-        );
-
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.command.status, AppCommandStatus::Settled);
-        assert_eq!(snapshot.command.command_id.as_deref(), Some("cmd-new"));
-        assert_eq!(snapshot.command.message_id.as_deref(), Some("m-new"));
-    }
-
-    fn settled_newer_turn() -> (ConversationStore, String) {
-        let mut store = opened();
-        let older = store.begin_send("first", 3, AppDeliveryChoice::Steer);
-        let newer = store.begin_send("second", 4, AppDeliveryChoice::Steer);
-        store.apply_send_receipt(
-            &newer,
-            &CommandHandle {
-                request_id: "req-new".into(),
-                command_id: "cmd-new".into(),
-                status: OnlineStatus::Succeeded,
-                message_id: Some("m-new".into()),
-                delivery_id: None,
-                model_selection: None,
-                lifecycle_receipt: None,
-                question_receipt: None,
-            },
-        );
-        assert!(store.snapshot().running);
-        (store, older)
-    }
-
-    #[test]
-    fn a_late_failure_does_not_end_a_newer_settled_turn() {
-        let (mut store, older) = settled_newer_turn();
-        store.fail_send(&older, &AppError::from_code("conflict"));
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.command.status, AppCommandStatus::Settled);
-        assert!(
-            snapshot.running,
-            "a failure for an older send must not clear the newer settled turn"
-        );
-    }
-
-    #[test]
-    fn a_late_rejection_does_not_end_a_newer_settled_turn() {
-        let (mut store, older) = settled_newer_turn();
-        store.apply_send_receipt(
-            &older,
-            &CommandHandle {
-                request_id: "req-old".into(),
-                command_id: "cmd-old".into(),
-                status: OnlineStatus::Rejected,
-                message_id: None,
-                delivery_id: None,
-                model_selection: None,
-                lifecycle_receipt: None,
-                question_receipt: None,
-            },
-        );
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.command.status, AppCommandStatus::Settled);
-        assert!(
-            snapshot.running,
-            "a rejection for an older send must not clear the newer settled turn"
-        );
-    }
-
-    #[test]
-    fn an_older_failure_still_clears_after_a_queued_send_settles() {
-        let mut store = opened();
-        let older = store.begin_send("first", 3, AppDeliveryChoice::Steer);
-        let newer = store.begin_send("second", 4, AppDeliveryChoice::Queue);
-        store.apply_send_receipt(
-            &newer,
-            &CommandHandle {
-                request_id: "req-new".into(),
-                command_id: "cmd-new".into(),
-                status: OnlineStatus::Succeeded,
-                message_id: Some("m-new".into()),
-                delivery_id: None,
-                model_selection: None,
-                lifecycle_receipt: None,
-                question_receipt: None,
-            },
-        );
-        assert!(store.snapshot().running);
-
-        store.fail_send(&older, &AppError::from_code("conflict"));
-        assert!(
-            !store.snapshot().running,
-            "a queued newer send must not keep a failed running send active"
-        );
-    }
-
-    #[test]
-    fn a_queued_send_does_not_disable_the_settled_turn_guard() {
-        let (mut store, older) = settled_newer_turn();
-        let _queued = store.begin_send("third", 5, AppDeliveryChoice::Queue);
-        assert!(store.snapshot().running);
-
-        store.fail_send(&older, &AppError::from_code("conflict"));
-        assert!(
-            store.snapshot().running,
-            "a queued send must not let an older failure clear the settled turn"
-        );
-    }
-
-    #[test]
-    fn an_attempt_end_clears_the_active_turn_guard() {
-        let mut store = opened();
-        let first = store.begin_send("first", 3, AppDeliveryChoice::Steer);
-        store.apply_send_receipt(
-            &first,
-            &CommandHandle {
-                request_id: "req-first".into(),
-                command_id: "cmd-first".into(),
-                status: OnlineStatus::Succeeded,
-                message_id: Some("m-first".into()),
-                delivery_id: None,
-                model_selection: None,
-                lifecycle_receipt: None,
-                question_receipt: None,
-            },
-        );
-        assert!(store.snapshot().running);
-        store.apply_event(&conversation(ViewUpdate::AttemptEnded {
-            attempt: crate::conversation::AttemptRef {
-                live_epoch: "epoch".into(),
-                attempt_id: "attempt-first".into(),
-            },
-            outcome: crate::conversation::AttemptOutcome::Committed,
-        }));
-        assert!(!store.snapshot().running);
-
-        let next = store.begin_send("next", 4, AppDeliveryChoice::Steer);
-        store.fail_send(&next, &AppError::from_code("conflict"));
-        assert!(
-            !store.snapshot().running,
-            "an ended turn must not protect a later failed send"
-        );
-    }
-
-    #[test]
-    fn a_late_receipt_for_an_older_send_cannot_restart_a_newer_ended_turn() {
-        let mut store = opened();
-        let older = store.begin_send("first", 3, AppDeliveryChoice::Steer);
-        let newer = store.begin_send("second", 4, AppDeliveryChoice::Steer);
-        store.apply_send_receipt(
-            &newer,
-            &CommandHandle {
-                request_id: "req-new".into(),
-                command_id: "cmd-new".into(),
-                status: OnlineStatus::Succeeded,
-                message_id: Some("m-new".into()),
-                delivery_id: None,
-                model_selection: None,
-                lifecycle_receipt: None,
-                question_receipt: None,
-            },
-        );
-        store.apply_event(&conversation(ViewUpdate::Preview {
-            attempt: crate::conversation::AttemptRef {
-                live_epoch: "epoch".into(),
-                attempt_id: "attempt-new".into(),
-            },
-            block_id: "b1".into(),
-            kind: crate::conversation::BlockKind::Text,
-            text: "new output".into(),
-            replace: false,
-            incomplete: false,
-        }));
-        assert!(store.snapshot().running);
-
-        // A delayed end for an older attempt belongs to that attempt, not to
-        // the newer turn that is streaming now.
-        store.apply_event(&conversation(ViewUpdate::AttemptEnded {
-            attempt: crate::conversation::AttemptRef {
-                live_epoch: "epoch".into(),
-                attempt_id: "attempt-old".into(),
-            },
-            outcome: crate::conversation::AttemptOutcome::Committed,
-        }));
-        assert!(
-            store.snapshot().running,
-            "a stale attempt end must not stop the newer turn"
-        );
-
-        // The newer turn then ends for real.
-        store.apply_event(&conversation(ViewUpdate::AttemptEnded {
-            attempt: crate::conversation::AttemptRef {
-                live_epoch: "epoch".into(),
-                attempt_id: "attempt-new".into(),
-            },
-            outcome: crate::conversation::AttemptOutcome::Committed,
-        }));
-        assert!(!store.snapshot().running, "the newer turn ended");
-
-        // Delayed control receipts for the older concurrent send arrive after
-        // the newer turn ended. They may update only that older submission;
-        // they must not restart the session or move the command banner back.
-        for status in [OnlineStatus::HostAccepted, OnlineStatus::Succeeded] {
-            store.apply_send_receipt(
-                &older,
-                &CommandHandle {
-                    request_id: "req-old".into(),
-                    command_id: "cmd-old".into(),
-                    status,
-                    message_id: (status == OnlineStatus::Succeeded).then(|| "m-old".into()),
-                    delivery_id: None,
-                    model_selection: None,
-                    lifecycle_receipt: None,
-                    question_receipt: None,
-                },
-            );
-            let snapshot = store.snapshot();
-            assert!(
-                !snapshot.running,
-                "a late {status:?} for an older send must not restart the newer ended turn"
-            );
-            assert_eq!(snapshot.command.status, AppCommandStatus::Settled);
-            assert_eq!(snapshot.command.command_id.as_deref(), Some("cmd-new"));
-            assert_eq!(snapshot.command.message_id.as_deref(), Some("m-new"));
-        }
-    }
-
-    #[test]
-    fn an_older_send_outcome_cannot_replace_a_newer_pending_command_banner() {
-        let mut store = opened();
-        let older = store.begin_send("first", 3, AppDeliveryChoice::Steer);
-        let _newer = store.begin_send("second", 4, AppDeliveryChoice::Steer);
-
-        // The newer submission owns the banner while it is still pending.
-        store.fail_send(&older, &AppError::from_code("conflict"));
-        let snapshot = store.snapshot();
-        assert_eq!(
-            snapshot.command.status,
-            AppCommandStatus::Submitted,
-            "an older send's failure must not replace the newer submission's banner"
-        );
-        assert!(snapshot.command.error.is_none());
-        assert_eq!(
-            snapshot.timeline[0].state,
-            ItemState::Failed,
-            "the older submission still owns its own row"
-        );
-
-        // A late settlement for that older submission cannot take the banner
-        // from the newer pending submission either.
-        store.apply_send_receipt(
-            &older,
-            &CommandHandle {
-                request_id: "req-old".into(),
-                command_id: "cmd-old".into(),
-                status: OnlineStatus::Succeeded,
-                message_id: Some("m-old".into()),
-                delivery_id: None,
-                model_selection: None,
-                lifecycle_receipt: None,
-                question_receipt: None,
-            },
-        );
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.command.status, AppCommandStatus::Submitted);
-        assert!(snapshot.command.command_id.is_none());
-        assert!(snapshot.command.message_id.is_none());
-        assert!(snapshot.running);
-    }
-
-    #[test]
-    fn an_earlier_send_failure_still_marks_its_bubble_failed_after_a_newer_send_settles() {
-        let mut store = opened();
-        let first = store.begin_send("first", 3, AppDeliveryChoice::Queue);
-        let second = store.begin_send("second", 4, AppDeliveryChoice::Queue);
-        let handle = CommandHandle {
-            request_id: "r2".into(),
-            command_id: "c2".into(),
-            status: OnlineStatus::Succeeded,
-            message_id: Some("m2".into()),
-            delivery_id: None,
-            model_selection: None,
-            lifecycle_receipt: None,
-            question_receipt: None,
-        };
-        store.apply_send_receipt(&second, &handle);
-        assert_eq!(store.command_status(), AppCommandStatus::Settled);
-
-        // The earlier send fails after the newer send settled: its optimistic
-        // bubble must become Failed without unsettling the newer command view.
-        store.fail_send(&first, &AppError::from_code("conflict"));
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.command.status, AppCommandStatus::Settled);
-        assert_eq!(snapshot.timeline[0].item_id, "m2");
-        assert_eq!(snapshot.timeline[0].state, ItemState::Committed);
-        assert_eq!(snapshot.timeline[1].item_id, first);
-        assert_eq!(snapshot.timeline[1].state, ItemState::Failed);
-    }
-
-    #[test]
-    fn finish_wait_does_not_overwrite_a_terminal_phase_with_cancelled() {
-        let mut store = opened();
-        store.begin_wait(Some("w1".into()));
-        store.finish_wait(WaitPhase::Quiescent);
-        let revision = store.revision();
-        store.finish_wait(WaitPhase::Cancelled);
-        assert_eq!(store.snapshot().wait.phase, WaitPhase::Quiescent);
-        assert_eq!(store.revision(), revision);
-    }
-
-    #[test]
-    fn retrying_failed_text_reuses_the_bubble_as_pending() {
-        let mut store = opened();
-        let failed = store.begin_send("again", 4, AppDeliveryChoice::Queue);
-        store.fail_send(&failed, &AppError::from_code("conflict"));
-        assert_eq!(store.snapshot().timeline[0].state, ItemState::Failed);
-
-        let retried = store.begin_send("again", 6, AppDeliveryChoice::Queue);
-        let snapshot = store.snapshot();
-        assert_eq!(retried, failed);
-        assert_eq!(snapshot.timeline.len(), 1);
-        assert_eq!(snapshot.timeline[0].state, ItemState::Pending);
-        assert_eq!(snapshot.timeline[0].authored_at_unix_ms, 6);
-        assert_eq!(snapshot.command.status, AppCommandStatus::Submitted);
-    }
-
-    #[test]
-    fn a_second_identical_send_while_pending_stays_a_separate_bubble() {
-        let mut store = opened();
-        let first = store.begin_send("same", 4, AppDeliveryChoice::Queue);
-        let second = store.begin_send("same", 5, AppDeliveryChoice::Queue);
-        assert_ne!(first, second);
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.timeline.len(), 2);
-        assert_eq!(
-            snapshot.timeline[0].client_id.as_deref(),
-            Some(first.as_str())
-        );
-        assert_eq!(
-            snapshot.timeline[1].client_id.as_deref(),
-            Some(second.as_str())
-        );
-        assert!(snapshot
-            .timeline
-            .iter()
-            .all(|item| item.state == ItemState::Pending));
-    }
-
-    #[test]
-    fn a_receipt_does_not_duplicate_a_message_already_loaded_from_history() {
-        let mut store = opened();
-        let client = store.begin_send("hello", 3, AppDeliveryChoice::Queue);
-        store.apply_history_snapshot(&HistorySnapshot {
-            page: crate::history::HistoryPage {
-                source: crate::history::HistorySource::Online,
-                projection: "p".into(),
-                complete: false,
-                messages: vec![message("m1", "hello", MessageRole::User, 4)],
-                activities: Vec::new(),
-                continuation: None,
-            },
-            continuity: HistoryContinuity::Replacement,
-        });
-        // The page and the optimistic bubble describe the same submission.
-        assert_eq!(store.snapshot().timeline.len(), 2);
-
-        store.apply_send_receipt(
-            &client,
-            &CommandHandle {
-                command_id: "cmd-1".into(),
-                request_id: "req-1".into(),
-                status: OnlineStatus::Succeeded,
-                message_id: Some("m1".into()),
-                delivery_id: None,
-                model_selection: None,
-                lifecycle_receipt: None,
-                question_receipt: None,
-            },
-        );
-
-        let timeline = store.snapshot().timeline;
-        assert_eq!(timeline.len(), 1);
-        assert_eq!(timeline[0].item_id, "m1");
-        assert_eq!(timeline[0].state, ItemState::Committed);
-        assert_eq!(timeline[0].authored_at_unix_ms, 4);
-    }
-
-    #[test]
-    fn a_recovered_receipt_for_an_unknown_operation_does_not_settle_a_pending_send() {
-        let mut store = opened();
-        let first = store.begin_send("first", 4, AppDeliveryChoice::Queue);
-        store.set_send_operation_id(&first, "op-first".into());
-        let second = store.begin_send("second", 5, AppDeliveryChoice::Queue);
-        store.set_send_operation_id(&second, "op-second".into());
-
-        store.apply_recovered_receipt(
-            "op-stale",
-            &CommandHandle {
-                command_id: "cmd-stale".into(),
-                request_id: "op-stale".into(),
-                status: OnlineStatus::Succeeded,
-                message_id: Some("m-stale".into()),
-                delivery_id: None,
-                model_selection: None,
-                lifecycle_receipt: None,
-                question_receipt: None,
-            },
-        );
-
-        let timeline = store.snapshot().timeline;
-        assert_eq!(timeline.len(), 2);
-        assert!(timeline.iter().all(|item| item.state == ItemState::Pending));
-        assert!(timeline
-            .iter()
-            .all(|item| item.client_id.as_deref() != Some("m-stale")));
-    }
-
-    #[test]
-    fn a_recovered_receipt_with_a_conflicting_operation_id_does_not_settle_a_sole_send() {
-        let mut store = opened();
-        let first = store.begin_send("first", 4, AppDeliveryChoice::Queue);
-        store.set_send_operation_id(&first, "op-first".into());
-
-        store.apply_recovered_receipt(
-            "op-stale",
-            &CommandHandle {
-                command_id: "cmd-stale".into(),
-                request_id: "req-stale".into(),
-                status: OnlineStatus::Succeeded,
-                message_id: Some("m-stale".into()),
-                delivery_id: None,
-                model_selection: None,
-                lifecycle_receipt: None,
-                question_receipt: None,
-            },
-        );
-
-        let timeline = store.snapshot().timeline;
-        assert_eq!(timeline.len(), 1);
-        assert_eq!(timeline[0].client_id.as_deref(), Some(first.as_str()));
-        assert_eq!(timeline[0].state, ItemState::Pending);
-        assert_ne!(timeline[0].item_id, "m-stale");
-    }
-
-    #[test]
-    fn a_recovered_receipt_matches_its_exact_operation_even_when_request_id_differs() {
-        let mut store = opened();
-        let first = store.begin_send("first", 4, AppDeliveryChoice::Queue);
-        store.set_send_operation_id(&first, "op-first".into());
-        let second = store.begin_send("second", 5, AppDeliveryChoice::Queue);
-        store.set_send_operation_id(&second, "op-second".into());
-
-        store.apply_recovered_receipt(
-            "op-first",
-            &CommandHandle {
-                command_id: "cmd-first".into(),
-                request_id: "host-req-99".into(),
-                status: OnlineStatus::Succeeded,
-                message_id: Some("m-first".into()),
-                delivery_id: None,
-                model_selection: None,
-                lifecycle_receipt: None,
-                question_receipt: None,
-            },
-        );
-
-        let timeline = store.snapshot().timeline;
-        assert_eq!(timeline.len(), 2);
-        assert_eq!(timeline[0].item_id, "m-first");
-        assert_eq!(timeline[0].state, ItemState::Committed);
-        assert_eq!(timeline[1].client_id.as_deref(), Some(second.as_str()));
-        assert_eq!(timeline[1].state, ItemState::Pending);
-    }
-
-    #[test]
-    fn an_identityless_receipt_does_not_choose_between_two_failed_bubbles() {
-        let mut store = opened();
-        let first = store.begin_send("first", 4, AppDeliveryChoice::Queue);
-        let second = store.begin_send("second", 5, AppDeliveryChoice::Queue);
-        store.fail_send(&first, &AppError::from_code("conflict"));
-        store.fail_send(&second, &AppError::from_code("conflict"));
-
-        store.apply_recovered_receipt(
-            "",
-            &CommandHandle {
-                command_id: "cmd-unknown".into(),
-                request_id: String::new(),
-                status: OnlineStatus::Succeeded,
-                message_id: Some("m-unknown".into()),
-                delivery_id: None,
-                model_selection: None,
-                lifecycle_receipt: None,
-                question_receipt: None,
-            },
-        );
-
-        let timeline = store.snapshot().timeline;
-        assert_eq!(timeline.len(), 2);
-        assert!(timeline.iter().all(|item| item.state == ItemState::Failed));
-        assert!(timeline
-            .iter()
-            .all(|item| item.item_id != "m-unknown" && item.client_id.is_some()));
-    }
-
-    #[test]
-    fn delivery_validation_tracks_capabilities() {
-        let mut store = opened();
-        assert!(store.set_delivery(AppDeliveryChoice::Queue));
-        assert!(!store.set_delivery(AppDeliveryChoice::Send));
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.delivery.selected, Some(AppDeliveryChoice::Queue));
-        assert_eq!(snapshot.delivery.choices.len(), 2);
-    }
-
-    #[test]
-    fn delivery_projects_the_effective_running_and_idle_modes() {
-        let mut store = ConversationStore::default();
-        assert_eq!(
-            store.snapshot().delivery.running,
-            Some(AppDeliveryChoice::Queue),
-            "no source advertised yet: the native queue is the last resort"
-        );
-        store.open(&session());
-        store.apply_capabilities(
-            Some(SessionCapabilities {
-                delivery_modes: vec![
-                    "START_IF_IDLE".into(),
-                    "ENQUEUE_AFTER_RUN".into(),
-                    "STEER".into(),
-                ],
-                interrupt: true,
-                ..SessionCapabilities::default()
-            }),
-            false,
-        );
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.delivery.running, Some(AppDeliveryChoice::Queue));
-        assert_eq!(snapshot.delivery.idle, Some(AppDeliveryChoice::Send));
-
-        assert!(store.set_default_running_delivery(AppDeliveryChoice::Steer));
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.delivery.running, Some(AppDeliveryChoice::Steer));
-        assert_eq!(snapshot.delivery.idle, Some(AppDeliveryChoice::Send));
-        assert_eq!(
-            snapshot.delivery.selected,
-            Some(AppDeliveryChoice::Queue),
-            "the instance preference is not the user's explicit composer choice"
-        );
-    }
-
-    #[test]
-    fn default_running_delivery_survives_open_close_pause_and_reconnect() {
-        let mut store = opened();
-        assert_eq!(store.default_running_delivery(), AppDeliveryChoice::Queue);
-        assert!(store.set_default_running_delivery(AppDeliveryChoice::Steer));
-        let revision = store.revision();
-        assert!(
-            !store.set_default_running_delivery(AppDeliveryChoice::Steer),
-            "re-recording the same preference must not bump the revision"
-        );
-        assert_eq!(store.revision(), revision);
-
-        store.close();
-        assert_eq!(store.default_running_delivery(), AppDeliveryChoice::Steer);
-        store.open(&session());
-        store.apply_capabilities(
-            Some(SessionCapabilities {
-                delivery_modes: vec!["ENQUEUE_AFTER_RUN".into(), "STEER".into()],
-                interrupt: true,
-                ..SessionCapabilities::default()
-            }),
-            true,
-        );
-        assert_eq!(
-            store.snapshot().delivery.running,
-            Some(AppDeliveryChoice::Steer)
-        );
-        store.pause();
-        assert_eq!(store.default_running_delivery(), AppDeliveryChoice::Steer);
-        store.begin_reconnect();
-        assert_eq!(store.default_running_delivery(), AppDeliveryChoice::Steer);
-        assert_eq!(
-            store.snapshot().delivery.running,
-            Some(AppDeliveryChoice::Steer)
-        );
-        store.apply_capabilities(None, false);
-        assert_eq!(
-            store.snapshot().delivery.running,
-            Some(AppDeliveryChoice::Queue),
-            "a source that does not advertise steer falls back to its own default"
-        );
-        assert_eq!(
-            store.default_running_delivery(),
-            AppDeliveryChoice::Steer,
-            "the unsupported preference is retained, not rewritten"
-        );
-    }
-
-    #[test]
-    fn failures_and_watch_end_are_visible() {
-        let mut store = opened();
-        store.watch_ended();
-        let snapshot = store.snapshot();
-        assert!(snapshot.watch.ended);
-        assert!(!snapshot.watch.live);
-        // A bare stream end carries no error, so it is a transient watch loss:
-        // it stays recoverable and keeps the non-terminal offline projection.
-        assert_eq!(snapshot.availability, ConversationAvailability::HostOffline);
-        assert!(store.needs_auto_reconnect("host"));
-        assert!(store.needs_resume_reconnect("host"));
-        assert!(matches!(
-            store.connection_presentation(),
-            crate::app_state::snapshot::SessionConnectionPresentation::HostOffline { .. }
-        ));
-        assert!(!snapshot.running);
-        store.open_failed(AppError::from_code("host_offline"));
-        assert_eq!(store.snapshot().status, LoadStatus::Failed);
-        assert!(store.snapshot().error.is_some());
-        store.mark_ready();
-        assert_eq!(store.snapshot().status, LoadStatus::Ready);
-    }
-
-    #[test]
-    fn auto_reconnect_skips_live_and_terminal_states() {
-        let mut store = opened();
-        assert!(!store.needs_auto_reconnect("host"));
-        assert!(!store.needs_auto_reconnect("other-host"));
-
-        // A Host/Agent outage is recoverable once the connection or catalog
-        // says the source is back.
-        store.open_failed(AppError::from_code("host_offline"));
-        assert!(store.needs_auto_reconnect("host"));
-        assert!(!store.needs_auto_reconnect("other-host"));
-
-        // Authority, scope and missing-object failures are authoritative and
-        // must not be retried just because the Host connection recovered.
-        for terminal in [
-            "revoked",
-            "unauthorized",
-            "authentication_required",
-            "authorization_expired",
-            "not_found",
-            "protocol_version_incompatible",
-            "unsupported_capability",
-        ] {
-            let mut store = opened();
-            store.open_failed(AppError::from_code(terminal));
-            assert!(
-                !store.needs_auto_reconnect("host"),
-                "{terminal} must not auto-reconnect"
-            );
-        }
-    }
-
-    #[test]
-    fn events_for_another_session_are_ignored_by_the_store() {
-        let mut store = opened();
-        let other = SessionEvent {
-            session: crate::api::SessionKey {
-                host_id: "host".into(),
-                session_id: "other".into(),
-            },
-            observation_id: "obs".into(),
-            generation: 1,
-            delivery: None,
-            preview_range: None,
-            payload: SessionEventPayload::HistoryUnavailable {
-                code: "host_offline".into(),
-            },
-        };
-        let deltas = store.apply_event(&other);
-        assert!(deltas.is_empty());
-        assert!(store.snapshot().history.error.is_none());
-        assert!(store.snapshot().error.is_none());
-        assert_eq!(store.snapshot().status, LoadStatus::Loading);
-    }
-
-    #[test]
-    fn attempt_end_and_reset_clear_preview_state() {
-        let mut store = opened();
-        let attempt = crate::conversation::AttemptRef {
-            live_epoch: "epoch".into(),
-            attempt_id: "attempt".into(),
-        };
-        store.apply_event(&conversation(ViewUpdate::Preview {
-            attempt: attempt.clone(),
-            block_id: "b1".into(),
-            kind: crate::conversation::BlockKind::Text,
-            text: "partial".into(),
-            replace: false,
-            incomplete: false,
-        }));
-        let deltas = store.apply_event(&conversation(ViewUpdate::AttemptEnded {
-            attempt: attempt.clone(),
-            outcome: crate::conversation::AttemptOutcome::Interrupted,
-        }));
-        assert!(matches!(
-            deltas[0],
-            LiveDelta::AttemptEnded {
-                committed: false,
-                ..
-            }
-        ));
-        let deltas = store.apply_event(&conversation(ViewUpdate::Reset));
-        assert!(matches!(deltas[0], LiveDelta::Notice { .. }));
-        assert!(store.snapshot().preview.is_empty());
-    }
-
-    #[test]
-    fn stale_attempt_end_does_not_clear_a_newer_preview() {
-        let mut store = opened();
-        let old = crate::conversation::AttemptRef {
-            live_epoch: "epoch".into(),
-            attempt_id: "attempt-old".into(),
-        };
-        let current = crate::conversation::AttemptRef {
-            live_epoch: "epoch".into(),
-            attempt_id: "attempt-new".into(),
-        };
-        store.apply_event(&conversation(ViewUpdate::Preview {
-            attempt: current,
-            block_id: "b1".into(),
-            kind: crate::conversation::BlockKind::Text,
-            text: "new output".into(),
-            replace: false,
-            incomplete: false,
-        }));
-        assert!(store.snapshot().running);
-
-        // Previews are best-effort while control updates are reliable, so an
-        // end for an older attempt can arrive after a newer attempt starts.
-        let deltas = store.apply_event(&conversation(ViewUpdate::AttemptEnded {
-            attempt: old,
-            outcome: crate::conversation::AttemptOutcome::Interrupted,
-        }));
-
-        assert!(
-            deltas.is_empty(),
-            "a stale attempt end must not be projected to the shell"
-        );
-        let snapshot = store.snapshot();
-        assert!(snapshot.running);
-        assert_eq!(snapshot.preview.attempt_id.as_deref(), Some("attempt-new"));
-        assert_eq!(snapshot.preview.blocks.len(), 1);
-        assert!(!snapshot.preview.incomplete);
-    }
-
-    #[test]
-    fn queue_action_labels_map_to_core_actions() {
-        assert_eq!(
-            core_queue_action(QueueItemAction::Edit),
-            PendingQueueAction::Edit
-        );
-        assert_eq!(
-            core_queue_action(QueueItemAction::Remove),
-            PendingQueueAction::Remove
-        );
-        assert_eq!(
-            core_queue_action(QueueItemAction::Promote),
-            PendingQueueAction::Promote
-        );
-        assert!(queue_action("QUEUE_ACTION_EDIT").is_some());
-        assert!(queue_action("nonsense").is_none());
-    }
-
-    #[test]
-    fn already_committed_message_does_not_steal_second_optimistic_send_with_same_text() {
-        let mut store = opened();
-        let first = store.begin_send("yes", 10, AppDeliveryChoice::Send);
-        store.apply_send_receipt(
-            &first,
-            &CommandHandle {
-                command_id: "cmd-1".into(),
-                request_id: "req-1".into(),
-                status: OnlineStatus::Succeeded,
-                message_id: Some("m1".into()),
-                delivery_id: None,
-                model_selection: None,
-                lifecycle_receipt: None,
-                question_receipt: None,
-            },
-        );
-        let second = store.begin_send("yes", 20, AppDeliveryChoice::Send);
-
-        // Live event for the first already-committed message arrives while the
-        // second send of identical text is still pending.
-        store.apply_event(&conversation(ViewUpdate::Message {
-            message: message("m1", "yes", MessageRole::User, 11),
-            origin: None,
-            preview_prefix: None,
-        }));
-
-        let timeline = store.snapshot().timeline;
-        assert_eq!(timeline.len(), 2);
-        assert_eq!(timeline[0].item_id, "m1");
-        assert_eq!(timeline[0].state, ItemState::Committed);
-        assert_eq!(timeline[1].item_id, second);
-        assert_eq!(timeline[1].state, ItemState::Pending);
-    }
-
-    #[test]
-    fn rejected_send_receipt_marks_optimistic_item_failed() {
-        let mut store = opened();
-        let client_id = store.begin_send("hello", 10, AppDeliveryChoice::Send);
-        store.apply_send_receipt(
-            &client_id,
-            &CommandHandle {
-                command_id: "cmd-1".into(),
-                request_id: "req-1".into(),
-                status: OnlineStatus::Rejected,
-                message_id: None,
-                delivery_id: None,
-                model_selection: None,
-                lifecycle_receipt: None,
-                question_receipt: None,
-            },
-        );
-
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.command.status, AppCommandStatus::Rejected);
-        assert_eq!(snapshot.timeline.len(), 1);
-        assert_eq!(snapshot.timeline[0].state, ItemState::Failed);
-    }
-
-    #[test]
-    fn open_resets_wait_and_close_clears_delivery_and_queue_error() {
-        let mut store = opened();
-        store.begin_wait(Some("w1".into()));
-        store.finish_wait(WaitPhase::TimedOut);
-        store.open(&SessionRef::new("host", "session-2"));
-        assert_eq!(store.snapshot().wait.phase, WaitPhase::Idle);
-
-        store.apply_capabilities(
-            Some(SessionCapabilities {
-                delivery_modes: vec!["ENQUEUE_AFTER_RUN".into()],
-                ..SessionCapabilities::default()
-            }),
-            true,
-        );
-        assert!(store.set_delivery(AppDeliveryChoice::Queue));
-        let token = store.begin_queue();
-        store.fail_queue(token, AppError::from_code("host_offline"));
-        store.close();
-        let snapshot = store.snapshot();
-        assert!(store.selected_delivery.is_none());
-        assert!(snapshot.queue_error.is_none());
-    }
-
-    #[test]
-    fn tool_delta_carries_attempt_id_and_recovered_receipt_reconciles_optimistic_item() {
-        let mut store = opened();
-        let attempt = crate::conversation::AttemptRef {
-            live_epoch: "epoch-1".into(),
-            attempt_id: "attempt-1".into(),
-        };
-        let activity = crate::conversation::ToolActivity {
-            id: crate::conversation::ToolActivityId {
-                call_id: "call-1".into(),
-            },
-            name: "shell".into(),
-            summary: Some("ls".into()),
-            order: 1,
-            state: crate::conversation::ToolState::Running,
-            stages: vec![crate::conversation::ToolStage::Execution],
-            progress: None,
-            failure_code: None,
-            result: Vec::new(),
-            outcome: crate::conversation::ToolOutcome::Unspecified,
-            attempt: Some(attempt),
-            call_missing: false,
-            questions: Vec::new(),
-        };
-        let deltas = store.apply_event(&conversation(ViewUpdate::ToolActivity(activity)));
-        assert!(matches!(
-            &deltas[0],
-            LiveDelta::ToolDelta {
-                attempt_id: Some(id),
-                call_id,
-                ..
-            } if id == "attempt-1" && call_id == "call-1"
-        ));
-
-        let client_id = store.begin_send("retry me", 10, AppDeliveryChoice::Send);
-        store.set_send_operation_id(&client_id, "op-123".into());
-        store.fail_send(&client_id, &AppError::from_code("timed_out"));
-        assert_eq!(
-            store.snapshot().command.request_id.as_deref(),
-            Some("op-123")
-        );
-        assert_eq!(store.snapshot().timeline[0].state, ItemState::Failed);
-        assert_eq!(
-            store.snapshot().timeline[0].operation_id.as_deref(),
-            Some("op-123")
-        );
-
-        store.apply_recovered_receipt(
-            "op-123",
-            &CommandHandle {
-                command_id: "cmd-recovered".into(),
-                request_id: "req-recovered".into(),
-                status: OnlineStatus::Succeeded,
-                message_id: Some("m-recovered".into()),
-                delivery_id: None,
-                model_selection: None,
-                lifecycle_receipt: None,
-                question_receipt: None,
-            },
-        );
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.command.status, AppCommandStatus::Settled);
-        assert_eq!(snapshot.timeline.len(), 1);
-        assert_eq!(snapshot.timeline[0].item_id, "m-recovered");
-        assert_eq!(snapshot.timeline[0].state, ItemState::Committed);
-    }
-
-    #[test]
-    fn active_preview_and_running_queue_enable_interrupt() {
-        let mut store = opened();
-        let attempt = crate::conversation::AttemptRef {
-            live_epoch: "epoch-1".into(),
-            attempt_id: "attempt-1".into(),
-        };
-        assert!(!store.snapshot().composer.can_interrupt);
-        store.apply_event(&conversation(ViewUpdate::Preview {
-            attempt,
-            block_id: "b1".into(),
-            kind: crate::conversation::BlockKind::Reasoning,
-            text: "thinking".into(),
-            replace: false,
-            incomplete: false,
-        }));
-        assert!(store.snapshot().running);
-        assert!(store.snapshot().composer.can_interrupt);
-
-        store.apply_event(&conversation(ViewUpdate::State(state(false, Vec::new()))));
-        assert!(!store.snapshot().running);
-        assert!(!store.snapshot().composer.can_interrupt);
-
-        let token = store.begin_queue();
-        store.apply_queue(
-            token,
-            &PendingQueue {
-                session_id: "session".into(),
-                available: true,
-                running: true,
-                items: Vec::new(),
-            },
-        );
-        assert!(store.snapshot().running);
-        assert!(store.snapshot().composer.can_interrupt);
-    }
-
-    #[test]
-    fn accepted_send_starts_running_and_assistant_commit_finishes_it() {
-        let mut store = opened();
-        let client_id = store.begin_send("hello", 10, AppDeliveryChoice::Send);
-        assert!(
-            !store.snapshot().working,
-            "unaccepted optimistic send must not project Agent working before delivery"
-        );
-        store.apply_send_receipt(
-            &client_id,
-            &CommandHandle {
-                command_id: "cmd-1".into(),
-                request_id: "req-1".into(),
-                status: OnlineStatus::Succeeded,
-                message_id: Some("m-user".into()),
-                delivery_id: None,
-                model_selection: None,
-                lifecycle_receipt: None,
-                question_receipt: None,
-            },
-        );
-        assert!(store.snapshot().running);
-        assert!(store.snapshot().working);
-        assert!(store.snapshot().composer.can_interrupt);
-
-        store.apply_event(&conversation(ViewUpdate::Message {
-            message: message("m-assistant", "hi there", MessageRole::Assistant, 20),
-            origin: None,
-            preview_prefix: None,
-        }));
-        // Assistant message commit alone (e.g. a tool-call step) keeps running
-        // active; authoritative State(Idle) or AttemptEnded clears running.
-        assert!(store.snapshot().running);
-        assert!(store.snapshot().working);
-        store.apply_event(&conversation(ViewUpdate::State(
-            crate::conversation::SessionState {
-                session: None,
-                live_epoch: "epoch".into(),
-                revision: 2,
-                history_head: "h2".into(),
-                projection_id: "p1".into(),
-                run_phase: crate::conversation::RunPhase::Idle,
-                approvals: vec![],
-                approvals_loaded: true,
-            },
-        )));
-        assert!(!store.snapshot().running);
-        assert!(!store.snapshot().working);
-        assert!(!store.snapshot().composer.can_interrupt);
-    }
-
-    #[test]
-    fn working_only_state_transitions_bump_the_conversation_revision() {
-        // An optimistic send projects running but not working. When the Host
-        // confirms the turn, working flips without running changing; clients
-        // that re-render on snapshot revisions must still observe it.
-        let mut store = opened();
-        let _ = store.begin_send("hello", 10, AppDeliveryChoice::Send);
-        assert!(store.snapshot().running);
-        assert!(!store.snapshot().working);
-        let before = store.revision();
-        store.apply_event(&conversation(ViewUpdate::State(state(true, Vec::new()))));
-        assert!(store.snapshot().running);
-        assert!(store.snapshot().working);
-        assert!(
-            store.revision() > before,
-            "confirmed running must publish a working snapshot"
-        );
-
-        // A Host idle report while an optimistic send is still pending keeps
-        // running true (the optimistic send owns it) but clears working.
-        let mut store = opened();
-        store.apply_event(&conversation(ViewUpdate::State(state(true, Vec::new()))));
-        assert!(store.snapshot().working);
-        let _ = store.begin_send("hello", 10, AppDeliveryChoice::Send);
-        assert!(store.snapshot().working);
-        assert!(store.snapshot().running);
-        let before = store.revision();
-        store.apply_event(&conversation(ViewUpdate::State(state(false, Vec::new()))));
-        assert!(store.snapshot().running);
-        assert!(!store.snapshot().working);
-        assert!(
-            store.revision() > before,
-            "authoritative idle must publish working=false"
-        );
-    }
-
-    #[test]
-    fn interrupt_during_in_flight_send_defers_until_receipt_and_clears_running() {
-        let mut store = opened();
-        let client_id = store.begin_send("cancel me", 10, AppDeliveryChoice::Send);
-        assert!(store.snapshot().running);
-        assert!(store.snapshot().composer.can_interrupt);
-
-        assert!(!store.request_interrupt());
-        assert!(!store.snapshot().running);
-        assert!(!store.snapshot().composer.can_interrupt);
-
-        store.apply_send_receipt(
-            &client_id,
-            &CommandHandle {
-                command_id: "cmd-1".into(),
-                request_id: "req-1".into(),
-                status: OnlineStatus::Succeeded,
-                message_id: Some("m-user".into()),
-                delivery_id: None,
-                model_selection: None,
-                lifecycle_receipt: None,
-                question_receipt: None,
-            },
-        );
-        assert!(store.deferred_interrupt_ready());
-        assert!(!store.snapshot().running);
-        assert!(store.claim_deferred_interrupt());
-    }
-
-    #[test]
-    fn unavailable_or_failed_conversation_clears_running_state() {
-        let mut store = opened();
-        let _ = store.begin_send("hi", 10, AppDeliveryChoice::Send);
-        assert!(store.snapshot().running);
-
-        store.mark_unavailable(
-            ConversationAvailability::Unavailable,
-            AppError::from_code("internal"),
-        );
-        let snapshot = store.snapshot();
-        assert!(!snapshot.running);
-        assert!(!snapshot.composer.can_interrupt);
-    }
-
-    #[test]
-    fn failed_reconnect_clears_reconnecting_flag_and_preserves_history_error_code() {
-        let mut store = ConversationStore::default();
-        store.open(&SessionRef::new("host", "session"));
-        let _ = store.begin_reconnect();
-        assert!(store.snapshot().watch.reconnecting);
-
-        store.mark_unavailable(
-            ConversationAvailability::AgentOffline,
-            AppError::new(ErrorCode::Unavailable),
-        );
-        let unavailable = store.snapshot();
-        assert!(
-            !unavailable.watch.reconnecting,
-            "mark_unavailable must clear watch.reconnecting after a failed reconnect"
-        );
-        assert_eq!(
-            unavailable.history.error.as_ref().map(|err| err.code),
-            Some(ErrorCode::Unavailable),
-            "mark_unavailable must preserve the caller error code on history.error"
-        );
-
-        let _ = store.begin_reconnect();
-        assert!(store.snapshot().watch.reconnecting);
-        store.open_failed(AppError::new(ErrorCode::Timeout));
-        assert!(
-            !store.snapshot().watch.reconnecting,
-            "open_failed must clear watch.reconnecting after a failed reconnect"
-        );
-    }
-
-    #[test]
-    fn reconciling_uncertain_send_via_live_message_clears_in_flight_send() {
-        let mut store = opened();
-        let client_id = store.begin_send("hello", 10, AppDeliveryChoice::Send);
-        store.fail_send(&client_id, &AppError::new(ErrorCode::Timeout));
-        // Server commits the user message and emits it live; reconcile_optimistic matches it.
-        store.apply_event(&conversation(ViewUpdate::Message {
-            message: message("m-user", "hello", MessageRole::User, 11),
-            origin: None,
-            preview_prefix: None,
-        }));
-        // Server finishes turn and reports Idle.
-        store.apply_event(&conversation(ViewUpdate::State(state(false, Vec::new()))));
-        assert!(
-            !store.snapshot().running,
-            "State(Idle) after reconciled uncertain send must clear running"
-        );
-        assert!(
-            store.request_interrupt(),
-            "orphaned in_flight_sends must not defer future interrupts"
-        );
-    }
-
-    #[test]
-    fn apply_send_receipt_resorts_promoted_message_ahead_of_pending_bubbles() {
-        let mut store = opened();
-        let first = store.begin_send("first", 10, AppDeliveryChoice::Send);
-        let second = store.begin_send("second", 20, AppDeliveryChoice::Send);
-        let handle = CommandHandle {
-            command_id: "cmd-2".into(),
-            request_id: "req-2".into(),
-            status: OnlineStatus::Succeeded,
-            message_id: Some("m-second".into()),
-            delivery_id: None,
-            model_selection: None,
-            lifecycle_receipt: None,
-            question_receipt: None,
-        };
-        store.apply_send_receipt(&second, &handle);
-        let snapshot = store.snapshot();
-        let ids: Vec<(&str, ItemState)> = snapshot
-            .timeline
-            .iter()
-            .map(|item| (item.item_id.as_str(), item.state))
-            .collect();
-        assert_eq!(
-            ids,
-            vec![
-                ("m-second", ItemState::Committed),
-                (first.as_str(), ItemState::Pending),
-            ],
-            "committed items must precede pending optimistic bubbles"
-        );
-    }
-
-    #[test]
-    fn an_optimistic_promotion_and_authoritative_echo_keep_chronological_order() {
-        let mut store = opened();
-        store.apply_history_snapshot(&HistorySnapshot {
-            page: history_page(
-                vec![message("a1", "earlier", MessageRole::Assistant, 1_000)],
-                Some("older"),
-            ),
-            continuity: HistoryContinuity::Replacement,
-        });
-        // The device clock trails the Host clock: the local send time is 900
-        // while the Host authored the previous row at 1_000.
-        let client = store.begin_send("hello", 900, AppDeliveryChoice::Send);
-        store.apply_send_receipt(
-            &client,
-            &CommandHandle {
-                command_id: "cmd".into(),
-                request_id: "req".into(),
-                status: OnlineStatus::Succeeded,
-                message_id: Some("u1".into()),
-                delivery_id: None,
-                model_selection: None,
-                lifecycle_receipt: None,
-                question_receipt: None,
-            },
-        );
-        let ids = |store: &ConversationStore| {
-            store
-                .snapshot()
-                .timeline
-                .iter()
-                .map(|item| item.item_id.clone())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            ids(&store),
-            ["a1", "u1"],
-            "a just-accepted message must not jump ahead of earlier committed rows"
-        );
-        // A committed row can land between the local promotion and the
-        // authoritative echo of the user's own message.
-        store.apply_event(&conversation(ViewUpdate::Message {
-            message: message("a2", "in between", MessageRole::Assistant, 1_002),
-            origin: None,
-            preview_prefix: None,
-        }));
-        // The authoritative echo carries the Host timestamp and must restore
-        // the chronological position, not stay where the optimistic row sat.
-        store.apply_event(&conversation(ViewUpdate::Message {
-            message: message("u1", "hello", MessageRole::User, 1_005),
-            origin: None,
-            preview_prefix: None,
-        }));
-        assert_eq!(
-            ids(&store),
-            ["a1", "a2", "u1"],
-            "the authoritative echo must place the committed message in order"
-        );
-    }
-
-    #[test]
-    fn observation_interrupted_maps_to_host_offline_and_recovers_on_live_events() {
-        let mut store = opened();
-        let _ = store.begin_send("hello", 10, AppDeliveryChoice::Send);
-        store.apply_event(&SessionEvent {
-            session: SessionRef::new("host", "session").key(),
-            observation_id: "obs".into(),
-            generation: 1,
-            delivery: None,
-            preview_range: None,
-            payload: SessionEventPayload::HistoryUnavailable {
-                code: "observation_interrupted".into(),
-            },
-        });
-        let interrupted = store.snapshot();
-        assert_eq!(
-            interrupted.availability,
-            ConversationAvailability::HostOffline
-        );
-        assert_eq!(
-            interrupted.error.expect("error").code,
-            ErrorCode::HostOffline
-        );
-        assert!(!interrupted.running);
-        assert!(interrupted.preview.is_empty());
-
-        store.apply_event(&conversation(ViewUpdate::Message {
-            message: message("m-reply", "recovered", MessageRole::Assistant, 20),
-            origin: None,
-            preview_prefix: None,
-        }));
-        let recovered = store.snapshot();
-        assert_eq!(recovered.availability, ConversationAvailability::Live);
-        assert!(recovered.error.is_none());
-        assert!(!recovered.history.cached);
-    }
-
-    #[test]
-    fn pause_and_reconnect_preserve_timeline_and_draft_and_clear_preview() {
-        let mut store = opened();
-        store.set_draft(Some("unsent draft".into()));
-        store.apply_event(&conversation(ViewUpdate::Message {
-            message: message("m1", "hello", MessageRole::User, 10),
-            origin: None,
-            preview_prefix: None,
-        }));
-        store.apply_event(&conversation(ViewUpdate::Preview {
-            attempt: crate::conversation::AttemptRef {
-                live_epoch: "epoch".into(),
-                attempt_id: "att-1".into(),
-            },
-            block_id: "b1".into(),
-            kind: crate::conversation::BlockKind::Text,
-            text: "streaming...".into(),
-            replace: false,
-            incomplete: false,
-        }));
-        store.pause();
-        let paused = store.snapshot();
-        assert_eq!(paused.availability, ConversationAvailability::Reconnecting);
-        assert_eq!(paused.timeline.len(), 1);
-        assert_eq!(paused.draft.as_deref(), Some("unsent draft"));
-        assert!(paused.preview.is_empty());
-        assert!(paused.composer.can_reconnect);
-
-        let reconnected = store.begin_reconnect();
-        assert!(reconnected.is_some());
-        assert_eq!(store.snapshot().timeline.len(), 1);
-        assert_eq!(store.snapshot().draft.as_deref(), Some("unsent draft"));
-    }
-
-    #[test]
-    fn user_message_commit_never_clears_assistant_live_preview() {
-        let mut store = opened();
-        store.apply_event(&conversation(ViewUpdate::Preview {
-            attempt: crate::conversation::AttemptRef {
-                live_epoch: "epoch".into(),
-                attempt_id: "att-1".into(),
-            },
-            block_id: "b1".into(),
-            kind: crate::conversation::BlockKind::Text,
-            text: "assistant typing".into(),
-            replace: false,
-            incomplete: false,
-        }));
-        let deltas = store.apply_event(&conversation(ViewUpdate::Message {
-            message: message("m-user", "follow-up", MessageRole::User, 15),
-            origin: None,
-            preview_prefix: None,
-        }));
-        assert!(
-            !deltas
-                .iter()
-                .any(|delta| matches!(delta, LiveDelta::PreviewCleared { .. })),
-            "user message commit must never clear assistant live preview"
-        );
-        assert_eq!(store.snapshot().preview.blocks.len(), 1);
-    }
-
-    #[test]
-    fn session_deleted_disables_reconnect_and_offline_disables_load_older() {
-        let mut store = opened();
-        store.apply_event(&event(SessionEventPayload::HistoryUnavailable {
-            code: "session_deleted".into(),
-        }));
-        let deleted = store.snapshot();
-        assert_eq!(
-            deleted.availability,
-            ConversationAvailability::SessionDeleted
-        );
-        assert!(!deleted.composer.can_reconnect);
-        assert!(!deleted.history.can_load_older);
-    }
-
-    #[test]
-    fn queued_send_while_running_skips_optimistic_bubble_and_interrupt_guards_double_tap() {
-        let mut store = opened();
-        store.apply_event(&conversation(ViewUpdate::State(
-            crate::conversation::SessionState {
-                session: None,
-                live_epoch: "epoch".into(),
-                revision: 1,
-                history_head: "h1".into(),
-                projection_id: "p1".into(),
-                run_phase: crate::conversation::RunPhase::Running,
-                approvals: vec![],
-                approvals_loaded: true,
-            },
-        )));
-        let _ = store.begin_send("queued item", 10, AppDeliveryChoice::Queue);
-        assert!(
-            store.snapshot().timeline.is_empty(),
-            "queued send while running must not insert an optimistic bubble"
-        );
-        assert!(store.request_interrupt());
-        assert!(store.snapshot().composer.interrupting);
-        assert!(!store.snapshot().composer.can_interrupt);
-        assert!(!store.request_interrupt());
-    }
-
-    #[test]
-    fn active_tool_label_and_question_can_cancel_projection() {
-        let mut store = opened();
-        store.apply_event(&conversation(ViewUpdate::ToolActivity(
-            crate::conversation::ToolActivity {
-                id: crate::conversation::ToolActivityId {
-                    call_id: "c1".into(),
-                },
-                name: "bash".into(),
-                summary: Some("cargo test".into()),
-                order: 1,
-                state: crate::conversation::ToolState::Running,
-                stages: vec![crate::conversation::ToolStage::Execution],
-                progress: None,
-                failure_code: None,
-                result: Vec::new(),
-                outcome: crate::conversation::ToolOutcome::Unspecified,
-                attempt: Some(crate::conversation::AttemptRef {
-                    live_epoch: "epoch".into(),
-                    attempt_id: "att-1".into(),
-                }),
-                call_missing: false,
-                questions: Vec::new(),
-            },
-        )));
-        assert_eq!(
-            store.snapshot().preview.active_tool_label.as_deref(),
-            Some("cargo test")
-        );
-
-        let open_batch = crate::api::QuestionBatchInfo {
-            session_id: "s1".into(),
-            batch_id: "b-open".into(),
-            source_epoch: "e1".into(),
-            version: 1,
-            digest: vec![1; 32],
-            phase: "QUESTION_OPEN".into(),
-            answerable: true,
-            content_unavailable: false,
-            questions: vec![],
-        };
-        let continued_batch = crate::api::QuestionBatchInfo {
-            batch_id: "b-cont".into(),
-            phase: "QUESTION_CONTINUED".into(),
-            ..open_batch.clone()
-        };
-        store.seed_questions(crate::api::QuestionView::current(
-            crate::api::QuestionStamp {
-                observation_epoch: "e1".into(),
-                revision: 1,
-            },
-            vec![open_batch, continued_batch],
-        ));
-        let batches = store.snapshot().questions.batches;
-        assert!(batches[0].can_cancel);
-        assert!(!batches[1].can_cancel);
-
-        assert!(store.remove_question("b-open"));
-        assert!(!store.remove_question("b-open"));
-        assert_eq!(store.snapshot().questions.batches.len(), 1);
-        assert_eq!(store.snapshot().questions.batches[0].batch_id, "b-cont");
-    }
-
-    #[test]
-    fn idle_state_clears_stale_preview_and_emits_preview_cleared() {
-        let mut store = ConversationStore::default();
-        let session = SessionRef {
-            host_id: "h1".into(),
-            session_id: "s1".into(),
-        };
-        store.open(&session);
-        let _ = store.apply_view_update(
-            &session,
-            &ViewUpdate::Preview {
-                attempt: crate::conversation::AttemptRef {
-                    live_epoch: "epoch".into(),
-                    attempt_id: "att-1".into(),
-                },
-                block_id: "b1".into(),
-                kind: crate::conversation::BlockKind::Text,
-                text: "partial".into(),
-                replace: false,
-                incomplete: true,
-            },
-        );
-        assert!(store.snapshot().preview.incomplete);
-
-        let deltas = store.apply_view_update(
-            &session,
-            &ViewUpdate::State(crate::conversation::SessionState {
-                run_phase: RunPhase::Idle,
-                ..Default::default()
-            }),
-        );
-        assert!(!store.snapshot().running);
-        assert_eq!(store.snapshot().preview, LivePreview::default());
-        assert!(deltas
-            .iter()
-            .any(|delta| matches!(delta, LiveDelta::PreviewCleared { .. })));
-    }
-
-    #[test]
-    fn committed_attempt_end_waits_for_authoritative_idle_when_host_running() {
-        let mut store = opened();
-        let session = store.session.clone().unwrap();
-        let _ = store.apply_view_update(
-            &session,
-            &ViewUpdate::State(crate::conversation::SessionState {
-                run_phase: RunPhase::Running,
-                ..Default::default()
-            }),
-        );
-        let attempt = crate::conversation::AttemptRef {
-            live_epoch: "epoch".into(),
-            attempt_id: "step-1".into(),
-        };
-        let _ = store.apply_view_update(
-            &session,
-            &ViewUpdate::Preview {
-                attempt: attempt.clone(),
-                block_id: "b1".into(),
-                kind: crate::conversation::BlockKind::Text,
-                text: "Checking...".into(),
-                replace: false,
-                incomplete: false,
-            },
-        );
-        let deltas = store.apply_view_update(
-            &session,
-            &ViewUpdate::AttemptEnded {
-                attempt,
-                outcome: crate::conversation::AttemptOutcome::Committed,
-            },
-        );
-        assert!(
-            store.snapshot().running,
-            "a committed step must not flicker running off while Host State is Running"
-        );
-        assert!(store.snapshot().preview.is_empty());
-        assert!(deltas
-            .iter()
-            .any(|delta| matches!(delta, LiveDelta::PreviewCleared { .. })));
-
-        // Authoritative turn/end pushes State(Idle) and immediately ends running.
-        let _ = store.apply_view_update(
-            &session,
-            &ViewUpdate::State(crate::conversation::SessionState {
-                run_phase: RunPhase::Idle,
-                ..Default::default()
-            }),
-        );
-        assert!(!store.snapshot().running);
-    }
-
-    #[test]
-    fn committed_tool_call_owns_its_id_and_blocks_preview_reinsertion() {
-        use crate::conversation::{
-            content_block, AttemptRef, ContentBlock, ToolActivity, ToolActivityId, ToolOutcome,
-            ToolState,
-        };
-
-        let make_tool = |call_id: &str,
-                         summary: Option<&str>,
-                         state: ToolState,
-                         attempt: Option<AttemptRef>| ToolActivity {
-            id: ToolActivityId {
-                call_id: call_id.into(),
-            },
-            name: "bash".into(),
-            summary: summary.map(str::to_owned),
-            order: 1,
-            state,
-            stages: Vec::new(),
-            progress: None,
-            failure_code: None,
-            result: Vec::new(),
-            outcome: ToolOutcome::Unspecified,
-            attempt,
-            call_missing: false,
-            questions: Vec::new(),
-        };
-
-        let mut store = opened();
-        let session = store.session().expect("session").clone();
-        let attempt = AttemptRef {
-            live_epoch: "epoch".into(),
-            attempt_id: "a-tool".into(),
-        };
-
-        let deltas = store.apply_view_update(
-            &session,
-            &ViewUpdate::ToolActivity(make_tool(
-                "c1",
-                Some("Tool completed"),
-                ToolState::Running,
-                Some(attempt.clone()),
-            )),
-        );
-        assert!(matches!(
-            &deltas[0],
-            LiveDelta::ToolDelta { summary: None, call_id, .. } if call_id == "c1"
-        ));
-        assert_eq!(store.snapshot().preview.tools.len(), 1);
-
-        let committed_tool = ConversationMessage {
-            message_id: "tool-1".into(),
-            role: MessageRole::Tool,
-            blocks: vec![ContentBlock {
-                block_id: "b1".into(),
-                content: Some(content_block::Content::ToolActivity(make_tool(
-                    "c1",
-                    Some("ls -la"),
-                    ToolState::Succeeded,
-                    None,
-                ))),
-            }],
-            authored_at_unix_ms: 100,
-            delivery_id: None,
-        };
-        let deltas = store.apply_view_update(
-            &session,
-            &ViewUpdate::Message {
-                message: committed_tool,
-                origin: None,
-                preview_prefix: None,
-            },
-        );
-        assert!(!deltas
-            .iter()
-            .any(|delta| matches!(delta, LiveDelta::PreviewCleared { .. })));
-        assert!(store.snapshot().preview.tools.is_empty());
-
-        // Late ToolActivity for the committed call_id must not re-insert or emit ToolDelta.
-        let late = store.apply_view_update(
-            &session,
-            &ViewUpdate::ToolActivity(make_tool(
-                "c1",
-                Some("late"),
-                ToolState::Running,
-                Some(attempt),
-            )),
-        );
-        assert!(late.is_empty());
-        assert!(store.snapshot().preview.tools.is_empty());
-    }
-
-    #[test]
-    fn overlapping_replacement_after_a_live_message_keeps_the_live_tail() {
-        let mut store = opened();
-        let session = store.session().expect("session").clone();
-        let mut initial_page = history_page(
-            vec![
-                message("u1", "question", MessageRole::User, 10),
-                message("a1", "step-1", MessageRole::Assistant, 20),
-            ],
-            Some("older-cursor"),
-        );
-        initial_page.projection = "proj-1".into();
-        store.apply_history_snapshot(&HistorySnapshot {
-            page: initial_page,
-            continuity: HistoryContinuity::Replacement,
-        });
-
-        // The live tail commits after the Host captured the next page but before
-        // that page is applied.
-        store.apply_view_update(
-            &session,
-            &ViewUpdate::Message {
-                message: message("a2", "step-2", MessageRole::Assistant, 30),
-                origin: None,
-                preview_prefix: None,
-            },
-        );
-
-        // A delayed overlapping tail page cannot prove `a2` stale.
-        let mut tail_page = history_page(
-            vec![message("a1", "step-1", MessageRole::Assistant, 20)],
-            Some("tail-cursor"),
-        );
-        tail_page.projection = "proj-1".into();
-        store.apply_history_snapshot(&HistorySnapshot {
-            page: tail_page,
-            continuity: HistoryContinuity::Replacement,
-        });
-
-        let ids: Vec<String> = store
-            .snapshot()
-            .timeline
-            .into_iter()
-            .map(|item| item.item_id)
-            .collect();
-        assert_eq!(
-            ids,
-            ["u1", "a1", "a2"],
-            "an overlapping page must not wipe a message that committed after it was captured"
-        );
-    }
-
-    #[test]
-    fn an_identical_overlapping_page_adopts_a_refreshed_continuation() {
-        let mut store = opened();
-        let mut initial_page = history_page(
-            vec![
-                message("u1", "question", MessageRole::User, 10),
-                message("a1", "step-1", MessageRole::Assistant, 20),
-            ],
-            Some("old-cursor"),
-        );
-        initial_page.projection = "proj-1".into();
-        store.apply_history_snapshot(&HistorySnapshot {
-            page: initial_page,
-            continuity: HistoryContinuity::Replacement,
-        });
-
-        // The reconnect page covers the exact same rows with a re-issued
-        // cursor (fresh fixed cut). The window's oldest row is unchanged, so
-        // the page's cursor describes the same next position and wins.
-        let mut same_page = history_page(
-            vec![
-                message("u1", "question", MessageRole::User, 10),
-                message("a1", "step-1", MessageRole::Assistant, 20),
-            ],
-            Some("fresh-cursor"),
-        );
-        same_page.projection = "proj-1".into();
-        store.apply_history_snapshot(&HistorySnapshot {
-            page: same_page,
-            continuity: HistoryContinuity::Replacement,
-        });
-
-        let ids: Vec<String> = store
-            .snapshot()
-            .timeline
-            .into_iter()
-            .map(|item| item.item_id)
-            .collect();
-        assert_eq!(ids, ["u1", "a1"]);
-        assert_eq!(
-            store.history_continuation().as_deref(),
-            Some("fresh-cursor"),
-            "an identical page's refreshed continuation must replace the old cut"
-        );
-    }
-
-    #[test]
-    fn an_overlapping_complete_page_with_a_loaded_prefix_clears_paging_but_keeps_loaded_rows() {
-        let mut store = opened();
-        let mut initial_page = history_page(
-            vec![
-                message("p0", "earlier", MessageRole::User, 5),
-                message("u1", "question", MessageRole::User, 10),
-                message("a1", "step-1", MessageRole::Assistant, 20),
-            ],
-            Some("prefix-cursor"),
-        );
-        initial_page.projection = "proj-1".into();
-        store.apply_history_snapshot(&HistorySnapshot {
-            page: initial_page,
-            continuity: HistoryContinuity::Replacement,
-        });
-
-        // The Host now certifies the window is complete. Loaded prefix rows stay
-        // visible (a replacement never evicts already-loaded rows), but the dead
-        // continuation and has_more must go.
-        let mut complete_page = history_page(
-            vec![
-                message("u1", "question", MessageRole::User, 10),
-                message("a1", "step-1", MessageRole::Assistant, 20),
-            ],
-            None,
-        );
-        complete_page.projection = "proj-1".into();
-        complete_page.complete = true;
-        store.apply_history_snapshot(&HistorySnapshot {
-            page: complete_page,
-            continuity: HistoryContinuity::Replacement,
-        });
-
-        let snapshot = store.snapshot();
-        let ids: Vec<String> = snapshot
-            .timeline
-            .into_iter()
-            .map(|item| item.item_id)
-            .collect();
-        assert_eq!(ids, ["p0", "u1", "a1"]);
-        assert!(snapshot.history.complete);
-        assert!(!snapshot.history.has_more);
-        assert_eq!(store.history_continuation(), None);
-    }
-
-    #[test]
-    fn an_overlapping_complete_replacement_clears_stale_paging_state() {
-        let mut store = opened();
-        let mut initial_page = history_page(
-            vec![
-                message("u1", "question", MessageRole::User, 10),
-                message("a1", "step-1", MessageRole::Assistant, 20),
-            ],
-            Some("older-cursor"),
-        );
-        initial_page.projection = "proj-1".into();
-        store.apply_history_snapshot(&HistorySnapshot {
-            page: initial_page,
-            continuity: HistoryContinuity::Replacement,
-        });
-        assert_eq!(
-            store.history_continuation().as_deref(),
-            Some("older-cursor")
-        );
-
-        // A reconnect delivers the same window but now complete: the Host has
-        // no older rows, so the previous continuation is dead. The replacement
-        // page is authoritative for paging state even though it overlaps the
-        // loaded rows and the timeline merge keeps them.
-        let mut complete_page = history_page(
-            vec![
-                message("u1", "question", MessageRole::User, 10),
-                message("a1", "step-1", MessageRole::Assistant, 20),
-            ],
-            None,
-        );
-        complete_page.projection = "proj-1".into();
-        complete_page.complete = true;
-        store.apply_history_snapshot(&HistorySnapshot {
-            page: complete_page,
-            continuity: HistoryContinuity::Replacement,
-        });
-
-        let snapshot = store.snapshot();
-        assert!(
-            snapshot.history.complete,
-            "the page says the window is complete"
-        );
-        assert!(
-            !snapshot.history.has_more,
-            "a complete replacement page must clear the stale continuation"
-        );
-        assert!(
-            !snapshot.history.can_load_older,
-            "no load-older affordance may survive a complete page"
-        );
-        assert_eq!(store.history_continuation(), None);
-    }
-
-    #[test]
-    fn an_overlapping_replacement_that_adds_older_rows_adopts_the_page_continuation() {
-        let mut store = opened();
-        let mut initial_page = history_page(
-            vec![
-                message("u1", "question", MessageRole::User, 10),
-                message("a1", "step-1", MessageRole::Assistant, 20),
-            ],
-            Some("old-cursor"),
-        );
-        initial_page.projection = "proj-1".into();
-        store.apply_history_snapshot(&HistorySnapshot {
-            page: initial_page,
-            continuity: HistoryContinuity::Replacement,
-        });
-
-        // The reconnect page extends further back than the loaded window, so
-        // its continuation points before the new oldest row. Keeping the old
-        // cursor would request a page that overlaps messages already loaded.
-        let mut wider_page = history_page(
-            vec![
-                message("p0", "earlier", MessageRole::User, 5),
-                message("u1", "question", MessageRole::User, 10),
-                message("a1", "step-1", MessageRole::Assistant, 20),
-            ],
-            Some("new-cursor"),
-        );
-        wider_page.projection = "proj-1".into();
-        store.apply_history_snapshot(&HistorySnapshot {
-            page: wider_page,
-            continuity: HistoryContinuity::Replacement,
-        });
-
-        let ids: Vec<String> = store
-            .snapshot()
-            .timeline
-            .into_iter()
-            .map(|item| item.item_id)
-            .collect();
-        assert_eq!(ids, ["p0", "u1", "a1"]);
-        assert_eq!(
-            store.history_continuation().as_deref(),
-            Some("new-cursor"),
-            "the merged window now starts at the page's oldest row, so its cursor wins"
-        );
-    }
-
-    #[test]
-    fn an_overlapping_replacement_extending_behind_the_loaded_prefix_adopts_the_page_continuation()
-    {
-        let mut store = opened();
-        let mut initial_page = history_page(
-            vec![
-                message("a1", "step-1", MessageRole::Assistant, 20),
-                message("b1", "step-2", MessageRole::Assistant, 30),
-                message("c1", "step-3", MessageRole::Assistant, 40),
-            ],
-            Some("prefix-cursor"),
-        );
-        initial_page.projection = "proj-1".into();
-        store.apply_history_snapshot(&HistorySnapshot {
-            page: initial_page,
-            continuity: HistoryContinuity::Replacement,
-        });
-
-        // The reconnect page overlaps the loaded tail but reaches behind the
-        // loaded prefix. The merged window's oldest row is now the page's
-        // oldest, so the page's continuation is the only one that can advance
-        // load-older without requesting rows already in the window.
-        let mut wider_page = history_page(
-            vec![
-                message("p0", "earlier", MessageRole::User, 5),
-                message("b1", "step-2", MessageRole::Assistant, 30),
-                message("c1", "step-3", MessageRole::Assistant, 40),
-            ],
-            Some("page-cursor"),
-        );
-        wider_page.projection = "proj-1".into();
-        store.apply_history_snapshot(&HistorySnapshot {
-            page: wider_page,
-            continuity: HistoryContinuity::Replacement,
-        });
-
-        let ids: Vec<String> = store
-            .snapshot()
-            .timeline
-            .into_iter()
-            .map(|item| item.item_id)
-            .collect();
-        assert_eq!(ids, ["p0", "a1", "b1", "c1"]);
-        assert_eq!(
-            store.history_continuation().as_deref(),
-            Some("page-cursor"),
-            "a page that reaches behind the loaded prefix supersedes its cursor"
-        );
-    }
-
-    #[test]
-    fn overlapping_replacement_page_preserves_loaded_prefix_and_continuation() {
-        let mut store = opened();
-        let mut initial_page = history_page(
-            vec![
-                message("u1", "question", MessageRole::User, 10),
-                message("a1", "step-1", MessageRole::Assistant, 20),
-            ],
-            Some("older-cursor"),
-        );
-        initial_page.projection = "proj-1".into();
-        let initial = HistorySnapshot {
-            page: initial_page,
-            continuity: HistoryContinuity::Replacement,
-        };
-        store.apply_history_snapshot(&initial);
-        assert_eq!(
-            store.history_continuation().as_deref(),
-            Some("older-cursor")
-        );
-
-        // A mid-turn reconnect delivers a fresh tail page that overlaps `a1`
-        // and adds `a2`, with a newer continuation pointing after `u1`.
-        let mut tail_page = history_page(
-            vec![
-                message("a1", "step-1", MessageRole::Assistant, 20),
-                message("a2", "step-2", MessageRole::Assistant, 30),
-            ],
-            Some("tail-cursor"),
-        );
-        tail_page.projection = "proj-1".into();
-        let reconnect_tail = HistorySnapshot {
-            page: tail_page,
-            continuity: HistoryContinuity::Replacement,
-        };
-        store.apply_history_snapshot(&reconnect_tail);
-
-        let ids: Vec<String> = store
-            .snapshot()
-            .timeline
-            .into_iter()
-            .map(|item| item.item_id)
-            .collect();
-        assert_eq!(ids, ["u1", "a1", "a2"]);
-        assert_eq!(
-            store.history_continuation().as_deref(),
-            Some("older-cursor"),
-            "merging at the tail must keep the earlier paging cursor"
-        );
-
-        // A new projection id must still perform a full replacement.
-        let mut next_proj = history_page(
-            vec![message("a2", "step-2", MessageRole::Assistant, 30)],
-            None,
-        );
-        next_proj.projection = "proj-2".into();
-        let new_projection = HistorySnapshot {
-            page: next_proj,
-            continuity: HistoryContinuity::Replacement,
-        };
-        store.apply_history_snapshot(&new_projection);
-        let ids: Vec<String> = store
-            .snapshot()
-            .timeline
-            .into_iter()
-            .map(|item| item.item_id)
-            .collect();
-        assert_eq!(ids, ["a2"]);
-        assert_eq!(store.history_continuation(), None);
-    }
-
-    // -- activity derivation -------------------------------------------------
-
-    fn question_view(answerable: bool, content_unavailable: bool) -> QuestionView {
-        QuestionView::current(
-            QuestionStamp {
-                observation_epoch: "epoch".into(),
-                revision: 1,
-            },
-            vec![QuestionBatchInfo {
-                session_id: "session".into(),
-                batch_id: "batch".into(),
-                source_epoch: "epoch".into(),
-                version: 1,
-                digest: vec![1; 32],
-                phase: "QUESTION_OPEN".into(),
-                questions: vec![QuestionItemInfo {
-                    id: "q1".into(),
-                    question: "Continue?".into(),
-                    detail: None,
-                    header: None,
-                    options: vec![QuestionOptionInfo {
-                        label: "Yes".into(),
-                        description: None,
-                    }],
-                    multi_select: false,
-                    intent: None,
-                }],
-                answerable,
-                content_unavailable,
-            }],
-        )
-    }
-
-    fn attempt(id: &str) -> crate::conversation::AttemptRef {
-        crate::conversation::AttemptRef {
-            live_epoch: "epoch".into(),
-            attempt_id: id.into(),
-        }
-    }
-
-    fn running_state() -> crate::conversation::SessionState {
-        crate::conversation::SessionState {
-            session: None,
-            live_epoch: "epoch".into(),
-            revision: 1,
-            history_head: "h1".into(),
-            projection_id: "p1".into(),
-            run_phase: RunPhase::Running,
-            approvals: Vec::new(),
-            approvals_loaded: true,
-        }
-    }
-
-    fn idle_state() -> crate::conversation::SessionState {
-        crate::conversation::SessionState {
-            run_phase: RunPhase::Idle,
-            ..running_state()
-        }
-    }
-
-    #[test]
-    fn activity_inputs_follow_the_fixed_priority_order() {
-        let mut store = opened();
-        store.mark_ready();
-        // A ready session that never ran a turn is historically idle.
-        assert_eq!(store.activity_inputs(), None);
-
-        // 1. Actionable approvals win over everything else.
-        store.apply_capabilities(None, true);
-        store.seed_approvals(vec![approval_info(&approval())]);
-        store.seed_questions(question_view(true, false));
-        let inputs = store.activity_inputs().expect("approval input");
-        assert_eq!(inputs.phase, SessionActivityPhase::AwaitingApproval);
-        assert_eq!(inputs.pending_count, 1);
-
-        // A resolved approval stops counting.
-        store.replace_approvals(Vec::new());
-        let inputs = store.activity_inputs().expect("question input");
-        assert_eq!(inputs.phase, SessionActivityPhase::AwaitingQuestion);
-        assert_eq!(inputs.pending_count, 1);
-
-        // An unanswerable or unavailable batch does not count.
-        store.seed_questions(question_view(false, false));
-        let inputs = store.activity_inputs().expect("running input");
-        assert_eq!(inputs.phase, SessionActivityPhase::Running);
-        assert_eq!(inputs.pending_count, 0);
-        store.seed_questions(question_view(true, true));
-        assert_eq!(
-            store.activity_inputs().expect("running input").phase,
-            SessionActivityPhase::Running
-        );
-        store.replace_questions(question_view(true, false));
-
-        // 2. Without attention input a running turn wins.
-        store.replace_questions(QuestionView::current(
-            QuestionStamp {
-                observation_epoch: "epoch".into(),
-                revision: 2,
-            },
-            Vec::new(),
-        ));
-        store.apply_capabilities(None, true);
-        assert_eq!(
-            store.activity_inputs().expect("running").phase,
-            SessionActivityPhase::Running
-        );
-
-        // 3. Then the terminal phase of the last turn.
-        store.apply_capabilities(None, false);
-        store.seed_last_turn_phase(Some(SessionActivityPhase::Failed));
-        let inputs = store.activity_inputs().expect("failed");
-        assert_eq!(inputs.phase, SessionActivityPhase::Failed);
-        assert_eq!(inputs.pending_count, 0);
-        store.seed_last_turn_phase(Some(SessionActivityPhase::Completed));
-        assert_eq!(
-            store.activity_inputs().expect("completed").phase,
-            SessionActivityPhase::Completed
-        );
-        store.seed_last_turn_phase(Some(SessionActivityPhase::Running));
-        assert_eq!(
-            store.activity_inputs(),
-            None,
-            "only terminal last-turn phases project activity"
-        );
-    }
-
-    #[test]
-    fn activity_inputs_require_an_open_ready_conversation() {
-        let mut store = ConversationStore::default();
-        assert_eq!(store.activity_inputs(), None);
-        store.open(&session());
-        store.apply_capabilities(None, true);
-        assert_eq!(
-            store.activity_inputs(),
-            None,
-            "a loading conversation has no activity until it is ready"
-        );
-        store.mark_ready();
-        assert_eq!(
-            store.activity_inputs().expect("ready running").phase,
-            SessionActivityPhase::Running
-        );
-        store.close();
-        assert_eq!(store.activity_inputs(), None);
-    }
-
-    #[test]
-    fn terminal_turn_tracking_follows_attempt_outcomes() {
-        // An attempt that ends outside an authoritative Host turn classifies
-        // the turn immediately.
-        let mut store = opened();
-        store.mark_ready();
-        let _ = store.begin_send("work", 1, AppDeliveryChoice::Send);
-        assert_eq!(
-            store.activity_inputs().expect("running").phase,
-            SessionActivityPhase::Running
-        );
-        store.apply_event(&conversation(ViewUpdate::AttemptEnded {
-            attempt: attempt("a1"),
-            outcome: AttemptOutcome::Interrupted,
-        }));
-        assert_eq!(
-            store.activity_inputs().expect("failed").phase,
-            SessionActivityPhase::Failed
-        );
-
-        for outcome in [
-            AttemptOutcome::Committed,
-            AttemptOutcome::Abandoned,
-            AttemptOutcome::AttemptFailed,
-        ] {
-            let mut store = opened();
-            store.mark_ready();
-            let _ = store.begin_send("work", 1, AppDeliveryChoice::Send);
-            store.apply_event(&conversation(ViewUpdate::AttemptEnded {
-                attempt: attempt("a1"),
-                outcome,
-            }));
-            let expected = if outcome == AttemptOutcome::Committed {
-                SessionActivityPhase::Completed
-            } else {
-                SessionActivityPhase::Failed
-            };
-            assert_eq!(
-                store.activity_inputs().expect("terminal").phase,
-                expected,
-                "outcome {outcome:?}"
-            );
-        }
-
-        // An unspecified outcome leaves the phase unchanged.
-        let mut store = opened();
-        store.mark_ready();
-        let _ = store.begin_send("work", 1, AppDeliveryChoice::Send);
-        store.apply_event(&conversation(ViewUpdate::AttemptEnded {
-            attempt: attempt("a1"),
-            outcome: AttemptOutcome::Unspecified,
-        }));
-        assert_eq!(store.activity_inputs(), None);
-    }
-
-    #[test]
-    fn an_authoritative_host_turn_completes_only_when_it_ends() {
-        let mut store = opened();
-        store.mark_ready();
-        store.apply_event(&conversation(ViewUpdate::State(running_state())));
-        // A committed step inside an authoritative Host turn is not the end.
-        store.apply_event(&conversation(ViewUpdate::AttemptEnded {
-            attempt: attempt("a1"),
-            outcome: AttemptOutcome::Committed,
-        }));
-        assert_eq!(
-            store.activity_inputs().expect("running").phase,
-            SessionActivityPhase::Running
-        );
-        store.apply_event(&conversation(ViewUpdate::State(idle_state())));
-        assert_eq!(
-            store.activity_inputs().expect("completed").phase,
-            SessionActivityPhase::Completed
-        );
-
-        // An explicit failure is never overwritten by the turn-end boundary.
-        let mut store = opened();
-        store.mark_ready();
-        store.seed_last_turn_phase(Some(SessionActivityPhase::Failed));
-        store.apply_event(&conversation(ViewUpdate::State(running_state())));
-        store.apply_event(&conversation(ViewUpdate::State(idle_state())));
-        assert_eq!(
-            store.activity_inputs().expect("failed").phase,
-            SessionActivityPhase::Failed
-        );
-
-        // A non-authoritative idle State writes no terminal phase.
-        let mut store = opened();
-        store.mark_ready();
-        store.apply_event(&conversation(ViewUpdate::State(idle_state())));
-        assert_eq!(store.activity_inputs(), None);
-    }
-
-    #[test]
-    fn open_close_and_a_new_send_clear_the_terminal_phase() {
-        let mut store = opened();
-        store.mark_ready();
-        store.seed_last_turn_phase(Some(SessionActivityPhase::Completed));
-        assert_eq!(
-            store.activity_inputs().expect("completed").phase,
-            SessionActivityPhase::Completed
-        );
-        // A queued submission waits behind the current turn and keeps the phase.
-        let _ = store.begin_send("queued", 2, AppDeliveryChoice::Queue);
-        assert_eq!(
-            store.activity_inputs().expect("completed").phase,
-            SessionActivityPhase::Completed
-        );
-        // A turn-starting submission clears it.
-        let _ = store.begin_send("start", 3, AppDeliveryChoice::Send);
-        assert_ne!(
-            store.activity_inputs().map(|inputs| inputs.phase),
-            Some(SessionActivityPhase::Completed)
-        );
-        store.seed_last_turn_phase(Some(SessionActivityPhase::Failed));
-        store.close();
-        assert_eq!(store.activity_inputs(), None);
-        store.open(&session());
-        store.mark_ready();
-        assert_eq!(store.activity_inputs(), None);
-    }
-
-    #[test]
-    fn set_activity_round_trips_through_the_snapshot_and_bumps_only_on_change() {
-        let mut store = opened();
-        let projection = crate::app_state::snapshot::ActivityProjection {
-            session: session(),
-            route_key: "a".repeat(32),
-            phase: SessionActivityPhase::Running,
-            started_at_unix_ms: 1,
-            updated_at_unix_ms: 2,
-            pending_count: 0,
-            title: "Release checklist".into(),
-            workspace_label: None,
-            host_label: "Host".into(),
-            agent_label: None,
-        };
-        let before = store.revision();
-        assert!(store.set_activity(Some(projection.clone())));
-        assert_eq!(store.revision(), before + 1);
-        assert_eq!(store.activity(), Some(&projection));
-        assert_eq!(store.snapshot().activity, Some(projection.clone()));
-        // The same value is not a transition.
-        let revision = store.revision();
-        assert!(!store.set_activity(Some(projection)));
-        assert_eq!(store.revision(), revision);
-        assert!(store.set_activity(None));
-        assert_eq!(store.snapshot().activity, None);
-        assert!(!store.set_activity(None));
-    }
-
-    #[test]
-    fn a_failed_turn_end_after_a_committed_step_reports_failed() {
-        for turn_end_attempt in ["step-1", "step-2", "turn:1"] {
-            let mut store = opened();
-            store.mark_ready();
-            store.apply_event(&conversation(ViewUpdate::State(running_state())));
-            store.apply_event(&conversation(ViewUpdate::Preview {
-                attempt: attempt("step-1"),
-                block_id: "b1".into(),
-                kind: crate::conversation::BlockKind::Text,
-                text: "working".into(),
-                replace: false,
-                incomplete: false,
-            }));
-            store.apply_event(&conversation(ViewUpdate::Message {
-                message: message("m-step", "working", MessageRole::Assistant, 10),
-                origin: Some(attempt("step-1")),
-                preview_prefix: None,
-            }));
-            // The turn fails after its committed step. The turn-end outcome can
-            // carry the committed step's attempt id, the next attempt's id, or a
-            // synthetic turn identity; all must end the turn as failed.
-            store.apply_event(&conversation(ViewUpdate::AttemptEnded {
-                attempt: attempt(turn_end_attempt),
-                outcome: AttemptOutcome::Abandoned,
-            }));
-            store.apply_event(&conversation(ViewUpdate::State(idle_state())));
-            assert_eq!(
-                store.activity_inputs().expect("terminal activity").phase,
-                SessionActivityPhase::Failed,
-                "turn end {turn_end_attempt} after a committed step"
-            );
-            assert!(
-                store.snapshot().preview.is_empty(),
-                "preview cleared for {turn_end_attempt}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_armed_deferred_stop_is_carried_across_a_conversation_switch() {
-        let mut store = opened();
-        let submitting = session();
-        let other = SessionRef::new("host", "other");
-        let client_id = store.begin_send("work", 1, AppDeliveryChoice::Send);
-        assert!(
-            !store.request_interrupt(),
-            "the queued send defers its stop"
-        );
-        store.open(&other);
-        assert!(
-            store.sends.is_empty(),
-            "opening another conversation resets transient send rows"
-        );
-        assert!(
-            !store.take_carried_deferred_stop(&other, Some(&client_id), None),
-            "a carried stop belongs to the submitting session only"
-        );
-        assert!(
-            store.take_carried_deferred_stop(&submitting, Some(&client_id), None),
-            "the proof still claims the stop of the submitting session"
-        );
-        assert!(
-            !store.take_carried_deferred_stop(&submitting, Some(&client_id), None),
-            "a carried stop is claimed once"
-        );
-    }
-
-    #[test]
-    fn a_carried_deferred_stop_matches_its_durable_operation_identity() {
-        let mut store = opened();
-        let submitting = session();
-        let client_id = store.begin_send("work", 1, AppDeliveryChoice::Send);
-        store.set_send_operation_id(&client_id, "operation-1".into());
-        assert!(!store.request_interrupt());
-        store.open(&SessionRef::new("host", "other"));
-        assert!(
-            store.take_carried_deferred_stop(&submitting, None, Some("operation-1")),
-            "a recovery proof claims the carried stop by durable operation id"
-        );
-
-        // A non-accepted proof discards its carried stop instead of leaving it
-        // for a later unrelated proof.
-        let second = store.begin_send("work", 2, AppDeliveryChoice::Send);
-        assert!(!store.request_interrupt());
-        store.open(&SessionRef::new("host", "other"));
-        store.discard_carried_deferred_stop(&submitting, Some(&second), None);
-        assert!(!store.take_carried_deferred_stop(&submitting, Some(&second), None));
-    }
-
-    #[test]
-    fn closing_a_conversation_drops_carried_stops() {
-        let mut store = opened();
-        let submitting = session();
-        let client_id = store.begin_send("work", 1, AppDeliveryChoice::Send);
-        assert!(!store.request_interrupt());
-        store.open(&SessionRef::new("host", "other"));
-        store.close();
-        assert!(
-            !store.take_carried_deferred_stop(&submitting, Some(&client_id), None),
-            "a closed conversation owns no carried stop"
-        );
-    }
-
-    #[test]
-    fn begin_interrupt_clears_carried_stops_for_reopened_session_only() {
-        let mut store = opened();
-        let session_a = session();
-        let session_b = SessionRef::new("host", "other");
-        let send_a = store.begin_send("work a", 1, AppDeliveryChoice::Send);
-        assert!(!store.request_interrupt());
-        store.open(&session_b);
-        let send_b = store.begin_send("work b", 2, AppDeliveryChoice::Send);
-        assert!(!store.request_interrupt());
-        store.open(&session_a);
-
-        // A manual stop in reopened session A consumes session A's carried
-        // stop so an old send receipt cannot fire a duplicate interrupt, while
-        // leaving session B's carried stop intact.
-        store.begin_interrupt();
-        assert!(
-            !store.take_carried_deferred_stop(&session_a, Some(&send_a), None),
-            "manual stop must consume carried stops for the open session"
-        );
-        assert!(
-            store.take_carried_deferred_stop(&session_b, Some(&send_b), None),
-            "manual stop in session A must not clear session B's carried stop"
-        );
-    }
-
-    #[test]
-    fn taking_carried_stop_while_submitting_session_is_open_begins_interrupt_once() {
-        let mut store = opened();
-        let submitting = session();
-        let other = SessionRef::new("host", "other");
-        let first = store.begin_send("first", 1, AppDeliveryChoice::Send);
-        let second = store.begin_send("second", 2, AppDeliveryChoice::Send);
-        assert!(!store.request_interrupt());
-        store.open(&other);
-        store.open(&submitting);
-
-        assert!(
-            store.take_carried_deferred_stop(&submitting, Some(&first), None),
-            "first proof claims the carried stop on the reopened session"
-        );
-        assert!(
-            store.interrupting,
-            "claiming a carried stop on the open session marks interrupting"
-        );
-        assert_eq!(
-            store.command_status(),
-            AppCommandStatus::Submitted,
-            "claiming a carried stop on the open session moves banner to Submitted"
-        );
-        assert!(
-            !store.take_carried_deferred_stop(&submitting, Some(&second), None),
-            "a second carried stop for the same open session must not fire a duplicate interrupt"
-        );
-    }
-
-    #[test]
-    fn reopened_session_live_commit_converges_carried_deferred_stop() {
-        let mut store = opened();
-        let submitting = session();
-        let other = SessionRef::new("host", "other");
-        let client_id = store.begin_send("work", 1, AppDeliveryChoice::Send);
-        assert!(!store.request_interrupt());
-        store.open(&other);
-        store.open(&submitting);
-        assert!(store.sends.is_empty());
-
-        assert!(
-            !store.converge_send_after_live_commit(&client_id),
-            "without a live commit, convergence must stay false"
-        );
-
-        let committed = message("m-live-1", "work", MessageRole::User, 10);
-        store.apply_event(&conversation(ViewUpdate::Message {
-            message: committed,
-            origin: None,
-            preview_prefix: None,
-        }));
-
-        assert!(
-            store.converge_send_after_live_commit(&client_id),
-            "live commit on reopened session must allow convergence even when sends is empty"
-        );
-        assert!(
-            store.take_carried_deferred_stop(&submitting, Some(&client_id), None),
-            "carried stop is claimed after reopened live-commit convergence"
-        );
-        assert!(store.interrupting);
-        assert_eq!(store.command_status(), AppCommandStatus::Submitted);
-    }
-
-    #[test]
-    fn a_reopened_baseline_proves_a_carried_stop_only_from_a_newer_commit() {
-        let mut store = opened();
-        let submitting = session();
-        let other = SessionRef::new("host", "other");
-        store.apply_event(&conversation(ViewUpdate::Message {
-            message: message("m-old", "work", MessageRole::User, 10),
-            origin: None,
-            preview_prefix: None,
-        }));
-        let client_id = store.begin_send("work", 20, AppDeliveryChoice::Send);
-        assert!(!store.request_interrupt());
-        store.open(&other);
-        store.open(&submitting);
-        assert!(store.sends.is_empty());
-        let stale_generation = store.carried_deferred_stops[0]
-            .origin_generation
-            .wrapping_sub(1);
-        assert!(
-            !store.mark_carried_live_commit_for_session(
-                &submitting,
-                Some(stale_generation),
-                None,
-                Some("work"),
-            ),
-            "a live commit from a stale observation generation must not prove the carried stop"
-        );
-
-        // Reopening with only the older identical message must not prove the
-        // in-flight send.
-        store.apply_cached_history(&[message("m-old", "work", MessageRole::User, 10)]);
-        assert!(
-            !store.converge_send_after_live_commit(&client_id),
-            "an older identical message must not prove the in-flight send"
-        );
-
-        // A commit after the carried baseline proves it.
-        store.apply_cached_history(&[
-            message("m-old", "work", MessageRole::User, 10),
-            message("m-new", "work", MessageRole::User, 20),
-        ]);
-        assert!(
-            store.converge_send_after_live_commit(&client_id),
-            "a newer committed message must prove the carried send"
-        );
-    }
-
-    #[test]
-    fn dead_sends_clear_deferred_stop_and_never_evict_live_carried_stops() {
-        let mut store = opened();
-        let live_session = session();
-        let live_send = store.begin_send("live", 1, AppDeliveryChoice::Send);
-        assert!(!store.request_interrupt());
-
-        // Move the live stop into carried_deferred_stops by switching away.
-        let other = SessionRef::new("host", "other");
-        store.open(&other);
-
-        // Create more than CARRIED_DEFERRED_STOPS failed and rejected sends
-        // that each had a deferred stop armed before failing/rejecting.
-        for i in 0..=CARRIED_DEFERRED_STOPS {
-            let dead_fail =
-                store.begin_send(&format!("fail-{i}"), 10 + i as i64, AppDeliveryChoice::Send);
-            assert!(!store.request_interrupt());
-            store.fail_send(&dead_fail, &AppError::from_code("conflict"));
-            assert!(
-                !store.sends[store.send_index(&dead_fail).expect("send")].interrupt_after_send,
-                "terminal fail_send must clear interrupt_after_send"
-            );
-
-            let dead_reject = store.begin_send(
-                &format!("reject-{i}"),
-                100 + i as i64,
-                AppDeliveryChoice::Send,
-            );
-            assert!(!store.request_interrupt());
-            store.apply_send_receipt(
-                &dead_reject,
-                &CommandHandle {
-                    request_id: format!("req-{i}"),
-                    command_id: format!("cmd-{i}"),
-                    status: OnlineStatus::Rejected,
-                    message_id: None,
-                    delivery_id: None,
-                    model_selection: None,
-                    lifecycle_receipt: None,
-                    question_receipt: None,
-                },
-            );
-            assert!(
-                !store.sends[store.send_index(&dead_reject).expect("send")].interrupt_after_send,
-                "rejected send receipt must clear interrupt_after_send"
-            );
-        }
-
-        // Switching again must not carry any of the dead sends or evict the
-        // live carried stop.
-        store.open(&SessionRef::new("host", "third"));
-        assert!(
-            store.take_carried_deferred_stop(&live_session, Some(&live_send), None),
-            "dead failed/rejected sends must never evict a live carried stop"
-        );
-    }
-
-    #[test]
-    fn attachment_paths_hydrate_from_the_attachment_cache() {
-        use crate::conversation::content_block;
-        let mut store = opened();
-        let mut message = message("m-cached", "see image", MessageRole::User, 10);
-        message.blocks = vec![
-            crate::conversation::ContentBlock {
-                block_id: "b-text".into(),
-                content: Some(content_block::Content::Text(content_block::TextContent {
-                    text: "see image".into(),
-                })),
-            },
-            crate::conversation::ContentBlock {
-                block_id: "attachment-1".into(),
-                content: Some(content_block::Content::Attachment(
-                    content_block::AttachmentContent {
-                        media_type: "image/png".into(),
-                        name: "shot.png".into(),
-                        size: 42,
-                        available: true,
-                        attachment_ref: "ref-1".into(),
-                        cache_key: "content-key".into(),
-                        width: 10,
-                        height: 20,
-                    },
-                )),
-            },
-        ];
-        store.apply_cached_history(&[message]);
-        // Nothing resolved yet: the block stays idle.
-        let timeline = store.snapshot().timeline;
-        let Some(crate::app_state::snapshot::BlockPayload::Attachment { local_path, .. }) =
-            timeline[0].blocks.get(1).map(|block| &block.payload)
-        else {
-            panic!("attachment block");
-        };
-        assert_eq!(local_path, &None);
-
-        let revision = store.revision();
-        let resolved = "/cache/content-key.png".to_owned();
-        let hydrate = |candidate: &str| (candidate == "content-key").then(|| resolved.clone());
-        assert!(store.hydrate_attachment_paths(&session(), &hydrate));
-        assert!(
-            store.revision() > revision,
-            "a hydrated block republishes the conversation"
-        );
-        let timeline = store.snapshot().timeline;
-        let Some(crate::app_state::snapshot::BlockPayload::Attachment { local_path, .. }) =
-            timeline[0].blocks.get(1).map(|block| &block.payload)
-        else {
-            panic!("attachment block");
-        };
-        assert_eq!(local_path.as_deref(), Some("/cache/content-key.png"));
-        // Idempotent: hydrating again with the same resolver changes nothing.
-        let revision = store.revision();
-        assert!(!store.hydrate_attachment_paths(&session(), &hydrate));
-        assert_eq!(store.revision(), revision);
-        // A resolver that no longer knows the copy clears the stale path.
-        assert!(store.hydrate_attachment_paths(&session(), &|_| None));
-        let timeline = store.snapshot().timeline;
-        let Some(crate::app_state::snapshot::BlockPayload::Attachment { local_path, .. }) =
-            timeline[0].blocks.get(1).map(|block| &block.payload)
-        else {
-            panic!("attachment block");
-        };
-        assert_eq!(local_path, &None);
-        // A different session never hydrates into an unopened conversation.
-        let other = SessionRef::new("host", "other");
-        assert!(!store.hydrate_attachment_paths(&other, &|_| Some("/cache/x".into())));
-    }
-
-    #[test]
-    fn tool_result_attachment_paths_hydrate_too() {
-        let mut store = opened();
-        let mut message = message("m-tool", "", MessageRole::Tool, 10);
-        message.blocks = vec![crate::conversation::ContentBlock {
-            block_id: "tool-1".into(),
-            content: Some(crate::conversation::content_block::Content::ToolActivity(
-                crate::conversation::ToolActivity {
-                    id: crate::conversation::ToolActivityId {
-                        call_id: "call-1".into(),
-                    },
-                    name: "read_image".into(),
-                    summary: None,
-                    order: 1,
-                    state: crate::conversation::ToolState::Succeeded,
-                    stages: vec![crate::conversation::ToolStage::Settlement],
-                    progress: None,
-                    failure_code: None,
-                    result: vec![crate::conversation::ToolResultPart::Attachment(
-                        crate::conversation::content_block::AttachmentContent {
-                            media_type: "image/jpeg".into(),
-                            name: "shot.jpg".into(),
-                            size: 9,
-                            available: true,
-                            attachment_ref: "ref-tool".into(),
-                            cache_key: "tool-key".into(),
-                            width: 4,
-                            height: 3,
-                        },
-                    )],
-                    outcome: crate::conversation::ToolOutcome::Succeeded,
-                    attempt: None,
-                    call_missing: false,
-                    questions: Vec::new(),
-                },
-            )),
-        }];
-        store.apply_cached_history(&[message]);
-        assert!(store.hydrate_attachment_paths(&session(), &|key| {
-            (key == "tool-key").then(|| "/cache/tool-key.jpg".to_owned())
-        }));
-        let timeline = store.snapshot().timeline;
-        let Some(crate::app_state::snapshot::BlockPayload::Tool { attachments, .. }) =
-            timeline[0].blocks.first().map(|block| &block.payload)
-        else {
-            panic!("tool block");
-        };
-        assert_eq!(attachments.len(), 1);
-        assert_eq!(
-            attachments[0].local_path.as_deref(),
-            Some("/cache/tool-key.jpg")
-        );
-        assert_eq!(attachments[0].cache_key, "tool-key");
-    }
-
-    // ------------------------------------------------------------------
-    // Phase 2: completion + draft attachments
-    // ------------------------------------------------------------------
-
-    fn command_item(id: &str, trigger: &str, skill: bool, instant: bool) -> AppCompletionItem {
-        AppCompletionItem {
-            id: id.to_owned(),
-            title: trigger.to_owned(),
-            subtitle: "desc".to_owned(),
-            trigger_name: trigger.to_owned(),
-            kind: if skill {
-                crate::app_state::snapshot::AppCompletionItemKind::Skill
-            } else {
-                crate::app_state::snapshot::AppCompletionItemKind::Command
-            },
-            instant,
-            path: None,
-        }
-    }
-
-    fn remote_item(path: &str, directory: bool) -> AppCompletionItem {
-        AppCompletionItem {
-            id: path.to_owned(),
-            title: path.rsplit('/').next().unwrap_or(path).to_owned(),
-            subtitle: path.to_owned(),
-            trigger_name: String::new(),
-            kind: if directory {
-                crate::app_state::snapshot::AppCompletionItemKind::RemoteDirectory
-            } else {
-                crate::app_state::snapshot::AppCompletionItemKind::RemoteFile
-            },
-            instant: false,
-            path: Some(path.to_owned()),
-        }
-    }
-
-    fn staged_upload(id: &str, path: &str, size: u64, image: bool) -> AppDraftLocalUpload {
-        AppDraftLocalUpload {
-            id: id.to_owned(),
-            name: "file".to_owned(),
-            media_type: if image { "image/png" } else { "text/plain" }.to_owned(),
-            size_bytes: size,
-            kind: if image {
-                crate::app_state::snapshot::AppDraftLocalUploadKind::Photo
-            } else {
-                crate::app_state::snapshot::AppDraftLocalUploadKind::File
-            },
-            staging_path: path.to_owned(),
-            thumbnail_path: None,
-            upload_state: AppDraftUploadState::Staged,
-            error: None,
-        }
-    }
-
-    #[test]
-    fn composer_cursor_opens_filters_and_dismisses_completion() {
-        let mut store = opened();
-        let catalog = vec![
-            command_item("review", "/review", true, false),
-            command_item("compact", "/compact", false, true),
-        ];
-        store.update_composer(
-            "/re".to_owned(),
-            3,
-            &catalog,
-            true,
-            AppCompletionStatus::Ready,
-            Vec::new(),
-        );
-        let completion = store.snapshot().completion.expect("slash completion");
-        assert_eq!(completion.trigger, AppCompletionTrigger::Slash);
-        assert_eq!(completion.items.len(), 1);
-        assert_eq!(completion.items[0].id, "review");
-        assert_eq!(store.snapshot().draft.as_deref(), Some("/re"));
-
-        // Plain text dismisses the popup and never reopens on a path.
-        store.update_composer(
-            "/Users/me".to_owned(),
-            9,
-            &catalog,
-            true,
-            AppCompletionStatus::Ready,
-            Vec::new(),
-        );
-        assert!(store.snapshot().completion.is_none());
-
-        // An `@` popup starts empty and accepts the bounded search result.
-        store.update_composer(
-            "see @re".to_owned(),
-            7,
-            &catalog,
-            true,
-            AppCompletionStatus::Loading,
-            Vec::new(),
-        );
-        let completion = store.snapshot().completion.expect("at completion");
-        assert_eq!(completion.trigger, AppCompletionTrigger::At);
-        assert_eq!(completion.status, AppCompletionStatus::Loading);
-        assert!(store.apply_completion_items(
-            AppCompletionTrigger::At,
-            "re",
-            vec![remote_item("/work/README.md", false)],
-            AppCompletionStatus::Ready,
-        ));
-        assert_eq!(store.snapshot().completion.expect("popup").items.len(), 1);
-        // A stale query cannot repopulate the popup.
-        assert!(!store.apply_completion_items(
-            AppCompletionTrigger::At,
-            "other",
-            Vec::new(),
-            AppCompletionStatus::Ready,
-        ));
-        assert!(store.dismiss_completion());
-        assert!(!store.dismiss_completion());
-    }
-
-    #[test]
-    fn committing_a_skill_inserts_the_trigger_inline_in_the_draft() {
-        let mut store = opened();
-        let catalog = vec![command_item("review", "/review", true, false)];
-        store.update_composer(
-            "/re".to_owned(),
-            3,
-            &catalog,
-            true,
-            AppCompletionStatus::Ready,
-            Vec::new(),
-        );
-        let commit = store
-            .commit_completion("review", "Host")
-            .expect("skill commit");
-        assert!(matches!(commit, CompletionCommit::Skill { .. }));
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.draft.as_deref(), Some("/review "));
-        assert!(snapshot.completion.is_none());
-    }
-
-    #[test]
-    fn an_instant_command_commit_and_remote_ref_commit_project_their_payloads() {
-        let mut store = opened();
-        let catalog = vec![command_item("compact", "/compact", false, true)];
-        store.update_composer(
-            "/co".to_owned(),
-            3,
-            &catalog,
-            true,
-            AppCompletionStatus::Ready,
-            Vec::new(),
-        );
-        let commit = store
-            .commit_completion("compact", "Host")
-            .expect("instant commit");
-        assert!(matches!(commit, CompletionCommit::Instant { .. }));
-
-        store.update_composer(
-            "look @RE".to_owned(),
-            8,
-            &catalog,
-            true,
-            AppCompletionStatus::Ready,
-            vec![remote_item("/work/README.md", false)],
-        );
-        let commit = store
-            .commit_completion("/work/README.md", "Host")
-            .expect("remote commit");
-        assert!(matches!(commit, CompletionCommit::RemoteRef { .. }));
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.draft.as_deref(), Some("look @README.md "));
-        assert!(snapshot.draft_remote_refs.is_empty());
-        assert_eq!(snapshot.draft_inline_tokens.len(), 1);
-        assert_eq!(
-            store.commit_completion("missing", "Host"),
-            None,
-            "an unknown item id is a no-op"
-        );
-    }
-
-    #[test]
-    fn staged_uploads_are_validated_replaced_and_removed() {
-        let mut store = opened();
-        store
-            .stage_local_upload(
-                "/tmp/a.png".to_owned(),
-                "a.png".to_owned(),
-                "image/png".to_owned(),
-                1_024,
-                crate::app_state::snapshot::AppDraftLocalUploadKind::Photo,
-                None,
-            )
-            .expect("stage image");
-        assert_eq!(store.snapshot().draft_local_uploads.len(), 1);
-        let id = store.snapshot().draft_local_uploads[0].id.clone();
-        store
-            .stage_local_upload(
-                "/tmp/a.png".to_owned(),
-                "renamed.png".to_owned(),
-                "image/png".to_owned(),
-                2_048,
-                crate::app_state::snapshot::AppDraftLocalUploadKind::Photo,
-                None,
-            )
-            .expect("restage");
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.draft_local_uploads.len(), 1);
-        assert_eq!(snapshot.draft_local_uploads[0].id, id);
-        assert_eq!(snapshot.draft_local_uploads[0].name, "renamed.png");
-        assert!(store.set_upload_state(
-            &id,
-            AppDraftUploadState::Failed,
-            Some("timeout".to_owned())
-        ));
-        assert!(!store.set_upload_state(
-            &id,
-            AppDraftUploadState::Failed,
-            Some("timeout".to_owned())
-        ));
-        assert!(store.remove_draft_item(&id));
-        assert!(!store.remove_draft_item(&id));
-        assert!(store.apply_remote_browser_refs(vec![
-            AppDraftRemoteRef {
-                id: "r1".to_owned(),
-                host_name: "Host".to_owned(),
-                display_path: "a.rs".to_owned(),
-                full_path: "/work/a.rs".to_owned(),
-                kind: crate::app_state::snapshot::AppRemoteEntryKind::File,
-            },
-            AppDraftRemoteRef {
-                id: "r2".to_owned(),
-                host_name: "Host".to_owned(),
-                display_path: "b.rs".to_owned(),
-                full_path: "/work/b.rs".to_owned(),
-                kind: crate::app_state::snapshot::AppRemoteEntryKind::File,
-            },
-        ]));
-        assert_eq!(store.snapshot().draft_remote_refs.len(), 2);
-        // Unchecking one item replaces the draft remote reference set.
-        assert!(store.apply_remote_browser_refs(vec![AppDraftRemoteRef {
-            id: "r1".to_owned(),
-            host_name: "Host".to_owned(),
-            display_path: "a.rs".to_owned(),
-            full_path: "/work/a.rs".to_owned(),
-            kind: crate::app_state::snapshot::AppRemoteEntryKind::File,
-        }]));
-        assert_eq!(store.snapshot().draft_remote_refs.len(), 1);
-        // Unchecking all items clears draft_remote_refs cleanly.
-        assert!(store.apply_remote_browser_refs(Vec::new()));
-        assert!(store.snapshot().draft_remote_refs.is_empty());
-        assert!(store
-            .stage_local_upload(
-                "/tmp/big.png".to_owned(),
-                "big.png".to_owned(),
-                "image/png".to_owned(),
-                crate::api::MAX_ATTACHMENT_IMAGE_BYTES + 1,
-                crate::app_state::snapshot::AppDraftLocalUploadKind::Photo,
-                None,
-            )
-            .is_err());
-    }
-
-    #[test]
-    fn draft_documents_roundtrip_and_attachment_limits_are_enforced() {
-        let mut store = opened();
-        store.set_draft(Some("hello".to_owned()));
-        store.apply_remote_refs(vec![AppDraftRemoteRef {
-            id: "r1".to_owned(),
-            host_name: "Host".to_owned(),
-            display_path: "README.md".to_owned(),
-            full_path: "/work/README.md".to_owned(),
-            kind: crate::app_state::snapshot::AppRemoteEntryKind::File,
-        }]);
-        let document = store.draft_document();
-        assert_eq!(document.text, "hello");
-        assert_eq!(document.remote_refs.len(), 1);
-
-        let mut restored = opened();
-        restored.apply_draft_document(document);
-        let snapshot = restored.snapshot();
-        assert_eq!(snapshot.draft.as_deref(), Some("hello"));
-        assert_eq!(snapshot.draft_remote_refs.len(), 1);
-
-        // A seeded payload is validated before submission.
-        restored.seed_draft(
-            Some("x".to_owned()),
-            vec![staged_upload("u1", "/tmp/a", 1_024, false)],
-            Vec::new(),
-        );
-        assert!(restored.validate_draft_attachments().is_ok());
-        let mut too_many = opened();
-        too_many.seed_draft(
-            None,
-            (0..crate::app_state::stores::draft_attachments::MAX_FILES)
-                .map(|index| staged_upload(&format!("u{index}"), "/tmp/a", 1, false))
-                .collect(),
-            Vec::new(),
-        );
-        assert!(too_many.validate_draft_attachments().is_ok());
-        too_many.apply_remote_refs(vec![AppDraftRemoteRef {
-            id: "x".to_owned(),
-            host_name: "Host".to_owned(),
-            display_path: "x".to_owned(),
-            full_path: String::new(),
-            kind: crate::app_state::snapshot::AppRemoteEntryKind::File,
-        }]);
-        assert!(too_many.validate_draft_attachments().is_ok());
-    }
-
-    #[test]
-    fn accepted_send_cleanup_clears_text_refs_and_uploads() {
-        let mut store = opened();
-        store.set_draft(Some("x".to_owned()));
-        store.seed_draft(
-            Some("x".to_owned()),
-            vec![staged_upload("u1", "/tmp/a", 8, false)],
-            vec![AppDraftRemoteRef {
-                id: "r1".to_owned(),
-                host_name: "Host".to_owned(),
-                display_path: "a".to_owned(),
-                full_path: "/work/a".to_owned(),
-                kind: crate::app_state::snapshot::AppRemoteEntryKind::File,
-            }],
-        );
-        let cleared = store.clear_composer_after_accepted_send();
-        assert_eq!(cleared.len(), 1);
-        let snapshot = store.snapshot();
-        assert!(snapshot.draft.is_none());
-        assert!(snapshot.draft_local_uploads.is_empty());
-        assert!(snapshot.draft_remote_refs.is_empty());
-        assert!(store.clear_composer_after_accepted_send().is_empty());
-    }
-
-    #[test]
-    fn resend_payload_prefers_the_retained_send_and_falls_back_to_the_draft() {
-        let mut store = opened();
-        store.seed_draft(
-            Some("draft".to_owned()),
-            Vec::new(),
-            vec![AppDraftRemoteRef {
-                id: "r1".to_owned(),
-                host_name: "Host".to_owned(),
-                display_path: "a".to_owned(),
-                full_path: "/work/a".to_owned(),
-                kind: crate::app_state::snapshot::AppRemoteEntryKind::File,
-            }],
-        );
-        let id = store.begin_send("text", 1, AppDeliveryChoice::Send);
-        let draft_payload = store.resend_attachments(None);
-        assert_eq!(draft_payload.remote_refs.len(), 1);
-        let retained = SendAttachments {
-            local_uploads: Vec::new(),
-            remote_refs: vec![AppDraftRemoteRef {
-                id: "r2".to_owned(),
-                host_name: "Host".to_owned(),
-                display_path: "b".to_owned(),
-                full_path: "/work/b".to_owned(),
-                kind: crate::app_state::snapshot::AppRemoteEntryKind::File,
-            }],
-        };
-        store.set_send_attachments(&id, retained.clone());
-        assert_eq!(store.resend_attachments(Some(&id)), retained);
-        assert_eq!(store.send_attachments("missing"), None);
-    }
-}
+#[path = "conversation_tests.rs"]
+mod tests;

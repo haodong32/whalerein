@@ -391,3 +391,70 @@ fn deeply_nested_markdown_does_not_overflow_the_builder() {
     assert_arena_integrity(&document);
     assert!(document.blocks.len() >= 16);
 }
+
+#[test]
+fn open_fence_body_backtick_after_a_stray_backtick_keeps_the_fence_open() {
+    // A literal backtick in an earlier paragraph must not pair with a backtick
+    // inside an open fenced code block: the document-wide pairing used to jump
+    // over the fence opener, so the still-open fence was reported as closed.
+    let source =
+        "a ` b\n\n```rust\nlet x = `; // open fence with a single backtick on first code line\n";
+    let streamed = streaming(source);
+    assert_arena_integrity(&streamed);
+    assert_eq!(streamed.root_ids.len(), 2, "paragraph + code block");
+    let paragraph = root(&streamed, 0);
+    assert!(
+        matches!(paragraph.kind, MarkdownBlockKind::Paragraph { .. }),
+        "first root: {:?}",
+        paragraph.kind
+    );
+    assert_eq!(text(inlines(paragraph)), "a ` b");
+    let (is_closed, content) = code_state(&streamed);
+    assert_eq!(
+        content,
+        "let x = `; // open fence with a single backtick on first code line\n"
+    );
+    assert!(
+        !is_closed,
+        "an open fence whose body contains a single backtick must stay unclosed"
+    );
+}
+
+#[test]
+fn details_survive_streaming_frames_when_a_later_paragraph_has_a_stray_backtick() {
+    // The same prefix has a details block while streaming; appending a later
+    // paragraph with a literal backtick must not flip the block structure back
+    // to raw HTML paragraphs.
+    let source = "a ` b\n\n<details><summary>S</summary>Body</details>\n\nc ` d\n";
+    let prefix_end = source.find("c `").expect("closing paragraph") - 2;
+    let prefix = streaming(&source[..prefix_end]);
+    assert_arena_integrity(&prefix);
+    assert_eq!(prefix.root_ids.len(), 2, "paragraph + details in prefix");
+    assert!(
+        matches!(root(&prefix, 1).kind, MarkdownBlockKind::Details { .. }),
+        "the details block must be settled before the closing paragraph arrives: {:?}",
+        root(&prefix, 1).kind
+    );
+
+    let full = streaming(source);
+    assert_arena_integrity(&full);
+    assert_eq!(
+        full.root_ids.len(),
+        3,
+        "adding the stray backtick later must not change earlier block structure"
+    );
+    let MarkdownBlockKind::Details {
+        summary,
+        child_block_ids,
+    } = &root(&full, 1).kind
+    else {
+        panic!(
+            "details block flipped back after a later stray backtick: {:?}",
+            root(&full, 1).kind
+        );
+    };
+    assert_eq!(text(summary), "S");
+    let body = children(&full, child_block_ids);
+    assert_eq!(text(inlines(body[0])), "Body");
+    assert_eq!(text(inlines(root(&full, 2))), "c ` d");
+}

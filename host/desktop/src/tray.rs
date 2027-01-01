@@ -105,7 +105,8 @@ impl TrayState {
             debug_environment: settings
                 .allow_environment_selection
                 .then_some(settings.cloud_environment),
-            launch_at_login: app.autolaunch().is_enabled().unwrap_or(false),
+            launch_at_login: crate::build_info::autostart_app_name().is_some()
+                && app.autolaunch().is_enabled().unwrap_or(false),
             prevent_sleep: settings.prevent_sleep,
             sleep_guard_active: state.sleep_guard_active(),
             sources,
@@ -364,6 +365,10 @@ fn agent_node(entry: AgentEntry) -> MenuNode {
 
 /// Build the complete tray menu as pure data in render order.
 fn menu_plan(view: &TrayState) -> Vec<MenuNode> {
+    menu_plan_for(view, crate::build_info::channel())
+}
+
+fn menu_plan_for(view: &TrayState, channel: crate::build_info::BuildChannel) -> Vec<MenuNode> {
     let mut rows = vec![
         item_node("settings", "Open Hub…", true),
         item_node("advanced", "Advanced…", true),
@@ -465,12 +470,14 @@ fn menu_plan(view: &TrayState) -> Vec<MenuNode> {
             children: environments,
         });
     }
-    rows.push(check_node(
-        "autostart",
-        "Launch at login",
-        true,
-        view.launch_at_login,
-    ));
+    if channel.autostart_app_name().is_some() {
+        rows.push(check_node(
+            "autostart",
+            "Launch at login",
+            true,
+            view.launch_at_login,
+        ));
+    }
     rows.push(check_node(
         "prevent-sleep",
         "Keep awake while sharing",
@@ -623,6 +630,9 @@ async fn act<R: tauri::Runtime>(
             commands::source_views(state.inner()).await?;
         }
         "autostart" => {
+            if crate::build_info::autostart_app_name().is_none() {
+                return Ok(());
+            }
             let manager = app.autolaunch();
             if manager.is_enabled().map_err(|error| error.to_string())? {
                 manager.disable()
@@ -1625,7 +1635,12 @@ mod menu_plan_tests {
         ];
         state.debug_environment = Some("staging".to_string());
         state.launch_at_login = true;
-        let lines = plan_lines(&menu_plan(&state), 0);
+        // Production keeps the login-item row and ordering; the debug test
+        // binary models prod/preview through the channel-aware plan.
+        let lines = plan_lines(
+            &menu_plan_for(&state, crate::build_info::BuildChannel::Prod),
+            0,
+        );
         assert_eq!(
             lines,
             vec![
@@ -1667,7 +1682,8 @@ mod menu_plan_tests {
     #[test]
     fn keep_awake_toggle_sits_next_to_autostart_and_follows_the_setting() {
         let mut state = view();
-        let lines = plan_lines(&menu_plan(&state), 0);
+        let prod = crate::build_info::BuildChannel::Prod;
+        let lines = plan_lines(&menu_plan_for(&state, prod), 0);
         let autostart = lines
             .iter()
             .position(|line| line.starts_with("check autostart"))
@@ -1678,12 +1694,57 @@ mod menu_plan_tests {
         );
 
         state.prevent_sleep = true;
-        let lines = plan_lines(&menu_plan(&state), 0);
+        let lines = plan_lines(&menu_plan_for(&state, prod), 0);
         assert!(
             lines
                 .iter()
                 .any(|line| line == "check prevent-sleep | Keep awake while sharing | true | true"),
             "the checked state follows the setting: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn production_and_preview_plans_keep_launch_at_login() {
+        for channel in [
+            crate::build_info::BuildChannel::Prod,
+            crate::build_info::BuildChannel::Preview,
+        ] {
+            let mut state = view();
+            state.launch_at_login = true;
+            let lines = plan_lines(&menu_plan_for(&state, channel), 0);
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line == "check autostart | Launch at login | true | true"),
+                "{channel:?} keeps its own login item row: {lines:?}"
+            );
+            let autostart = lines
+                .iter()
+                .position(|line| line.starts_with("check autostart"))
+                .expect("autostart row");
+            assert_eq!(
+                lines[autostart + 1],
+                "check prevent-sleep | Keep awake while sharing | true | false"
+            );
+        }
+    }
+
+    #[test]
+    fn dev_build_hides_launch_at_login_so_it_cannot_replace_prod_autostart() {
+        let mut state = view();
+        state.launch_at_login = true;
+        let lines = plan_lines(&menu_plan(&state), 0);
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.starts_with("check autostart") || line.contains("Launch at login")),
+            "the dev build must not offer Launch at login: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "check prevent-sleep | Keep awake while sharing | true | false"),
+            "the unrelated keep-awake row stays: {lines:?}"
         );
     }
 

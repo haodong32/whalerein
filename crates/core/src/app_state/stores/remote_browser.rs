@@ -302,7 +302,13 @@ impl RemoteBrowserStore {
 
     /// Begin one directory read. Returns `None` when the browser is closed.
     pub(crate) fn begin_load(&mut self) -> Option<OpToken> {
-        if !self.open || !self.can_browse {
+        if !self.open {
+            return None;
+        }
+        if !self.can_browse {
+            self.project_unavailable(AppRemoteBrowserLoadState::Failed {
+                message: ErrorCode::Unsupported.as_str().to_owned(),
+            });
             return None;
         }
         let token = self.fence.begin();
@@ -319,7 +325,13 @@ impl RemoteBrowserStore {
     /// the scroll view mounted instead of flashing a full-screen spinner.
     /// Falls back to `begin_load` when no listing is currently loaded.
     pub(crate) fn begin_refresh(&mut self) -> Option<OpToken> {
-        if !self.open || !self.can_browse {
+        if !self.open {
+            return None;
+        }
+        if !self.can_browse {
+            self.project_unavailable(AppRemoteBrowserLoadState::Failed {
+                message: ErrorCode::Unsupported.as_str().to_owned(),
+            });
             return None;
         }
         if !matches!(self.load_state, AppRemoteBrowserLoadState::Loaded { .. }) {
@@ -426,7 +438,13 @@ impl RemoteBrowserStore {
     /// via `refreshing` when a listing is already loaded so typing does not
     /// flash a full-screen spinner on every keystroke.
     pub(crate) fn begin_search(&mut self) -> Option<OpToken> {
-        if !self.open || !self.can_browse {
+        if !self.open {
+            return None;
+        }
+        if !self.can_browse {
+            self.project_unavailable(AppRemoteBrowserLoadState::Failed {
+                message: ErrorCode::Unsupported.as_str().to_owned(),
+            });
             return None;
         }
         let token = self.fence.begin();
@@ -480,18 +498,33 @@ impl RemoteBrowserStore {
         true
     }
 
-    /// Project one load state without a network result.
+    /// Project one unavailable load state without a network result.
     ///
     /// Used for the local preflight outcomes (confirmed offline Host, a Host
-    /// that does not advertise remote browsing) and for error surfaces that
-    /// must stay readable while the page stays open.
-    pub(crate) fn set_load_state(&mut self, load_state: AppRemoteBrowserLoadState) -> bool {
-        if !self.open || self.load_state == load_state {
+    /// that does not advertise remote browsing) and for a Host-backed
+    /// transition that cannot start a read. Clears any mounted listing and
+    /// invalidates the in-flight fence, so `.loaded` stays reserved for
+    /// directories the Host actually returned and a late response cannot
+    /// restore a listing the user already left.
+    pub(crate) fn project_unavailable(&mut self, load_state: AppRemoteBrowserLoadState) -> bool {
+        if !self.open {
             return false;
         }
+        let had_entries = !self.entries.is_empty();
+        let state_changed = self.load_state != load_state;
+        self.entries.clear();
+        self.next_cursor = None;
+        self.loading_more = false;
+        self.refreshing = false;
+        self.load_more_error = None;
+        self.fence.invalidate();
         self.load_state = load_state;
-        self.bump();
-        true
+        if state_changed || had_entries {
+            self.bump();
+            true
+        } else {
+            false
+        }
     }
 
     /// Point the browser at one directory and drop the previous listing.
@@ -1325,5 +1358,61 @@ mod tests {
             }
         ));
         assert_eq!(store.snapshot().current_path, "/work/sub");
+    }
+
+    #[test]
+    fn skipped_host_reads_without_browse_capability_never_leave_loaded() {
+        let loaded_page = || page(vec![entry("a.rs", AppRemoteEntryKind::File, false)], false);
+        let mut store = open_store();
+        let token = store.begin_load().expect("token");
+        assert!(store.apply_directory(token, &loaded_page()));
+        assert_eq!(store.snapshot().entries.len(), 1);
+
+        // A lost capability cannot start a load; the verified listing must be
+        // replaced by the typed unavailable state rather than left loaded.
+        store.update_capabilities(false, false);
+        assert!(store.begin_load().is_none());
+        let snapshot = store.snapshot();
+        assert_eq!(
+            snapshot.load_state,
+            AppRemoteBrowserLoadState::Failed {
+                message: "unsupported_capability".to_owned()
+            }
+        );
+        assert!(snapshot.entries.is_empty());
+        assert!(!snapshot.refreshing);
+
+        // The same rule holds for in-place refresh of a verified listing.
+        store.update_capabilities(true, true);
+        let token = store.begin_load().expect("reload");
+        assert!(store.apply_directory(token, &loaded_page()));
+        assert_eq!(store.snapshot().entries.len(), 1);
+        store.update_capabilities(false, false);
+        assert!(store.begin_refresh().is_none());
+        let snapshot = store.snapshot();
+        assert_eq!(
+            snapshot.load_state,
+            AppRemoteBrowserLoadState::Failed {
+                message: "unsupported_capability".to_owned()
+            }
+        );
+        assert!(snapshot.entries.is_empty());
+        assert!(!snapshot.refreshing);
+
+        // And for a search started after the capability disappeared.
+        store.update_capabilities(true, true);
+        let token = store.begin_load().expect("reload for search");
+        assert!(store.apply_directory(token, &loaded_page()));
+        store.update_capabilities(false, false);
+        assert!(store.begin_search().is_none());
+        let snapshot = store.snapshot();
+        assert_eq!(
+            snapshot.load_state,
+            AppRemoteBrowserLoadState::Failed {
+                message: "unsupported_capability".to_owned()
+            }
+        );
+        assert!(snapshot.entries.is_empty());
+        assert!(!snapshot.refreshing);
     }
 }

@@ -202,6 +202,21 @@ impl AppState {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(runtime);
     }
 
+    /// Record the state directory as soon as startup resolves it, before the
+    /// Hub store is opened. Startup-failure diagnostics (the logs folder) then
+    /// still resolve paths under the same data directory without a runtime.
+    pub(crate) fn set_data_dir(&self, data_dir: &std::path::Path) {
+        self.service().data_dir = data_dir.to_path_buf();
+    }
+
+    /// Resolve the Hub logs folder from the recorded state directory without
+    /// requiring a live runtime. Returns `None` when startup could not even
+    /// resolve the state directory.
+    pub(crate) fn logs_dir(&self) -> Option<std::path::PathBuf> {
+        let data_dir = self.service().data_dir.clone();
+        (!data_dir.as_os_str().is_empty()).then(|| data_dir.join("host").join("logs"))
+    }
+
     pub fn hub(&self) -> Result<Arc<Hub>, String> {
         self.runtime().map(|runtime| runtime.hub())
     }
@@ -1225,6 +1240,10 @@ pub fn initialize<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), Box<dyn s
             }
         },
     };
+    // Record the resolved directory before any fallible step so the tray's
+    // Open Logs Folder action can still find prior logs under
+    // `<data_dir>/host/logs` when a later startup step fails.
+    state.set_data_dir(&data_dir);
     if let Err(error) = create_private_directory(&data_dir) {
         state.set_startup_error(format!(
             "the Hub state directory could not be prepared: {error}"

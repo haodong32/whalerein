@@ -204,21 +204,26 @@ struct SessionListStateSection: View {
     }
 
     private var emptyState: some View {
-        ContentUnavailableView {
+        let actions = SessionListPresentation.emptyStateActions(
+            hostIsOnline: host.map(hostIsOnline) ?? false,
+            canCreateSession: host.map { bridge.canCreateSession(hostId: $0.hostId) } ?? false
+        )
+        return ContentUnavailableView {
             Label(L10nKey.conversationNoSessionsTitle.key, systemImage: "bubble.left.and.bubble.right")
         } description: {
             Text(L10nKey.sessionsEmpty.key)
         } actions: {
-            if let host, hostIsOnline(host), bridge.canCreateSession(hostId: host.hostId) {
+            if actions.contains(.create), let host {
                 Button(L10nKey.sessionsCreateTitle.key) {
                     onCreate(host)
                 }
                 .buttonStyle(.borderedProminent)
-                Button(L10n.commonRetry.key) { onRetry() }
-                    .buttonStyle(.bordered)
-            } else {
+                .accessibilityIdentifier("sessions.empty.create")
+            }
+            if actions.contains(.retry) {
                 Button(L10n.commonRetry.key) { onRetry() }
                     .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("sessions.empty.retry")
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

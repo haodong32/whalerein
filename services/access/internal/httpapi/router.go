@@ -10,6 +10,12 @@ type routeSpec struct {
 	method  string
 	pattern string
 	handler func(http.ResponseWriter, *http.Request, map[string]string)
+	// noHead keeps the automatic HEAD companion off a GET route. It is set on
+	// the relay ciphertext download, whose GET opens, reads and meters the
+	// object body; a bodyless HEAD through that handler would charge and read
+	// a whole object for zero delivered bytes. Such routes answer HEAD with the
+	// regular 405 method error and omit HEAD from Allow.
+	noHead bool
 }
 
 type router struct {
@@ -37,6 +43,8 @@ func patternParamNames(pattern string) []string {
 func newRouter(routes []routeSpec) *router {
 	r := &router{mux: http.NewServeMux()}
 	byPattern := make(map[string]map[string]bool)
+	noHead := make(map[string]bool)
+	allowByPattern := make(map[string]string)
 	for _, spec := range routes {
 		spec := spec
 		paramNames := patternParamNames(spec.pattern)
@@ -44,6 +52,9 @@ func newRouter(routes []routeSpec) *router {
 			byPattern[spec.pattern] = make(map[string]bool)
 		}
 		byPattern[spec.pattern][spec.method] = true
+		if spec.noHead {
+			noHead[spec.pattern] = true
+		}
 		muxPattern := spec.pattern
 		if muxPattern == "/" {
 			muxPattern = "/{$}"
@@ -60,6 +71,19 @@ func newRouter(routes []routeSpec) *router {
 					meta.requestID = id
 				}
 			}
+			if spec.noHead && req.Method == http.MethodHead {
+				// net/http's method patterns route HEAD to a GET pattern. A
+				// noHead route opts out here, before the handler can open,
+				// read or meter anything, and answers as the regular method
+				// error with HEAD omitted from Allow.
+				w.Header().Set("Allow", allowByPattern[spec.pattern])
+				if r.methodError != nil {
+					r.methodError(w, req)
+					return
+				}
+				http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+				return
+			}
 			if req.Method == http.MethodHead {
 				w = headResponseWriter{ResponseWriter: w}
 			}
@@ -69,7 +93,7 @@ func newRouter(routes []routeSpec) *router {
 	// Register explicit OPTIONS and 405 Method Not Allowed fallbacks per pattern
 	// so Go's stdlib ServeMux routes method mismatches to our JSON error handler.
 	for pattern, methods := range byPattern {
-		if methods[http.MethodGet] {
+		if methods[http.MethodGet] && !noHead[pattern] {
 			methods[http.MethodHead] = true
 		}
 		methods[http.MethodOptions] = true
@@ -80,6 +104,7 @@ func newRouter(routes []routeSpec) *router {
 			}
 		}
 		allowHeader := strings.Join(allowed, ", ")
+		allowByPattern[pattern] = allowHeader
 		muxPattern := pattern
 		if muxPattern == "/" {
 			muxPattern = "/{$}"

@@ -195,14 +195,26 @@ impl Core {
     }
 
     /// Drop every cached attachment (identity reset / forget device).
+    ///
+    /// The cache database may be unavailable here by design: revocation writes
+    /// a confirmed marker (so `self.cache()` fails closed) and then unlinks
+    /// `cache.sqlite3`. Verified bytes live in Core's owned attachment
+    /// directory, not in that database, so the sweep also walks the directory
+    /// directly and deletes everything in it independently of the cache
+    /// handle. A failure to remove a remaining entry is surfaced instead of
+    /// silently reporting a clean reset.
     pub fn clear_cached_attachments(&self) -> CoreResult<()> {
-        let Some((dir, cache)) = self.attachment_cache()? else {
+        let Some(dir) = self.attachment_cache_dir.clone() else {
             return Ok(());
         };
-        for cache_key in cache.clear_attachment_cache()? {
-            remove_cached_file(&dir, &cache_key);
+        if let Ok(Some((row_dir, cache))) = self.attachment_cache() {
+            if let Ok(cache_keys) = cache.clear_attachment_cache() {
+                for cache_key in cache_keys {
+                    remove_cached_file(&row_dir, &cache_key);
+                }
+            }
         }
-        Ok(())
+        sweep_attachment_cache_directory(&dir)
     }
 
     /// Evict least-recently-used copies until the row budget fits, deleting the
@@ -234,6 +246,40 @@ fn remove_cached_file(dir: &Path, cache_key: &str) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+}
+
+/// Remove every Core-owned entry in the attachment cache directory.
+///
+/// Works without opening the cache database, so it still runs after
+/// revocation has fenced/unlinked that database. A missing directory is
+/// already swept; any entry that could not be removed is an error.
+fn sweep_attachment_cache_directory(dir: &Path) -> CoreResult<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(CoreError::Unavailable(format!(
+                "could not read cached attachments for reset: {error}"
+            )))
+        }
+    };
+    let mut failed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let result = match entry.file_type() {
+            Ok(file_type) if file_type.is_dir() => std::fs::remove_dir_all(&path),
+            _ => std::fs::remove_file(&path),
+        };
+        if result.is_err() && path.exists() {
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        return Err(CoreError::Unavailable(format!(
+            "could not sweep {failed} cached attachment entries during reset"
+        )));
+    }
+    Ok(())
 }
 
 /// Create one private directory, tolerating an existing one.

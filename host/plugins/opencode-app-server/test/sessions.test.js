@@ -3,6 +3,7 @@ import { test } from 'node:test'
 
 import { ERROR } from '@whalerein/app-server-kit'
 
+import { createSessions } from '../src/sessions.js'
 import {
   addSession, assistantRow, createHarness, userRow,
 } from './harness.js'
@@ -171,6 +172,114 @@ test('two watches on one connection keep live.ended adjacent to run_phase', asyn
   await server.close()
 })
 
+function gatePermissionList(fake, state, wait) {
+  const original = fake.ctx.permission.list
+  fake.ctx.permission.list = async (args) => {
+    state.entered = true
+    await wait
+    return original.call(fake.ctx.permission, args)
+  }
+}
+
+function gateFormList(fake, state, wait) {
+  fake.ctx.form = {
+    list: async () => {
+      state.entered = true
+      await wait
+      return []
+    },
+  }
+}
+
+async function runWatchSetupRace({ priorRows, installGate, baseline, settledSeq }) {
+  const { fake, server, client, event, tick } = await createHarness()
+  addSession(fake, 'ses_1', priorRows)
+  const snapshot = await server.methods['session.history']({ session_id: 'ses_1' })
+  assert.equal(snapshot.head_seq, baseline)
+
+  let releaseGate
+  const gate = new Promise(resolve => { releaseGate = resolve })
+  const state = { entered: false }
+  installGate(fake, state, gate)
+
+  // The client opens a live watch; watch setup snapshots messages and then
+  // pauses in a slow native hydration call (permission.list / form.list).
+  const watching = server.methods['session.watch']({ session_id: 'ses_1' }, client)
+  for (let index = 0; index < 100 && !state.entered; index += 1) await tick()
+  assert.equal(state.entered, true, 'watch setup paused in native hydration')
+
+  // A complete turn commits while watch setup is still waiting.
+  const pendingEvents = [
+    server.handleEvent({ type: 'session.execution.started', data: { sessionID: 'ses_1' } }),
+    server.handleEvent({ type: 'session.step.started', data: { sessionID: 'ses_1', assistantMessageID: 'msg_a1' } }),
+  ]
+  fake.appendMessage('ses_1', assistantRow('msg_a1', { text: 'final answer' }))
+  pendingEvents.push(
+    server.handleEvent({ type: 'session.step.ended', data: { sessionID: 'ses_1', assistantMessageID: 'msg_a1', finish: 'stop' } }),
+    server.handleEvent({ type: 'session.execution.succeeded', data: { sessionID: 'ses_1' } }),
+  )
+  await tick()
+  releaseGate()
+  const watched = await watching
+  await Promise.all(pendingEvents)
+  await tick()
+
+  assert.equal(watched.baseline_seq, baseline)
+  const scoped = client.notifications.filter(entry => entry.params.watch_id === watched.watch_id)
+  const batches = scoped.filter(entry => entry.method === 'history.batch')
+  assert.equal(batches[0].params.cursor, `seq:${baseline}`)
+  assert.deepEqual(batches[0].params.messages, [])
+  const settled = batches.slice(1).flatMap(entry => entry.params.messages ?? [])
+  assert.deepEqual(settled.map(message => message.message_id), ['msg_a1'])
+  assert.equal(batches[1].params.cursor, `seq:${settledSeq}`)
+  assert.ok(!scoped.some(entry => entry.method === 'session.gap'))
+
+  const endedIndex = scoped.findIndex(entry => entry.method === 'live.ended')
+  assert.ok(endedIndex >= 0, 'watch receives the turn end committed during setup')
+  const ended = scoped[endedIndex].params
+  assert.equal(ended.committed, true)
+  assert.equal(ended.attempt, 'msg_a1')
+  assert.equal(ended.committed_seq, settledSeq)
+  assert.equal(scoped[endedIndex + 1]?.method, 'run_phase')
+  assert.equal(scoped[endedIndex + 1].params.running, false)
+
+  // The next turn continues from the previous cursor without duplicates.
+  client.clear()
+  await event('session.execution.started', { sessionID: 'ses_1' })
+  await event('session.step.started', { sessionID: 'ses_1', assistantMessageID: 'msg_a2' })
+  fake.appendMessage('ses_1', assistantRow('msg_a2', { text: 'second answer' }))
+  await event('session.step.ended', { sessionID: 'ses_1', assistantMessageID: 'msg_a2', finish: 'stop' })
+  await event('session.execution.succeeded', { sessionID: 'ses_1' })
+  await tick()
+  const nextBatches = client.notifications.filter(entry => entry.method === 'history.batch')
+  assert.equal(nextBatches.length, 1)
+  assert.equal(nextBatches[0].params.from, `seq:${settledSeq}`)
+  assert.equal(nextBatches[0].params.cursor, `seq:${settledSeq + 1}`)
+  assert.deepEqual(nextBatches[0].params.messages.map(message => message.message_id), ['msg_a2'])
+  const nextEnded = client.notifications.find(entry => entry.method === 'live.ended')
+  assert.equal(nextEnded?.params.committed, true)
+  assert.equal(nextEnded?.params.attempt, 'msg_a2')
+  await server.close()
+}
+
+test('watch setup race with prior history preserves a turn committed during permission hydration', async () => {
+  await runWatchSetupRace({
+    priorRows: [userRow('msg_u1', 'hi')],
+    installGate: gatePermissionList,
+    baseline: 1,
+    settledSeq: 2,
+  })
+})
+
+test('watch setup race with empty history preserves a turn committed during form hydration', async () => {
+  await runWatchSetupRace({
+    priorRows: [],
+    installGate: gateFormList,
+    baseline: 0,
+    settledSeq: 1,
+  })
+})
+
 test('session.create validates cwd/workspace_id/preset and switches agent', async () => {
   const { fixture, fake, server } = await createHarness()
   const created = await server.methods['session.create']({ cwd: fixture.directory, preset: 'plan' })
@@ -190,6 +299,96 @@ test('session.create validates cwd/workspace_id/preset and switches agent', asyn
     error => error.code === ERROR.CREATE_PRESET_NOT_FOUND,
   )
   await server.close()
+})
+
+test('direct createSessions create validates explicit cwd without hasDirectory using the client default directory', async () => {
+  const createCalls = []
+  const sessions = createSessions({
+    client: {
+      directory: '/work/default',
+      sessionCreate: async (body, options) => {
+        createCalls.push({ body, options })
+        return { id: 'ses_direct', location: { directory: options?.cwd ?? '/work/default' } }
+      },
+    },
+  })
+  try {
+    const created = await sessions.methods['session.create']({ cwd: '/work/default' })
+    assert.deepEqual(created, { session_id: 'ses_direct', disposition: 'created' })
+    assert.deepEqual(createCalls[0], { body: {}, options: { cwd: '/work/default' } })
+
+    await assert.rejects(
+      sessions.methods['session.create']({ cwd: '/work/other' }),
+      error => error.code === ERROR.INVALID_PARAMS,
+    )
+    assert.equal(createCalls.length, 1)
+
+    const defaulted = await sessions.methods['session.create']({})
+    assert.deepEqual(defaulted, { session_id: 'ses_direct', disposition: 'created' })
+    assert.deepEqual(createCalls[1], { body: {}, options: undefined })
+  } finally {
+    sessions.close()
+  }
+})
+
+test('session.history enforces max_bytes on real large pages and continues without gaps or duplicates', async () => {
+  const { fake, server } = await createHarness()
+  const rows = []
+  for (let index = 0; index < 6; index += 1) {
+    rows.push(userRow(`msg_u${index}`, `question ${index}`))
+    rows.push(assistantRow(`msg_a${index}`, { text: `answer ${index} ` + 'x'.repeat(100_000) }))
+  }
+  addSession(fake, 'ses_large', rows)
+  addSession(fake, 'ses_small', [userRow('msg_su1', 'hi'), assistantRow('msg_sa1', { text: 'hello' })])
+  const maxBytes = 384 * 1024
+  const budget = Math.max(Math.floor(maxBytes * 4 / 5), 4 * 1024)
+  try {
+    const chunks = []
+    let cursor
+    let pages = 0
+    for (;;) {
+      const page = await server.methods['session.history']({
+        session_id: 'ses_large',
+        limit: 100,
+        ...(cursor === undefined ? {} : { cursor }),
+        max_bytes: maxBytes,
+      })
+      pages += 1
+      assert.ok(Buffer.byteLength(JSON.stringify(page.messages)) <= budget, `page ${pages} messages within budget`)
+      assert.ok(Buffer.byteLength(JSON.stringify(page)) <= maxBytes, `page ${pages} response within max_bytes`)
+      assert.equal(page.head_seq, 12)
+      assert.ok(page.messages.length > 0)
+      chunks.push(page.messages.map(message => message.message_id))
+      if (!page.has_more) {
+        assert.equal(Object.hasOwn(page, 'next_cursor'), false)
+        break
+      }
+      assert.equal(typeof page.next_cursor, 'string')
+      cursor = page.next_cursor
+      assert.ok(pages < 20, 'pagination must advance')
+    }
+    assert.ok(pages > 1)
+    assert.deepEqual(chunks.reverse().flat(), rows.map(row => row.id))
+
+    for (const invalid of [-5, 'not-a-number', 1.5]) {
+      await assert.rejects(
+        server.methods['session.history']({ session_id: 'ses_large', max_bytes: invalid }),
+        error => error.code === ERROR.INVALID_PARAMS,
+      )
+    }
+
+    // max_bytes=0 means no caller byte trim; small histories are unchanged by a budget.
+    const unbounded = await server.methods['session.history']({ session_id: 'ses_large', limit: 100, max_bytes: 0 })
+    assert.equal(unbounded.messages.length, 12)
+    assert.equal(unbounded.has_more, false)
+    const plainSmall = await server.methods['session.history']({ session_id: 'ses_small', limit: 100 })
+    const budgetSmall = await server.methods['session.history']({ session_id: 'ses_small', limit: 100, max_bytes: maxBytes })
+    assert.deepEqual(budgetSmall, plainSmall)
+    assert.deepEqual(budgetSmall.messages.map(message => message.message_id), ['msg_su1', 'msg_sa1'])
+    assert.equal(budgetSmall.has_more, false)
+  } finally {
+    await server.close()
+  }
 })
 
 test('session.send validates content/mode/expected_turn, calls ctx.session.prompt, and session.cancel interrupts', async () => {

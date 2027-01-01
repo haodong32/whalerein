@@ -115,6 +115,19 @@ pub struct RpcError {
     pub data: Option<Value>,
 }
 
+/// Synthetic client-side error returned when a native reply arrived but had to
+/// be discarded for exceeding the 16 MiB frame limit. The native side executed
+/// the request; this is not a native JSON-RPC rejection, so mutations must stay
+/// uncertain (retry-safe) instead of mapping this to a definite `Rejected`.
+pub(crate) const OVERSIZED_REPLY_CODE: i64 = -32000;
+pub(crate) const OVERSIZED_REPLY_MESSAGE: &str = "Codex reply exceeds frame limit";
+
+impl RpcError {
+    pub(crate) fn is_oversized_reply(&self) -> bool {
+        self.code == OVERSIZED_REPLY_CODE && self.message == OVERSIZED_REPLY_MESSAGE
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct InitializeResult {
     #[serde(rename = "codexHome")]

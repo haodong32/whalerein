@@ -253,13 +253,14 @@ final class ImageLightboxModel {
         return lines
     }
 
-    /// Fills in the pixel dimensions once the page image has decoded. The view
-    /// reports the decoded bitmap size; the model stays free of UIKit.
+    /// Fills in missing pixel dimensions once the page image has decoded. The
+    /// view reports the decoded bitmap size, which is bounded to the display
+    /// pixel budget and can be smaller than the source file; dimensions Core
+    /// already supplied are authoritative and are never overwritten. The model
+    /// stays free of UIKit.
     func recordPixelSize(width: Int, height: Int, at target: Int) {
         guard items.indices.contains(target), width > 0, height > 0 else { return }
-        guard items[target].pixelWidth != width || items[target].pixelHeight != height else {
-            return
-        }
+        guard items[target].pixelWidth == nil, items[target].pixelHeight == nil else { return }
         items[target].pixelWidth = width
         items[target].pixelHeight = height
     }

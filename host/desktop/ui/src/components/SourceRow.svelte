@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Button, Switch } from '@whalerein/ui';
   import { ContextMenu } from 'bits-ui';
-  import type { Snippet } from 'svelte';
+  import { untrack, type Snippet } from 'svelte';
   import { bridge, type AgentIncarnation } from '../lib/bridge';
   import { agentStatusLabel, formatUptime, plainDetail, type Agent } from '../lib/format';
   import { copyText } from '../lib/desktop';
@@ -71,10 +71,15 @@
   let incarnation = $state<AgentIncarnation | null>(null);
   let detailsRequest = 0;
 
-  const endpointLabel = $derived(incarnation?.endpoint || agent.profile || 'Local endpoint');
+  const endpointLabel = $derived(
+    agent.status === 'ready' && incarnation?.endpoint
+      ? incarnation.endpoint
+      : agent.profile || 'Local endpoint'
+  );
   const runtimeMeta = $derived.by(() => {
+    if (agent.status !== 'ready') return status;
     if (loadingDetails) return 'Loading runtime details…';
-    if (!incarnation) return agent.status === 'ready' ? 'Attached' : status;
+    if (!incarnation) return 'Attached';
     const parts: string[] = [];
     if (incarnation.startedAtUnixMs) {
       const secs = Math.max(0, Math.floor((Date.now() - incarnation.startedAtUnixMs) / 1000));
@@ -86,19 +91,63 @@
     return parts.join(' · ') || 'Attached';
   });
 
-  async function toggleDetails() {
-    expanded = !expanded;
-    if (!expanded || !agent.agentId) return;
+  let loadedAgentId: string | null = null;
+
+  function resetDetails() {
+    detailsRequest += 1;
+    loadingDetails = false;
+    incarnation = null;
+    loadedAgentId = null;
+  }
+
+  async function loadDetails(agentId: string) {
     const req = ++detailsRequest;
-    loadingDetails = true;
+    const isSameLoaded = loadedAgentId === agentId && incarnation !== null;
+    if (!isSameLoaded) loadingDetails = true;
     try {
-      const result = await bridge.ownerAgentIncarnation(agent.agentId);
-      if (detailsRequest === req) incarnation = result;
+      const result = await bridge.ownerAgentIncarnation(agentId);
+      if (detailsRequest === req) {
+        incarnation = result;
+        loadedAgentId = agentId;
+      }
     } catch {
-      if (detailsRequest === req) incarnation = null;
+      if (detailsRequest === req) {
+        incarnation = null;
+        loadedAgentId = null;
+      }
     } finally {
       if (detailsRequest === req) loadingDetails = false;
     }
+  }
+
+  // Expanded details describe the current incarnation/endpoint. Re-read them
+  // whenever the parent's Agent projection changes while the panel is open
+  // (failure, restart/new incarnation, or an agentId change) and clear stale
+  // facts immediately when the row is no longer ready. When the same ready
+  // agentId refreshes on the 2-second poll, update in place without wiping the
+  // displayed details to a loading placeholder. `untrack` keeps the fetch
+  // state writes from retriggering this effect.
+  $effect(() => {
+    if (!expanded) {
+      untrack(resetDetails);
+      return;
+    }
+    const current = agent;
+    const agentId = current.agentId;
+    const ready = current.status === 'ready';
+    untrack(() => {
+      if (!agentId || !ready) {
+        resetDetails();
+        return;
+      }
+      if (loadedAgentId !== agentId) resetDetails();
+      void loadDetails(agentId);
+    });
+  });
+
+  function toggleDetails() {
+    expanded = !expanded;
+    if (!expanded) resetDetails();
   }
 </script>
 

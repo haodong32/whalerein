@@ -90,37 +90,103 @@ impl AppController {
             }
         });
         // The document carries the draft text plus the attachment metadata, so
-        // one write keeps the persisted composer consistent.
+        // one write keeps the persisted composer consistent. The write carries
+        // a monotone revision and repairs itself if a newer revision lands
+        // while it is in flight (see `persist_draft_target`).
         self.persist_draft_document(session).await;
         Ok(())
     }
 
     pub(super) async fn clear_draft(&self, session: &SessionRef) -> AppResult<()> {
+        enum ClearWrite {
+            Current {
+                revision: u64,
+                target: DraftPersistTarget,
+                propagate_error: bool,
+            },
+            NotCurrent {
+                revision: u64,
+            },
+        }
         let generation = self.result_generation_for(session);
-        let current_has_attachments = self.shared.mutate_mut(|state| {
+        let write = self.shared.mutate_mut(|state| {
             if generation
                 .is_some_and(|generation| state.conversation.is_current(generation, session))
             {
                 state.conversation.clear_draft();
-                Some(!state.conversation.draft_attachments().is_empty())
+                let document = state.conversation.draft_document();
+                if document.local_uploads.is_empty() && document.remote_refs.is_empty() {
+                    let revision = self
+                        .shared
+                        .record_draft_change_locked(session, DraftPersistTarget::Clear);
+                    ClearWrite::Current {
+                        revision,
+                        target: DraftPersistTarget::Clear,
+                        propagate_error: true,
+                    }
+                } else {
+                    let target = DraftPersistTarget::Document(document);
+                    let revision = self
+                        .shared
+                        .record_draft_change_locked(session, target.clone());
+                    ClearWrite::Current {
+                        revision,
+                        target,
+                        propagate_error: false,
+                    }
+                }
             } else {
-                None
+                // If `ClearDraft` raced behind `CloseConversation`, never wipe
+                // persisted attachments — only clear the text field.
+                let revision = self.shared.record_draft_change_locked(
+                    session,
+                    DraftPersistTarget::ClearTextPreservingAttachments,
+                );
+                ClearWrite::NotCurrent { revision }
             }
         });
-        match current_has_attachments {
-            Some(true) => {
-                self.persist_draft_document(session).await;
-            }
-            Some(false) => {
-                self.shared
-                    .backend
-                    .clear_draft(&session.key())
+        match write {
+            ClearWrite::Current {
+                revision,
+                target,
+                propagate_error,
+            } => {
+                self.persist_draft_target(session, revision, target, propagate_error)
                     .await
                     .map_err(AppError::from)?;
             }
-            None => {
-                // If `ClearDraft` raced behind `CloseConversation`, never wipe
-                // persisted attachments — only clear the text field.
+            ClearWrite::NotCurrent { revision } => {
+                self.persist_draft_target(
+                    session,
+                    revision,
+                    DraftPersistTarget::ClearTextPreservingAttachments,
+                    true,
+                )
+                .await
+                .map_err(AppError::from)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Persist one desired draft target through the backend.
+    ///
+    /// `ClearTextPreservingAttachments` mirrors the post-close `ClearDraft`
+    /// rule: only the text is cleared, attachments already on disk survive.
+    async fn write_draft_target(
+        &self,
+        session: &SessionRef,
+        target: &DraftPersistTarget,
+    ) -> CoreResult<()> {
+        match target {
+            DraftPersistTarget::Document(document) => {
+                self.shared
+                    .backend
+                    .save_draft_document(&session.key(), document)
+                    .await
+            }
+            DraftPersistTarget::Clear => self.shared.backend.clear_draft(&session.key()).await,
+            DraftPersistTarget::ClearTextPreservingAttachments => {
                 let existing = self
                     .shared
                     .backend
@@ -139,39 +205,89 @@ impl AppController {
                         return Ok(());
                     }
                 }
-                self.shared
-                    .backend
-                    .clear_draft(&session.key())
-                    .await
-                    .map_err(AppError::from)?;
+                self.shared.backend.clear_draft(&session.key()).await
             }
         }
-        Ok(())
+    }
+
+    /// Latest-wins draft writer.
+    ///
+    /// Writes the newest recorded target. If a newer revision is recorded
+    /// while this write is in flight (the backend call completed last with an
+    /// older captured document), loop and write the new latest target instead
+    /// of returning with stale text/metadata on disk. Plain backend write
+    /// failures keep the existing best-effort semantics: a failed initial
+    /// `SaveDraft` write is swallowed, while an explicit `ClearDraft` clear
+    /// still surfaces its own clear error.
+    async fn persist_draft_target(
+        &self,
+        session: &SessionRef,
+        revision: u64,
+        target: DraftPersistTarget,
+        propagate_initial_error: bool,
+    ) -> CoreResult<()> {
+        let Some((latest_revision, latest_target)) = self.shared.latest_draft_write(session) else {
+            return Ok(());
+        };
+        let (mut write_revision, mut write_target, mut initial_attempt) =
+            if latest_revision == revision {
+                (revision, target, true)
+            } else {
+                // A newer intent was already recorded before this write began:
+                // writing the stale target would be pure last-writer damage.
+                (latest_revision, latest_target, false)
+            };
+        loop {
+            if let Err(error) = self.write_draft_target(session, &write_target).await {
+                if initial_attempt && propagate_initial_error {
+                    return Err(error);
+                }
+                return Ok(());
+            }
+            initial_attempt = false;
+            let Some((latest_revision, latest_target)) = self.shared.latest_draft_write(session)
+            else {
+                return Ok(());
+            };
+            if latest_revision == write_revision {
+                return Ok(());
+            }
+            // A newer draft intent was accepted while this older write was in
+            // flight. Write that latest target now so the last backend write
+            // for this session is always the newest coherent document.
+            write_revision = latest_revision;
+            write_target = latest_target;
+        }
     }
 
     /// Persist the current draft document for one session.
     ///
+    /// Captures text + attachment metadata under the state lock together with a
+    /// fresh monotone revision, so ordering matches the in-memory draft order.
     /// Best effort: a failed draft write never fails the user action that
     /// produced it, exactly like the text-only draft path.
     pub(super) async fn persist_draft_document(&self, session: &SessionRef) {
         let generation = self.result_generation_for(session);
-        let document = {
+        let record = {
             let state = self.shared.state.lock().expect("app state");
             if generation
                 .is_some_and(|generation| state.conversation.is_current(generation, session))
             {
-                Some(state.conversation.draft_document())
+                let document = state.conversation.draft_document();
+                let target = DraftPersistTarget::Document(document);
+                let revision = self
+                    .shared
+                    .record_draft_change_locked(session, target.clone());
+                Some((revision, target))
             } else {
                 None
             }
         };
-        let Some(document) = document else {
+        let Some((revision, target)) = record else {
             return;
         };
         let _ = self
-            .shared
-            .backend
-            .save_draft_document(&session.key(), &document)
+            .persist_draft_target(session, revision, target, false)
             .await;
     }
 
@@ -218,13 +334,22 @@ impl AppController {
                 .composer_input_seq
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                 + 1;
-            let presentation = state.conversation.snapshot().connection_presentation;
+            // Cheap O(1) projection: typing must not clone the transcript just
+            // to read the connection presentation.
+            let presentation = state.conversation.connection_presentation();
             let catalog = state.conversation.completion_catalog().to_vec();
-            let workspace_root = state
-                .session_list
-                .visible_row(&session.host_id, &session.session_id)
-                .map(|row| row.cwd.clone())
-                .filter(|cwd| !cwd.is_empty());
+            // The visible-row filter walk is only needed to scope an `@`
+            // workspace search; plain text/cursor typing returns before using
+            // it and must stay O(1) in the session inventory size.
+            let workspace_root = if is_at_trigger {
+                state
+                    .session_list
+                    .visible_row(&session.host_id, &session.session_id)
+                    .map(|row| row.cwd.clone())
+                    .filter(|cwd| !cwd.is_empty())
+            } else {
+                None
+            };
             let known_can_browse = state.conversation.can_browse_host();
             let offline = is_confirmed_offline(&presentation);
             // Treat every live `@` trigger as loading until capability + search
@@ -503,14 +628,36 @@ impl AppController {
     /// Remove one draft attachment or remote reference.
     pub(super) async fn remove_draft_item(&self, id: &str) -> AppResult<()> {
         let (session, generation) = self.session_scope()?;
-        let (removed, snapshots) = self.shared.mutate(|state| {
-            state.conversation.is_current(generation, &session)
-                && state.conversation.remove_draft_item(id)
+        let ((removed, orphaned_uploads), snapshots) = self.shared.mutate(|state| {
+            if !state.conversation.is_current(generation, &session) {
+                return (false, Vec::new());
+            }
+            let (removed, removed_uploads) = state.conversation.remove_draft_item_with_uploads(id);
+            if !removed {
+                return (false, Vec::new());
+            }
+            // The user explicitly removed this chip. Its staging bytes are
+            // private user content copied only for the live draft, so release
+            // them now unless a durable outbox entry (in-flight upload,
+            // accepted-awaiting-echo, or failed/resend bubble) still owns the
+            // same staging/thumbnail path. Remote-ref chips yield no local
+            // uploads, so removing one never touches another chip's files.
+            let orphans: Vec<_> = removed_uploads
+                .into_iter()
+                .filter(|upload| {
+                    !state.outbox.references_staging_path(&upload.staging_path)
+                        && !upload.thumbnail_path.as_deref().is_some_and(|thumbnail| {
+                            state.outbox.references_staging_path(thumbnail)
+                        })
+                })
+                .collect();
+            (true, orphans)
         });
         self.shared.publish(snapshots, Vec::new());
         if !removed {
             return Err(AppError::new(ErrorCode::NotFound));
         }
+        delete_staged_uploads(&orphaned_uploads);
         self.persist_draft_document(&session).await;
         Ok(())
     }
@@ -620,6 +767,17 @@ impl AppController {
                         &agents,
                         true,
                     );
+                    if state.session_list.page_is_current(host_id, token, true) {
+                        // A load-more page is as authoritative as page one for
+                        // every Host summary it carries: resolve the accepted
+                        // running hold from the Host's own `running` value.
+                        for summary in &list.sessions {
+                            state.outbox.clear_accepted_host_sync(&SessionRef::new(
+                                host_id,
+                                &summary.session_id,
+                            ));
+                        }
+                    }
                 });
                 Ok(())
             }
@@ -678,7 +836,7 @@ impl AppController {
         // while another conversation was current) can dispatch as soon as its
         // submitting conversation reopens, without waiting for the baseline or
         // the command lane.
-        self.claim_reopened_carried_stop(session, generation);
+        self.claim_reopened_carried_stop(session, generation).await;
         let key = session.key();
         let (title, agent_name, agent_origin, seen_at, running) = {
             let state = self.shared.state.lock().expect("app state");
@@ -734,31 +892,64 @@ impl AppController {
         // observation starts. An offline Agent therefore opens instantly.
         if let Ok(Some(messages)) = self.shared.backend.load_cached_history(&key).await {
             if !messages.is_empty() {
-                let (retired_ids, retired_uploads) = self.shared.mutate_mut(|state| {
-                    if !state.conversation.is_current(generation, session) {
-                        return (Vec::new(), Vec::new());
-                    }
-                    state.conversation.apply_cached_history(&messages);
-                    let retired = state
-                        .outbox
-                        .retire_committed_for_session(session, &messages);
-                    let mut ids = Vec::with_capacity(retired.len());
-                    let mut uploads = Vec::new();
-                    for entry in retired {
-                        ids.push(entry.client_id);
-                        for upload in entry.attachments.local_uploads {
-                            if !state.outbox.references_staging_path(&upload.staging_path) {
-                                uploads.push(upload);
+                let has_cache_dir = self.shared.backend.attachment_cache_dir().is_some();
+                let (retired_ids, sent_upload_seeds, retired_uploads) =
+                    self.shared.mutate_mut(|state| {
+                        if !state.conversation.is_current(generation, session) {
+                            return (Vec::new(), Vec::new(), Vec::new());
+                        }
+                        state.conversation.apply_cached_history(&messages);
+                        let retired = state
+                            .outbox
+                            .retire_committed_for_session(session, &messages);
+                        if !retired.is_empty() {
+                            // The cached baseline is proof for these entries:
+                            // heal hydrated pending / phantom failed bubbles and
+                            // converge the command banner in the same transition.
+                            state
+                                .conversation
+                                .reconcile_outbox_commits(&retired, &messages);
+                        }
+                        let ids: Vec<String> = retired
+                            .iter()
+                            .map(|retired| retired.entry.client_id.clone())
+                            .collect();
+                        // A retired accepted entry's staged photos must seed
+                        // Core's attachment cache BEFORE their staging files
+                        // are released; deleting first loses the local copy.
+                        let mut seeds = Vec::new();
+                        if has_cache_dir && !retired.is_empty() {
+                            seeds = state
+                                .conversation
+                                .take_sent_upload_seeds_for_retired(&retired, &messages);
+                        }
+                        let seeded_paths: std::collections::HashSet<&str> = seeds
+                            .iter()
+                            .map(|(upload, _, _, _)| upload.staging_path.as_str())
+                            .collect();
+                        let mut uploads = Vec::new();
+                        for retired in &retired {
+                            for upload in &retired.entry.attachments.local_uploads {
+                                if seeded_paths.contains(upload.staging_path.as_str()) {
+                                    continue;
+                                }
+                                if state.outbox.references_staging_path(&upload.staging_path) {
+                                    continue;
+                                }
+                                uploads.push(upload.clone());
                             }
                         }
-                    }
-                    (ids, uploads)
-                });
+                        (ids, seeds, uploads)
+                    });
                 for client_id in retired_ids {
                     let _ = self.shared.backend.delete_outbox_entry(&client_id).await;
                 }
+                if !sent_upload_seeds.is_empty() {
+                    self.shared
+                        .seed_sent_uploads_into_attachment_cache(session, sent_upload_seeds);
+                }
                 delete_staged_uploads(&retired_uploads);
-                self.claim_reopened_carried_stop(session, generation);
+                self.claim_reopened_carried_stop(session, generation).await;
             }
         }
         let capabilities = self
@@ -890,18 +1081,30 @@ impl AppController {
 
     pub(super) async fn load_older_history(&self) -> AppResult<()> {
         let (session, generation) = self.session_scope()?;
-        let continuation = {
-            let state = self.shared.state.lock().expect("app state");
-            if state.conversation.history_window_capped() {
-                // The window is at its memory budget; requesting another page
-                // would either be refused or splice a gap across the trimmed
-                // head. Reopening the conversation restores paging.
-                return Ok(());
-            }
-            state.conversation.history_continuation()
+        // Capture the continuation and open the request fence in the same
+        // transition, so a replacement/cached reload that lands while the RPC
+        // is in flight invalidates this token instead of letting the late page
+        // splice onto the new window.
+        let ((continuation, _request_token), snapshots) =
+            self.shared
+                .mutate(|state| -> (Option<(Option<String>, u64)>, ()) {
+                    if !state.conversation.is_current(generation, &session) {
+                        return (None, ());
+                    }
+                    if state.conversation.history_window_capped() {
+                        // The window is at its memory budget; requesting another
+                        // page would either be refused or splice a gap across the
+                        // trimmed head. Reopening the conversation restores paging.
+                        return (None, ());
+                    }
+                    let continuation = state.conversation.history_continuation();
+                    let token = state.conversation.begin_older_history();
+                    (Some((continuation, token)), ())
+                });
+        let Some((continuation, token)) = continuation else {
+            return Ok(());
         };
-        self.shared
-            .update_conversation_quiet(generation, &session, |conv| conv.begin_older_history());
+        self.shared.publish(snapshots, Vec::new());
         match self
             .shared
             .backend
@@ -909,19 +1112,31 @@ impl AppController {
             .await
         {
             Ok(page) => {
-                self.shared
-                    .update_conversation_quiet(generation, &session, |conv| {
-                        conv.apply_older_page(&page);
-                    });
+                let (_, snapshots) = self.shared.mutate(|state| {
+                    if state.conversation.is_current(generation, &session) {
+                        state.conversation.apply_older_page(token, &page);
+                    }
+                });
+                self.shared.publish(snapshots, Vec::new());
                 Ok(())
             }
             Err(error) => {
                 let error = AppError::from(error);
-                self.shared
-                    .update_conversation_quiet(generation, &session, |conv| {
-                        conv.fail_older_history(error.clone());
-                    });
-                Err(error)
+                let (applied, snapshots) = self.shared.mutate(|state| {
+                    if state.conversation.is_current(generation, &session) {
+                        state.conversation.fail_older_history(token, error.clone())
+                    } else {
+                        false
+                    }
+                });
+                self.shared.publish(snapshots, Vec::new());
+                if applied {
+                    Err(error)
+                } else {
+                    // A superseded older-page read (or an invalidated window)
+                    // must not surface its failure over the replacement state.
+                    Ok(())
+                }
             }
         }
     }
@@ -946,7 +1161,7 @@ impl AppController {
             .update_conversation_quiet(generation, &session, |conv| {
                 conv.apply_cached_history(&messages);
             });
-        self.claim_reopened_carried_stop(&session, generation);
+        self.claim_reopened_carried_stop(&session, generation).await;
         Ok(())
     }
 
@@ -1412,6 +1627,8 @@ impl AppController {
         let now = self.shared.clock.now_unix_ms();
         let operation_id = crate::api::Core::new_command_id();
         let resend_item = resend.as_ref().and_then(|resend| resend.item_id.clone());
+        let mut draft_clear: Option<(u64, DraftPersistTarget)> = None;
+        let shared = &self.shared;
         let submitted = self.shared.mutate_mut(
             |state| -> AppResult<(
                 String,
@@ -1440,12 +1657,25 @@ impl AppController {
                     // and must never clear a draft the user is still editing.
                     state.conversation.clear_draft();
                     state.conversation.clear_draft_attachments();
+                    // The draft rows are being cleared for sending; record the
+                    // clear as the newest draft intent under the same state
+                    // lock so an older in-flight SaveDraft cannot resurrect
+                    // the sent text afterwards.
+                    let revision =
+                        shared.record_draft_change_locked(session, DraftPersistTarget::Clear);
+                    draft_clear = Some((revision, DraftPersistTarget::Clear));
                 }
                 let queued_behind_turn =
                     delivery == AppDeliveryChoice::Queue && state.conversation.running();
                 state
                     .conversation
                     .sync_client_counter(state.outbox.max_sequence());
+                // Snapshot the committed user messages already visible before
+                // this submission. A later history/cache baseline may only
+                // retire this entry on content for messages that are new
+                // relative to this snapshot; an older same-text message (or an
+                // earlier attachment message) is never proof for this send.
+                let baseline_user_ids = state.conversation.baseline_user_messages();
                 let client_id = state.conversation.begin_send_with_attachments(
                     text,
                     &attachments,
@@ -1473,6 +1703,7 @@ impl AppController {
                     stop_dispatched: false,
                     queued_behind_turn,
                     accepted_pending_host_sync: false,
+                    baseline_user_ids,
                 };
                 state.outbox.upsert(outbox_entry.clone());
                 Ok((client_id, attachments, outbox_entry, queued_behind_turn))
@@ -1483,8 +1714,10 @@ impl AppController {
             Err(error) => return Err(error),
         };
         let _ = self.shared.backend.save_outbox_entry(&outbox_entry).await;
-        if explicit_send {
-            let _ = self.shared.backend.clear_draft(&session.key()).await;
+        if let Some((revision, target)) = draft_clear {
+            let _ = self
+                .persist_draft_target(session, revision, target, false)
+                .await;
         }
         match self
             .shared
@@ -1538,6 +1771,14 @@ impl AppController {
                     if state.conversation.session() == Some(session)
                         && state.conversation.accepts_send_receipt(&client_id)
                     {
+                        // A live committed echo may already have settled this
+                        // submission while its command receipt was still in
+                        // flight. In that case the outbox entry must be retired
+                        // (or deleted if not yet retired), never retained as a
+                        // stranded Accepted row waiting for an echo that has
+                        // already been applied.
+                        let live_settled_before_receipt =
+                            accepted && state.conversation.send_settled_by_commit(&client_id);
                         state.conversation.apply_send_receipt(&client_id, &handle);
                         if !accepted
                             && explicit_send
@@ -1570,13 +1811,33 @@ impl AppController {
                         let status = state.conversation.command_status();
                         // The accepted receipt is the proof; claim the deferred
                         // stop in the same transition as the receipt application.
-                        let claimed = state.conversation.claim_deferred_interrupt()
-                            || (accepted && state.outbox.claim_interrupt(&client_id));
+                        // Both owners are consumed and persisted: the
+                        // conversation clears its transient flags, and the
+                        // durable outbox records that its stop was dispatched,
+                        // so a later reopen cannot replay it from the accepted
+                        // entry.
+                        let conversation_claimed = state.conversation.claim_deferred_interrupt()
+                            || state.conversation.take_carried_deferred_stop(
+                                session,
+                                Some(&client_id),
+                                None,
+                            );
+                        let outbox_claimed = accepted && state.outbox.claim_interrupt(&client_id);
+                        let claimed = conversation_claimed || outbox_claimed;
                         // Update durable outbox entry.
                         if accepted {
                             if delivery == AppDeliveryChoice::Queue {
                                 if state.outbox.remove(&client_id).is_some() {
                                     outbox_delete.push(client_id.clone());
+                                }
+                            } else if live_settled_before_receipt {
+                                // The live commit already proved this send and
+                                // seeded its uploads; the later receipt only
+                                // settles the command lane.
+                                if let Some(removed) = state.outbox.remove(&client_id) {
+                                    outbox_delete.push(client_id.clone());
+                                    extra_uploads_to_delete
+                                        .extend(removed.attachments.local_uploads);
                                 }
                             } else {
                                 let (updated, evicted) = state.outbox.mark_accepted(
@@ -1584,11 +1845,12 @@ impl AppController {
                                     Some(handle.command_id.clone()).filter(|id| !id.is_empty()),
                                     handle.message_id.clone(),
                                 );
-                                outbox_save = if !has_cache_dir {
-                                    state.outbox.clear_local_uploads(&client_id).or(updated)
-                                } else {
-                                    updated
-                                };
+                                if !has_cache_dir {
+                                    state.outbox.clear_local_uploads(&client_id);
+                                }
+                                // Persist the post-claim entry (disarmed and
+                                // stop-dispatched), never the pre-claim clone.
+                                outbox_save = state.outbox.entry_clone(&client_id).or(updated);
                                 for entry in evicted {
                                     outbox_delete.push(entry.client_id);
                                     extra_uploads_to_delete.extend(entry.attachments.local_uploads);
@@ -1622,7 +1884,7 @@ impl AppController {
                                 .conversation
                                 .take_send_attachments(&client_id)
                                 .local_uploads;
-                            if has_cache_dir {
+                            if has_cache_dir && !live_settled_before_receipt {
                                 state.conversation.remember_sent_uploads(uploads)
                             } else {
                                 uploads
@@ -1687,12 +1949,21 @@ impl AppController {
                                 );
                             }
                         }
-                        if state.conversation.take_carried_deferred_stop(
+                        let carried_claimed = state.conversation.take_carried_deferred_stop(
                             session,
                             Some(&client_id),
                             None,
-                        ) || state.outbox.claim_interrupt(&client_id)
-                        {
+                        );
+                        let outbox_claimed = state.outbox.claim_interrupt(&client_id);
+                        if carried_claimed || outbox_claimed {
+                            // The durable entry must persist the consumed stop
+                            // even when the carried conversation proof claimed
+                            // it, otherwise reopening before the echo would
+                            // hydrate the armed flag and dispatch a second
+                            // interrupt RPC.
+                            if let Some(entry) = state.outbox.entry_clone(&client_id) {
+                                outbox_save = Some(entry);
+                            }
                             let generation = if state.conversation.session() == Some(session) {
                                 state.conversation.generation()
                             } else {
@@ -1837,6 +2108,9 @@ impl AppController {
                     if !state
                         .conversation
                         .converge_send_after_live_commit(&client_id)
+                        && !state
+                            .conversation
+                            .converge_send_from_carried_proof(&client_id)
                     {
                         return None;
                     }
@@ -1984,7 +2258,7 @@ impl AppController {
     /// Persist a restored draft document (text + attachments) without losing
     /// attachments or overwriting a newer non-empty draft when `unconditional`
     /// is false.
-    async fn restore_persisted_draft_document(
+    pub(super) async fn restore_persisted_draft_document(
         &self,
         session: &SessionRef,
         text: &str,
@@ -1999,11 +2273,38 @@ impl AppController {
         if document.is_empty() {
             return;
         }
+        // Restore is a fallback for a draft that a failed send cleared. It may
+        // only become the newest draft intent while the latest recorded target
+        // is still a clear (or no draft write has been recorded yet). If any
+        // newer Document intent exists — a SaveDraft typed after the send
+        // cleared, or a freshly staged chip — that newer writer owns the disk
+        // draft and the older restore must be skipped, even if its disk read
+        // saw the pre-save empty state or `unconditional` was requested.
+        let record_restore = |target: DraftPersistTarget| -> Option<u64> {
+            let _state = self.shared.state.lock().expect("app state");
+            let newer_intent =
+                self.shared
+                    .latest_draft_write(session)
+                    .is_some_and(|(_, latest)| {
+                        !matches!(
+                            latest,
+                            DraftPersistTarget::Clear
+                                | DraftPersistTarget::ClearTextPreservingAttachments
+                        )
+                    });
+            if newer_intent {
+                None
+            } else {
+                Some(self.shared.record_draft_change_locked(session, target))
+            }
+        };
         if unconditional {
+            let target = DraftPersistTarget::Document(document);
+            let Some(revision) = record_restore(target.clone()) else {
+                return;
+            };
             let _ = self
-                .shared
-                .backend
-                .save_draft_document(&session.key(), &document)
+                .persist_draft_target(session, revision, target, false)
                 .await;
             return;
         }
@@ -2015,10 +2316,12 @@ impl AppController {
             .ok()
             .flatten();
         if existing.as_ref().is_none_or(DraftDocument::is_empty) {
+            let target = DraftPersistTarget::Document(document);
+            let Some(revision) = record_restore(target.clone()) else {
+                return;
+            };
             let _ = self
-                .shared
-                .backend
-                .save_draft_document(&session.key(), &document)
+                .persist_draft_target(session, revision, target, false)
                 .await;
         }
     }
@@ -2136,17 +2439,30 @@ impl AppController {
 
     /// Claim a carried stop proved by a reopened conversation's baseline and
     /// dispatch its interrupt. Returns true when an interrupt RPC was spawned.
-    fn claim_reopened_carried_stop(&self, session: &SessionRef, generation: u64) -> bool {
-        let (claimed, snapshots) = self.shared.mutate(|state| {
+    ///
+    /// The durable outbox arm is consumed and persisted in the same transition
+    /// as the dispatch so the later accepted send receipt can never claim the
+    /// same stop again for a second interrupt RPC.
+    async fn claim_reopened_carried_stop(&self, session: &SessionRef, generation: u64) -> bool {
+        let ((claimed, outbox_save), snapshots) = self.shared.mutate(|state| {
             if !state.conversation.is_current(generation, session) {
-                return false;
+                return (None, None);
             }
-            state
+            let Some(client_id) = state
                 .conversation
                 .claim_live_committed_carried_stop_for_current()
+            else {
+                return (None, None);
+            };
+            state.outbox.claim_interrupt(&client_id);
+            let outbox_save = state.outbox.entry_clone(&client_id);
+            (Some(client_id), outbox_save)
         });
-        if !claimed {
+        if claimed.is_none() {
             return false;
+        }
+        if let Some(entry) = outbox_save {
+            let _ = self.shared.backend.save_outbox_entry(&entry).await;
         }
         self.shared.publish(snapshots, Vec::new());
         self.spawn_deferred_interrupt(session, generation);
@@ -2186,7 +2502,9 @@ impl AppController {
             Err(error) => {
                 let error = AppError::from(error);
                 self.shared
-                    .update_conversation(generation, session, |conv| conv.fail_command(&error));
+                    .update_conversation(generation, session, |conv| {
+                        conv.fail_interrupt_command(&error);
+                    });
                 Err(error)
             }
         }
@@ -2197,12 +2515,17 @@ impl AppController {
         generation: u64,
         session: &SessionRef,
         handle: &CommandHandle,
+        command_token: u64,
     ) {
         let (status, snapshots) = self.shared.mutate(|state| {
             if !state.conversation.is_current(generation, session) {
                 return None;
             }
-            state.conversation.apply_command_receipt(handle);
+            // Only apply this auxiliary receipt if no newer send/interrupt
+            // claimed the shared banner while its RPC was in flight.
+            state
+                .conversation
+                .apply_auxiliary_receipt(command_token, handle);
             super::sync_conversation_session_list(state, session);
             Some(state.conversation.command_status())
         });
@@ -2252,16 +2575,13 @@ impl AppController {
         text: Option<&str>,
     ) -> AppResult<()> {
         let (session, generation) = self.session_scope()?;
-        if !self
-            .shared
-            .state
-            .lock()
-            .expect("app state")
-            .conversation
-            .queue_available()
-        {
-            return Err(AppError::new(ErrorCode::Unsupported));
-        }
+        let command_token = {
+            let mut state = self.shared.state.lock().expect("app state");
+            if !state.conversation.queue_available() {
+                return Err(AppError::new(ErrorCode::Unsupported));
+            }
+            state.conversation.begin_auxiliary_command()
+        };
         let action = core_queue_action(action);
         if matches!(action, PendingQueueAction::Edit) && text.is_none() {
             return Err(AppError::new(ErrorCode::InvalidInput));
@@ -2274,7 +2594,7 @@ impl AppController {
         {
             Ok(handle) => {
                 let failure = command_handle_failure(&handle);
-                self.apply_command_for(generation, &session, &handle);
+                self.apply_command_for(generation, &session, &handle, command_token);
                 let still_open = {
                     let state = self.shared.state.lock().expect("app state");
                     state.conversation.is_current(generation, &session)
@@ -2297,6 +2617,7 @@ impl AppController {
                         // in-flight refresh, so supersede it before failing.
                         let token = conv.begin_queue();
                         conv.fail_queue(token, error.clone());
+                        conv.fail_auxiliary_command(command_token, &error);
                     });
                 Err(error)
             }
@@ -2305,9 +2626,11 @@ impl AppController {
 
     pub(super) async fn resolve_approval(&self, approval_id: &str, approve: bool) -> AppResult<()> {
         let (session, generation) = self.session_scope()?;
-        let approval = {
-            let state = self.shared.state.lock().expect("app state");
-            state.conversation.approval(approval_id).cloned()
+        let (approval, command_token) = {
+            let mut state = self.shared.state.lock().expect("app state");
+            let approval = state.conversation.approval(approval_id).cloned();
+            let token = state.conversation.begin_auxiliary_command();
+            (approval, token)
         };
         let approval = approval.ok_or_else(|| AppError::new(ErrorCode::NotFound))?;
         if !approval
@@ -2338,7 +2661,9 @@ impl AppController {
                     if resolved {
                         state.conversation.remove_approval(approval_id);
                     }
-                    state.conversation.apply_command_receipt(&handle);
+                    state
+                        .conversation
+                        .apply_auxiliary_receipt(command_token, &handle);
                     let conv = state.conversation.snapshot();
                     super::sync_session_list_from_conversation(state, &session, &conv);
                     Some(state.conversation.command_status())
@@ -2361,6 +2686,10 @@ impl AppController {
             }
             Err(error) => {
                 let error = AppError::from(error);
+                self.shared
+                    .update_conversation(generation, &session, |conv| {
+                        conv.fail_auxiliary_command(command_token, &error);
+                    });
                 if matches!(
                     error.code,
                     ErrorCode::Conflict | ErrorCode::ApprovalDigestMismatch | ErrorCode::NotFound
@@ -2385,9 +2714,11 @@ impl AppController {
         answers: Vec<QuestionAnswerInput>,
     ) -> AppResult<()> {
         let (session, generation) = self.session_scope()?;
-        let batch = {
-            let state = self.shared.state.lock().expect("app state");
-            state.conversation.question_batch(batch_id)
+        let (batch, command_token) = {
+            let mut state = self.shared.state.lock().expect("app state");
+            let batch = state.conversation.question_batch(batch_id);
+            let token = state.conversation.begin_auxiliary_command();
+            (batch, token)
         };
         let batch = batch.ok_or_else(|| AppError::new(ErrorCode::NotFound))?;
         if !batch
@@ -2409,15 +2740,17 @@ impl AppController {
             .backend
             .answer_questions(&session.key(), &batch, answers)
             .await;
-        self.finish_question_mutation(generation, session, batch_id, result)
+        self.finish_question_mutation(generation, session, batch_id, result, command_token)
             .await
     }
 
     pub(super) async fn cancel_question(&self, batch_id: &str) -> AppResult<()> {
         let (session, generation) = self.session_scope()?;
-        let batch = {
-            let state = self.shared.state.lock().expect("app state");
-            state.conversation.question_batch(batch_id)
+        let (batch, command_token) = {
+            let mut state = self.shared.state.lock().expect("app state");
+            let batch = state.conversation.question_batch(batch_id);
+            let token = state.conversation.begin_auxiliary_command();
+            (batch, token)
         };
         let batch = batch.ok_or_else(|| AppError::new(ErrorCode::NotFound))?;
         if batch.phase_value() != Some(crate::api::QuestionPhase::Open) {
@@ -2428,7 +2761,7 @@ impl AppController {
             .backend
             .cancel_question(&session.key(), &batch)
             .await;
-        self.finish_question_mutation(generation, session, batch_id, result)
+        self.finish_question_mutation(generation, session, batch_id, result, command_token)
             .await
     }
 
@@ -2438,6 +2771,7 @@ impl AppController {
         session: SessionRef,
         batch_id: &str,
         result: Result<crate::api::CommandHandle, crate::CoreError>,
+        command_token: u64,
     ) -> AppResult<()> {
         match result {
             Ok(handle) => {
@@ -2450,7 +2784,9 @@ impl AppController {
                     if resolved {
                         state.conversation.remove_question(batch_id);
                     }
-                    state.conversation.apply_command_receipt(&handle);
+                    state
+                        .conversation
+                        .apply_auxiliary_receipt(command_token, &handle);
                     let conv = state.conversation.snapshot();
                     super::sync_session_list_from_conversation(state, &session, &conv);
                     Some(state.conversation.command_status())
@@ -2474,7 +2810,9 @@ impl AppController {
             Err(error) => {
                 let error = AppError::from(error);
                 self.shared
-                    .update_conversation(generation, &session, |conv| conv.fail_command(&error));
+                    .update_conversation(generation, &session, |conv| {
+                        conv.fail_auxiliary_command(command_token, &error);
+                    });
                 if matches!(error.code, ErrorCode::Conflict | ErrorCode::NotFound) {
                     if let Ok(questions) =
                         self.shared.backend.refresh_questions(&session.key()).await
@@ -2620,12 +2958,6 @@ async fn finish_load_sessions_shared(
                     );
                 }
                 for summary in &list.sessions {
-                    if summary.running {
-                        state.outbox.clear_accepted_host_sync(&SessionRef::new(
-                            host_id,
-                            &summary.session_id,
-                        ));
-                    }
                     if !summary.instance_id.is_empty() {
                         state.session_management.record_session_agent(
                             host_id,
@@ -2642,6 +2974,23 @@ async fn finish_load_sessions_shared(
                     agents,
                     false,
                 );
+                if state
+                    .session_list
+                    .page_is_current(host_id, page_token, false)
+                {
+                    // Any authoritative page observation resolves the accepted
+                    // running hold for the sessions it carries, whether the
+                    // Host reports the turn still running or already finished.
+                    // Otherwise a fast turn (or a cold-start page that never
+                    // saw `running == true`) would latch the row `Running`
+                    // forever and every later refresh would re-pin it.
+                    for summary in &list.sessions {
+                        state.outbox.clear_accepted_host_sync(&SessionRef::new(
+                            host_id,
+                            &summary.session_id,
+                        ));
+                    }
+                }
             });
             Ok(())
         }

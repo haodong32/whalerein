@@ -36,9 +36,35 @@ enum MessageDisplaySegment: Equatable, Identifiable {
 }
 
 enum MessageDisplaySegments {
+    /// Attachment segments for a user-authored row, in authored order.
+    ///
+    /// User bubbles keep text in their own padded block, so only attachment
+    /// blocks participate here. Committed raster images use the same inline
+    /// single/gallery presentation as assistant rows (automatic ensure →
+    /// hydrate → lightbox); non-image files and optimistic local attachments
+    /// (empty reference, not yet known to Core) stay on the attachment-card
+    /// path.
+    static func userAttachmentSegments(for blocks: [TimelineBlock]) -> [MessageDisplaySegment] {
+        let attachmentBlocks = blocks.filter {
+            if case .attachment = $0.payload { return true }
+            return false
+        }
+        return groupImageRuns(in: attachmentBlocks) { payload in
+            guard let attachment = InlineImageAttachment(payload) else { return false }
+            return attachment.isImage && !attachment.reference.isEmpty
+        }
+    }
+
     /// Groups `blocks` for display. Only consecutive image attachments merge;
     /// a text or file block always breaks the run.
     static func segments(for blocks: [TimelineBlock]) -> [MessageDisplaySegment] {
+        groupImageRuns(in: blocks, isInlineImage: InlineImageAttachmentSupport.isImage)
+    }
+
+    private static func groupImageRuns(
+        in blocks: [TimelineBlock],
+        isInlineImage: (BlockPayload) -> Bool
+    ) -> [MessageDisplaySegment] {
         var result: [MessageDisplaySegment] = []
         var run: [TimelineBlock] = []
 
@@ -53,7 +79,7 @@ enum MessageDisplaySegments {
         }
 
         for block in blocks {
-            if InlineImageAttachmentSupport.isImage(block.payload) {
+            if isInlineImage(block.payload) {
                 run.append(block)
                 continue
             }

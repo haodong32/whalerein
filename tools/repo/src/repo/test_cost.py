@@ -1,6 +1,7 @@
 """Advisory test scope and comparable local wall-time observations."""
 
 import math
+import os
 import platform
 import statistics
 import sys
@@ -13,10 +14,27 @@ HISTORY_LIMIT = 100
 SAMPLE_LIMIT = 5
 MAX_REPORT_BYTES = 8 * 1024 * 1024
 QUICK_TARGET_MS = 180_000
+AUTO_PARALLEL_TARGETS = frozenset({"integration", "chain", "native-dsh"})
 
 
 def environment():
     return {"platform": sys.platform, "machine": platform.machine()}
+
+
+def effective_parallel(target, request):
+    """Return the runner's actual shard count for one request.
+
+    Large integration targets auto-select ``min(4, cpu)`` shards when no
+    explicit ``--parallel`` or filter is given. History and the pre-run notice
+    must use this same effective value that the runner records in its report.
+    """
+    if request.parallel is not None:
+        return request.parallel
+    if request.list_only or request.only:
+        return 1
+    if request.suite == "integration" and target in AUTO_PARALLEL_TARGETS:
+        return min(4, max(1, os.cpu_count() or 1))
+    return 1
 
 
 def selection(configuration):
@@ -42,7 +60,9 @@ def historical_duration(root, request):
             key=lambda path: path.stat().st_mtime,
             reverse=True,
         )[:HISTORY_LIMIT]
-        wanted = selection(asdict(request))
+        wanted_config = asdict(request)
+        wanted_config["parallel"] = effective_parallel(request.group or request.suite, request)
+        wanted = selection(wanted_config)
         for path in candidates:
             try:
                 if path.stat().st_size > MAX_REPORT_BYTES:
@@ -94,11 +114,12 @@ def announce(root, request, out):
         if request.suite == "integration"
         else f"unit projects: {', '.join(request.projects)}"
     )
+    parallel = effective_parallel(request.group or request.suite, request)
     out.info(f"Test selection: {scope}")
     out.info(
         f"Mode: {'discovery' if request.list_only else 'execution'}; "
         f"case filter={'on' if request.only else 'off'}; "
-        f"coverage={'on' if request.coverage else 'off'}; parallel={request.parallel or 1}"
+        f"coverage={'on' if request.coverage else 'off'}; parallel={parallel}"
     )
     history = historical_duration(root, request)
     median = history["median_ms"]

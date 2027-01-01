@@ -107,12 +107,16 @@ struct MessageRowView: View {
         MessageDisplaySegments.segments(for: contentBlocks)
     }
 
-    private var userAttachments: [TimelineBlock] {
-        contentBlocks.filter { if case .attachment = $0.payload { return true }; return false }
+    /// Attachments in a user bubble, segmented like assistant rows: committed
+    /// raster images become inline images/galleries, files stay cards, and
+    /// optimistic local attachments stay on the card path.
+    private var userAttachmentSegments: [MessageDisplaySegment] {
+        MessageDisplaySegments.userAttachmentSegments(for: contentBlocks)
     }
 
     private var userRow: some View {
-        let hasContent = !fullText.isEmpty || !userAttachments.isEmpty
+        let attachmentSegments = userAttachmentSegments
+        let hasContent = !fullText.isEmpty || !attachmentSegments.isEmpty
         return Group {
             if hasContent || isUncertain || item.state == .failed {
                 HStack(alignment: .center, spacing: 2) {
@@ -124,10 +128,10 @@ struct MessageRowView: View {
                     }
                     if hasContent {
                         VStack(alignment: .leading, spacing: 8) {
-                            if !userAttachments.isEmpty {
+                            if !attachmentSegments.isEmpty {
                                 VStack(spacing: 6) {
-                                    ForEach(userAttachments) { block in
-                                        userAttachmentView(block)
+                                    ForEach(attachmentSegments) { segment in
+                                        userAttachmentSegmentView(segment)
                                     }
                                 }
                                 .padding(.horizontal, 8)
@@ -140,7 +144,7 @@ struct MessageRowView: View {
                                     .foregroundStyle(.primary)
                                     .textSelection(.enabled)
                                     .padding(.horizontal, 14)
-                                    .padding(.top, userAttachments.isEmpty ? 10 : 0)
+                                    .padding(.top, attachmentSegments.isEmpty ? 10 : 0)
                                     .padding(.bottom, 10)
                             }
                         }
@@ -152,6 +156,32 @@ struct MessageRowView: View {
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func userAttachmentSegmentView(_ segment: MessageDisplaySegment) -> some View {
+        switch segment {
+        case .imageGallery(let payloads):
+            InlineImageGalleryView(
+                bridge: bridge,
+                payloads: payloads,
+                hostId: hostId,
+                sessionId: sessionId
+            )
+        case .attachment(let block):
+            if let attachment = InlineImageAttachment(block.payload) {
+                InlineImageAttachmentView(
+                    bridge: bridge,
+                    attachment: attachment,
+                    hostId: hostId,
+                    sessionId: sessionId
+                )
+            } else {
+                userAttachmentView(block)
+            }
+        case .block(let block):
+            userAttachmentView(block)
         }
     }
 

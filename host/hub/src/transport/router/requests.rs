@@ -520,6 +520,25 @@ impl HostRouter {
                 )
             }
         };
+        // The transient query lane and the durable command lane are not
+        // interchangeable: reads, live observation and receipt-less path
+        // queries belong to QUERY, while control operations belong to COMMAND.
+        // Only the decrypted payload reveals which lane the caller actually
+        // used, so enforce the correspondence here, before device activity,
+        // journal writes or operation dispatch. Without this a QUERY envelope
+        // could carry SendMessage/CreateSession/Fork/ResolveApproval and reach
+        // `operation` without passing Access's durable-command admission
+        // (payload digest, request row, notices and block checks).
+        if let Some(lane) = payload_lane(&payload) {
+            if kind != lane.request_kind() {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::InvalidArgument,
+                    lane.kind_mismatch_detail(),
+                );
+            }
+        }
         self.persist_device_activity(&request.device_id, crate::util::now_unix_ms());
         let payload_name = request_payload_name(&payload);
         // The answered dispatch runs under the request's own deadline. A
@@ -684,6 +703,83 @@ impl HostRouter {
         }
         crate::observe::logging::error(fields, &summary);
     }
+}
+
+/// Which encrypted request lane a decrypted [`RequestPayload`] belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PayloadLane {
+    /// Transient read / observation / receipt-less path query.
+    Query,
+    /// Durable control operation with Access command admission and a Host
+    /// journal identity.
+    Command,
+}
+
+impl PayloadLane {
+    pub(super) fn request_kind(self) -> RequestKind {
+        match self {
+            Self::Query => RequestKind::Query,
+            Self::Command => RequestKind::Command,
+        }
+    }
+
+    pub(super) fn kind_mismatch_detail(self) -> &'static str {
+        match self {
+            Self::Query => "query payload requires query request kind",
+            Self::Command => "command payload requires command request kind",
+        }
+    }
+}
+
+/// Classify a decrypted payload as a read/query or a durable control command.
+///
+/// The split follows the wire contract and Core's own senders: `Commands::query`
+/// sends reads, live observation, catalogs and receipt-less path queries
+/// (`CreateDirectory` is documented as a query payload even though it creates
+/// one directory), while `Commands::control` sends mutations that carry a
+/// durable receipt/journal identity. Every `RequestPayload` variant is listed
+/// explicitly so adding a payload forces an explicit lane decision.
+pub(super) fn payload_lane(payload: &RequestPayload) -> Option<PayloadLane> {
+    use request_payload::Payload as P;
+    Some(match payload.payload.as_ref()? {
+        P::ListSessions(_)
+        | P::GetSession(_)
+        | P::GetApproval(_)
+        | P::GetCommandResult(_)
+        | P::Ping(_)
+        | P::ListApprovals(_)
+        | P::ReadHistory(_)
+        | P::WatchSession(_)
+        | P::CheckVersions(_)
+        | P::UnwatchSession(_)
+        | P::ReadMessageReply(_)
+        | P::GetHostCapabilities(_)
+        | P::ListModels(_)
+        | P::ReadSessionModel(_)
+        | P::WaitSession(_)
+        | P::CancelSessionWait(_)
+        | P::ReadWaitState(_)
+        | P::ReadPendingQueue(_)
+        | P::ListQuestions(_)
+        | P::GetQuestion(_)
+        | P::CancelQuestionAnswer(_)
+        | P::OpenAttachment(_)
+        | P::ListSources(_)
+        | P::GetRuntimeSnapshot(_)
+        | P::ListDirectory(_)
+        | P::SearchWorkspaceFiles(_)
+        | P::CreateDirectory(_)
+        | P::ListComposerCommands(_) => PayloadLane::Query,
+        P::SendMessage(_)
+        | P::Interrupt(_)
+        | P::ResolveApproval(_)
+        | P::SelectSessionModel(_)
+        | P::CreateSession(_)
+        | P::UpdatePendingQueue(_)
+        | P::AnswerQuestion(_)
+        | P::CancelQuestion(_)
+        | P::ForkSession(_) => PayloadLane::Command,
+    })
 }
 
 pub(super) fn request_payload_name(payload: &RequestPayload) -> &'static str {

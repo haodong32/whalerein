@@ -265,3 +265,111 @@ def test_actual_slow_execution_warns_but_remains_successful(registered_tree, mon
     assert (
         json.loads(Path(data["json"]).read_text())["timing_environment"] == test_cost.environment()
     )
+
+
+def test_default_integration_history_matches_saved_auto_parallel(tmp_path, monkeypatch):
+    # Default integration targets auto-select min(4, cpu) shards and save that
+    # effective count. A repeated default command must find those reports.
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    request = testing.TestRequest(suite="integration")
+    save(
+        tmp_path,
+        request,
+        duration=123456,
+        change=lambda report: report["configuration"].update(parallel=4),
+    )
+    assert test_cost.historical_duration(tmp_path, request) == {
+        "samples": 1,
+        "median_ms": 123456,
+    }
+
+
+@pytest.mark.parametrize(
+    "cpu_count,expected",
+    [(1, 1), (2, 2), (4, 4), (8, 4), (16, 4)],
+)
+def test_default_integration_parallel_follows_the_host_budget(
+    tmp_path, monkeypatch, cpu_count, expected
+):
+    monkeypatch.setattr(os, "cpu_count", lambda: cpu_count)
+    request = testing.TestRequest(suite="integration")
+    save(
+        tmp_path,
+        request,
+        duration=4321,
+        change=lambda report: report["configuration"].update(parallel=expected),
+    )
+    assert test_cost.historical_duration(tmp_path, request) == {
+        "samples": 1,
+        "median_ms": 4321,
+    }
+
+
+def test_explicit_parallel_history_uses_the_requested_shard_count(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    default = testing.TestRequest(suite="integration")
+    two = testing.TestRequest(suite="integration", parallel=2)
+    four = testing.TestRequest(suite="integration", parallel=4)
+    save(
+        tmp_path,
+        two,
+        duration=2000,
+        name="two",
+        change=lambda report: report["configuration"].update(parallel=2),
+    )
+    save(
+        tmp_path,
+        four,
+        duration=4000,
+        name="four",
+        change=lambda report: report["configuration"].update(parallel=4),
+    )
+    assert test_cost.historical_duration(tmp_path, two) == {
+        "samples": 1,
+        "median_ms": 2000,
+    }
+    assert test_cost.historical_duration(tmp_path, default) == {
+        "samples": 1,
+        "median_ms": 4000,
+    }
+    assert test_cost.historical_duration(tmp_path, four) == {
+        "samples": 1,
+        "median_ms": 4000,
+    }
+
+
+def test_filtered_or_discovery_integration_requests_use_one_lane(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    for request in (
+        testing.TestRequest(suite="integration", only="chosen"),
+        testing.TestRequest(suite="integration", list_only=True),
+    ):
+        save(
+            tmp_path,
+            request,
+            duration=1500,
+            name="one",
+            change=lambda report: report["configuration"].update(parallel=1),
+        )
+        assert test_cost.historical_duration(tmp_path, request) == {
+            "samples": 1,
+            "median_ms": 1500,
+        }
+
+
+def test_notice_announces_the_effective_auto_parallel(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    stdout, stderr = io.StringIO(), io.StringIO()
+    test_cost.announce(
+        tmp_path,
+        testing.TestRequest(suite="integration"),
+        Output(stdout=stdout, stderr=stderr),
+    )
+    assert "parallel=4" in stdout.getvalue()
+    explicit_out = io.StringIO()
+    test_cost.announce(
+        tmp_path,
+        testing.TestRequest(suite="integration", parallel=2),
+        Output(stdout=explicit_out, stderr=io.StringIO()),
+    )
+    assert "parallel=2" in explicit_out.getvalue()

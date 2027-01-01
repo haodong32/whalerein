@@ -12,7 +12,7 @@ Use a change-type prefix followed by a short lowercase kebab-case slug:
 
 - **type** is `feat`, `fix`, `docs`, `test`, `refactor`, `chore`, `ci`, or `release`.
 - **slug** for non-release types uses lowercase ASCII letters, digits, and single hyphens (`a-z`, `0-9`, `-`), with no leading, trailing, or consecutive hyphens and no extra `/`.
-- **release** branches use `release/<version>` with a semantic version (`x.y.z` or `x.y.z-rc.N`), matching [pull request rules](pull-requests.md#release-prs).
+- **release** branches use `release/<version>` with a semantic version (`x.y.z` or `x.y.z-rc.N`, numeric components without leading zeros), matching [pull request rules](pull-requests.md#release-prs).
 - Keep the full branch name at most 64 characters so worktree paths stay short (including Unix socket path limits in local harnesses).
 
 Human contributors and AI agents share the same convention. Do not add personal usernames or tool prefixes such as `codex/` or `wip/` to new branches.
@@ -78,4 +78,6 @@ feature/reconnect            # unsupported type; use feat/
 fix/Reconnect_Bug            # uppercase and underscore
 feat/a/b                     # extra slash
 chore/branch-convention-     # trailing hyphen
+release/2.0.0-beta.12        # prerelease must be rc.N
+release/01.02.003            # leading zeros are not semver
 ```

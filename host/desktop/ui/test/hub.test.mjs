@@ -2632,3 +2632,130 @@ test('test_native_settings_narrow_theme_and_keyboard', async (t) => {
     await expect(revoke).toBeFocused();
   }
 });
+
+// DUI-1: the first pairing_status read is part of the establishing flow, so a
+// rejection there must produce the same recoverable error view as a failure in
+// the polling loop instead of leaving "Preparing pairing code…" forever.
+test('Pairing recovers when the first status read rejects and Try again reaches waiting', async (t) => {
+  const page = await windowTest(t, { scenario: 'standalone' });
+  await expect(page.getByRole('heading', { name: 'WhaleRein Hub' })).toBeVisible();
+  await page.evaluate(() => {
+    window.__whaleReinHubMock.failNextPairingStatus();
+    window.location.hash = '#/pairing';
+  });
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'error', { timeout: 2000 });
+  await expect(page.getByText('Pairing stopped', { exact: true })).toBeVisible();
+  await expect(page.getByRole('alert')).toContainText('The local pairing service did not answer.');
+  await expect(page.getByRole('img', { name: 'Pairing QR code' })).toHaveCount(0);
+  assert.equal((await calls(page, 'pairing_status')).length, 1);
+  await button(page, 'Try again').click();
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting', { timeout: 2000 });
+  await expect(page.getByRole('img', { name: 'Pairing QR code' })).toBeVisible();
+  assert.equal((await calls(page, 'pairing_status')).length, 2);
+});
+
+test('Pairing recovers when the native close fails while the invitation is starting', async (t) => {
+  const page = await windowTest(t, { route: '/pairing', scenario: 'loading' });
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'loading');
+  await page.evaluate(() => window.__whaleReinHubMock.holdNextWindowClose(true));
+  await page.keyboard.press('Escape');
+  await waitForCall(page, 'close_window', { label: 'pairing' });
+  await page.evaluate(() => window.__whaleReinHubMock.releaseWindowClose());
+  await expect(page.getByText('The window could not close', { exact: true })).toBeVisible();
+  // The in-flight begin was invalidated by the close attempt. Because the
+  // window stayed open, it must mint/present a fresh invitation instead of
+  // remaining stuck on Preparing pairing code… with no controls.
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting', { timeout: 4000 });
+  await expect(page.getByRole('img', { name: 'Pairing QR code' })).toBeVisible();
+});
+
+// DUI-2: a failed initial service read on Advanced keeps the notice, but must
+// offer a Retry that recovers as soon as the local service answers again.
+test('Advanced retries a failed initial service read and recovers without a request storm', async (t) => {
+  const page = await windowTest(t, { route: '/advanced', scenario: 'network-error' });
+  await expect(page.getByRole('alert')).toContainText('could not reach its local service');
+  const retry = button(page, 'Retry');
+  await expect(retry).toBeVisible();
+  await expect(retry).toBeEnabled();
+  const readAttempts = (await calls(page, 'service_settings')).length;
+  await page.waitForTimeout(1200);
+  assert.equal(
+    (await calls(page, 'service_settings')).length,
+    readAttempts,
+    'an initial failure must not spin an automatic retry loop'
+  );
+  await page.evaluate(() => window.__whaleReinHubMock.setNetwork('ok'));
+  await retry.click();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: 'Connection', exact: true })).toBeVisible();
+  await expect(page.getByText('WhaleRein Cloud', { exact: true })).toBeVisible();
+  const afterRecovery = (await calls(page, 'service_settings')).length;
+  await page.waitForTimeout(1200);
+  assert.equal(
+    (await calls(page, 'service_settings')).length,
+    afterRecovery,
+    'recovery must not leave a retry timer running'
+  );
+});
+
+// DUI-3: once the local service answers again and the rolled-back row is
+// healthy, the row-level toggle error is stale and must clear with the global
+// connectivity notice.
+test('Agent toggle failure clears its row error after the service recovers', async (t) => {
+  const page = await windowTest(t, { owner: 'devices', scenario: 'cloud' });
+  const row = page.locator('li.agent').filter({ hasText: 'DSH · web' });
+  const toggle = row.getByRole('switch');
+  await expect(toggle).toBeChecked();
+  await page.evaluate(() => window.__whaleReinHubMock.setNetwork('error'));
+  await toggle.click();
+  await waitForCall(page, 'set_source_remote_enabled', { id: 'dsh_3080', enabled: false });
+  await expect(row.getByRole('alert')).toContainText('could not reach its local service');
+  await expect(toggle).toBeChecked();
+  await expect(page.getByRole('alert').first()).toBeVisible();
+  await page.evaluate(() => window.__whaleReinHubMock.setNetwork('ok'));
+  await expect(page.getByRole('alert')).toHaveCount(0, { timeout: 6000 });
+  await expect(row.getByRole('alert')).toHaveCount(0);
+  await expect(row).toContainText('Ready');
+  await expect(toggle).toBeChecked();
+});
+
+// DUI-4: expanded details belong to the current Agent incarnation. A failure
+// or a restart must refresh/clear them without collapsing the disclosure.
+test('Expanded Agent details refetch after failure and a new incarnation', async (t) => {
+  const page = await windowTest(t, { owner: 'devices', scenario: 'cloud' });
+  const row = page.locator('li.agent').filter({ hasText: 'Codex · Studio Mac' });
+  const disclosure = row.locator('button.agent-disclosure');
+  const details = row.locator('.agent-details');
+  await disclosure.click();
+  await waitForCall(page, 'owner_agent_incarnation', { agentId: 'codex_studio' });
+  await expect(details).toContainText('Connected');
+  await expect(details).toContainText('Incarnation incarnat');
+  await expect(details).toContainText('Local socket');
+  assert.equal((await calls(page, 'owner_agent_incarnation')).length, 1);
+
+  await page.evaluate(() =>
+    window.__whaleReinHubMock.setAgentFailure('codex_studio', 'Wharf connection dropped.')
+  );
+  await expect(row).toContainText('Error', { timeout: 3000 });
+  await expect(row).toContainText('Wharf connection dropped.');
+  await expect(disclosure).toHaveAttribute('aria-expanded', 'true');
+  await expect(details).toBeVisible();
+  await expect(details).not.toContainText('Connected');
+  await expect(details).not.toContainText('Incarnation');
+  await expect(details).not.toContainText('Local socket');
+  assert.equal((await calls(page, 'owner_agent_incarnation')).length, 1);
+
+  await page.evaluate(() =>
+    window.__whaleReinHubMock.restartAgent('codex_studio', {
+      instanceId: 'inc-2222bbbb',
+      endpoint: 'TCP 127.0.0.1:9000'
+    })
+  );
+  await expect(row).toContainText('Ready', { timeout: 3000 });
+  await expect(disclosure).toHaveAttribute('aria-expanded', 'true');
+  await expect(details).toContainText('Incarnation inc-2222', { timeout: 3000 });
+  await expect(details).toContainText('TCP [redacted endpoint]');
+  await expect(details).not.toContainText('Incarnation incarnat');
+  await expect(details).not.toContainText('Local socket');
+  assert.equal((await calls(page, 'owner_agent_incarnation')).length, 2);
+});

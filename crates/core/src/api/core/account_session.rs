@@ -327,6 +327,19 @@ impl Core {
             .await
     }
 
+    /// Whether durable local account state holds a pending native auth
+    /// attempt that a previous process left behind. Credential material stays
+    /// inside the SecretStore; callers only learn that recovery must run
+    /// before starting a new attempt.
+    pub async fn cloud_auth_has_pending_attempt(&self) -> CoreResult<bool> {
+        match self.account_client(false).await {
+            Ok(client) => client.has_pending_auth_attempt(),
+            // No account state at all means no pending attempt either.
+            Err(CoreError::Unauthorized) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Recover a lost exchange response with the pending attempt credential and
     /// the scoped `/me`. Never re-exchanges the authorization code.
     pub async fn cloud_auth_recover(&self) -> CoreResult<crate::api::SignedInAccount> {

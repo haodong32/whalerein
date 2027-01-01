@@ -32,8 +32,19 @@ contents and still requires the same Host or owning-device authority.
 
 The verify route is intentionally separate from `GET` so a Host cache hit does
 not mint a download plan for an object that vanished. On `404` the Host drops
-its durable cache row and re-materializes the attachment. The provider check is
-`HeadObject` on S3/COS and `stat` on the local payload backend. A transient
+its durable cache row and re-materializes the attachment. On S3/COS the
+provider check first uses `HeadObject` for existence, length and ETag. When a
+prior `Finish`, `Recover` or `Stat` in the same Access process already
+stream-hashed the exact `(key, ETag, length)` tuple, `Stat` returns that
+verified SHA-256 without re-downloading the ciphertext; on a cold cache, ETag
+change, length change or missing ETag it streams the actually stored bytes with
+an authenticated `GetObject` to compute their SHA-256. `stat` hashes the local
+file on the local payload backend. The
+upload-time `x-amz-meta-whalerein-sha256` / `x-cos-meta-whalerein-sha256` value
+is self-attested by Access and is informational only: it is never accepted as
+content proof for publication, reconciliation or verify. S3 `Finish`/`Recover`
+therefore reject a completed object whose actual bytes do not hash to the
+reserved ciphertext, and `Stat` reports the actual stored digest. A transient
 verify failure must not become a download outage; the intended policy (D6) is
 fail-closed after bounded retries, but until that lands the Host keeps the
 cached reference on a verify error and records the failure. Do not treat a
@@ -82,9 +93,17 @@ override.
 
 `upload_timeout` bounds how long a reservation may stay without finishing
 before restart reconciliation can fence it. Set it well below `retention`.
-Access enforces a one-minute clock-skew margin: `retention` must exceed
-`upload_timeout`, `read_timeout` (60s by default) and, in s3 mode, `presign_ttl`
-by that margin. A short `retention` therefore fails `-check-config` before the
+For a prepared S3 multipart upload the effective fence covers the presigned
+part-grant window as well: `Recover` fences a reserved row only after
+`max(upload_timeout, min(presign_ttl, remaining retention))` has elapsed since
+the upload was prepared, because direct part PUTs to the provider never touch
+the reservation row's `updated_at`. A slow multi-part upload can therefore
+continue until its part grants expire without being expired early; once that
+window passes, abandoned uploads are fenced and cleanup aborts them. Rows whose
+provider upload id was never persisted keep the plain `upload_timeout` fence
+(no grants were issued). Access enforces a one-minute clock-skew margin:
+`retention` must exceed `upload_timeout`, `read_timeout` (60s by default) and,
+in s3 mode, `presign_ttl` by that margin. A short `retention` therefore fails `-check-config` before the
 listener opens; pick the smallest value that satisfies all three. Example for a
 fast lifecycle drill: `retention: 5m`, `upload_timeout: 5s`, `presign_ttl: 1m`.
 

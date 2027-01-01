@@ -74,6 +74,15 @@ type Service struct {
 	pending         map[string]*whalereinv1.HostRoute
 	pendingAttaches map[string]*whalereinv1.HostRouteAttach
 	routes          map[string]*whalereinv1.HostRoute
+	// attachedAt records the Access clock when each open route last became open
+	// locally. It fences stale Host eviction lists computed from an earlier
+	// heartbeat snapshot: only a route attach observed after that snapshot is a
+	// fresh return.
+	attachedAt map[string]time.Time
+	// attaching counts in-flight attach attempts per Host. A Host with an
+	// attach in flight or queued is returning to this node; an eviction computed
+	// from an older snapshot must not delete its enrollment while it does.
+	attaching map[string]int
 }
 
 func readySummary(ready *whalereinv1.HostReady) routeproof.Summary {
@@ -161,6 +170,12 @@ func (s *Service) Attach(ctx context.Context, hostID string, ready *whalereinv1.
 	if ready.GetHostId() != hostID {
 		return errors.New("route: HostReady host identity changed")
 	}
+	// Mark this attach as in progress before reading enrollment or contacting
+	// Central. An eviction list computed by a heartbeat from an older snapshot
+	// revalidates against FreshSince and skips a Host that is actively
+	// returning to this node.
+	s.beginAttach(hostID)
+	defer s.endAttach(hostID)
 	if s.Enrollments == nil {
 		return errors.New("route: enrollment store is unavailable")
 	}
@@ -225,6 +240,38 @@ func (s *Service) Attach(ctx context.Context, hostID string, ready *whalereinv1.
 	}
 	if err := s.Control.Attach(ctx, attach); err != nil {
 		if errors.Is(err, ErrRouteAttachRefused) {
+			// A refusal can be a first-attach bootstrap race rather than a real
+			// route conflict: Central answers 409 route_refused when this node
+			// incarnation is not registered yet (or still holds a retired one),
+			// because the HostReady arrived before this process's first
+			// heartbeat. Register sends that immediate heartbeat and the exact
+			// attach is retried once. A genuine conflict/refusal is refused
+			// again on the retry and stays terminal: never queued and never
+			// allowed to replace a newer local route.
+			if current, open := s.Route(hostID); open && current.GetGeneration() > ready.GetRouteGeneration() {
+				// Already superseded by a newer open local route; no probe.
+				s.observe("attach", false)
+				return err
+			}
+			if registerErr := s.Control.Register(ctx); registerErr == nil {
+				retryErr := s.Control.Attach(ctx, attach)
+				if retryErr == nil {
+					s.clearAttached(attach)
+					s.rememberRoute(attach)
+					s.observe("attach", true)
+					return nil
+				}
+				if !errors.Is(retryErr, ErrRouteAttachRefused) {
+					// The node registered but the retry hit a transient
+					// failure: keep the attach on the durable pending queue so
+					// Reconcile retries it instead of dropping the signed
+					// observation.
+					s.queueAttach(attach)
+				}
+				s.observe("attach", false)
+				return retryErr
+			}
+			s.observe("attach", false)
 			return err
 		}
 		// The sync hello registers the incarnation implicitly, but a push can
@@ -290,11 +337,60 @@ func (s *Service) rememberRoute(attach *whalereinv1.HostRouteAttach) {
 	if closing := s.pending[hostID]; closing != nil && closing.GetGeneration() >= attach.GetGeneration() {
 		return
 	}
+	if s.attachedAt == nil {
+		s.attachedAt = map[string]time.Time{}
+	}
+	s.attachedAt[hostID] = s.clock()
 	s.routes[hostID] = &whalereinv1.HostRoute{
 		HostId: attach.GetHostId(), WorkspaceId: attach.GetWorkspaceId(),
 		NodeId: s.NodeID, Incarnation: s.Incarnation, Generation: attach.GetGeneration(),
 		State: whalereinv1.RouteState_ROUTE_OPEN, Challenge: attach.GetChallenge(),
 	}
+}
+
+// beginAttach records one in-flight attach attempt for a Host.
+func (s *Service) beginAttach(hostID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.attaching == nil {
+		s.attaching = map[string]int{}
+	}
+	s.attaching[hostID]++
+}
+
+// endAttach clears one in-flight attach attempt for a Host.
+func (s *Service) endAttach(hostID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.attaching[hostID] <= 1 {
+		delete(s.attaching, hostID)
+		return
+	}
+	s.attaching[hostID]--
+}
+
+// FreshSince reports whether a Host has local route evidence newer than an
+// eviction snapshot taken at since: either an attach is currently in flight or
+// queued for the Host (a return to this node is in progress), or the Host's
+// current open route became open after since. It is used by Host eviction
+// revalidation so a fresh attach survives a stale Central eviction list while a
+// genuinely stale Host (including one whose old local route opened before the
+// snapshot) is still evicted.
+func (s *Service) FreshSince(hostID string, since time.Time) bool {
+	if s == nil || hostID == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.attaching[hostID] > 0 || s.pendingAttaches[hostID] != nil {
+		return true
+	}
+	current := s.routes[hostID]
+	if current.GetState() != whalereinv1.RouteState_ROUTE_OPEN {
+		return false
+	}
+	openedAt := s.attachedAt[hostID]
+	return !openedAt.IsZero() && openedAt.After(since)
 }
 
 // Route returns the current open route observed for one Host.

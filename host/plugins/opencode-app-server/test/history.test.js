@@ -16,6 +16,19 @@ function messages(count) {
   }))
 }
 
+function largeMessages(count, textLength = 10_000) {
+  return Array.from({ length: count }, (_, index) => ({
+    message_id: `m${index + 1}`,
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    authored_at_unix_ms: index,
+    text: String.fromCharCode(97 + (index % 26)).repeat(textLength),
+  }))
+}
+
+function encodedBytes(value) {
+  return Buffer.byteLength(JSON.stringify(value))
+}
+
 function assertCode(fn, code, label) {
   try {
     fn()
@@ -154,4 +167,87 @@ test('bounds one page to the frame budget and refuses a message that cannot fit'
   assert.ok(page.messages.length < 6)
   assert.equal(page.has_more, true)
   assert.ok(page.next_cursor.startsWith('oc:6:'))
+})
+
+test('max_bytes trims backward pages from the oldest end and resumes without gaps or duplicates', () => {
+  const all = largeMessages(10)
+  const maxBytes = 64 * 1024
+  const budget = Math.max(Math.floor(maxBytes * 4 / 5), 4 * 1024)
+  const first = buildHistoryPage({ messages: all, params: { limit: 100, max_bytes: maxBytes } })
+  assert.deepEqual(first.messages.map(message => message.message_id), ['m6', 'm7', 'm8', 'm9', 'm10'])
+  assert.equal(first.head_seq, 10)
+  assert.equal(first.has_more, true)
+  assert.equal(first.next_cursor, 'oc:10:5')
+  assert.ok(encodedBytes(first.messages) <= budget)
+  assert.ok(encodedBytes(first) <= maxBytes)
+
+  const second = buildHistoryPage({ messages: all, params: { limit: 100, max_bytes: maxBytes, cursor: first.next_cursor } })
+  assert.deepEqual(second.messages.map(message => message.message_id), ['m1', 'm2', 'm3', 'm4', 'm5'])
+  assert.equal(second.head_seq, 10)
+  assert.equal(second.has_more, false)
+  assert.equal(Object.hasOwn(second, 'next_cursor'), false)
+  assert.ok(encodedBytes(second.messages) <= budget)
+  assert.ok(encodedBytes(second) <= maxBytes)
+  assert.deepEqual(
+    [...second.messages, ...first.messages].map(message => message.message_id),
+    all.map(message => message.message_id),
+  )
+
+  // `limit` still applies when it is tighter than the byte budget.
+  const limited = buildHistoryPage({ messages: all, params: { limit: 2, max_bytes: maxBytes } })
+  assert.deepEqual(limited.messages.map(message => message.message_id), ['m9', 'm10'])
+  assert.equal(limited.next_cursor, 'oc:10:8')
+})
+
+test('max_bytes validation rejects invalid values and leaves unbounded/forward pages unchanged', () => {
+  const all = largeMessages(10)
+  for (const invalid of [-1, -5, 1.5, 'not-a-number', '1024', true, Number.MAX_SAFE_INTEGER + 1]) {
+    assertCode(
+      () => buildHistoryPage({ messages: all, params: { max_bytes: invalid } }),
+      ERROR.INVALID_PARAMS,
+      `max_bytes=${String(invalid)}`,
+    )
+  }
+  for (const params of [{}, { max_bytes: null }, { max_bytes: 0 }]) {
+    const page = buildHistoryPage({ messages: all, params })
+    assert.equal(page.messages.length, 10)
+    assert.equal(page.has_more, false)
+  }
+  const generous = buildHistoryPage({ messages: all, params: { max_bytes: 10 * 1024 * 1024 } })
+  assert.equal(generous.messages.length, 10)
+  assert.equal(generous.has_more, false)
+
+  // Forward repair ignores the caller's byte budget.
+  const forward = buildHistoryPage({ messages: all, params: { after_seq: -1, limit: 100, max_bytes: 16 * 1024 } })
+  assert.equal(forward.messages.length, 10)
+  assert.equal(forward.has_more, false)
+  const forwardLimited = buildHistoryPage({ messages: all, params: { after_seq: -1, limit: 3, max_bytes: 16 * 1024 } })
+  assert.deepEqual(forwardLimited.messages.map(message => message.message_id), ['m1', 'm2', 'm3'])
+  assert.equal(forwardLimited.has_more, true)
+  assert.equal(forwardLimited.next_cursor, 'ocf:10:3')
+})
+
+test('max_bytes keeps the newest message when it alone exceeds the caller budget but still enforces the frame budget', () => {
+  const all = [
+    { message_id: 'm1', role: 'user', authored_at_unix_ms: 0, text: 'small older' },
+    { message_id: 'm2', role: 'assistant', authored_at_unix_ms: 1, text: 'x'.repeat(20_000) },
+  ]
+  const maxBytes = 8 * 1024
+  const first = buildHistoryPage({ messages: all, params: { limit: 100, max_bytes: maxBytes } })
+  assert.deepEqual(first.messages.map(message => message.message_id), ['m2'])
+  assert.equal(first.has_more, true)
+  assert.equal(first.next_cursor, 'oc:2:1')
+  const older = buildHistoryPage({
+    messages: all,
+    params: { limit: 100, max_bytes: maxBytes, cursor: first.next_cursor },
+  })
+  assert.deepEqual(older.messages.map(message => message.message_id), ['m1'])
+  assert.equal(older.has_more, false)
+
+  const oversized = { message_id: 'big', role: 'assistant', authored_at_unix_ms: 0, text: 'x'.repeat(MAX_FRAME_BYTES) }
+  assertCode(
+    () => buildHistoryPage({ messages: [oversized], params: { max_bytes: maxBytes } }),
+    ERROR.RESPONSE_TOO_LARGE,
+    'oversized frame with max_bytes',
+  )
 })

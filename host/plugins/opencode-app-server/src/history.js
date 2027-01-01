@@ -13,6 +13,12 @@
  * The page is bounded by `limit` (1-500) and by one protocol frame; a single
  * message that cannot fit is `-32015 response_too_large`. A cursor whose pinned
  * head no longer matches the source is `-32005 guard_mismatch`.
+ *
+ * `max_bytes` is the adapter-only caller tuning budget: backward pages stop
+ * adding older messages once the next one would exceed `byteBudgetFor` (4/5 of
+ * the requested bytes with a 4 KiB floor), while a single newest message is
+ * always retained so clients can make progress. `max_bytes = 0` (or absent)
+ * disables the caller byte trim; forward repair ignores it.
  */
 
 import {
@@ -25,6 +31,7 @@ import {
 
 const BACKWARD_CURSOR = /^oc:(\d{1,9}):(\d{1,9})$/
 const FORWARD_CURSOR = /^ocf:(\d{1,9}):(\d{1,9})$/
+const MIN_PAGE_BYTE_BUDGET = 4 * 1024
 
 export const HISTORY_PROJECTION_ID = PROTOCOL_PROJECTION
 
@@ -79,13 +86,31 @@ function guardMismatch() {
   return rpcError(ERROR.GUARD_MISMATCH, 'guard_mismatch')
 }
 
-function trimToBudget(messages, start) {
-  // A reverse page drops its oldest messages until the frame budget fits; a
-  // single message over budget cannot progress by retrying.
+/** Validate the adapter-only `max_bytes` tuning parameter (`0`/absent = unbounded). */
+export function parseMaxBytes(value) {
+  return optionalInteger(value, 'max_bytes', { min: 0, max: Number.MAX_SAFE_INTEGER }) ?? 0
+}
+
+/** Page byte budget: 4/5 of `max_bytes` with a 4 KiB floor; `0` is unbounded. */
+export function byteBudgetFor(maxBytes) {
+  if (maxBytes > 0) return Math.max(Math.floor(maxBytes * 4 / 5), MIN_PAGE_BYTE_BUDGET)
+  return Number.POSITIVE_INFINITY
+}
+
+function trimToBudget(messages, start, byteBudget) {
+  // A reverse page drops its oldest messages until both the frame budget and
+  // the caller's byte budget fit. A single newest message over the caller
+  // budget is retained so the client can still progress; a single message over
+  // the frame budget cannot progress by retrying.
   let index = start
   let page = messages.slice(index)
-  while (page.length > 0 && pageBytes(page) > PAGE_BUDGET) {
-    if (page.length === 1) throw responseTooLarge()
+  while (page.length > 0) {
+    const bytes = pageBytes(page)
+    if (page.length === 1) {
+      if (bytes > PAGE_BUDGET) throw responseTooLarge()
+      break
+    }
+    if (bytes <= PAGE_BUDGET && bytes <= byteBudget) break
     index += 1
     page = messages.slice(index)
   }
@@ -104,6 +129,7 @@ function trimToBudget(messages, start) {
 export function buildHistoryPage({ messages, params = {} }) {
   const head = messages.length
   const limit = optionalInteger(params.limit, 'limit', { min: 1, max: MAX_HISTORY_LIMIT }) ?? DEFAULT_HISTORY_LIMIT
+  const byteBudget = byteBudgetFor(parseMaxBytes(params.max_bytes))
   const throughSeq = optionalInteger(params.through_seq, 'through_seq', { min: -1, max: head })
   const beforeSeq = optionalInteger(params.before_seq, 'before_seq', { min: 0, max: head })
   const afterSeq = optionalInteger(params.after_seq, 'after_seq', { min: -1, max: head })
@@ -148,7 +174,7 @@ export function buildHistoryPage({ messages, params = {} }) {
   else if (beforeSeq !== undefined) end = beforeSeq
   if (end > cut) throw rpcError(ERROR.INVALID_PARAMS, 'invalid before position')
   const start = Math.max(0, end - limit)
-  const trimmed = trimToBudget(messages.slice(0, end), start)
+  const trimmed = trimToBudget(messages.slice(0, end), start, byteBudget)
   const page = trimmed.messages
   const hasMore = trimmed.start > 0
   return {

@@ -2192,3 +2192,193 @@ async fn approval_list_resolves_session_selectors_before_forwarding() {
         "the JSON contract reports the resolved identity"
     );
 }
+
+// BUG-031: a live `app open` must restore the persisted composer draft just
+// like the iOS shell's open -> LoadDraft sequence. Before the fix the live
+// projection always reported `draft: null` and empty attachment chips even
+// though Core had persisted the document, so headless inspection could not
+// reproduce mobile composer state.
+#[tokio::test]
+async fn app_open_live_restores_persisted_draft_text_and_staged_attachment() {
+    use whalerein_core::app_state::{
+        live_backend, AppAction, AppController, AppDraftLocalUploadKind, SessionRef,
+    };
+
+    let f = Fixture::paired().await;
+    let staging_path = f.directory.path().join("draft-note.txt");
+    std::fs::write(&staging_path, b"staged draft bytes").expect("staged bytes");
+    let session = SessionRef::new("host-1", "session-1");
+    {
+        let controller = AppController::new(live_backend(Arc::new(f.open_core())));
+        controller
+            .dispatch(AppAction::OpenConversation {
+                session: session.clone(),
+            })
+            .await
+            .expect("open for draft seeding");
+        controller
+            .dispatch(AppAction::SaveDraft {
+                session: session.clone(),
+                text: "unsent draft body".to_owned(),
+            })
+            .await
+            .expect("save draft text");
+        controller
+            .dispatch(AppAction::StageLocalUpload {
+                staging_path: staging_path.to_string_lossy().into_owned(),
+                name: "draft-note.txt".to_owned(),
+                media_type: "text/plain".to_owned(),
+                size_bytes: 18,
+                kind: AppDraftLocalUploadKind::File,
+            })
+            .await
+            .expect("stage draft attachment");
+        controller
+            .dispatch(AppAction::CloseConversation)
+            .await
+            .expect("close seeding conversation");
+    }
+
+    let outcome = f.run(&["app", "open", "session-1"]).await;
+    assert_eq!(outcome.exit, 0, "{outcome:?}");
+    let value = outcome.to_json();
+    let state = &value["data"]["snapshot"]["state"];
+    assert_eq!(state["status"], "ready", "{value}");
+    assert_eq!(state["draft"], "unsent draft body", "{value}");
+    let uploads = state["draft_local_uploads"]
+        .as_array()
+        .expect("draft uploads");
+    assert_eq!(uploads.len(), 1, "{value}");
+    assert_eq!(uploads[0]["name"], "draft-note.txt", "{value}");
+    assert_eq!(
+        uploads[0]["staging_path"],
+        staging_path.to_string_lossy().as_ref(),
+        "{value}"
+    );
+    assert_eq!(uploads[0]["upload_state"], "staged", "{value}");
+    assert_eq!(state["draft_remote_refs"], serde_json::json!([]), "{value}");
+
+    // Reload: reading through `app open` must never consume or clear the
+    // persisted document, so the next open restores the same text and
+    // attachment metadata. (A second in-process `f.run` would collide with the
+    // previous one-shot controller's watch lease, which only ends with its
+    // process; production one-shot runs are separate processes.) Re-read the
+    // persisted rows through a fresh Core over the same profile to prove they
+    // survive for the next open.
+    let reopened = f.open_core();
+    assert_eq!(
+        reopened
+            .load_draft("host-1", "session-1")
+            .expect("reload draft text")
+            .as_deref(),
+        Some("unsent draft body"),
+        "opening must not consume the persisted draft text"
+    );
+    let metadata = reopened
+        .load_draft("host-1", "session-1#attachments")
+        .expect("reload draft metadata")
+        .expect("attachment metadata row survives the open");
+    let metadata: serde_json::Value =
+        serde_json::from_str(&metadata).expect("attachment metadata JSON");
+    assert_eq!(
+        metadata["local_uploads"][0]["name"], "draft-note.txt",
+        "{metadata}"
+    );
+    assert_eq!(
+        metadata["local_uploads"][0]["staging_path"],
+        staging_path.to_string_lossy().as_ref(),
+        "{metadata}"
+    );
+}
+
+// The live draft load must not fabricate a draft when none was persisted: a
+// fresh conversation still opens ready with a null draft and empty chips.
+#[tokio::test]
+async fn app_open_live_without_a_saved_draft_reports_no_draft() {
+    let f = Fixture::paired().await;
+    let outcome = f.run(&["app", "open", "session-1"]).await;
+    assert_eq!(outcome.exit, 0, "{outcome:?}");
+    let value = outcome.to_json();
+    let state = &value["data"]["snapshot"]["state"];
+    assert_eq!(state["status"], "ready", "{value}");
+    assert_eq!(state["draft"], serde_json::Value::Null, "{value}");
+    assert_eq!(
+        state["draft_local_uploads"],
+        serde_json::json!([]),
+        "{value}"
+    );
+    assert_eq!(state["draft_remote_refs"], serde_json::json!([]), "{value}");
+}
+
+// A corrupt attachment-metadata row is ignored by the live draft reader:
+// `app open` still restores the readable draft text, drops the unreadable
+// attachment chips, and exits successfully instead of failing the open.
+#[tokio::test]
+async fn app_open_live_tolerates_corrupt_draft_attachment_metadata() {
+    let f = Fixture::paired().await;
+    {
+        let core = f.open_core();
+        core.save_draft("host-1", "session-1", "text survives")
+            .expect("save draft text");
+        core.save_draft("host-1", "session-1#attachments", "{not valid json")
+            .expect("corrupt attachment metadata row");
+    }
+    let outcome = f.run(&["app", "open", "session-1"]).await;
+    assert_eq!(outcome.exit, 0, "{outcome:?}");
+    let value = outcome.to_json();
+    let state = &value["data"]["snapshot"]["state"];
+    assert_eq!(state["status"], "ready", "{value}");
+    assert_eq!(state["draft"], "text survives", "{value}");
+    assert_eq!(
+        state["draft_local_uploads"],
+        serde_json::json!([]),
+        "unreadable attachment metadata must not fabricate chips: {value}"
+    );
+    assert_eq!(state["draft_remote_refs"], serde_json::json!([]), "{value}");
+}
+
+// BUG-032: a cold first attach over a relay can take longer than the legacy
+// fixed ~2 s poll. `app open` must keep waiting (bounded by its documented
+// budget) for the first authoritative history projection instead of failing a
+// healthy open with a premature timeout.
+#[tokio::test]
+async fn app_open_waits_for_a_slow_first_history_attach() {
+    use whalerein_core::api::test_support::HistoryReadGate;
+
+    let f = Fixture::paired().await;
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    f.access.host.lock().unwrap().history_reverse_gate = Some(HistoryReadGate {
+        entered: entered_tx,
+        release: release_rx,
+    });
+    // The gate is released by the test only after it has been held well past
+    // the legacy fixed 200 x 10 ms poll, modelling a slow first history page.
+    // The hold leaves margin for timer overshoot under load, while staying
+    // inside the documented `app open` budget. The attached future never races
+    // the CLI's internal timer: `entered` proves the first reverse history read
+    // is in flight before the hold begins.
+    let release = async {
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("the first history read must reach the Host")
+            .expect("gate entered signal");
+        tokio::time::sleep(Duration::from_millis(5500)).await;
+        let _ = release_tx.send(());
+    };
+    let (outcome, ()) = tokio::join!(f.run(&["app", "open", "session-1"]), release);
+    assert_eq!(
+        outcome.exit, 0,
+        "a first attach that settles after the legacy 2 s poll must still open: {outcome:?}"
+    );
+    let value = outcome.to_json();
+    let state = &value["data"]["snapshot"]["state"];
+    assert_eq!(state["status"], "ready", "{value}");
+    assert_eq!(state["history"]["loading"], false, "{value}");
+    assert!(
+        state["timeline"]
+            .as_array()
+            .is_some_and(|timeline| !timeline.is_empty()),
+        "the returned projection must contain the settled first history page: {value}"
+    );
+}

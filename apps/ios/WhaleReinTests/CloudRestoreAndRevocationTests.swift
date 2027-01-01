@@ -512,6 +512,48 @@ struct CloudRestoreAndRevocationTests {
         #expect(opened.isEmpty)
     }
 
+    @Test("an offline status read with a retained signed-in account surfaces a retryable directory error")
+    func offlineStatusWithRetainedAccountSurfacesError() async throws {
+        let fake = ScriptedCloud()
+        fake.account = CloudTestFixtures.account
+        fake.hosts = []
+        fake.statusError = ShellError(.timeout)
+        let cloud = CloudTestFixtures.model(fake)
+
+        await cloud.restore()
+
+        #expect(cloud.account == CloudTestFixtures.account, "a transient status failure keeps the retained session")
+        #expect(cloud.errorCode == .timeout)
+        #expect(
+            cloud.directory.state == .unavailable(.timeout),
+            "an empty directory with a failed status read must surface retryable failure, not an endless spinner"
+        )
+        #expect(fake.hostsRequestCount == 0, "the status read failed before any directory request")
+
+        // The directory surface's Retry/manual refresh recovers to the authoritative empty state.
+        fake.statusError = nil
+        await cloud.directory.refreshDirectory()
+
+        #expect(cloud.errorCode == nil)
+        #expect(cloud.directory.state == .empty)
+        #expect(fake.hostsRequestCount == 1)
+    }
+
+    @Test("a status failure without a retained account keeps signed-out behavior")
+    func statusFailureWithoutAccountStaysSignedOut() async throws {
+        let fake = ScriptedCloud()
+        fake.account = nil
+        fake.statusError = ShellError(.timeout)
+        let cloud = CloudTestFixtures.model(fake)
+
+        await cloud.restore()
+
+        #expect(cloud.account == nil)
+        #expect(cloud.errorCode == .timeout)
+        #expect(cloud.directory.state == .idle)
+        #expect(fake.hostsRequestCount == 0)
+    }
+
     private func waitUntil(
         _ condition: @MainActor () -> Bool,
         attempts: Int = 100

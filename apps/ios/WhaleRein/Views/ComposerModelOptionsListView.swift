@@ -27,6 +27,12 @@ struct ComposerModelOptionsListView: View {
                 .accessibilityIdentifier("composer.model.loading")
             }
         } else if let picker {
+            let failuresFirst = ComposerModelOptionsPresentation.showsFailuresBeforeGroups(
+                failureCount: picker.failures.count
+            )
+            if failuresFirst, !picker.failures.isEmpty {
+                failureSection(picker.failures)
+            }
             if !picker.groups.isEmpty {
                 if picker.showGroups {
                     let lastGroupId = picker.groups.last?.id
@@ -61,9 +67,6 @@ struct ComposerModelOptionsListView: View {
                     Button(L10nKey.modelReload.key) { onReload() }
                         .accessibilityIdentifier("composer.model.reloadEmpty")
                 }
-            }
-            if !picker.failures.isEmpty {
-                failureSection(picker.failures)
             }
             if picker.stale {
                 Section {

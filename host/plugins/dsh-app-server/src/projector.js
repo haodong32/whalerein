@@ -1362,6 +1362,16 @@ function replyEventFromWire(event) {
   return null
 }
 
+/**
+ * True when a durable event is the exact submitted user prompt. Paging
+ * callers use this to stop walking older history as soon as the submission
+ * page is reached.
+ */
+export function replySubmissionMatches(event, submitted) {
+  const projected = replyEventFromWire(event)
+  return projected !== null && projected.kind === 'user' && projected.id === submitted
+}
+
 function scanReply(events, submitted) {
   let submissionSeen = false
   let latest = null
@@ -1399,8 +1409,12 @@ function replyObservation(scan, observation) {
   if (scan.state === 'settled') return scan.evidence
   if (observation === undefined || observation === null) return { state: 'pending' }
   if (observation.running !== true) return { state: 'uncertain' }
+  // `pending` means the source observed this submission and it has not
+  // committed yet. An id we have not observed is not pending, even while the
+  // session runs: the evidence cannot bind it to an open turn.
+  if (scan.state !== 'awaiting') return { state: 'uncertain' }
   const pending = Array.isArray(observation.pendingInput) ? observation.pendingInput : []
-  if (scan.state === 'awaiting' && pending.length > 0) {
+  if (pending.length > 0) {
     return { state: 'input_required', kinds: [...pending] }
   }
   return { state: 'pending' }
@@ -1432,9 +1446,10 @@ export function createReplyScanner() {
  *
  * Without `observation` the evidence is `committed`, `uncertain` (settled but
  * ambiguous) or `pending` (unsettled / unobserved). With
- * `observation = {running, pendingInput}` it also returns `uncertain` for a
- * stopped session and `input_required` when the open turn waits on the
- * submission.
+ * `observation = {running, pendingInput}` it returns `pending` only for an
+ * observed, unsettled submission in a running session, `uncertain` for a
+ * stopped session or an unobserved id, and `input_required` when the observed
+ * open turn waits on the submission.
  */
 export function replyEvidence(events, submitted, observation) {
   const scanner = createReplyScanner()

@@ -54,6 +54,10 @@ const DIRECT_QUERY_ONLY: &str = "direct path accepts only query requests";
 /// Rejection detail for a direct inbound request whose trusted grant generation
 /// has been revoked.
 const DIRECT_GRANT_REVOKED: &str = "direct path grant is revoked";
+/// Rejection detail for a proof-bound direct binding that names no managed App
+/// session, so the Host's authority gate cannot be satisfied. Mirrors the
+/// Host proof gate's detail for an empty session id.
+const DIRECT_SESSION_AUTHORITY_REQUIRED: &str = "session authority required";
 
 /// Trusted identity and generation context for one Hub-side direct path.
 ///
@@ -76,6 +80,15 @@ pub(crate) struct DirectPeerBinding {
     pub(crate) grant_generation: u64,
     /// Managed enrollment generation captured by Access at query admission.
     pub(crate) enrollment_generation: u64,
+    /// Managed App session bound to this direct path by Access/Hub, or empty
+    /// for standalone/unmanaged paths. Never taken from the direct peer.
+    pub(crate) device_session_id: String,
+    /// Whether the Hub must require an installed, exact-scope ScopedAuthority
+    /// for `device_session_id` before dispatch. Hub-derived: standalone/unmanaged
+    /// paths use `false`; proof-less legacy managed paths use `<session>`/`false`;
+    /// proof-bound managed paths use `<session>`/`true`. Never taken from the
+    /// direct peer.
+    pub(crate) proof_expected: bool,
 }
 
 /// One optional direct transport bound to an authenticated Device connection.
@@ -152,11 +165,15 @@ impl DevicePathDispatcher {
     /// different `channel_id` for the same Device is a distinct entry and both
     /// coexist, so two CLI processes cannot cross-talk. An empty `device_id`,
     /// `channel_id` or `connection_ref` cannot address a route and is rejected.
+    /// A proof-bound binding that does not name its managed App session is also
+    /// rejected: its proof policy can never be satisfied, so it must fail closed
+    /// before any path becomes reachable.
     pub(crate) fn register(&self, path: Arc<dyn DeviceDirectPath>) -> Result<(), ()> {
         let binding = path.binding();
         if binding.device_id.is_empty()
             || binding.channel_id.is_empty()
             || binding.connection_ref.is_empty()
+            || !binding_can_satisfy_proof_policy(binding)
         {
             return Err(());
         }
@@ -335,16 +352,32 @@ impl DevicePathDispatcher {
     }
 }
 
-/// Overwrite every peer-reported routing identity field with the Hub-derived
-/// binding. Called by [`HostRouter::handle_direct_request`] before dispatch, so
-/// a compromised or buggy direct peer cannot choose its own Device,
-/// connection affinity or revocation generation.
+/// Whether the Hub-derived binding can name/clear the managed-session proof
+/// policy it requires. Standalone (`""`/false) and legacy managed
+/// (`<session>`/false) bindings are satisfiable without an authority; a
+/// proof-bound binding must name a non-empty (trimmed) managed App session so
+/// the Host authority gate can look up and exact-match its `ScopedAuthority`.
+fn binding_can_satisfy_proof_policy(binding: &DirectPeerBinding) -> bool {
+    !binding.proof_expected || !binding.device_session_id.trim().is_empty()
+}
+
+/// Overwrite every peer-reported routing identity *and* managed-session/proof
+/// field with the Hub-derived binding. Called by
+/// [`HostRouter::handle_direct_request`] before dispatch, so a compromised or
+/// buggy direct peer cannot choose its own Device, connection affinity,
+/// revocation generation, App session or proof policy. The peer can neither
+/// downgrade `proof_expected` to skip the authority gate nor redirect
+/// `device_session_id` to another session's staged authority.
 fn apply_direct_binding(request: &mut HostRequest, binding: &DirectPeerBinding) {
     request.device_id.clone_from(&binding.device_id);
     request.channel_id.clone_from(&binding.channel_id);
     request.connection_ref.clone_from(&binding.connection_ref);
     request.grant_generation = binding.grant_generation;
     request.enrollment_generation = binding.enrollment_generation;
+    request
+        .device_session_id
+        .clone_from(&binding.device_session_id);
+    request.proof_expected = binding.proof_expected;
 }
 
 impl HostRouter {
@@ -356,9 +389,11 @@ impl HostRouter {
     /// Register one trusted direct path for an already-authenticated Device.
     ///
     /// Registration is refused while the binding's grant generation is revoked,
-    /// mirroring the WebSocket handshake fence. The enrollment generation is
-    /// carried for the direct inbound adapter (and Phase 2) but cannot be
-    /// validated here: Access owns the managed enrollment revision.
+    /// mirroring the WebSocket handshake fence, and when a proof-bound binding
+    /// cannot name its managed App session (fail closed before direct inbound
+    /// becomes reachable). The enrollment generation is carried for the direct
+    /// inbound adapter (and Phase 2) but cannot be validated here: Access owns
+    /// the managed enrollment revision.
     pub(crate) fn register_direct_path(&self, path: Arc<dyn DeviceDirectPath>) -> Result<(), ()> {
         let device = DeviceId::parse(path.binding().device_id.clone()).map_err(|_| ())?;
         if self.device_revoked(&device, path.binding().grant_generation) {
@@ -375,9 +410,12 @@ impl HostRouter {
     /// queue stay pinned to the Access relay. A revoked or stale grant
     /// generation is rejected as well.
     ///
-    /// Every routing identity field is then overwritten from `binding`, and the
-    /// request reuses the exact relay dispatch (same SIGMA-I decryption,
-    /// permission checks and routing). The returned [`HostResult`] belongs to
+    /// Every routing identity field, `device_session_id` and `proof_expected`
+    /// are then overwritten from the trusted `binding`, and the request reuses
+    /// the exact relay dispatch (same SIGMA-I decryption, proof/authority gate,
+    /// permission checks and routing). If the binding claims a proof-bound
+    /// managed session without naming it, the request is rejected Unauthorized
+    /// before dispatch. The returned [`HostResult`] belongs to
     /// the caller, which must write it back on the same direct path: it is never
     /// routed to the Access WebSocket result channel, whose in-memory waiter
     /// table has no entry for a direct request id.
@@ -411,6 +449,14 @@ impl HostRouter {
             ));
         }
         apply_direct_binding(&mut request, binding);
+        if !binding_can_satisfy_proof_policy(binding) {
+            return Some(self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Unauthorized,
+                DIRECT_SESSION_AUTHORITY_REQUIRED,
+            ));
+        }
         self.handle(request).await
     }
 }
@@ -441,12 +487,14 @@ pub(crate) mod test_support {
             connection_ref: &str,
             max_inline_bytes: usize,
         ) -> Self {
-            Self::with_generations(
+            Self::with_binding(
                 device_id,
                 channel_id,
                 connection_ref,
                 0,
                 0,
+                "",
+                false,
                 max_inline_bytes,
             )
         }
@@ -459,6 +507,31 @@ pub(crate) mod test_support {
             enrollment_generation: u64,
             max_inline_bytes: usize,
         ) -> Self {
+            Self::with_binding(
+                device_id,
+                channel_id,
+                connection_ref,
+                grant_generation,
+                enrollment_generation,
+                "",
+                false,
+                max_inline_bytes,
+            )
+        }
+
+        /// Build a path whose trusted Hub binding also carries the managed App
+        /// session and proof policy (`device_session_id`, `proof_expected`).
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn with_binding(
+            device_id: &str,
+            channel_id: &str,
+            connection_ref: &str,
+            grant_generation: u64,
+            enrollment_generation: u64,
+            device_session_id: &str,
+            proof_expected: bool,
+            max_inline_bytes: usize,
+        ) -> Self {
             let (events, event_rx) = mpsc::unbounded_channel();
             let (live, live_rx) = mpsc::unbounded_channel();
             Self {
@@ -469,6 +542,8 @@ pub(crate) mod test_support {
                         connection_ref: connection_ref.to_owned(),
                         grant_generation,
                         enrollment_generation,
+                        device_session_id: device_session_id.to_owned(),
+                        proof_expected,
                     },
                     max_inline_bytes,
                     usable: AtomicBool::new(true),
@@ -750,6 +825,24 @@ mod tests {
         assert!(dispatcher.register(empty_channel.as_path()).is_err());
         let empty_connection = InMemoryDirectPath::new("phone", "chan-1", "", 1024);
         assert!(dispatcher.register(empty_connection.as_path()).is_err());
+        // A proof-bound binding that cannot name its managed App session is
+        // invalid: proof policy cannot be satisfied, so registration fails closed.
+        let unnamed_proof_session =
+            InMemoryDirectPath::with_binding("phone", "chan-1", "conn-1", 0, 0, "", true, 1024);
+        assert!(
+            dispatcher
+                .register(unnamed_proof_session.as_path())
+                .is_err(),
+            "a proof-bound direct path must name its managed App session"
+        );
+        let whitespace_proof_session =
+            InMemoryDirectPath::with_binding("phone", "chan-1", "conn-1", 0, 0, "   ", true, 1024);
+        assert!(
+            dispatcher
+                .register(whitespace_proof_session.as_path())
+                .is_err(),
+            "a whitespace-only proof session cannot satisfy the authority gate"
+        );
         assert_eq!(dispatcher.path_count(), 0);
     }
 
@@ -761,6 +854,8 @@ mod tests {
             connection_ref: "anchor-conn".into(),
             grant_generation: 9,
             enrollment_generation: 4,
+            device_session_id: "session-trusted".into(),
+            proof_expected: true,
         };
         let mut request = HostRequest {
             device_id: "evil-device".into(),
@@ -768,6 +863,8 @@ mod tests {
             connection_ref: "peer-conn".into(),
             grant_generation: 1,
             enrollment_generation: 2,
+            device_session_id: "evil-session".into(),
+            proof_expected: false,
             ..Default::default()
         };
         apply_direct_binding(&mut request, &binding);
@@ -776,5 +873,13 @@ mod tests {
         assert_eq!(request.connection_ref, "anchor-conn");
         assert_eq!(request.grant_generation, 9);
         assert_eq!(request.enrollment_generation, 4);
+        assert_eq!(
+            request.device_session_id, "session-trusted",
+            "the trusted App-session binding wins over a peer-supplied session id"
+        );
+        assert!(
+            request.proof_expected,
+            "the trusted proof policy wins over a peer trying to clear proof_expected"
+        );
     }
 }

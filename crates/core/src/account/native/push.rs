@@ -50,6 +50,13 @@ use whalerein_cloud_account::push::{
 /// Upper bound on one background sync leg inside the durable retry.
 const PUSH_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Upper bound on how long a synchronous identity-reset journal clear waits
+/// for `account.lock` before failing closed instead of saving a stale account
+/// snapshot. Locked journal mutations and flush settlements hold the lock only
+/// for one load/save pair, so this is reached only under pathological
+/// contention.
+const PUSH_STATE_CLEAR_LOCK_WAIT: Duration = Duration::from_secs(6);
+
 /// Per-event switches persisted with the desired registration.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredPreferences {
@@ -226,6 +233,32 @@ pub(super) struct PushState {
     live_activity: Option<DesiredLiveActivity>,
     #[serde(default)]
     live_activity_pending: bool,
+    /// Durable "reconcile owed" marker for the alert-registration leg.
+    ///
+    /// Set when a newer alert intent is written while an older flush for the
+    /// same profile/account/device is still in flight: that older request may
+    /// still land on Cloud after the newer one. The marker stays set until the
+    /// newest desired state has been re-asserted and no older claim remains, so
+    /// a dropped or cancelled older future (process death) still heals on the
+    /// next republish/retry/restart instead of reading as settled. Additive
+    /// with a default so journals written by earlier builds remain readable.
+    #[serde(default, skip_serializing_if = "is_false")]
+    registration_reconcile: bool,
+    /// Durable "reconcile owed" marker for the focused Live Activity leg.
+    #[serde(default, skip_serializing_if = "is_false")]
+    live_activity_reconcile: bool,
+    /// Arming hold for the alert-leg reconcile debt: the newest journal
+    /// revision whose write armed it. The first claim driving that revision is
+    /// the *arming claim*. Its success cannot clear the debt because an older
+    /// request observed at arming time may have been dropped without settling
+    /// since then and can still land on Cloud; it only releases this hold. A
+    /// later fresh claim (hold already absent) re-asserts the current intent
+    /// and clears the debt once no older tracked claim remains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registration_reconcile_hold: Option<u64>,
+    /// Arming hold for the Live Activity-leg reconcile debt (see above).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live_activity_reconcile_hold: Option<u64>,
     /// Failure code of the alert-registration leg, cleared when a newer alert
     /// intent replaces it or the leg settles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -265,13 +298,25 @@ impl PushState {
         }
         self.account_scope = Some(next_scope.to_owned());
         if !self.is_empty() {
-            if self.registration.is_some() || self.registration_pending {
+            if self.registration.is_some()
+                || self.registration_pending
+                || self.registration_reconcile
+            {
                 self.registration_pending = true;
             }
-            if self.live_activity.is_some() || self.live_activity_pending {
+            if self.live_activity.is_some()
+                || self.live_activity_pending
+                || self.live_activity_reconcile
+            {
                 self.live_activity_pending = true;
             }
         }
+        // Re-stamping bumps the revision: any arming hold from the previous
+        // session names a revision no claim can drive anymore. The fresh
+        // post-sign-in flush is itself a re-assertion issued after the debt was
+        // armed, so it may clear the debt once it succeeds.
+        self.registration_reconcile_hold = None;
+        self.live_activity_reconcile_hold = None;
         self.bump();
     }
 
@@ -297,8 +342,20 @@ impl PushState {
             && !self.registration_pending
             && self.live_activity.is_none()
             && !self.live_activity_pending
+            && !self.registration_reconcile
+            && !self.live_activity_reconcile
             && self.registration_error.is_none()
             && self.live_activity_error.is_none()
+    }
+
+    /// Whether either leg still owes Cloud a round trip. A reconciliation owed
+    /// after a supersession is pending work even though the newest intent may
+    /// already have settled locally.
+    fn has_pending_work(&self) -> bool {
+        self.registration_pending
+            || self.live_activity_pending
+            || self.registration_reconcile
+            || self.live_activity_reconcile
     }
 
     /// Whether the journal already records exactly this alert-registration
@@ -325,6 +382,12 @@ impl PushState {
             && self.live_activity.as_ref() == desired
             && self.live_activity_error.is_none()
     }
+}
+
+/// Serde helper: omit the durable reconcile markers while they are clear so a
+/// settled journal keeps the exact earlier serialized shape.
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// One in-flight flush, keyed by the exact journal revision it is driving.
@@ -398,7 +461,7 @@ fn projection(state: &PushState) -> PushRegistrationStatus {
                     live_activities_enabled: registration.preferences.live_activities_enabled,
                 },
             }),
-        sync_pending: state.registration_pending || state.live_activity_pending,
+        sync_pending: state.has_pending_work(),
         last_error_code: state
             .registration_error
             .clone()
@@ -446,6 +509,17 @@ enum Settlement {
     Reconcile,
 }
 
+/// Identity of the flush claim that drove one settlement attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SettlementClaim {
+    /// Journal revision this flush originally claimed (fixed for the whole
+    /// flush, even when a `Reconcile` loop re-sends at newer revisions).
+    revision: u64,
+    /// Whether this claim was the first to drive the revision that armed the
+    /// leg's reconcile debt. Its own success must keep the debt.
+    arms_reconcile: bool,
+}
+
 impl AccountClient {
     /// Read the persisted registration projection without any network call.
     ///
@@ -461,8 +535,75 @@ impl AccountClient {
         };
         if !session_matches {
             status.registration_ready = false;
+        } else if state.push.registration_reconcile && !self.reconcile_is_attended(&state.push) {
+            // The older round trip that forced this reconciliation was
+            // dropped without settling (task cancellation or process death):
+            // no in-memory callback remains to re-assert the newest state, so
+            // readiness must not suppress the local fallback notification
+            // while the durable journal still owes Cloud that reconciliation.
+            status.registration_ready = false;
         }
         Ok(status)
+    }
+
+    /// Whether an older in-flight flush claim for this profile and account is
+    /// still tracked for the journal's current revision. While one is alive
+    /// its settlement callback owns the reconciliation (and may still land
+    /// last on Cloud); once it is gone the durable marker alone is the signal.
+    fn reconcile_is_attended(&self, journal: &PushState) -> bool {
+        let Some(scope) = journal.account_scope.as_deref() else {
+            return false;
+        };
+        let runtime_dir = self.instance.runtime_dir();
+        in_flight_flushes()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keys()
+            .any(|key| {
+                key.runtime_dir == runtime_dir
+                    && key.scope == scope
+                    && key.revision < journal.revision
+            })
+    }
+
+    /// Whether a newer write for this profile/account/device supersedes an
+    /// older flush that is still in flight. The older request may land on
+    /// Cloud after the newer one, so the written leg owes a reconciliation.
+    fn older_flush_in_flight(&self, scope: &str, device_id: &str, revision: u64) -> bool {
+        let runtime_dir = self.instance.runtime_dir();
+        in_flight_flushes()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keys()
+            .any(|key| {
+                key.runtime_dir == runtime_dir
+                    && key.scope == scope
+                    && key.device_id == device_id
+                    && key.revision < revision
+            })
+    }
+
+    /// Whether an older in-flight flush claim for this profile/account remains
+    /// besides the claim that performed the settlement itself. A reconciliation
+    /// marker may only be cleared once no such older claim can still overwrite
+    /// Cloud with the superseded payload.
+    fn older_claim_remains(
+        &self,
+        scope: &str,
+        journal_revision: u64,
+        own_claim_revision: Option<u64>,
+    ) -> bool {
+        let runtime_dir = self.instance.runtime_dir();
+        in_flight_flushes()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keys()
+            .any(|key| {
+                key.runtime_dir == runtime_dir
+                    && key.scope == scope
+                    && key.revision < journal_revision
+                    && Some(key.revision) != own_claim_revision
+            })
     }
 
     /// The retained App-session credential plus the account scope it belongs
@@ -501,7 +642,9 @@ impl AccountClient {
                     let had_state = push.registration.is_some()
                         || push.live_activity.is_some()
                         || push.registration_pending
-                        || push.live_activity_pending;
+                        || push.live_activity_pending
+                        || push.registration_reconcile
+                        || push.live_activity_reconcile;
                     if push.account_scope.is_some() && had_state {
                         push.registration = None;
                         push.registration_pending = true;
@@ -541,8 +684,16 @@ impl AccountClient {
                     push.clear();
                     push.revision = previous_revision;
                 }
-                push.account_scope = Some(scope);
+                push.account_scope = Some(scope.clone());
                 let clearing = desired.is_none();
+                // A previous intent that is still pending may be an in-flight
+                // request whose future was dropped before settling (its claim
+                // is already gone, so the registry cannot see it). Dropping
+                // its desired state below must not lose that hazard.
+                let older_registration =
+                    push.registration_pending && push.registration.as_ref() != desired.as_ref();
+                let older_live_activity =
+                    push.live_activity_pending && push.live_activity.is_some();
                 push.registration = desired;
                 push.registration_pending = true;
                 push.registration_error = None;
@@ -552,13 +703,39 @@ impl AccountClient {
                     push.live_activity_error = None;
                 }
                 push.bump();
+                // A newer alert intent written while an older flush is still
+                // in flight may land on Cloud first and be overwritten by that
+                // older request afterwards. Remember the debt durably; the
+                // older claim's settlement or a later republish/retry clears
+                // it by re-asserting this newest desired state.
+                let newer_revision = push.revision;
+                let older_claim = self.older_flush_in_flight(&scope, device_id, newer_revision);
+                if older_claim || older_registration {
+                    push.registration_reconcile = true;
+                    push.registration_reconcile_hold = Some(newer_revision);
+                } else if push.registration_reconcile {
+                    // This write supersedes the earlier arming write without
+                    // arming anew; its own claim is a fresh re-assertion and
+                    // may clear the debt once it succeeds.
+                    push.registration_reconcile_hold = None;
+                }
+                if clearing && (older_claim || older_live_activity) {
+                    // Clearing the alert leg also dropped the sibling binding
+                    // locally and relies on the push-token DELETE to remove it
+                    // on Cloud; an older in-flight request could still
+                    // re-create it after that DELETE.
+                    push.live_activity_reconcile = true;
+                    push.live_activity_reconcile_hold = Some(newer_revision);
+                } else if clearing && push.live_activity_reconcile {
+                    push.live_activity_reconcile_hold = None;
+                }
                 true
             })
             .await?;
         if !wrote {
             let pending = {
                 let push = load_state(&self.secrets)?.push;
-                push.registration_pending || push.live_activity_pending
+                push.has_pending_work()
             };
             return if pending {
                 self.flush_push_registration(device_id).await
@@ -586,8 +763,9 @@ impl AccountClient {
         let Some((_, scope)) = self.push_credential()? else {
             if input.is_none() {
                 self.mutate_push(|push| {
-                    let had_live_activity =
-                        push.live_activity.is_some() || push.live_activity_pending;
+                    let had_live_activity = push.live_activity.is_some()
+                        || push.live_activity_pending
+                        || push.live_activity_reconcile;
                     if push.account_scope.is_some() && had_live_activity {
                         push.live_activity = None;
                         push.live_activity_pending = true;
@@ -597,6 +775,7 @@ impl AccountClient {
                         push.live_activity = None;
                         push.live_activity_pending = false;
                         push.live_activity_error = None;
+                        push.live_activity_reconcile = false;
                         push.bump();
                     }
                 })
@@ -617,18 +796,35 @@ impl AccountClient {
                     push.clear();
                     push.revision = previous_revision;
                 }
-                push.account_scope = Some(scope);
+                push.account_scope = Some(scope.clone());
+                // A still-pending previous Live Activity intent may be an
+                // in-flight request whose future was dropped before settling
+                // (already absent from the claim registry).
+                let older_live_activity =
+                    push.live_activity_pending && push.live_activity.as_ref() != desired.as_ref();
                 push.live_activity = desired;
                 push.live_activity_pending = true;
                 push.live_activity_error = None;
                 push.bump();
+                // Same supersession hazard as the alert leg: a newer binding
+                // written while an older bind/unbind is still in flight may be
+                // overwritten by that older request landing last.
+                let newer_revision = push.revision;
+                if self.older_flush_in_flight(&scope, device_id, newer_revision)
+                    || older_live_activity
+                {
+                    push.live_activity_reconcile = true;
+                    push.live_activity_reconcile_hold = Some(newer_revision);
+                } else if push.live_activity_reconcile {
+                    push.live_activity_reconcile_hold = None;
+                }
                 true
             })
             .await?;
         if !wrote {
             let pending = {
                 let push = load_state(&self.secrets)?.push;
-                push.registration_pending || push.live_activity_pending
+                push.has_pending_work()
             };
             return if pending {
                 self.flush_push_registration(device_id).await
@@ -646,7 +842,7 @@ impl AccountClient {
     ) -> CoreResult<PushRegistrationStatus> {
         let pending = {
             let push = load_state(&self.secrets)?.push;
-            push.registration_pending || push.live_activity_pending
+            push.has_pending_work()
         };
         if !pending {
             return self.push_status();
@@ -678,12 +874,12 @@ impl AccountClient {
                 }
             }
         }
-        self.clear_push_state_local()
+        self.clear_push_state_local().await
     }
 
     /// Drop the local journal under the profile lock without any network call.
-    pub(crate) fn clear_push_state_local(&self) -> CoreResult<()> {
-        let _lock = self.lock_push_state_sync()?;
+    pub(crate) async fn clear_push_state_local(&self) -> CoreResult<()> {
+        let _lock = self.lock("account.lock").await?;
         let mut state = load_state(&self.secrets)?;
         if state.push.is_empty() && state.push.account_scope.is_none() {
             return Ok(());
@@ -693,26 +889,65 @@ impl AccountClient {
     }
 
     /// Clear the focused Live Activity binding when its Host is removed.
+    ///
+    /// The Host match and the clear run inside one `account.lock` critical
+    /// section. Reading the journal outside the lock and then clearing
+    /// unconditionally would drop (and send the DELETE for) a binding that a
+    /// concurrent focus switch installed for another Host between the read and
+    /// the write.
+    ///
+    /// Like the set paths, the clear arms the durable reconcile debt when an
+    /// older in-flight Live Activity request for the removed Host may still
+    /// land on Cloud after this clear's DELETE: either a tracked older claim
+    /// or a still-pending binding whose flush future was dropped before it
+    /// settled. Otherwise that late PUT would re-create the removed Host's
+    /// binding while the journal says None + settled and re-issuing the clear
+    /// would be a no-op.
     pub(crate) async fn clear_live_activity_for_host(
         &self,
         device_id: &str,
         host_id: &str,
     ) -> CoreResult<PushRegistrationStatus> {
-        let matching = load_state(&self.secrets)?
-            .push
-            .live_activity
-            .as_ref()
-            .is_some_and(|binding| binding.host_id == host_id);
-        if !matching {
-            return self.push_status();
+        let wrote = self
+            .mutate_push_idempotent(|push| {
+                let matching = push
+                    .live_activity
+                    .as_ref()
+                    .is_some_and(|binding| binding.host_id == host_id);
+                if !matching {
+                    return false;
+                }
+                // A pending binding may be an in-flight PUT whose future was
+                // dropped without settling (its claim is already absent).
+                let older_pending_bind = push.live_activity_pending;
+                let scope = push.account_scope.clone();
+                push.live_activity = None;
+                push.live_activity_pending = true;
+                push.live_activity_error = None;
+                push.bump();
+                let newer_revision = push.revision;
+                let older_claim = scope.as_deref().is_some_and(|scope| {
+                    self.older_flush_in_flight(scope, device_id, newer_revision)
+                });
+                if older_claim || older_pending_bind {
+                    push.live_activity_reconcile = true;
+                    push.live_activity_reconcile_hold = Some(newer_revision);
+                } else if push.live_activity_reconcile {
+                    push.live_activity_reconcile_hold = None;
+                }
+                true
+            })
+            .await?;
+        if !wrote {
+            // Re-issuing the same Host-removal clear while the debt is still
+            // owed must re-assert the unbind rather than be a pure no-op.
+            let pending = load_state(&self.secrets)?.push.has_pending_work();
+            return if pending {
+                self.flush_push_registration(device_id).await
+            } else {
+                self.push_status()
+            };
         }
-        self.mutate_push(|push| {
-            push.live_activity = None;
-            push.live_activity_pending = true;
-            push.live_activity_error = None;
-            push.bump();
-        })
-        .await?;
         self.flush_push_registration(device_id).await
     }
 
@@ -803,15 +1038,13 @@ impl AccountClient {
             return self.push_status();
         };
         let journal = load_state(&self.secrets)?.push;
-        if (journal.registration_pending || journal.live_activity_pending)
-            && journal.account_scope.as_deref() != Some(scope.as_str())
-        {
+        if journal.has_pending_work() && journal.account_scope.as_deref() != Some(scope.as_str()) {
             // The journal belongs to another account; drop it instead of
             // applying it under the wrong workspace.
-            self.clear_push_state_local()?;
+            self.clear_push_state_local().await?;
             return self.push_status();
         }
-        if !journal.registration_pending && !journal.live_activity_pending {
+        if !journal.has_pending_work() {
             // Nothing to reconcile: a duplicate call that lost the race to the
             // flush that settled this intent performs no network I/O.
             return self.push_status();
@@ -826,6 +1059,19 @@ impl AccountClient {
             }
             return self.push_status();
         };
+        let claim_revision = _claim.0.revision;
+        // Any claim at or above the revision that armed a leg's reconcile debt
+        // releases that hold on its own success (keeping the debt for one fresh
+        // re-assertion). Using `<=` prevents a sibling leg's `push.bump()` from
+        // stranding `*_reconcile_hold` below `claim_revision` forever.
+        let arming_registration = journal.registration_reconcile
+            && journal
+                .registration_reconcile_hold
+                .is_some_and(|hold| hold <= claim_revision);
+        let arming_live_activity = journal.live_activity_reconcile
+            && journal
+                .live_activity_reconcile_hold
+                .is_some_and(|hold| hold <= claim_revision);
         let api = self.account_api()?;
         // Alert-registration leg. A superseded round trip can land on Cloud
         // after the newer one; settling it re-arms the current revision and
@@ -840,7 +1086,14 @@ impl AccountClient {
             if journal.account_scope.as_deref() != Some(scope.as_str()) {
                 break;
             }
-            if !journal.registration_pending {
+            // A reconcile-only leg (newest intent already settled locally,
+            // older request abandoned) still owes one re-asserting round trip.
+            // While an older claim besides ours is alive its settlement owns
+            // that reconciliation, so this flush must not spin re-sending.
+            if !journal.registration_pending
+                && (!journal.registration_reconcile
+                    || self.older_claim_remains(&scope, journal.revision, Some(claim_revision)))
+            {
                 break;
             }
             let revision = journal.revision;
@@ -861,7 +1114,18 @@ impl AccountClient {
                 .await
                 .unwrap_or(Err(AccountError::Timeout)),
             };
-            match self.settle_registration(revision, &scope, result).await? {
+            match self
+                .settle_registration(
+                    Some(SettlementClaim {
+                        revision: claim_revision,
+                        arms_reconcile: arming_registration,
+                    }),
+                    revision,
+                    &scope,
+                    result,
+                )
+                .await?
+            {
                 Settlement::Done => break,
                 Settlement::Reconcile => continue,
             }
@@ -876,7 +1140,10 @@ impl AccountClient {
             if journal.account_scope.as_deref() != Some(scope.as_str()) {
                 break;
             }
-            if !journal.live_activity_pending {
+            if !journal.live_activity_pending
+                && (!journal.live_activity_reconcile
+                    || self.older_claim_remains(&scope, journal.revision, Some(claim_revision)))
+            {
                 break;
             }
             let revision = journal.revision;
@@ -897,7 +1164,18 @@ impl AccountClient {
                 .await
                 .unwrap_or(Err(AccountError::Timeout)),
             };
-            match self.settle_live_activity(revision, &scope, result).await? {
+            match self
+                .settle_live_activity(
+                    Some(SettlementClaim {
+                        revision: claim_revision,
+                        arms_reconcile: arming_live_activity,
+                    }),
+                    revision,
+                    &scope,
+                    result,
+                )
+                .await?
+            {
                 Settlement::Done => break,
                 Settlement::Reconcile => continue,
             }
@@ -912,10 +1190,14 @@ impl AccountClient {
     /// A result computed from a superseded revision never settles the current
     /// intent. The older request may still have landed on Cloud after the
     /// newer one, so the current alert leg is re-armed and the caller
-    /// re-asserts the newest desired state. A journal dropped or re-stamped for
-    /// another account is never re-armed from an old round trip.
+    /// re-asserts the newest desired state. The durable reconcile marker is
+    /// only cleared once this settlement's own claim is the last older one
+    /// left, so an abandoned older future keeps the debt across restarts. A
+    /// journal dropped or re-stamped for another account is never re-armed
+    /// from an old round trip.
     async fn settle_registration(
         &self,
+        claim: Option<SettlementClaim>,
         revision: u64,
         scope: &str,
         result: Result<(), AccountError>,
@@ -930,13 +1212,33 @@ impl AccountClient {
             self.save(&state)?;
             return Ok(Settlement::Reconcile);
         }
-        if !state.push.registration_pending {
+        if !state.push.registration_pending && !state.push.registration_reconcile {
             return Ok(Settlement::Done);
         }
         match result {
             Ok(()) => {
                 state.push.registration_pending = false;
                 state.push.registration_error = None;
+                if !state.push.registration_reconcile {
+                    state.push.registration_reconcile_hold = None;
+                } else if claim.is_some_and(|claim| claim.arms_reconcile) {
+                    // This claim carried the write that armed the debt. An
+                    // older request observed at that write may have been
+                    // dropped without settling since (its claim is gone) and
+                    // can still land on Cloud after this success. Keep the
+                    // debt and release only the arming hold so a later fresh
+                    // re-assertion can clear it.
+                    state.push.registration_reconcile_hold = None;
+                } else if state.push.registration_reconcile_hold.is_none()
+                    && !self.older_claim_remains(
+                        scope,
+                        state.push.revision,
+                        claim.map(|claim| claim.revision),
+                    )
+                {
+                    state.push.registration_reconcile = false;
+                    state.push.registration_reconcile_hold = None;
+                }
             }
             Err(error @ (AccountError::Timeout | AccountError::Unavailable)) => {
                 state.push.registration_error = Some(sync_error_code(&error).to_owned());
@@ -950,10 +1252,14 @@ impl AccountClient {
                 // A definitive rejection can never converge by replaying it.
                 state.push.registration = None;
                 state.push.registration_pending = false;
+                state.push.registration_reconcile = false;
+                state.push.registration_reconcile_hold = None;
                 state.push.registration_error = Some(sync_error_code(&error).to_owned());
             }
             Err(error @ AccountError::Protocol) => {
                 state.push.registration_pending = false;
+                state.push.registration_reconcile = false;
+                state.push.registration_reconcile_hold = None;
                 state.push.registration_error = Some(sync_error_code(&error).to_owned());
             }
         }
@@ -965,6 +1271,7 @@ impl AccountClient {
     /// from, re-arming a superseded leg for reconciliation like the alert leg.
     async fn settle_live_activity(
         &self,
+        claim: Option<SettlementClaim>,
         revision: u64,
         scope: &str,
         result: Result<(), AccountError>,
@@ -979,13 +1286,30 @@ impl AccountClient {
             self.save(&state)?;
             return Ok(Settlement::Reconcile);
         }
-        if !state.push.live_activity_pending {
+        if !state.push.live_activity_pending && !state.push.live_activity_reconcile {
             return Ok(Settlement::Done);
         }
         match result {
             Ok(()) => {
                 state.push.live_activity_pending = false;
                 state.push.live_activity_error = None;
+                if !state.push.live_activity_reconcile {
+                    state.push.live_activity_reconcile_hold = None;
+                } else if claim.is_some_and(|claim| claim.arms_reconcile) {
+                    // Arming claim: the older request it superseded may have
+                    // been dropped without settling and can still land last.
+                    // Keep the debt; release only the hold.
+                    state.push.live_activity_reconcile_hold = None;
+                } else if state.push.live_activity_reconcile_hold.is_none()
+                    && !self.older_claim_remains(
+                        scope,
+                        state.push.revision,
+                        claim.map(|claim| claim.revision),
+                    )
+                {
+                    state.push.live_activity_reconcile = false;
+                    state.push.live_activity_reconcile_hold = None;
+                }
             }
             Err(error @ (AccountError::Timeout | AccountError::Unavailable)) => {
                 state.push.live_activity_error = Some(sync_error_code(&error).to_owned());
@@ -996,34 +1320,19 @@ impl AccountClient {
             Err(error @ (AccountError::NotFound | AccountError::InvalidInput(_))) => {
                 state.push.live_activity = None;
                 state.push.live_activity_pending = false;
+                state.push.live_activity_reconcile = false;
+                state.push.live_activity_reconcile_hold = None;
                 state.push.live_activity_error = Some(sync_error_code(&error).to_owned());
             }
             Err(error @ AccountError::Protocol) => {
                 state.push.live_activity_pending = false;
+                state.push.live_activity_reconcile = false;
+                state.push.live_activity_reconcile_hold = None;
                 state.push.live_activity_error = Some(sync_error_code(&error).to_owned());
             }
         }
         self.save(&state)?;
         Ok(Settlement::Done)
-    }
-
-    /// Synchronous best-effort journal lock for identity-reset paths that are
-    /// not async (forget/revoke are already holding the profile locks).
-    fn lock_push_state_sync(&self) -> CoreResult<Option<ProfileLock>> {
-        let directory = self.instance.runtime_dir();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            match ProfileLock::try_acquire(&directory, "account.lock") {
-                Ok(lock) => return Ok(Some(lock)),
-                Err(error) if retryable_admission_error(&error) => {
-                    if Instant::now() >= deadline {
-                        return Ok(None);
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => return Ok(None),
-            }
-        }
     }
 }
 
@@ -1039,16 +1348,46 @@ fn sync_error_code(error: &AccountError) -> &'static str {
     }
 }
 
+/// Bounded blocking acquisition of the account journal lock for synchronous
+/// identity-reset paths. Returns `None` when the lock stays unavailable, so
+/// callers fail closed instead of writing a whole-account snapshot unlocked.
+fn try_lock_push_state_for(instance: &Instance, wait: Duration) -> Option<ProfileLock> {
+    let directory = instance.runtime_dir();
+    let deadline = Instant::now() + wait;
+    loop {
+        match ProfileLock::try_acquire(&directory, "account.lock") {
+            Ok(lock) => return Some(lock),
+            Err(error) if retryable_admission_error(&error) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 /// Drop the persisted push journal for an identity that is being forgotten.
 ///
 /// `forget`/`revoke` are synchronous; the remote row is cleared by the Cloud
-/// device-revocation path, so this only removes the local journal.
+/// device-revocation path, so this only removes the local journal. The lock is
+/// held across the load/clear/save so an in-flight flush settlement that read
+/// the journal before this clear cannot save its stale snapshot afterwards
+/// (journal resurrection) and this whole-state save cannot overwrite a
+/// concurrent locked save. When the lock stays unavailable the clear fails
+/// closed and leaves the journal untouched for the caller's retry.
 pub(crate) fn clear_push_state_now(
     instance: Option<&Arc<Instance>>,
     secrets: &Arc<dyn SecretStore>,
 ) -> CoreResult<()> {
-    let Some(_instance) = instance else {
+    let Some(instance) = instance else {
         return Ok(());
+    };
+    let Some(_lock) = try_lock_push_state_for(instance, PUSH_STATE_CLEAR_LOCK_WAIT) else {
+        return Err(CoreError::Conflict(
+            "account state is busy; push state was not cleared".into(),
+        ));
     };
     let mut state = load_state(secrets)?;
     if state.push.is_empty() && state.push.account_scope.is_none() {
@@ -1064,1667 +1403,5 @@ pub(crate) fn clear_push_state_now(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::api::test_support::{MockResponse, MockServer};
-    use crate::api::{ClientConfig, ClientService, MemorySecretStore};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    fn preferences() -> PushPreferences {
-        PushPreferences {
-            alerts_enabled: true,
-            approvals_enabled: true,
-            completion_enabled: false,
-            live_activities_enabled: true,
-        }
-    }
-
-    fn token(byte: &str) -> String {
-        // Synthetic lowercase-hex fixture; never a real APNs token.
-        byte.repeat(16)
-    }
-
-    fn push_input(device_token: &str) -> PushRegistrationInput {
-        PushRegistrationInput {
-            platform: PushPlatform::Ios,
-            bundle_id: "com.whalerein.ios".to_owned(),
-            environment: PushEnvironment::Sandbox,
-            device_token: Some(device_token.to_owned()),
-            push_to_start_token: Some(token("ab")),
-            preferences: preferences(),
-        }
-    }
-
-    fn instance(root: &std::path::Path) -> Arc<Instance> {
-        let path = root.join("cloud.toml");
-        Instance::write(
-            &path,
-            &ClientConfig::new(ClientService::WhaleReinCloud, "app"),
-        )
-        .unwrap();
-        Arc::new(Instance::open(&path).unwrap())
-    }
-
-    fn signed_in_account(client: &AccountClient) -> SignedInAccount {
-        SignedInAccount {
-            account: AccountIdentity {
-                id: "account-1".to_owned(),
-                email: String::new(),
-                issuer: client
-                    .instance
-                    .cloud
-                    .as_ref()
-                    .unwrap()
-                    .definition
-                    .issuer
-                    .clone()
-                    .unwrap(),
-                subject: "subject-1".to_owned(),
-            },
-            workspace: AccountWorkspace {
-                id: "workspace-1".to_owned(),
-            },
-        }
-    }
-
-    fn active_session(client: &AccountClient, account: SignedInAccount) -> Session {
-        client.instance.bind_account(&account.scope()).unwrap();
-        Session {
-            id: "session-1".to_owned(),
-            credential: "credential-1".to_owned(),
-            revocation: "revocation-1".to_owned(),
-            expires: u64::MAX,
-            verified: account,
-            regional: None,
-            proof_key: "proof".to_owned(),
-        }
-    }
-
-    async fn client_with_state(
-        root: &std::path::Path,
-        server: &MockServer,
-    ) -> (AccountClient, Arc<dyn SecretStore>) {
-        let instance = instance(root);
-        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
-        let mut client = AccountClient::for_instance(instance, secrets.clone(), true, None)
-            .await
-            .unwrap();
-        client.api = server.url();
-        client.issuer = server.url().join("oidc").unwrap();
-        let account = signed_in_account(&client);
-        client
-            .save(&AccountState {
-                active: Some(active_session(&client, account)),
-                ..AccountState::default()
-            })
-            .unwrap();
-        (client, secrets)
-    }
-
-    /// The real account scope string of one test client.
-    #[allow(dead_code)]
-    fn scope(client: &AccountClient) -> String {
-        let state = load_state(&client.secrets).unwrap();
-        scope_key(state.active.as_ref().unwrap())
-    }
-
-    #[tokio::test]
-    async fn set_push_registration_persists_and_projects_presence_only() {
-        let counter = Arc::new(AtomicUsize::new(0));
-        let counter_for_server = Arc::clone(&counter);
-        let server = MockServer::start(Arc::new(move |_request| {
-            counter_for_server.fetch_add(1, Ordering::SeqCst);
-            MockResponse::empty(204)
-        }))
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let (client, secrets) = client_with_state(root.path(), &server).await;
-
-        let status = client
-            .set_push_registration("device-1", Some(push_input(&token("cd"))))
-            .await
-            .unwrap();
-        let registration = status.registration.clone().expect("persisted registration");
-        assert_eq!(registration.platform, "ios");
-        assert_eq!(registration.bundle_id, "com.whalerein.ios");
-        assert_eq!(registration.environment, "sandbox");
-        assert!(registration.has_device_token);
-        assert!(registration.has_push_to_start_token);
-        assert_eq!(registration.device_token_fingerprint.len(), 8);
-        assert!(!status.sync_pending, "204 settles the journal");
-        assert!(status.last_error_code.is_none());
-        assert!(status.registration_ready);
-        assert_eq!(counter.load(Ordering::SeqCst), 1);
-
-        // The projection never carries the token.
-        let rendered = serde_json::to_string(&status).unwrap();
-        assert!(!rendered.contains(&token("cd")));
-        assert!(!rendered.contains(&token("ab")));
-
-        // A second identical set is a strict no-op: no write, no request. This is
-        // what keeps a foreground re-entry from re-sending the same PUT for
-        // every projection of the retained token.
-        let revision = load_state(&secrets).unwrap().push.revision;
-        let status = client
-            .set_push_registration("device-1", Some(push_input(&token("cd"))))
-            .await
-            .unwrap();
-        assert!(status.registration_ready);
-        assert_eq!(counter.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            load_state(&secrets).unwrap().push.revision,
-            revision,
-            "an identical settled intent must not touch the journal"
-        );
-    }
-
-    /// A failed leg keeps its error, so an identical set must not be treated as
-    /// a no-op: it is the caller asking for a retry.
-    #[tokio::test]
-    async fn a_failed_registration_is_retried_by_an_identical_set() {
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let attempts_for_server = Arc::clone(&attempts);
-        let fail_first = Arc::new(AtomicUsize::new(1));
-        let server = MockServer::start(Arc::new(move |_request| {
-            attempts_for_server.fetch_add(1, Ordering::SeqCst);
-            if fail_first.swap(0, Ordering::SeqCst) == 1 {
-                MockResponse::empty(503)
-            } else {
-                MockResponse::empty(204)
-            }
-        }))
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let (client, _secrets) = client_with_state(root.path(), &server).await;
-
-        let failed = client
-            .set_push_registration("device-1", Some(push_input(&token("31"))))
-            .await
-            .unwrap();
-        assert!(failed.sync_pending);
-        assert_eq!(failed.last_error_code.as_deref(), Some("unavailable"));
-
-        let retried = client
-            .set_push_registration("device-1", Some(push_input(&token("31"))))
-            .await
-            .unwrap();
-        assert!(retried.registration_ready);
-        assert!(retried.last_error_code.is_none());
-        assert_eq!(
-            attempts.load(Ordering::SeqCst),
-            2,
-            "the identical set retried the failed leg instead of short-circuiting"
-        );
-    }
-
-    /// Two identical sets that race must still produce exactly one round trip.
-    /// The comparison and the write share the profile lock, so the loser
-    /// observes the winner's journal instead of bumping the revision again, and
-    /// the in-flight coalescing makes its flush a network-free no-op.
-    #[tokio::test]
-    async fn concurrent_identical_sets_issue_one_round_trip() {
-        let counter = Arc::new(AtomicUsize::new(0));
-        let counter_for_server = Arc::clone(&counter);
-        let server = MockServer::start(Arc::new(move |_request| {
-            counter_for_server.fetch_add(1, Ordering::SeqCst);
-            MockResponse::empty(204)
-        }))
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let (client, _secrets) = client_with_state(root.path(), &server).await;
-        let client = Arc::new(client);
-
-        let (left, right) = tokio::join!(
-            client.set_push_registration("device-1", Some(push_input(&token("ab")))),
-            client.set_push_registration("device-1", Some(push_input(&token("ab")))),
-        );
-        assert!(left.is_ok(), "{left:?}");
-        assert!(right.is_ok(), "{right:?}");
-        assert!(
-            left.unwrap().registration_ready,
-            "every identical concurrent caller observes the settled registration"
-        );
-        assert!(
-            right.unwrap().registration_ready,
-            "the coalesced caller must not be stranded on an interim pending status"
-        );
-        assert_eq!(
-            counter.load(Ordering::SeqCst),
-            1,
-            "identical concurrent sets must share one round trip"
-        );
-        assert!(client.push_status().unwrap().registration_ready);
-    }
-
-    /// The focused Live Activity leg is idempotent the same way: re-asserting
-    /// the settled binding writes nothing and sends nothing.
-    #[tokio::test]
-    async fn a_settled_identical_live_activity_is_a_zero_write_no_op() {
-        let counter = Arc::new(AtomicUsize::new(0));
-        let counter_for_server = Arc::clone(&counter);
-        let server = MockServer::start(Arc::new(move |_request| {
-            counter_for_server.fetch_add(1, Ordering::SeqCst);
-            MockResponse::empty(204)
-        }))
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let (client, secrets) = client_with_state(root.path(), &server).await;
-        let binding = LiveActivityRegistrationInput {
-            host_id: "host-1".to_owned(),
-            route_key: "a".repeat(32),
-            activity_token: Some(token("57")),
-            started_at_unix_ms: 1_000,
-        };
-        client
-            .set_live_activity_registration("device-1", "", Some(binding.clone()))
-            .await
-            .unwrap();
-        assert_eq!(counter.load(Ordering::SeqCst), 1);
-        let revision = load_state(&secrets).unwrap().push.revision;
-
-        let status = client
-            .set_live_activity_registration("device-1", "", Some(binding))
-            .await
-            .unwrap();
-        assert!(!status.sync_pending);
-        assert_eq!(counter.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            load_state(&secrets).unwrap().push.revision,
-            revision,
-            "an identical settled binding must not touch the journal"
-        );
-    }
-
-    /// A foreground re-entry fires the same projection from several callbacks.
-    /// Every duplicate that lands while the first request is in flight must be
-    /// coalesced into it instead of opening its own round trip.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn identical_registrations_coalesce_into_the_in_flight_flush() {
-        let requests = Arc::new(AtomicUsize::new(0));
-        let first_in_flight = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let server = {
-            let requests = Arc::clone(&requests);
-            let first_in_flight = Arc::clone(&first_in_flight);
-            let release = Arc::clone(&release);
-            MockServer::start_async(Arc::new(move |request| {
-                let requests = Arc::clone(&requests);
-                let first_in_flight = Arc::clone(&first_in_flight);
-                let release = Arc::clone(&release);
-                Box::pin(async move {
-                    if request.method == "PUT" && request.path.ends_with("/push-token") {
-                        // Only the first request is held; any unexpected
-                        // duplicate still answers so the assertions below fail
-                        // with a count instead of hanging the test.
-                        if requests.fetch_add(1, Ordering::SeqCst) == 0 {
-                            first_in_flight.notify_one();
-                            release.notified().await;
-                        }
-                    }
-                    MockResponse::empty(204)
-                })
-            }))
-            .await
-        };
-        let root = tempfile::tempdir().unwrap();
-        let (client, secrets) = client_with_state(root.path(), &server).await;
-        let client = Arc::new(client);
-
-        let first = {
-            let client = Arc::clone(&client);
-            tokio::spawn(async move {
-                client
-                    .set_push_registration("device-1", Some(push_input(&token("c3"))))
-                    .await
-            })
-        };
-        first_in_flight.notified().await;
-        let revision = load_state(&secrets).unwrap().push.revision;
-
-        let duplicates: Vec<_> = (0..4)
-            .map(|_| {
-                let client = Arc::clone(&client);
-                tokio::spawn(async move {
-                    client
-                        .set_push_registration("device-1", Some(push_input(&token("c3"))))
-                        .await
-                })
-            })
-            .collect();
-        assert_eq!(
-            requests.load(Ordering::SeqCst),
-            1,
-            "identical concurrent sets must coalesce into one in-flight request"
-        );
-        assert_eq!(
-            load_state(&secrets).unwrap().push.revision,
-            revision,
-            "a duplicate must not re-arm the identical intent's revision"
-        );
-
-        release.notify_one();
-        let status = first.await.unwrap().unwrap();
-        assert!(status.registration_ready);
-        // Duplicate callers await the owner's settlement instead of returning
-        // an interim pending snapshot that a newer controller generation could
-        // strand. They all observe the same completed registration.
-        for duplicate in duplicates {
-            let status = duplicate.await.unwrap().unwrap();
-            assert!(
-                status.registration.is_some(),
-                "the duplicate still projects the retained registration"
-            );
-            assert!(
-                status.registration_ready,
-                "a coalesced duplicate must observe the settled registration"
-            );
-        }
-        assert_eq!(requests.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn retryable_failures_keep_the_outbox_pending() {
-        let server = MockServer::start(Arc::new(|_request| MockResponse::empty(503))).await;
-        let root = tempfile::tempdir().unwrap();
-        let (client, _secrets) = client_with_state(root.path(), &server).await;
-
-        let status = client
-            .set_push_registration("device-1", Some(push_input(&token("ef"))))
-            .await
-            .unwrap();
-        assert!(status.registration.is_some());
-        assert!(status.sync_pending);
-        assert_eq!(status.last_error_code.as_deref(), Some("unavailable"));
-        assert!(!status.registration_ready);
-    }
-
-    #[tokio::test]
-    async fn definitive_rejections_drop_the_desired_registration() {
-        let server = MockServer::start(Arc::new(|_request| MockResponse::empty(404))).await;
-        let root = tempfile::tempdir().unwrap();
-        let (client, _secrets) = client_with_state(root.path(), &server).await;
-
-        let status = client
-            .set_push_registration("device-1", Some(push_input(&token("12"))))
-            .await
-            .unwrap();
-        assert!(status.registration.is_none());
-        assert!(!status.sync_pending);
-        assert_eq!(status.last_error_code.as_deref(), Some("rejected"));
-    }
-
-    #[tokio::test]
-    async fn protocol_failures_keep_the_registration_visible_but_not_ready() {
-        let server = MockServer::start(Arc::new(|_request| MockResponse::empty(426))).await;
-        let root = tempfile::tempdir().unwrap();
-        let (client, _secrets) = client_with_state(root.path(), &server).await;
-
-        let status = client
-            .set_push_registration("device-1", Some(push_input(&token("ab"))))
-            .await
-            .unwrap();
-        assert!(status.registration.is_some());
-        assert!(!status.sync_pending, "a protocol rejection settles the leg");
-        assert_eq!(status.last_error_code.as_deref(), Some("protocol"));
-        assert!(!status.registration_ready);
-    }
-
-    #[tokio::test]
-    async fn clear_push_registration_sends_delete_and_drops_local_state() {
-        let deleted = Arc::new(AtomicUsize::new(0));
-        let deleted_for_server = Arc::clone(&deleted);
-        let server = MockServer::start(Arc::new(move |request| {
-            if request.method == "DELETE" {
-                deleted_for_server.fetch_add(1, Ordering::SeqCst);
-            }
-            MockResponse::empty(204)
-        }))
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let (client, _secrets) = client_with_state(root.path(), &server).await;
-        client
-            .set_push_registration("device-1", Some(push_input(&token("34"))))
-            .await
-            .unwrap();
-
-        let status = client
-            .set_push_registration("device-1", None)
-            .await
-            .unwrap();
-        assert!(status.registration.is_none());
-        assert!(!status.sync_pending);
-        assert_eq!(deleted.load(Ordering::SeqCst), 1);
-        assert!(!status.registration_ready);
-    }
-
-    #[tokio::test]
-    async fn live_activity_binding_binds_and_unbinds() {
-        let server = MockServer::start(Arc::new(|_request| MockResponse::empty(204))).await;
-        let root = tempfile::tempdir().unwrap();
-        let (client, _secrets) = client_with_state(root.path(), &server).await;
-
-        let binding = LiveActivityRegistrationInput {
-            host_id: "host-1".to_owned(),
-            route_key: "a".repeat(32),
-            activity_token: Some(token("56")),
-            started_at_unix_ms: 1_000,
-        };
-        let status = client
-            .set_live_activity_registration("device-1", "", Some(binding))
-            .await
-            .unwrap();
-        let live = status.live_activity.expect("binding projection");
-        assert_eq!(live.host_id, "host-1");
-        assert_eq!(live.route_key, "a".repeat(32));
-        assert!(live.has_activity_token);
-        assert_eq!(live.started_at_unix_ms, 1_000);
-
-        let status = client
-            .set_live_activity_registration("device-1", "", None)
-            .await
-            .unwrap();
-        assert!(status.live_activity.is_none());
-        assert!(!status.sync_pending);
-    }
-
-    #[tokio::test]
-    async fn host_removal_clears_only_the_matching_binding() {
-        let server = MockServer::start(Arc::new(|_request| MockResponse::empty(204))).await;
-        let root = tempfile::tempdir().unwrap();
-        let (client, _secrets) = client_with_state(root.path(), &server).await;
-        let binding = LiveActivityRegistrationInput {
-            host_id: "host-1".to_owned(),
-            route_key: "b".repeat(32),
-            activity_token: Some(token("78")),
-            started_at_unix_ms: 1,
-        };
-        client
-            .set_live_activity_registration("device-1", "", Some(binding))
-            .await
-            .unwrap();
-
-        // A different Host leaves the focus alone.
-        let status = client
-            .clear_live_activity_for_host("device-1", "host-2")
-            .await
-            .unwrap();
-        assert!(status.live_activity.is_some());
-
-        let status = client
-            .clear_live_activity_for_host("device-1", "host-1")
-            .await
-            .unwrap();
-        assert!(status.live_activity.is_none());
-        assert!(!status.sync_pending);
-    }
-
-    #[tokio::test]
-    async fn no_cloud_session_is_a_safe_no_op() {
-        let counter = Arc::new(AtomicUsize::new(0));
-        let counter_for_server = Arc::clone(&counter);
-        let server = MockServer::start(Arc::new(move |_request| {
-            counter_for_server.fetch_add(1, Ordering::SeqCst);
-            MockResponse::empty(204)
-        }))
-        .await;
-        let instance = instance(tempfile::tempdir().unwrap().path());
-        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
-        let mut client = AccountClient::for_instance(instance, secrets, true, None)
-            .await
-            .unwrap();
-        client.api = server.url();
-        client.issuer = server.url().join("oidc").unwrap();
-
-        let status = client
-            .set_push_registration("device-1", Some(push_input(&token("9a"))))
-            .await
-            .unwrap();
-        assert!(status.registration.is_none());
-        assert_eq!(counter.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn invalid_inputs_are_rejected_before_any_request() {
-        let counter = Arc::new(AtomicUsize::new(0));
-        let counter_for_server = Arc::clone(&counter);
-        let server = MockServer::start(Arc::new(move |_request| {
-            counter_for_server.fetch_add(1, Ordering::SeqCst);
-            MockResponse::empty(204)
-        }))
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let (client, _secrets) = client_with_state(root.path(), &server).await;
-
-        for input in [
-            push_input("NOT-HEX"),
-            push_input("abc"),
-            push_input(&"a".repeat(30)),
-            PushRegistrationInput {
-                push_to_start_token: Some("b".repeat(30)),
-                ..push_input(&token("bc"))
-            },
-            PushRegistrationInput {
-                device_token: None,
-                ..push_input(&token("bc"))
-            },
-            PushRegistrationInput {
-                bundle_id: "bad bundle".to_owned(),
-                ..push_input(&token("de"))
-            },
-        ] {
-            let error = client
-                .set_push_registration("device-1", Some(input))
-                .await
-                .unwrap_err();
-            assert!(matches!(error, CoreError::InvalidInput(_)), "{error}");
-        }
-        let binding = LiveActivityRegistrationInput {
-            host_id: "host-1".to_owned(),
-            route_key: "short".to_owned(),
-            activity_token: Some(token("f0")),
-            started_at_unix_ms: 1,
-        };
-        let error = client
-            .set_live_activity_registration("device-1", "", Some(binding))
-            .await
-            .unwrap_err();
-        assert!(matches!(error, CoreError::InvalidInput(_)));
-        assert_eq!(counter.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn set_push_registration_replaces_a_foreign_scope_journal_and_flushes_it() {
-        let counter = Arc::new(AtomicUsize::new(0));
-        let counter_for_server = Arc::clone(&counter);
-        let server = MockServer::start(Arc::new(move |_request| {
-            counter_for_server.fetch_add(1, Ordering::SeqCst);
-            MockResponse::empty(204)
-        }))
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let (client, secrets) = client_with_state(root.path(), &server).await;
-        // Seed a journal stamped for a different account.
-        let mut state = load_state(&secrets).unwrap();
-        state.push.account_scope = Some("other-issuer\nother-subject\nother-workspace".to_owned());
-        state.push.registration_pending = true;
-        state.push.bump();
-        client.save(&state).unwrap();
-
-        let status = client
-            .set_push_registration("device-1", Some(push_input(&token("11"))))
-            .await
-            .unwrap();
-        // The new set re-stamps the journal for the current account and flushes.
-        assert!(status.registration_ready);
-        assert_eq!(counter.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn cleanup_drops_the_journal_even_when_the_delete_fails() {
-        let server = MockServer::start(Arc::new(|_request| MockResponse::empty(503))).await;
-        let root = tempfile::tempdir().unwrap();
-        let (client, _secrets) = client_with_state(root.path(), &server).await;
-        client
-            .set_push_registration("device-1", Some(push_input(&token("22"))))
-            .await
-            .unwrap();
-
-        client
-            .cleanup_push_registration(Some("device-1"))
-            .await
-            .unwrap();
-        let status = client.push_status().unwrap();
-        assert!(status.registration.is_none());
-        assert!(!status.sync_pending);
-    }
-
-    #[tokio::test]
-    async fn retry_flushes_a_pending_journal_only_once_settled() {
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let attempts_for_server = Arc::clone(&attempts);
-        let fail_first = Arc::new(AtomicUsize::new(1));
-        let server = MockServer::start(Arc::new(move |_request| {
-            attempts_for_server.fetch_add(1, Ordering::SeqCst);
-            if fail_first.swap(0, Ordering::SeqCst) == 1 {
-                MockResponse::empty(503)
-            } else {
-                MockResponse::empty(204)
-            }
-        }))
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let (client, _secrets) = client_with_state(root.path(), &server).await;
-        let status = client
-            .set_push_registration("device-1", Some(push_input(&token("33"))))
-            .await
-            .unwrap();
-        assert!(status.sync_pending);
-
-        let status = client.retry_push_registration("device-1").await.unwrap();
-        assert!(status.registration_ready);
-        assert_eq!(attempts.load(Ordering::SeqCst), 2);
-
-        // Nothing pending: no further request.
-        client.retry_push_registration("device-1").await.unwrap();
-        assert_eq!(attempts.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn a_stale_result_never_overwrites_a_newer_intent() {
-        let server = MockServer::start(Arc::new(|_request| MockResponse::empty(204))).await;
-        let root = tempfile::tempdir().unwrap();
-        let (client, secrets) = client_with_state(root.path(), &server).await;
-        let status = client
-            .set_push_registration("device-1", Some(push_input(&token("44"))))
-            .await
-            .unwrap();
-        let revision = load_state(&secrets).unwrap().push.revision;
-        // Simulate a newer intent landing while the old request was in flight.
-        let mut state = load_state(&secrets).unwrap();
-        state.push.registration_pending = true;
-        state.push.bump();
-        client.save(&state).unwrap();
-        let newer_revision = load_state(&secrets).unwrap().push.revision;
-        assert_ne!(revision, newer_revision);
-
-        let outcome = client
-            .settle_registration(revision, &scope(&client), Ok(()))
-            .await
-            .unwrap();
-        assert_eq!(
-            outcome,
-            Settlement::Reconcile,
-            "a stale settlement must ask the caller to re-assert the newer intent"
-        );
-        let state = load_state(&secrets).unwrap().push;
-        assert!(
-            state.registration_pending,
-            "a stale settlement must not clear a newer intent"
-        );
-        assert!(status.registration.is_some());
-    }
-
-    #[tokio::test]
-    async fn sync_error_codes_are_content_free() {
-        assert_eq!(
-            sync_error_code(&AccountError::Unauthorized),
-            "authentication_required"
-        );
-        assert_eq!(
-            sync_error_code(&AccountError::SessionExpired),
-            "authentication_required"
-        );
-        assert_eq!(sync_error_code(&AccountError::Timeout), "timeout");
-        assert_eq!(sync_error_code(&AccountError::Protocol), "protocol");
-        assert_eq!(sync_error_code(&AccountError::NotFound), "rejected");
-        assert_eq!(
-            sync_error_code(&AccountError::InvalidInput("x".to_owned())),
-            "rejected"
-        );
-        assert_eq!(sync_error_code(&AccountError::Unavailable), "unavailable");
-    }
-
-    #[test]
-    fn token_fingerprints_are_truncated_and_token_free() {
-        let fingerprint = token_fingerprint("deadbeef");
-        assert_eq!(fingerprint.len(), 8);
-        assert!(!fingerprint.contains("deadbeef"));
-        assert_eq!(fingerprint, token_fingerprint("deadbeef"));
-        assert_ne!(fingerprint, token_fingerprint("deadbeee"));
-    }
-
-    #[tokio::test]
-    async fn clear_push_registration_also_clears_stale_live_activity() {
-        let requests = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
-        let requests_for_server = Arc::clone(&requests);
-        let server = MockServer::start(Arc::new(move |request| {
-            requests_for_server
-                .lock()
-                .unwrap()
-                .push((request.method.clone(), request.path.clone()));
-            MockResponse::empty(204)
-        }))
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let (client, secrets) = client_with_state(root.path(), &server).await;
-
-        client
-            .set_push_registration("device-1", Some(push_input(&token("55"))))
-            .await
-            .unwrap();
-        let binding = LiveActivityRegistrationInput {
-            host_id: "host-1".to_owned(),
-            route_key: "c".repeat(32),
-            activity_token: Some(token("66")),
-            started_at_unix_ms: 1_000,
-        };
-        let bound = client
-            .set_live_activity_registration("device-1", "", Some(binding))
-            .await
-            .unwrap();
-        assert!(bound.live_activity.is_some());
-
-        requests.lock().unwrap().clear();
-        let cleared = client
-            .set_push_registration("device-1", None)
-            .await
-            .unwrap();
-        assert!(cleared.registration.is_none());
-        assert!(cleared.live_activity.is_none());
-        assert!(!cleared.sync_pending);
-        let persisted = load_state(&secrets).unwrap().push;
-        assert!(persisted.live_activity.is_none());
-        assert!(!persisted.live_activity_pending);
-        assert_eq!(
-            requests.lock().unwrap().as_slice(),
-            &[(
-                "DELETE".to_owned(),
-                "/api/v1/devices/device-1/push-token".to_owned()
-            )]
-        );
-    }
-
-    #[tokio::test]
-    async fn flush_drops_live_activity_only_journal_from_another_scope() {
-        let counter = Arc::new(AtomicUsize::new(0));
-        let counter_for_server = Arc::clone(&counter);
-        let server = MockServer::start(Arc::new(move |_request| {
-            counter_for_server.fetch_add(1, Ordering::SeqCst);
-            MockResponse::empty(204)
-        }))
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let (client, secrets) = client_with_state(root.path(), &server).await;
-
-        let mut state = load_state(&secrets).unwrap();
-        state.push.account_scope = Some("other-issuer\nother-subject\nother-workspace".to_owned());
-        state.push.registration_pending = false;
-        state.push.live_activity_pending = true;
-        state.push.live_activity = Some(DesiredLiveActivity {
-            host_id: "host-1".to_owned(),
-            route_key: "d".repeat(32),
-            activity_token: token("77"),
-            started_at_unix_ms: 1_000,
-        });
-        state.push.bump();
-        client.save(&state).unwrap();
-
-        let status = client.retry_push_registration("device-1").await.unwrap();
-        assert!(status.live_activity.is_none());
-        assert!(!status.sync_pending);
-        assert_eq!(counter.load(Ordering::SeqCst), 0);
-        assert!(load_state(&secrets).unwrap().push.is_empty());
-    }
-
-    /// A failed Live Activity bind must not revoke the alert-registration
-    /// readiness the shell uses to suppress the local fallback notification.
-    #[tokio::test]
-    async fn live_activity_failure_keeps_alert_registration_ready() {
-        let server = MockServer::start(Arc::new(|request| {
-            if request.path.ends_with("/live-activity") {
-                MockResponse::empty(503)
-            } else {
-                MockResponse::empty(204)
-            }
-        }))
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let (client, _secrets) = client_with_state(root.path(), &server).await;
-
-        let status = client
-            .set_push_registration("device-1", Some(push_input(&token("cc"))))
-            .await
-            .unwrap();
-        assert!(status.registration_ready);
-
-        let binding = LiveActivityRegistrationInput {
-            host_id: "host-1".to_owned(),
-            route_key: "e".repeat(32),
-            activity_token: Some(token("dd")),
-            started_at_unix_ms: 1_000,
-        };
-        let status = client
-            .set_live_activity_registration("device-1", "", Some(binding))
-            .await
-            .unwrap();
-        assert!(status.registration.is_some());
-        assert!(status.sync_pending, "the Live Activity leg is pending");
-        assert_eq!(status.last_error_code.as_deref(), Some("unavailable"));
-        assert!(
-            status.registration_ready,
-            "alert delivery is still registered while only the Live Activity leg failed"
-        );
-    }
-
-    /// A successful Live Activity leg must not erase a still-failing alert
-    /// registration leg: the reported error must describe the leg that failed.
-    #[tokio::test]
-    async fn live_activity_success_does_not_erase_registration_error() {
-        let server = MockServer::start(Arc::new(|request| {
-            if request.path.ends_with("/push-token") {
-                MockResponse::empty(503)
-            } else {
-                MockResponse::empty(204)
-            }
-        }))
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let (client, _secrets) = client_with_state(root.path(), &server).await;
-
-        let status = client
-            .set_push_registration("device-1", Some(push_input(&token("ee"))))
-            .await
-            .unwrap();
-        assert!(status.sync_pending);
-        assert_eq!(status.last_error_code.as_deref(), Some("unavailable"));
-
-        let binding = LiveActivityRegistrationInput {
-            host_id: "host-1".to_owned(),
-            route_key: "f".repeat(32),
-            activity_token: Some(token("12")),
-            started_at_unix_ms: 1_000,
-        };
-        let status = client
-            .set_live_activity_registration("device-1", "", Some(binding))
-            .await
-            .unwrap();
-        assert!(status.registration.is_some());
-        assert!(status.sync_pending, "the registration leg is still pending");
-        assert_eq!(
-            status.last_error_code.as_deref(),
-            Some("unavailable"),
-            "the failing registration leg's error must survive the Live Activity success"
-        );
-        assert!(!status.registration_ready);
-    }
-
-    #[test]
-    fn sign_in_revalidation_drops_a_foreign_scope_journal_and_marks_confirmed_legs_pending() {
-        let registration = DesiredRegistration {
-            platform: "ios".to_owned(),
-            bundle_id: "com.whalerein.ios".to_owned(),
-            environment: "sandbox".to_owned(),
-            device_token: token("ab"),
-            push_to_start_token: None,
-            preferences: StoredPreferences::default(),
-        };
-        let binding = DesiredLiveActivity {
-            host_id: "host-1".to_owned(),
-            route_key: "a".repeat(32),
-            activity_token: token("cd"),
-            started_at_unix_ms: 5,
-        };
-
-        // A confirmed journal from another account is dropped, and the
-        // re-stamped revision stays ahead of the dropped one so an in-flight
-        // settlement from the old journal cannot apply to the new scope.
-        let mut foreign = PushState {
-            revision: 7,
-            registration: Some(registration.clone()),
-            registration_pending: false,
-            live_activity: Some(binding.clone()),
-            live_activity_pending: false,
-            account_scope: Some("issuer\nother\nworkspace".to_owned()),
-            ..PushState::default()
-        };
-        foreign.reconcile_after_sign_in("issuer\nsubject\nworkspace");
-        assert!(foreign.registration.is_none());
-        assert!(foreign.live_activity.is_none());
-        assert!(!foreign.registration_pending);
-        assert!(!foreign.live_activity_pending);
-        assert_eq!(
-            foreign.account_scope.as_deref(),
-            Some("issuer\nsubject\nworkspace")
-        );
-        assert_eq!(foreign.revision, 8);
-
-        // A same-scope journal keeps its desired state but both confirmed legs
-        // become pending, and an already pending leg still advances the
-        // revision.
-        let mut retained = PushState {
-            revision: 3,
-            registration: Some(registration),
-            registration_pending: false,
-            live_activity: Some(binding),
-            live_activity_pending: false,
-            account_scope: Some("issuer\nsubject\nworkspace".to_owned()),
-            ..PushState::default()
-        };
-        retained.reconcile_after_sign_in("issuer\nsubject\nworkspace");
-        assert!(retained.registration.is_some());
-        assert!(retained.live_activity.is_some());
-        assert!(retained.registration_pending);
-        assert!(retained.live_activity_pending);
-        assert_eq!(retained.revision, 4);
-        let projection = projection(&retained);
-        assert!(projection.sync_pending);
-        assert!(!projection.registration_ready);
-        retained.reconcile_after_sign_in("issuer\nsubject\nworkspace");
-        assert_eq!(retained.revision, 5);
-    }
-
-    #[tokio::test]
-    async fn expired_session_reports_push_not_ready_and_opt_out_clears_retained_journal() {
-        let server = MockServer::start(Arc::new(|_| MockResponse::empty(204))).await;
-        let root = tempfile::tempdir().unwrap();
-        let (client, secrets) = client_with_state(root.path(), &server).await;
-
-        let status = client
-            .set_push_registration("device-1", Some(push_input(&token("ab"))))
-            .await
-            .unwrap();
-        assert!(status.registration_ready);
-
-        // Expire the active Cloud session while retaining the push journal (simulating
-        // wall-clock expiry or a 401 session invalidation).
-        let mut stored = load_state(&secrets).unwrap();
-        stored.active.as_mut().unwrap().expires = 1;
-        let bytes = Zeroizing::new(serde_json::to_vec(&stored).unwrap());
-        secrets.save(ACCOUNT_SESSION, &bytes).unwrap();
-
-        let expired_status = client.push_status().unwrap();
-        assert!(
-            !expired_status.registration_ready,
-            "an expired Cloud session cannot receive remote APNs alerts and must not suppress local fallback notifications"
-        );
-
-        // Explicit opt-out / OS permission denial while expired must erase the
-        // retained token locally so a future sign-in cannot re-upload it, while
-        // keeping the pending DELETE scoped to the prior account.
-        let cleared = client
-            .set_push_registration("device-1", None)
-            .await
-            .unwrap();
-        assert!(cleared.registration.is_none());
-        assert!(cleared.sync_pending);
-        let persisted = load_state(&secrets).unwrap().push;
-        assert!(
-            persisted.registration.is_none(),
-            "clearing push registration while expired/signed-out must erase retained device token"
-        );
-        assert!(persisted.registration_pending);
-        assert!(persisted.account_scope.is_some());
-    }
-
-    #[test]
-    fn desired_live_activity_validates_host_id_using_proto_rules() {
-        let valid_input = |host_id: String| LiveActivityRegistrationInput {
-            host_id,
-            route_key: "a".repeat(32),
-            activity_token: Some(token("ab")),
-            started_at_unix_ms: 1_000,
-        };
-
-        for len in [129usize, 200] {
-            let host_id = "h".repeat(len);
-            assert!(
-                DesiredLiveActivity::from_input(valid_input(host_id)).is_ok(),
-                "valid {len}-byte host id should be accepted"
-            );
-        }
-
-        let too_long = "h".repeat(201);
-        assert!(
-            DesiredLiveActivity::from_input(valid_input(too_long)).is_err(),
-            "201-byte host id should be rejected"
-        );
-
-        for invalid in ["", ".", "..", "../host", "host:1", "host/1", "host|1"] {
-            assert!(
-                DesiredLiveActivity::from_input(valid_input(invalid.to_owned())).is_err(),
-                "invalid host id {invalid:?} should be rejected"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn expired_opt_out_flushes_delete_on_same_account_and_drops_on_different_account() {
-        let requests = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
-        let requests_for_server = Arc::clone(&requests);
-        let server = MockServer::start(Arc::new(move |request| {
-            requests_for_server
-                .lock()
-                .unwrap()
-                .push((request.method.clone(), request.path.clone()));
-            MockResponse::empty(204)
-        }))
-        .await;
-
-        // 1) Push registration opt-out while expired -> same-account re-sign-in flushes DELETE.
-        let root_same = tempfile::tempdir().unwrap();
-        let (client, secrets) = client_with_state(root_same.path(), &server).await;
-        client
-            .set_push_registration("device-1", Some(push_input(&token("ab"))))
-            .await
-            .unwrap();
-        let mut stored = load_state(&secrets).unwrap();
-        let same_scope = scope_key(stored.active.as_ref().unwrap());
-        stored.active.as_mut().unwrap().expires = 1;
-        client.save(&stored).unwrap();
-
-        requests.lock().unwrap().clear();
-        let status = client
-            .set_push_registration("device-1", None)
-            .await
-            .unwrap();
-        assert!(status.registration.is_none());
-        assert!(status.sync_pending);
-        assert!(requests.lock().unwrap().is_empty());
-
-        let mut stored = load_state(&secrets).unwrap();
-        stored.active.as_mut().unwrap().expires = unix_now() + 3_600;
-        stored.push.reconcile_after_sign_in(&same_scope);
-        client.save(&stored).unwrap();
-
-        let flushed = client.retry_push_registration("device-1").await.unwrap();
-        assert!(flushed.registration.is_none());
-        assert!(!flushed.sync_pending);
-        assert_eq!(
-            requests.lock().unwrap().as_slice(),
-            &[(
-                "DELETE".to_owned(),
-                "/api/v1/devices/device-1/push-token".to_owned()
-            )]
-        );
-
-        // 2) Push registration opt-out while expired -> different-account re-sign-in drops journal without DELETE.
-        let root_other = tempfile::tempdir().unwrap();
-        let (client, secrets) = client_with_state(root_other.path(), &server).await;
-        client
-            .set_push_registration("device-1", Some(push_input(&token("cd"))))
-            .await
-            .unwrap();
-        let mut stored = load_state(&secrets).unwrap();
-        let active_scope = scope_key(stored.active.as_ref().unwrap());
-        stored.active.as_mut().unwrap().expires = 1;
-        stored.push.account_scope = Some("other-issuer\nother-subject\nother-workspace".to_owned());
-        client.save(&stored).unwrap();
-
-        client
-            .set_push_registration("device-1", None)
-            .await
-            .unwrap();
-        let persisted = load_state(&secrets).unwrap().push;
-        assert!(persisted.registration.is_none());
-        assert!(persisted.registration_pending);
-        assert_eq!(
-            persisted.account_scope.as_deref(),
-            Some("other-issuer\nother-subject\nother-workspace")
-        );
-
-        requests.lock().unwrap().clear();
-        let mut stored = load_state(&secrets).unwrap();
-        stored.active.as_mut().unwrap().expires = unix_now() + 3_600;
-        stored.push.reconcile_after_sign_in(&active_scope);
-        client.save(&stored).unwrap();
-
-        let flushed = client.retry_push_registration("device-1").await.unwrap();
-        assert!(flushed.registration.is_none());
-        assert!(!flushed.sync_pending);
-        assert!(
-            requests.lock().unwrap().is_empty(),
-            "re-sign-in to a different account must not send DELETE to the wrong account"
-        );
-    }
-
-    #[tokio::test]
-    async fn expired_live_activity_opt_out_flushes_delete_on_same_account_and_drops_on_different_account(
-    ) {
-        let requests = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
-        let requests_for_server = Arc::clone(&requests);
-        let server = MockServer::start(Arc::new(move |request| {
-            requests_for_server
-                .lock()
-                .unwrap()
-                .push((request.method.clone(), request.path.clone()));
-            MockResponse::empty(204)
-        }))
-        .await;
-
-        let binding = LiveActivityRegistrationInput {
-            host_id: "host-1".to_owned(),
-            route_key: "b".repeat(32),
-            activity_token: Some(token("ef")),
-            started_at_unix_ms: 1_000,
-        };
-
-        // 1) Live Activity opt-out while expired -> same-account re-sign-in flushes DELETE.
-        let root_same = tempfile::tempdir().unwrap();
-        let (client, secrets) = client_with_state(root_same.path(), &server).await;
-        client
-            .set_live_activity_registration("device-1", "", Some(binding.clone()))
-            .await
-            .unwrap();
-        let mut stored = load_state(&secrets).unwrap();
-        let same_scope = scope_key(stored.active.as_ref().unwrap());
-        stored.active.as_mut().unwrap().expires = 1;
-        client.save(&stored).unwrap();
-
-        requests.lock().unwrap().clear();
-        let status = client
-            .set_live_activity_registration("device-1", "", None)
-            .await
-            .unwrap();
-        assert!(status.live_activity.is_none());
-        assert!(status.sync_pending);
-        assert!(requests.lock().unwrap().is_empty());
-
-        let mut stored = load_state(&secrets).unwrap();
-        stored.active.as_mut().unwrap().expires = unix_now() + 3_600;
-        stored.push.reconcile_after_sign_in(&same_scope);
-        client.save(&stored).unwrap();
-
-        let flushed = client.retry_push_registration("device-1").await.unwrap();
-        assert!(flushed.live_activity.is_none());
-        assert!(!flushed.sync_pending);
-        assert_eq!(
-            requests.lock().unwrap().as_slice(),
-            &[(
-                "DELETE".to_owned(),
-                "/api/v1/devices/device-1/live-activity".to_owned()
-            )]
-        );
-
-        // 2) Live Activity opt-out while expired -> different-account re-sign-in drops journal without DELETE.
-        let root_other = tempfile::tempdir().unwrap();
-        let (client, secrets) = client_with_state(root_other.path(), &server).await;
-        client
-            .set_live_activity_registration("device-1", "", Some(binding))
-            .await
-            .unwrap();
-        let mut stored = load_state(&secrets).unwrap();
-        let active_scope = scope_key(stored.active.as_ref().unwrap());
-        stored.active.as_mut().unwrap().expires = 1;
-        stored.push.account_scope = Some("other-issuer\nother-subject\nother-workspace".to_owned());
-        client.save(&stored).unwrap();
-
-        client
-            .set_live_activity_registration("device-1", "", None)
-            .await
-            .unwrap();
-        let persisted = load_state(&secrets).unwrap().push;
-        assert!(persisted.live_activity.is_none());
-        assert!(persisted.live_activity_pending);
-        assert_eq!(
-            persisted.account_scope.as_deref(),
-            Some("other-issuer\nother-subject\nother-workspace")
-        );
-
-        requests.lock().unwrap().clear();
-        let mut stored = load_state(&secrets).unwrap();
-        stored.active.as_mut().unwrap().expires = unix_now() + 3_600;
-        stored.push.reconcile_after_sign_in(&active_scope);
-        client.save(&stored).unwrap();
-
-        let flushed = client.retry_push_registration("device-1").await.unwrap();
-        assert!(flushed.live_activity.is_none());
-        assert!(!flushed.sync_pending);
-        assert!(
-            requests.lock().unwrap().is_empty(),
-            "re-sign-in to a different account must not send live-activity DELETE to the wrong account"
-        );
-    }
-
-    /// A slower, older registration round trip that lands on Cloud after a
-    /// newer one must not leave Cloud holding the older desired token while the
-    /// local journal reports the newer token as confirmed.
-    ///
-    /// The mock uses an async handler: blocking a runtime worker on the older
-    /// request can strand the woken task on that worker's local queue.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_superseded_registration_round_trip_does_not_leave_the_newer_token_unconfirmed() {
-        let token_a = token("aa");
-        let token_b = token("bb");
-        let last_token = Arc::new(std::sync::Mutex::new(None::<String>));
-        let last_for_server = Arc::clone(&last_token);
-        let a_in_flight = Arc::new(tokio::sync::Notify::new());
-        let a_in_flight_for_server = Arc::clone(&a_in_flight);
-        let release_a = Arc::new(tokio::sync::Notify::new());
-        let release_a_for_server = Arc::clone(&release_a);
-        let token_a_for_server = token_a.clone();
-        let server = MockServer::start_async(Arc::new(move |request| {
-            let last = Arc::clone(&last_for_server);
-            let a_in_flight = Arc::clone(&a_in_flight_for_server);
-            let release_a = Arc::clone(&release_a_for_server);
-            let token_a = token_a_for_server.clone();
-            Box::pin(async move {
-                if request.method == "PUT" && request.path.ends_with("/push-token") {
-                    let body: serde_json::Value =
-                        serde_json::from_slice(&request.body).unwrap_or_default();
-                    let token = body["deviceToken"].as_str().unwrap_or("").to_owned();
-                    if token == token_a {
-                        // Hold the older request's application until the newer
-                        // registration has already been applied and answered.
-                        a_in_flight.notify_one();
-                        release_a.notified().await;
-                    }
-                    *last.lock().expect("last token") = Some(token);
-                }
-                MockResponse::empty(204)
-            })
-        }))
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let (client, _secrets) = client_with_state(root.path(), &server).await;
-        let client = Arc::new(client);
-
-        let first = {
-            let client = Arc::clone(&client);
-            let token = token_a.clone();
-            tokio::spawn(async move {
-                client
-                    .set_push_registration("device-1", Some(push_input(&token)))
-                    .await
-            })
-        };
-        a_in_flight.notified().await;
-
-        let newer = client
-            .set_push_registration("device-1", Some(push_input(&token_b)))
-            .await
-            .unwrap();
-        assert!(newer.registration_ready, "the newer registration confirms");
-
-        release_a.notify_one();
-        let _ = first.await.expect("join first");
-
-        assert_eq!(
-            last_token.lock().expect("last token").as_deref(),
-            Some(token_b.as_str()),
-            "the Cloud registration must hold the newest desired token after an older round trip lands"
-        );
-        let status = client.push_status().unwrap();
-        assert!(
-            status.registration_ready,
-            "local readiness must still match the newest confirmed registration"
-        );
-        assert_eq!(
-            status
-                .registration
-                .map(|registration| registration.device_token_fingerprint),
-            Some(token_fingerprint(&token_b))
-        );
-    }
-
-    /// The focused Live Activity leg has the same round-trip ordering hazard:
-    /// an older token rotation that lands after a newer one must not leave
-    /// Cloud holding the older activity binding.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_superseded_live_activity_round_trip_does_not_leave_the_newer_binding() {
-        let token_a = token("a1");
-        let token_b = token("b2");
-        let route_a = "a".repeat(32);
-        let route_b = "b".repeat(32);
-        let last_token = Arc::new(std::sync::Mutex::new(None::<String>));
-        let last_for_server = Arc::clone(&last_token);
-        let a_in_flight = Arc::new(tokio::sync::Notify::new());
-        let a_in_flight_for_server = Arc::clone(&a_in_flight);
-        let release_a = Arc::new(tokio::sync::Notify::new());
-        let release_a_for_server = Arc::clone(&release_a);
-        let token_a_for_server = token_a.clone();
-        let server = MockServer::start_async(Arc::new(move |request| {
-            let last = Arc::clone(&last_for_server);
-            let a_in_flight = Arc::clone(&a_in_flight_for_server);
-            let release_a = Arc::clone(&release_a_for_server);
-            let token_a = token_a_for_server.clone();
-            Box::pin(async move {
-                if request.method == "PUT" && request.path.ends_with("/live-activity") {
-                    let body: serde_json::Value =
-                        serde_json::from_slice(&request.body).unwrap_or_default();
-                    let token = body["activityToken"].as_str().unwrap_or("").to_owned();
-                    if token == token_a {
-                        a_in_flight.notify_one();
-                        release_a.notified().await;
-                    }
-                    *last.lock().expect("last token") = Some(token);
-                }
-                MockResponse::empty(204)
-            })
-        }))
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let (client, _secrets) = client_with_state(root.path(), &server).await;
-        let client = Arc::new(client);
-        let binding_a = LiveActivityRegistrationInput {
-            host_id: "host-1".to_owned(),
-            route_key: route_a.clone(),
-            activity_token: Some(token_a.clone()),
-            started_at_unix_ms: 1_000,
-        };
-        let binding_b = LiveActivityRegistrationInput {
-            host_id: "host-1".to_owned(),
-            route_key: route_b.clone(),
-            activity_token: Some(token_b.clone()),
-            started_at_unix_ms: 1_000,
-        };
-
-        let first = {
-            let client = Arc::clone(&client);
-            tokio::spawn(async move {
-                client
-                    .set_live_activity_registration("device-1", "", Some(binding_a))
-                    .await
-            })
-        };
-        a_in_flight.notified().await;
-
-        let newer = client
-            .set_live_activity_registration("device-1", "", Some(binding_b))
-            .await
-            .unwrap();
-        assert_eq!(
-            newer
-                .live_activity
-                .as_ref()
-                .map(|binding| binding.route_key.as_str()),
-            Some(route_b.as_str()),
-            "the newer binding confirms locally"
-        );
-
-        release_a.notify_one();
-        let _ = first.await.expect("join first");
-
-        assert_eq!(
-            last_token.lock().expect("last token").as_deref(),
-            Some(token_b.as_str()),
-            "Cloud must hold the newest focused activity after an older round trip lands"
-        );
-        let status = client.push_status().unwrap();
-        assert!(!status.sync_pending);
-        assert!(status.last_error_code.is_none());
-        assert_eq!(
-            status
-                .live_activity
-                .map(|binding| binding.route_key)
-                .as_deref(),
-            Some(route_b.as_str())
-        );
-    }
-
-    /// A journal clear during an older registration round trip must not let
-    /// that round trip alias a later same-account intent's revision.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_cleared_registration_journal_revision_cannot_alias_a_later_intent() {
-        let token_a = token("a3");
-        let token_b = token("b4");
-        let last_token = Arc::new(std::sync::Mutex::new(None::<String>));
-        let last_for_server = Arc::clone(&last_token);
-        let a_in_flight = Arc::new(tokio::sync::Notify::new());
-        let a_in_flight_for_server = Arc::clone(&a_in_flight);
-        let release_a = Arc::new(tokio::sync::Notify::new());
-        let release_a_for_server = Arc::clone(&release_a);
-        let token_a_for_server = token_a.clone();
-        let server = MockServer::start_async(Arc::new(move |request| {
-            let last = Arc::clone(&last_for_server);
-            let a_in_flight = Arc::clone(&a_in_flight_for_server);
-            let release_a = Arc::clone(&release_a_for_server);
-            let token_a = token_a_for_server.clone();
-            Box::pin(async move {
-                if request.method == "PUT" && request.path.ends_with("/push-token") {
-                    let body: serde_json::Value =
-                        serde_json::from_slice(&request.body).unwrap_or_default();
-                    let token = body["deviceToken"].as_str().unwrap_or("").to_owned();
-                    if token == token_a {
-                        a_in_flight.notify_one();
-                        release_a.notified().await;
-                    }
-                    *last.lock().expect("last token") = Some(token);
-                }
-                MockResponse::empty(204)
-            })
-        }))
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let (client, _secrets) = client_with_state(root.path(), &server).await;
-        let client = Arc::new(client);
-
-        let first = {
-            let client = Arc::clone(&client);
-            let token = token_a.clone();
-            tokio::spawn(async move {
-                client
-                    .set_push_registration("device-1", Some(push_input(&token)))
-                    .await
-            })
-        };
-        a_in_flight.notified().await;
-
-        // An identity transition drops the local journal while A's round trip
-        // is still in flight. Its revision must stay monotone so the later
-        // same-account intent cannot reuse A's revision.
-        client.clear_push_state_local().unwrap();
-        let newer = client
-            .set_push_registration("device-1", Some(push_input(&token_b)))
-            .await
-            .unwrap();
-        assert!(newer.registration_ready, "the newer registration confirms");
-
-        release_a.notify_one();
-        let _ = first.await.expect("join first");
-
-        assert_eq!(
-            last_token.lock().expect("last token").as_deref(),
-            Some(token_b.as_str()),
-            "the cleared journal's old round trip must be reconciled to the newer token"
-        );
-        let status = client.push_status().unwrap();
-        assert!(status.registration_ready);
-        assert!(!status.sync_pending);
-        assert_eq!(
-            status
-                .registration
-                .map(|registration| registration.device_token_fingerprint),
-            Some(token_fingerprint(&token_b))
-        );
-    }
-
-    /// The focused Live Activity leg must keep its revision monotone across a
-    /// journal clear as well.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_cleared_live_activity_journal_revision_cannot_alias_a_later_intent() {
-        let token_a = token("a5");
-        let token_b = token("b6");
-        let route_a = "c".repeat(32);
-        let route_b = "d".repeat(32);
-        let last_token = Arc::new(std::sync::Mutex::new(None::<String>));
-        let last_for_server = Arc::clone(&last_token);
-        let a_in_flight = Arc::new(tokio::sync::Notify::new());
-        let a_in_flight_for_server = Arc::clone(&a_in_flight);
-        let release_a = Arc::new(tokio::sync::Notify::new());
-        let release_a_for_server = Arc::clone(&release_a);
-        let token_a_for_server = token_a.clone();
-        let server = MockServer::start_async(Arc::new(move |request| {
-            let last = Arc::clone(&last_for_server);
-            let a_in_flight = Arc::clone(&a_in_flight_for_server);
-            let release_a = Arc::clone(&release_a_for_server);
-            let token_a = token_a_for_server.clone();
-            Box::pin(async move {
-                if request.method == "PUT" && request.path.ends_with("/live-activity") {
-                    let body: serde_json::Value =
-                        serde_json::from_slice(&request.body).unwrap_or_default();
-                    let token = body["activityToken"].as_str().unwrap_or("").to_owned();
-                    if token == token_a {
-                        a_in_flight.notify_one();
-                        release_a.notified().await;
-                    }
-                    *last.lock().expect("last token") = Some(token);
-                }
-                MockResponse::empty(204)
-            })
-        }))
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let (client, _secrets) = client_with_state(root.path(), &server).await;
-        let client = Arc::new(client);
-        let binding_a = LiveActivityRegistrationInput {
-            host_id: "host-1".to_owned(),
-            route_key: route_a.clone(),
-            activity_token: Some(token_a.clone()),
-            started_at_unix_ms: 1_000,
-        };
-        let binding_b = LiveActivityRegistrationInput {
-            host_id: "host-1".to_owned(),
-            route_key: route_b.clone(),
-            activity_token: Some(token_b.clone()),
-            started_at_unix_ms: 1_000,
-        };
-
-        let first = {
-            let client = Arc::clone(&client);
-            tokio::spawn(async move {
-                client
-                    .set_live_activity_registration("device-1", "", Some(binding_a))
-                    .await
-            })
-        };
-        a_in_flight.notified().await;
-
-        client.clear_push_state_local().unwrap();
-        let newer = client
-            .set_live_activity_registration("device-1", "", Some(binding_b))
-            .await
-            .unwrap();
-        assert_eq!(
-            newer
-                .live_activity
-                .as_ref()
-                .map(|binding| binding.route_key.as_str()),
-            Some(route_b.as_str()),
-            "the newer binding confirms locally"
-        );
-
-        release_a.notify_one();
-        let _ = first.await.expect("join first");
-
-        assert_eq!(
-            last_token.lock().expect("last token").as_deref(),
-            Some(token_b.as_str()),
-            "the cleared journal's old Live Activity round trip must be reconciled to the newer binding"
-        );
-        let status = client.push_status().unwrap();
-        assert!(!status.sync_pending);
-        assert!(status.last_error_code.is_none());
-        assert_eq!(
-            status
-                .live_activity
-                .map(|binding| binding.route_key)
-                .as_deref(),
-            Some(route_b.as_str())
-        );
-    }
-
-    #[tokio::test]
-    async fn reconcile_reloads_refreshed_session_credential_for_same_account() {
-        let token_a = token("c1");
-        let token_b = token("d2");
-        let a_in_flight = Arc::new(tokio::sync::Notify::new());
-        let release_a = Arc::new(tokio::sync::Notify::new());
-        let old_revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let last_token = Arc::new(std::sync::Mutex::new(None::<String>));
-
-        let a_in_flight_for_server = Arc::clone(&a_in_flight);
-        let release_a_for_server = Arc::clone(&release_a);
-        let old_revoked_for_server = Arc::clone(&old_revoked);
-        let last_token_for_server = Arc::clone(&last_token);
-        let token_a_for_server = token_a.clone();
-        let server = MockServer::start_async(Arc::new(move |request| {
-            let a_in_flight = Arc::clone(&a_in_flight_for_server);
-            let release_a = Arc::clone(&release_a_for_server);
-            let old_revoked = Arc::clone(&old_revoked_for_server);
-            let last = Arc::clone(&last_token_for_server);
-            let token_a = token_a_for_server.clone();
-            Box::pin(async move {
-                let auth = request
-                    .headers
-                    .get("authorization")
-                    .map(String::as_str)
-                    .unwrap_or("");
-                if request.method == "PUT" && request.path.ends_with("/push-token") {
-                    let body: serde_json::Value =
-                        serde_json::from_slice(&request.body).unwrap_or_default();
-                    let device_token = body["deviceToken"].as_str().unwrap_or("").to_owned();
-                    if device_token == token_a && auth == "Bearer credential-1" {
-                        a_in_flight.notify_one();
-                        release_a.notified().await;
-                        *last.lock().expect("last token") = Some(device_token);
-                        return MockResponse::empty(204);
-                    }
-                    if old_revoked.load(Ordering::SeqCst) && auth == "Bearer credential-1" {
-                        return MockResponse::json(
-                            401,
-                            &serde_json::json!({"error": "unauthenticated"}),
-                        );
-                    }
-                    *last.lock().expect("last token") = Some(device_token);
-                }
-                MockResponse::empty(204)
-            })
-        }))
-        .await;
-
-        let root = tempfile::tempdir().unwrap();
-        let (client, secrets) = client_with_state(root.path(), &server).await;
-        let client = Arc::new(client);
-
-        let first = {
-            let client = Arc::clone(&client);
-            let input_a = push_input(&token_a);
-            tokio::spawn(async move {
-                client
-                    .set_push_registration("device-1", Some(input_a))
-                    .await
-            })
-        };
-        a_in_flight.notified().await;
-
-        // Same account refreshes/re-signs in with credential-2; credential-1 is
-        // now revoked on Cloud.
-        let mut state = load_state(&secrets).unwrap();
-        state.active.as_mut().unwrap().credential = "credential-2".to_owned();
-        client.save(&state).unwrap();
-        old_revoked.store(true, Ordering::SeqCst);
-
-        let newer = client
-            .set_push_registration("device-1", Some(push_input(&token_b)))
-            .await
-            .unwrap();
-        assert!(newer.registration_ready);
-        assert!(newer.last_error_code.is_none());
-
-        release_a.notify_one();
-        let _ = first.await.expect("join first");
-
-        assert_eq!(
-            last_token.lock().expect("last token").as_deref(),
-            Some(token_b.as_str()),
-            "reconcile must re-assert the newest token using the refreshed credential"
-        );
-        let status = client.push_status().unwrap();
-        assert!(status.registration_ready);
-        assert!(!status.sync_pending);
-        assert!(status.last_error_code.is_none());
-    }
-
-    #[tokio::test]
-    async fn clear_push_state_local_drops_account_scope_when_journal_is_empty() {
-        let server = MockServer::start(Arc::new(|_| MockResponse::empty(204))).await;
-        let root = tempfile::tempdir().unwrap();
-        let (client, secrets) = client_with_state(root.path(), &server).await;
-
-        client
-            .set_push_registration("device-1", Some(push_input(&token("e3"))))
-            .await
-            .unwrap();
-        client
-            .set_push_registration("device-1", None)
-            .await
-            .unwrap();
-        let before = load_state(&secrets).unwrap().push;
-        assert!(before.is_empty());
-        assert!(before.account_scope.is_some());
-
-        client.clear_push_state_local().unwrap();
-        let after = load_state(&secrets).unwrap().push;
-        assert!(after.account_scope.is_none());
-    }
-}
+#[path = "push_tests.rs"]
+mod tests;

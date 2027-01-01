@@ -220,6 +220,7 @@ struct ConversationAttachOverlayModifier: ViewModifier {
     @Binding var attachExpanded: Bool
     @Binding var composerFocused: Bool
     @Binding var showsRemoteBrowser: Bool
+    @Binding var remoteBrowserSeedsDraftCards: Bool
     let intake: ComposerAttachmentIntake
 
     @State private var hasClipboardImage = false
@@ -239,7 +240,11 @@ struct ConversationAttachOverlayModifier: ViewModifier {
                     bottomInset: composerHeight,
                     isExpanded: $attachExpanded,
                     onSelectRemoteFiles: {
-                        bridge.openRemoteBrowserForSession(mode: .multiSelectReference)
+                        bridge.openRemoteBrowserForSession(
+                            mode: .multiSelectReference,
+                            seedFromDraftCards: true
+                        )
+                        remoteBrowserSeedsDraftCards = true
                         showsRemoteBrowser = true
                     },
                     onSelectPhotos: {

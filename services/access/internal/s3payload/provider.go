@@ -2,10 +2,12 @@ package s3payload
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"strings"
 	"time"
@@ -90,8 +92,10 @@ func definitiveError(operation string, err error) error {
 }
 
 // createUpload creates exactly one multipart upload for the reserved key. The
-// reserved ciphertext digest travels as provider metadata so verification can
-// later compare content, not just length, without reading the object body.
+// reserved ciphertext digest is still recorded as provider metadata for
+// operator visibility and backward compatibility, but it is self-attested by
+// Access at creation and is never used as content evidence: verification
+// streams and hashes the actual stored bytes.
 func (s *Service) createUpload(ctx context.Context, key string, digest []byte) (string, error) {
 	callCtx, cancel := s.providerContext(ctx, s.config.UploadTimeout)
 	defer cancel()
@@ -172,18 +176,22 @@ func (s *Service) completeUpload(ctx context.Context, objectKey, uploadID string
 	return nil
 }
 
-// providerHead is the metadata HeadObject can prove about one object.
+// providerHead is what HeadObject reports about one object. Length is the
+// provider-reported size; ETag identifies the immutable stored object version
+// for in-process verified-content caching; Digest is the self-attested custom
+// metadata Access wrote at upload creation and is informational only, never
+// content proof.
 type providerHead struct {
 	Length int64
-	// Digest is the ciphertext SHA-256 recorded at upload. It is nil when the
-	// provider exposes no valid digest metadata, which makes content
-	// verification impossible for that object.
+	ETag   string
+	// Digest is the upload-time custom metadata. Treat as untrusted/self-reported.
 	Digest []byte
 }
 
-// headObject reports the exact provider object length and recorded digest.
+// headObject reports the provider object length and upload-time custom metadata.
 // found=false is a definitive absence (404); an error is an unreadable or
-// ambiguous outcome.
+// ambiguous outcome. It is an existence/length probe only: content proof comes
+// from storedObjectDigest.
 func (s *Service) headObject(ctx context.Context, key string) (providerHead, bool, error) {
 	callCtx, cancel := s.providerContext(ctx, s.config.ReadTimeout)
 	defer cancel()
@@ -202,7 +210,46 @@ func (s *Service) headObject(ctx context.Context, key string) (providerHead, boo
 	if out == nil || out.ContentLength == nil {
 		return providerHead{}, false, fmt.Errorf("%w: head object returned no length", ErrUnavailable)
 	}
-	return providerHead{Length: *out.ContentLength, Digest: metadataDigest(out.Metadata)}, true, nil
+	return providerHead{
+		Length: *out.ContentLength,
+		ETag:   strings.TrimSpace(aws.ToString(out.ETag)),
+		Digest: metadataDigest(out.Metadata),
+	}, true, nil
+}
+
+// storedObjectDigest streams the actual stored bytes of one provider object and
+// returns their exact byte length (bounded to one byte past expectedLength),
+// SHA-256 digest, and the response ETag of the exact version hashed. It uses
+// the larger of ReadTimeout and UploadTimeout so large ciphertext bodies do
+// not time out under the short metadata-read budget.
+func (s *Service) storedObjectDigest(ctx context.Context, key string, expectedLength int64) (int64, []byte, string, error) {
+	timeout := s.config.ReadTimeout
+	if s.config.UploadTimeout > timeout {
+		timeout = s.config.UploadTimeout
+	}
+	callCtx, cancel := s.providerContext(ctx, timeout)
+	defer cancel()
+	out, err := s.client.GetObject(callCtx, &s3.GetObjectInput{
+		Bucket: aws.String(s.config.Bucket),
+		Key:    aws.String(key),
+	})
+	if err != nil {
+		return 0, nil, "", err
+	}
+	if out.Body == nil {
+		return 0, nil, "", fmt.Errorf("%w: get object returned no body", ErrUnavailable)
+	}
+	defer func() { _ = out.Body.Close() }()
+	limit := expectedLength + 1
+	if limit <= 0 {
+		limit = 1
+	}
+	hasher := sha256.New()
+	length, err := io.Copy(hasher, io.LimitReader(out.Body, limit))
+	if err != nil {
+		return 0, nil, "", err
+	}
+	return length, hasher.Sum(nil), strings.TrimSpace(aws.ToString(out.ETag)), nil
 }
 
 // metadataDigest decodes the ciphertext digest from provider metadata. It
@@ -289,6 +336,7 @@ func (s *Service) listUploadParts(ctx context.Context, key, uploadID string) (co
 // deleteObject removes the completed key. DeleteObject is idempotent, so a
 // missing key is success and a racing Complete is settled by a later head.
 func (s *Service) deleteObject(ctx context.Context, key string) error {
+	s.forgetVerifiedContent(key)
 	callCtx, cancel := s.providerContext(ctx, s.config.ReadTimeout)
 	defer cancel()
 	_, err := s.client.DeleteObject(callCtx, &s3.DeleteObjectInput{

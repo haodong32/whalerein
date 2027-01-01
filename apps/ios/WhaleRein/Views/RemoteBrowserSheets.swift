@@ -63,6 +63,9 @@ struct RemoteBrowserContentView: View {
 struct RemoteBrowserSheetView: View {
     let bridge: AppStateBridge
     let mode: RemoteBrowserMode
+    /// True only for `+` → Host Files, where the browser was seeded with the
+    /// draft's remote cards and an empty confirm clears them.
+    var seedFromDraftCards: Bool = false
 
     @Environment(\.dismiss) private var dismiss
     @State private var didConfirm = false
@@ -88,7 +91,12 @@ struct RemoteBrowserSheetView: View {
             )
         }
         .onAppear {
-            hadInitialSelection = !(bridge.conversation?.draftRemoteRefs.isEmpty ?? true)
+            let seedPaths = RemoteBrowserSeed.paths(
+                draftRemotePaths: bridge.conversation?.draftRemoteRefs.map(\.fullPath) ?? [],
+                mode: mode,
+                seedFromDraftCards: seedFromDraftCards
+            )
+            hadInitialSelection = RemoteBrowserSeed.allowsEmptyConfirm(seedPaths: seedPaths)
         }
         .onDisappear {
             if !didConfirm {

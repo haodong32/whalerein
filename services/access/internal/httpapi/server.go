@@ -171,7 +171,10 @@ func (s *Server) publicRoutes() []routeSpec {
 		{method: http.MethodPost, pattern: "/v1/relay/objects", handler: s.handleRelayReserve},
 		{method: http.MethodPut, pattern: "/v1/relay/objects/{object_id}", handler: s.handleRelayUpload},
 		{method: http.MethodPost, pattern: "/v1/relay/objects/{object_id}/finish", handler: s.handleRelayFinish},
-		{method: http.MethodGet, pattern: "/v1/relay/objects/{object_id}", handler: s.handleRelayFetch},
+		// Relay ciphertext downloads are read-only GET, never HEAD: the handler
+		// opens the object's leased reader and streams/meters every byte, so a
+		// bodyless HEAD would still read and charge the whole object.
+		{method: http.MethodGet, pattern: "/v1/relay/objects/{object_id}", handler: s.handleRelayFetch, noHead: true},
 		{method: http.MethodPost, pattern: "/v1/relay/objects/{object_id}/verify", handler: s.handleRelayVerify},
 		{method: http.MethodDelete, pattern: "/v1/relay/objects/{object_id}", handler: s.handleRelayDelete},
 		{method: http.MethodPost, pattern: "/v1/relay/attachments/fence", handler: s.limitControl(s.handleRelayAttachmentFence)},

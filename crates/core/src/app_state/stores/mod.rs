@@ -246,14 +246,29 @@ impl AppState {
     /// last-session title. The workspace folder and the Multi-Agent flag come
     /// from the same session list, so the timeline page renders one snapshot.
     pub(crate) fn reconcile_conversation_display(&mut self) {
-        use crate::app_state::policy::select_next_attention_session;
         use crate::app_state::stores::conversation::ConversationDisplay;
 
         let Some(session) = self.conversation.session().cloned() else {
             self.conversation
                 .set_display(ConversationDisplay::default());
+            self.conversation.clear_display_reconcile_key();
             return;
         };
+        // The display joins the session list (visible row, agents, workspace
+        // inventory), the inspected session detail and the shell's last
+        // session. Every mutation that can change one of those bumps its
+        // store revision; when all are unchanged (a composer keystroke, a
+        // draft edit) the cached display is still exact and no inventory-wide
+        // attention scan or visible-row filter walk is needed.
+        let key = (
+            self.session_list.revision(),
+            self.session_management.revision(),
+            self.shell.revision(),
+            Some(session.clone()),
+        );
+        if self.conversation.display_reconcile_is_current(&key) {
+            return;
+        }
         let visible = self
             .session_list
             .visible_row(&session.host_id, &session.session_id);
@@ -284,12 +299,9 @@ impl AppState {
             title,
             workspace_name: visible.and_then(|row| row.workspace_name.clone()),
             is_multi_agent: self.session_list.is_multi_agent(),
-            next_attention_session: select_next_attention_session(
-                &session,
-                self.session_list.inventory_rows(),
-            ),
+            next_attention_session: self.session_list.next_attention_session(&session),
         };
-        self.conversation.set_display(display);
+        self.conversation.set_display_reconciled(display, key);
     }
 
     /// Reconcile the inspected session page's display fields.
@@ -307,6 +319,15 @@ impl AppState {
         let Some(session) = self.conversation.session().cloned() else {
             return;
         };
+        let attachments_revision = self.attachments.revision();
+        if !self
+            .conversation
+            .needs_attachment_hydration(&session, attachments_revision)
+        {
+            // Neither the attachment store nor the transcript changed since
+            // the last pass: skip the HashMap build and the whole-timeline walk.
+            return;
+        }
         let session_copies: std::collections::HashMap<String, String> = self
             .attachments
             .cached_copies()
@@ -314,13 +335,11 @@ impl AppState {
             .filter(|((copy_session, _), _)| copy_session == &session)
             .map(|((_, key), copy)| (key.clone(), copy.local_path.clone()))
             .collect();
-        let changed = self
-            .conversation
-            .hydrate_attachment_paths(&session, &|key| session_copies.get(key).cloned());
-        if changed {
-            // The conversation revision already advanced inside
-            // `hydrate_attachment_paths`; nothing else to reconcile here.
-        }
+        let _ = self.conversation.hydrate_attachment_paths_gated(
+            &session,
+            attachments_revision,
+            &|key| session_copies.get(key).cloned(),
+        );
     }
 
     pub(crate) fn reconcile_inspection_display(&mut self) {

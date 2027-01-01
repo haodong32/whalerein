@@ -50,6 +50,8 @@ def results(out: Path, provenance_path: Path, exit_code: int, records: list[str]
     for record in records:
         name, status, reason = (record.split("|", 2) + ["", ""])[:3]
         scenarios.append({"name": name, "status": status, "reason": reason})
+    if exit_code == 0 and not scenarios:
+        raise ValueError("a passing result requires at least one scenario record")
     payload = {
         "result": "PASS" if exit_code == 0 else "FAIL",
         "exit_code": exit_code,
@@ -82,7 +84,10 @@ def main() -> None:
         value = metric_sum(args.path, args.metric, labels)
         print("NA" if value is None else value)
     else:
-        results(args.out, args.provenance, args.exit_code, args.records)
+        try:
+            results(args.out, args.provenance, args.exit_code, args.records)
+        except (OSError, ValueError) as error:
+            raise SystemExit(f"results: {error}") from error
 
 
 if __name__ == "__main__":

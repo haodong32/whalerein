@@ -131,18 +131,23 @@ final class SessionRoutingCoordinator {
     }
 
     /// The Host the switcher should target under the current published shell
-    /// projection, using Core's precedence: landing override, remembered
-    /// selection, default Host, first online Host, first Host. `nil` means the
-    /// projection does not authorize any Host yet, so the caller must refresh it
-    /// before choosing one.
+    /// projection. The shell's explicit selection wins: both opening a
+    /// conversation and picking a Host in the switcher write it synchronously
+    /// through `applySelectedHost`, while Core's landing/active Host can still
+    /// name the previous Host while `SetActiveHost` is in flight. An explicit
+    /// Host pick must outrank an already-open conversation, otherwise a refresh
+    /// snaps the switcher back to the conversation's Host. The open
+    /// conversation is the next authority for paths that have not published a
+    /// selection yet, followed by Core's landing override, default Host, first
+    /// online Host, first Host. `nil` means the projection does not authorize
+    /// any Host yet, so the caller must refresh it before choosing one.
     private func currentSwitcherHostId() -> String? {
         guard let bridge = runtime.bridge else { return nil }
         let hosts = bridge.hosts
         // An open conversation was explicitly opened on its Host (deep link,
-        // notification or session row). Until it closes, that Host outranks
-        // Core's possibly stale landing Host: openConversation dispatches
-        // SetActiveHost asynchronously, so landing can still name the previous
-        // Host during an immediate switcher refresh.
+        // notification or session row), which also records that Host as the
+        // explicit selection. It outranks Core's possibly stale landing Host
+        // when no selection is published yet.
         let conversationHostId: String? = runtime.conversation?.hostId
         let conversationHost = conversationHostId.flatMap { id -> String? in
             hosts.contains(where: { $0.hostId == id }) ? id : nil
@@ -156,9 +161,9 @@ final class SessionRoutingCoordinator {
         let landingHost = bridge.shell?.landing.pairedActiveHostId.flatMap { id -> String? in
             hosts.contains(where: { $0.hostId == id }) ? id : nil
         }
-        return conversationHost
+        return selected
+            ?? conversationHost
             ?? landingHost
-            ?? selected
             ?? defaultHost
             ?? hosts.first(where: \.online)?.hostId
             ?? hosts.first?.hostId

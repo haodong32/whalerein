@@ -1072,7 +1072,9 @@ test('session.message_reply correlates a submission with its terminal turn and b
     source_locator: 'dsh:seq:3',
     projection_id: 'whalerein/dsh/v1',
   })
-  assert.deepEqual(await reply('not-submitted'), { state: 'pending' })
+  // An id the source never observed is not "pending" even while the session
+  // is running: pending requires observing the submission itself.
+  assert.deepEqual(await reply('not-submitted'), { state: 'uncertain' })
   state = { running: false, active: false }
   assert.deepEqual(await reply('not-submitted'), { state: 'uncertain' })
   await assert.rejects(call('session.message_reply', { session_id: session.session_id }), {
@@ -1343,6 +1345,18 @@ test('session.send dispatches a resolved native command instead of prompting', a
   assert.equal(calls[0].agent.session.id, fixture.session.session_id)
   assert.equal(fixture.trace.some(([kind]) => kind === 'prompt'), false)
 
+  // BUG-104 guard parity: expected_turn must fence native commands too.
+  await assert.rejects(
+    fixture.call('session.send', {
+      ...fixture.session,
+      content: '/compact',
+      request_id: 'stale-turn',
+      expected_turn: 99,
+    }),
+    { code: ERROR.GUARD_MISMATCH },
+  )
+  assert.equal(calls.length, 1)
+
   // Prose that merely starts with a slash, and an unregistered command name,
   // stay ordinary prompt text.
   for (const line of ['/etc/passwd is stale', '/unknown-command now']) {
@@ -1361,4 +1375,355 @@ test('a native command error is a definite send rejection', async () => {
     { code: ERROR.INVALID_PARAMS },
   )
   assert.equal(fixture.trace.some(([kind]) => kind === 'prompt'), false)
+})
+
+// ---------------------------------------------------------------------------
+// Reply-window paging (BUG-102) and forward history progress (BUG-103)
+// ---------------------------------------------------------------------------
+
+test('session.message_reply pages past the 1600-event scan boundary to a committed turn', async () => {
+  const recordsFor = count => {
+    const records = [
+      native(1, 'user/message', {
+        id: 'native-user',
+        source: { kind: 'user', rpcId: 'sub-long' },
+        content: [{ type: 'text', text: 'do a long task' }],
+      }),
+      native(2, 'turn/start', { turn: 1 }),
+    ]
+    for (let index = 0; index < count; index += 1) {
+      records.push(native(index + 3, 'assistant/message', {
+        message: { id: `a-${index}`, content: [{ type: 'text', text: `chunk ${index}` }] },
+      }))
+    }
+    records.push(native(count + 3, 'turn/end', { turn: 1, reason: { kind: 'completed' } }))
+    return records
+  }
+  for (const count of [10, 1590, 1600, 1700]) {
+    for (const running of [true, false]) {
+      const fixture = makeFixture()
+      const reader = pageReader(recordsFor(count))
+      let reads = 0
+      fixture.controller.events = async request => {
+        reads += 1
+        return reader(request)
+      }
+      fixture.state.running = running
+      const reply = await fixture.call('session.message_reply', {
+        session_id: fixture.session.session_id,
+        submitted_message_id: 'sub-long',
+      })
+      assert.deepEqual(reply, {
+        state: 'committed',
+        message_id: `a-${count - 1}`,
+        source_locator: `dsh:seq:${count + 2}`,
+        projection_id: 'whalerein/dsh/v1',
+      }, `count=${count} running=${running}`)
+      // Short sessions keep the one-page fast path; long ones page back until
+      // the exact submission is found and stop there.
+      assert.equal(reads, Math.ceil((count + 3) / 200), `count=${count}`)
+    }
+  }
+})
+
+test('session.message_reply keeps observed-awaiting pending but rejects unobserved ids', async () => {
+  const fixture = makeFixture()
+  fixture.state.running = true
+  fixture.controller.events = pageReader([
+    historyEvent(1, 'rpc-observed', 'hello'),
+    native(2, 'turn/start', { turn: 1 }),
+    native(3, 'assistant/message', { message: { id: 'a1', content: [{ type: 'text', text: 'partial' }] } }),
+  ])
+  const reply = submitted => fixture.call('session.message_reply', {
+    session_id: fixture.session.session_id, submitted_message_id: submitted,
+  })
+  assert.deepEqual(await reply('rpc-observed'), { state: 'pending' })
+  assert.deepEqual(await reply('never-submitted'), { state: 'uncertain' })
+})
+
+test('session.message_reply fails closed when the reply scan budget is exhausted', async () => {
+  const fixture = makeFixture({ maxReplyPages: 3 })
+  let reads = 0
+  fixture.controller.events = async ({ beforeSeq }) => {
+    reads += 1
+    const upper = beforeSeq === undefined ? 10_000 : beforeSeq - 1
+    const oldest = upper - 199
+    const records = Array.from({ length: 200 }, (_, index) => native(oldest + index, 'assistant/message', {
+      message: { id: `a-${oldest + index}`, content: [{ type: 'text', text: 'older output' }] },
+    }))
+    return { cursor: upper, records, hasMore: true }
+  }
+  fixture.state.running = true
+  const reply = await fixture.call('session.message_reply', {
+    session_id: fixture.session.session_id, submitted_message_id: 'not-in-budget',
+  })
+  // An incomplete scan must never claim the submission is pending.
+  assert.deepEqual(reply, { state: 'uncertain' })
+  assert.equal(reads, 3)
+})
+
+function forwardRetryRecords() {
+  const records = []
+  let seq = 1
+  const push = record => {
+    records.push(record)
+    return record
+  }
+  // Turn 1: tool activity plus two retries cancelled by one step/end (two
+  // notices at the same native sequence position).
+  push(historyEvent(seq++, 'rpc-1', 'hello'))
+  push(native(seq++, 'turn/start', { turn: 1 }))
+  push(native(seq++, 'tool/call', { callId: 'call-1', name: 'bash', arguments: { command: 'ls' } }))
+  push(native(seq++, 'llm/retry', { retryId: 'r1', turn: 1, step: 1 }))
+  push(native(seq++, 'llm/retry', { retryId: 'r2', turn: 1, step: 1 }))
+  push(native(seq++, 'step/end', { turn: 1, step: 1 }))
+  push(native(seq++, 'tool/result', {
+    message: { id: 'tr-7', isError: false, content: [{ type: 'text', text: 'some output' }] },
+    callId: 'call-1',
+  }))
+  push(native(seq++, 'assistant/message', { message: { id: 'a1', content: [{ type: 'text', text: 'first answer' }] } }))
+  push(native(seq++, 'turn/end', { turn: 1, reason: { kind: 'completed' } }))
+  // Turn 2: an error projects a notice from turn/end.
+  push(historyEvent(seq++, 'rpc-2', 'fail please'))
+  push(native(seq++, 'turn/start', { turn: 2 }))
+  push(native(seq++, 'assistant/message', { message: { id: 'a2', content: [{ type: 'text', text: 'partial' }] } }))
+  push(native(seq++, 'turn/end', { turn: 2, reason: { kind: 'error' } }))
+  // Turn 3: retries across steps with another multi-message settlement.
+  push(historyEvent(seq++, 'rpc-3', 'retry me'))
+  push(native(seq++, 'turn/start', { turn: 3 }))
+  push(native(seq++, 'llm/retry', { retryId: 'r3', turn: 3, step: 1 }))
+  push(native(seq++, 'llm/retry', { retryId: 'r4', turn: 3, step: 2 }))
+  push(native(seq++, 'step/end', { turn: 3, step: 1 }))
+  push(native(seq++, 'llm/retry', { retryId: 'r5', turn: 3, step: 2 }))
+  push(native(seq++, 'step/end', { turn: 3, step: 2 }))
+  push(native(seq++, 'assistant/message', { message: { id: 'a3', content: [{ type: 'text', text: 'third answer' }] } }))
+  push(native(seq++, 'turn/end', { turn: 3, reason: { kind: 'completed' } }))
+  for (let turn = 4; turn <= 12; turn += 1) {
+    push(historyEvent(seq++, `rpc-${turn}`, `question ${turn}`))
+    push(native(seq++, 'turn/start', { turn }))
+    push(native(seq++, 'assistant/message', {
+      message: { id: `a${turn}`, content: [{ type: 'text', text: `answer ${turn}` }] },
+    }))
+    push(native(seq++, 'turn/end', { turn, reason: { kind: 'completed' } }))
+  }
+  return records
+}
+
+function forwardFixture(records, options) {
+  const fixture = makeFixture(options)
+  fixture.controller.events = pageReader(records)
+  fixture.controller.state = async () => ({ active: true, running: false, queue: [], pendingInput: [] })
+  return fixture
+}
+
+test('forward history completes without a self-cursor on an empty session', async () => {
+  for (const limit of [1, 2, 5, 10, 100, 500]) {
+    for (const start of [{ after_seq: -1 }, { cursor: 'history-start' }, { after_seq: 0 }]) {
+      const { call, session } = forwardFixture([])
+      const page = await call('session.history', { ...session, limit, ...start })
+      assert.deepEqual(page.messages, [], `limit=${limit} start=${JSON.stringify(start)}`)
+      assert.equal(page.has_more, false, `limit=${limit} start=${JSON.stringify(start)}`)
+      assert.equal(page.next_cursor, undefined)
+      assert.equal(page.head_seq, 0)
+    }
+  }
+})
+
+test('forward history advances and drains retry-cancel fixtures at small limits', async () => {
+  const records = forwardRetryRecords()
+  for (const limit of [1, 2, 3, 4, 5, 10, 100]) {
+    for (const start of [{ after_seq: -1 }, { cursor: 'history-start' }]) {
+      const { call, session } = forwardFixture(records)
+      const expected = (await call('session.history', { ...session, limit: 500 })).messages
+        .map(message => message.message_id)
+      assert.ok(expected.length > 30)
+      const seen = new Set()
+      const ids = []
+      let request = { ...session, limit, ...start }
+      let pages = 0
+      let opaque = 0
+      for (; pages < 300; pages += 1) {
+        const page = await call('session.history', request)
+        assert.ok(page.messages.length <= limit, `limit=${limit} page=${pages}`)
+        for (const message of page.messages) {
+          assert.equal(seen.has(message.message_id), false, `duplicate ${message.message_id} at limit=${limit}`)
+          seen.add(message.message_id)
+          ids.push(message.message_id)
+        }
+        if (!page.has_more) {
+          assert.equal(page.next_cursor, undefined)
+          break
+        }
+        assert.equal(typeof page.next_cursor, 'string')
+        // A continuation always advances past the request position.
+        assert.notEqual(page.next_cursor, request.cursor)
+        if (request.after_seq !== undefined) assert.notEqual(page.next_cursor, `seq:${request.after_seq}`)
+        if (page.next_cursor.startsWith('dsh-forward:')) opaque += 1
+        request = { ...session, limit, cursor: page.next_cursor }
+      }
+      assert.ok(pages < 300, 'forward drain must terminate')
+      assert.deepEqual(ids, expected, `limit=${limit} start=${JSON.stringify(start)}`)
+      // A single event whose projected messages exceed the page limit needs an
+      // opaque sub-event continuation rather than dropping notices.
+      if (limit === 1) assert.ok(opaque > 0, 'expected a sub-event forward continuation at limit 1')
+    }
+  }
+})
+
+test('forward history validates opaque continuations and pinned cuts', async () => {
+  const records = forwardRetryRecords()
+  const { call, session } = forwardFixture(records)
+  const forward = (params = {}) => call('session.history', { ...session, ...params })
+
+  // A position at the pinned head is exhausted, never a self-cursor.
+  const exhausted = await forward({ after_seq: 58, limit: 2 })
+  assert.deepEqual(exhausted.messages, [])
+  assert.equal(exhausted.has_more, false)
+  assert.equal(exhausted.next_cursor, undefined)
+  assert.equal(exhausted.head_seq, 58)
+
+  // The extended continuation resumes the second notice at the same seq.
+  const resumed = await forward({ cursor: 'dsh-forward:58:6:1', through_seq: 58, limit: 1 })
+  assert.deepEqual(resumed.messages.map(message => message.message_id),
+    ['notice-retry-cancelled-6-r2'])
+  assert.equal(resumed.next_cursor, 'seq:6')
+  assert.equal(resumed.head_seq, 58)
+  // With both notices consumed the same cut continues at the next message.
+  const drained = await forward({ cursor: 'dsh-forward:58:6:2', limit: 1 })
+  assert.deepEqual(drained.messages.map(message => message.message_id), ['a1'])
+  assert.equal(drained.next_cursor, 'seq:8')
+  assert.equal(drained.has_more, true)
+
+  await assert.rejects(forward({ cursor: 'dsh-forward:58:6:1', through_seq: 57 }), {
+    code: ERROR.GUARD_MISMATCH,
+  })
+  // The skip count cannot exceed the messages projected at that event.
+  await assert.rejects(forward({ cursor: 'dsh-forward:58:6:99' }), {
+    code: ERROR.GUARD_MISMATCH,
+  })
+  for (const cursor of [
+    'dsh-forward:bad',
+    'dsh-forward:58:6',
+    'dsh-forward:58:6:0',
+    'dsh-forward:58:6:1:extra',
+    'dsh-forward:-1:0:1',
+    'dsh-forward:58:-2:1',
+    'dsh-forward:58:59:1',
+    'seq:-2',
+  ]) {
+    await assert.rejects(forward({ cursor, limit: 2 }), { code: ERROR.INVALID_PARAMS }, cursor)
+  }
+  await assert.rejects(forward({ cursor: 'dsh-forward:58:6:1', before_seq: 3 }), {
+    code: ERROR.INVALID_PARAMS,
+  })
+})
+
+test('forward history widens the window across a long folded turn', async () => {
+  // The first projected message is a user row, then one assistant turn folds
+  // dozens of tool results. A small raw window cannot yet see the turn settle,
+  // so the forward scan must widen towards the pinned head before deciding the
+  // page is complete.
+  const records = [
+    historyEvent(1, 'rpc-1', 'go'),
+    native(2, 'turn/start', { turn: 1 }),
+    ...Array.from({ length: 48 }, (_, index) => native(index + 3, 'tool/result', {
+      message: { id: `tr-${index + 3}`, isError: false, content: [{ type: 'text', text: `out ${index}` }] },
+      callId: `call-${index}`,
+    })),
+    native(51, 'assistant/message', { message: { id: 'a1', content: [{ type: 'text', text: 'done' }] } }),
+    native(52, 'turn/end', { turn: 1, reason: { kind: 'completed' } }),
+  ]
+  for (const limit of [1, 2, 5]) {
+    const { call, session } = forwardFixture(records)
+    const expected = (await call('session.history', { ...session, limit: 500 })).messages
+      .map(message => message.message_id)
+    assert.deepEqual(expected, ['rpc-1', 'a1'])
+    const ids = []
+    let request = { ...session, limit, after_seq: -1 }
+    let pages = 0
+    for (; pages < 20; pages += 1) {
+      const page = await call('session.history', request)
+      assert.ok(page.messages.length <= limit)
+      ids.push(...page.messages.map(message => message.message_id))
+      if (!page.has_more) {
+        assert.equal(page.next_cursor, undefined)
+        break
+      }
+      request = { ...session, limit, cursor: page.next_cursor }
+    }
+    assert.ok(pages < 20)
+    assert.deepEqual(ids, expected, `limit=${limit}`)
+  }
+})
+
+test('forward history drains events projecting many notices with cumulative skip', async () => {
+  // One turn/end with pending retries on several steps projects M messages at
+  // a single native seq (the turn-failed notice plus one cancellation notice
+  // per pending retry). Whenever M > 2 * limit the opaque continuation must
+  // carry the cumulative already-emitted count, not just the trailing count of
+  // the current page, or the next resume repeats the same cursor/messages.
+  const recordsFor = retries => {
+    const records = [
+      historyEvent(1, 'rpc-1', 'hello'),
+      native(2, 'turn/start', { turn: 1 }),
+    ]
+    let seq = 3
+    for (let index = 0; index < retries; index += 1) {
+      records.push(native(seq++, 'llm/retry', {
+        retryId: `r${index + 1}`, turn: 1, step: index + 1,
+      }))
+    }
+    records.push(native(seq++, 'turn/end', { turn: 1, reason: { kind: 'error' } }))
+    return records
+  }
+  for (const [retries, expected] of [
+    [3, [
+      'rpc-1', 'notice-3', 'notice-4', 'notice-5', 'notice-6',
+      'notice-retry-cancelled-6-r1', 'notice-retry-cancelled-6-r2', 'notice-retry-cancelled-6-r3',
+    ]],
+    [4, [
+      'rpc-1', 'notice-3', 'notice-4', 'notice-5', 'notice-6', 'notice-7',
+      'notice-retry-cancelled-7-r1', 'notice-retry-cancelled-7-r2',
+      'notice-retry-cancelled-7-r3', 'notice-retry-cancelled-7-r4',
+    ]],
+  ]) {
+    const records = recordsFor(retries)
+    for (const limit of [1, 2, 3]) {
+      const { call, session } = forwardFixture(records)
+      const truth = (await call('session.history', { ...session, limit: 500, after_seq: -1 })).messages
+        .map(message => message.message_id)
+      assert.deepEqual(truth, expected, `retries=${retries}`)
+      const seen = new Set()
+      const ids = []
+      const cursors = new Set()
+      let request = { ...session, limit, after_seq: -1 }
+      let pages = 0
+      let opaque = 0
+      for (; pages < 40; pages += 1) {
+        const page = await call('session.history', request)
+        assert.ok(page.messages.length <= limit)
+        for (const message of page.messages) {
+          assert.equal(seen.has(message.message_id), false,
+            `duplicate ${message.message_id} retries=${retries} limit=${limit} page=${pages}`)
+          seen.add(message.message_id)
+          ids.push(message.message_id)
+        }
+        if (!page.has_more) {
+          assert.equal(page.next_cursor, undefined)
+          break
+        }
+        assert.equal(typeof page.next_cursor, 'string')
+        assert.notEqual(page.next_cursor, request.cursor)
+        if (request.after_seq !== undefined) assert.notEqual(page.next_cursor, `seq:${request.after_seq}`)
+        assert.equal(cursors.has(page.next_cursor), false,
+          `cursor cycle ${page.next_cursor} retries=${retries} limit=${limit}`)
+        cursors.add(page.next_cursor)
+        if (page.next_cursor.startsWith('dsh-forward:')) opaque += 1
+        request = { ...session, limit, cursor: page.next_cursor }
+      }
+      assert.ok(pages < 40, `retries=${retries} limit=${limit} must terminate`)
+      assert.deepEqual(ids, expected, `retries=${retries} limit=${limit}`)
+      if (limit <= 2) assert.ok(opaque > 0, `retries=${retries} limit=${limit} needs sub-event continuations`)
+    }
+  }
 })

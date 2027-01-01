@@ -11,7 +11,7 @@ import {
   estimatedMessageBytes, parseProjectedCursor, startsOnTurnBoundary, unresolvedRetryTurns,
 } from './history.js'
 import { observeLifecycle } from './lifecycle.js'
-import { createProjection, observeEvent, replyEvidence } from './projector.js'
+import { createProjection, observeEvent, replyEvidence, replySubmissionMatches } from './projector.js'
 import { createQuestions } from './questions.js'
 import { isTopLevelOrigin } from './session-origin.js'
 import { createSessionWatches } from './session-watches.js'
@@ -32,12 +32,39 @@ const RAW_BATCH_LIMIT = 200
 const MAX_RAW_BATCHES = 6
 const MAX_TURN_BATCHES = 64
 const MAX_TURN_CHASE_BYTES = 8 * 1024 * 1024
-const MAX_REPLY_PAGES = 8
+// Reply correlation pages back until the exact submission is found. The bound
+// is a fail-closed safety valve against unbounded/looping native readers; if
+// it is exhausted without observing the submission the answer is `uncertain`,
+// never `pending`.
+const MAX_REPLY_PAGES = 512
 const MAX_REPLY_PAGE_SIZE = 200
 const MAX_REQUEST_ID_BYTES = 128
+// Forward paging is assembled from projected messages. A continuation that
+// stops inside a multi-message event (several notices projected at one native
+// seq) uses this opaque source-owned form: `<head>:<seq>:<already-emitted>`.
+const FORWARD_CURSOR_PREFIX = 'dsh-forward:'
+const FORWARD_INITIAL_EVENTS = 32
+const FORWARD_MAX_BATCHES = 1024
+const MAX_FORWARD_EVENTS = 200_000
 
 function pageLimit(params) {
   return optionalNumber(params.limit, 'limit', { min: 1, max: MAX_PAGE }) ?? 100
+}
+
+/**
+ * Decode an opaque forward continuation that resumes inside one native event.
+ * Plain `seq:<n>` continuations never use this form. Returns null for any
+ * malformed or out-of-range cursor.
+ */
+function parseForwardCursor(cursor) {
+  const match = /^dsh-forward:(\d+):(\d+):(\d+)$/.exec(cursor)
+  if (match === null) return null
+  const head = Number(match[1])
+  const after = Number(match[2])
+  const skip = Number(match[3])
+  if (!Number.isSafeInteger(head) || !Number.isSafeInteger(after) || !Number.isSafeInteger(skip)) return null
+  if (after > head || skip < 1) return null
+  return { head, after, skip }
 }
 
 function optionalService(ctx, name) {
@@ -233,6 +260,36 @@ function readNativePage(page) {
 }
 
 /**
+ * Read the native events in `(afterSeq, until]` in ascending order. Native
+ * history only pages backwards, so this walks older batches until the lower
+ * bound is reached and returns them chronologically.
+ */
+async function readForwardWindow(controller, address, { afterSeq, until, signal }) {
+  if (until <= afterSeq) return []
+  const chunks = []
+  // A dense sequence range holds at most `until - afterSeq` events; never ask
+  // the native reader for more than that, so tail reads stay small.
+  const want = Math.min(RAW_BATCH_LIMIT, until - afterSeq)
+  let beforeSeq
+  for (let batches = 0; batches < FORWARD_MAX_BATCHES; batches += 1) {
+    const page = readNativePage(await controller.events({
+      address, throughSeq: until, beforeSeq, maxMessages: want,
+    }, signal))
+    const inRange = page.events.filter(event => event.seq > afterSeq)
+    chunks.push(inRange)
+    if (page.events.length < want || !page.hasMore || page.events.length === 0) break
+    const oldest = page.events[0]?.seq
+    if (!Number.isSafeInteger(oldest) || oldest <= afterSeq) break
+    // The requested count already spans every sequence position in range, or
+    // reached the first position after the lower bound.
+    if (want === until - afterSeq || oldest <= afterSeq + 1) break
+    beforeSeq = oldest
+  }
+  chunks.reverse()
+  return chunks.flat()
+}
+
+/**
  * Replay retry-lifecycle events from older native pages so a paged read emits
  * the same cancellation notices a live watcher observed. Only retry state is
  * advanced; no messages are produced from the older pages themselves.
@@ -281,7 +338,7 @@ async function seedProjection(controller, sessionId, { events, reverse, hasMore,
 
 export function createSessions(ctx, {
   pendingQueueEnabled = true, previewTrace, preferredProbeTimeoutMs = PROBE_TIMEOUT_MS,
-  hasPendingApproval = () => false, workspaceImages = null,
+  hasPendingApproval = () => false, workspaceImages = null, maxReplyPages = MAX_REPLY_PAGES,
 } = {}) {
   const controller = ctx.get?.('sessionController') ?? ctx.sessionController
   const modelController = optionalService(ctx, 'modelController')
@@ -557,6 +614,7 @@ export function createSessions(ctx, {
     let afterSeq = optionalNumber(params.after_seq, 'after_seq', { min: -1 })
     let projected = null
     let legacy = null
+    let forward = null
     const cursor = params.cursor
     if (cursor !== undefined) {
       if (typeof cursor !== 'string' || cursor.length === 0 || Buffer.byteLength(cursor) > 1024) {
@@ -572,6 +630,10 @@ export function createSessions(ctx, {
           throw rpcError(ERROR.INVALID_PARAMS, 'invalid history position')
         }
         afterSeq = position
+      } else if (cursor.startsWith(FORWARD_CURSOR_PREFIX)) {
+        forward = parseForwardCursor(cursor)
+        if (forward === null) throw rpcError(ERROR.INVALID_PARAMS, 'invalid history cursor')
+        afterSeq = forward.after
       } else {
         try {
           projected = parseProjectedCursor(cursor)
@@ -597,29 +659,85 @@ export function createSessions(ctx, {
       if (params.before_seq !== undefined || projected || legacy) {
         throw rpcError(ERROR.INVALID_PARAMS, 'forward history cannot use an older-page position')
       }
-      // Native history reads backwards. Bound the native cut by the number of
-      // sequence positions to recover so a dense range cannot omit its earliest
-      // events. Keep the original head fixed across all pages.
+      if (forward !== null) {
+        if (cut !== undefined && cut !== forward.head) {
+          throw rpcError(ERROR.GUARD_MISMATCH, 'pinned history cut changed')
+        }
+        cut = forward.head
+      }
       const atHead = await controller.events({ address, throughSeq: cut, maxMessages: 1 }, client.signal)
       const head = atHead.cursor
+      if (forward !== null && head !== forward.head) {
+        throw rpcError(ERROR.GUARD_MISMATCH, 'pinned history cut changed')
+      }
       if (afterSeq > head) throw rpcError(ERROR.INVALID_PARAMS, 'history position exceeds the cut')
-      const scanEnd = afterSeq + Math.min(limit, head - afterSeq)
-      const page = readNativePage(await controller.events({
-        address, throughSeq: scanEnd, maxMessages: limit,
-      }, client.signal))
-      const events = page.events.filter(event => event.seq > afterSeq)
-      const projection = await seedProjection(controller, sessionId, {
-        events, reverse: false, hasMore: page.hasMore, headSeq: head, afterSeq,
-      }, client.signal)
-      const end = events.length > 0 ? events.at(-1).seq : afterSeq
-      const hasMore = end < head
+      // Forward pages are bounded by projected messages, not raw event
+      // positions: a multi-message event must not exceed `limit` or fail the
+      // page, and an empty/fully-folded tail must complete instead of emitting
+      // a self-cursor. `skip` resumes inside an event already partially sent.
+      const skip = forward?.skip ?? 0
+      const scanAfter = skip > 0 ? afterSeq - 1 : afterSeq
+      let until = Math.min(head, Math.max(scanAfter, 0) + Math.max(limit * 4, FORWARD_INITIAL_EVENTS))
+      let events
+      let entries
+      for (;;) {
+        if (until - scanAfter > MAX_FORWARD_EVENTS) {
+          throw new HistoryTooLargeError('forward history window exceeds the scan bound')
+        }
+        events = await readForwardWindow(controller, address, {
+          afterSeq: scanAfter, until, signal: client.signal,
+        })
+        const projection = await seedProjection(controller, sessionId, {
+          events, reverse: false, hasMore: until < head, headSeq: head, afterSeq: scanAfter,
+        }, client.signal)
+        entries = aggregateTurns(events, projection)
+        // Stop once the page is provably followed by another projected
+        // message, or once the pinned head is covered (the trailing open turn,
+        // if any, is then final for this cut).
+        if (entries.length > limit + skip || until >= head) break
+        // Long folded turns and message-less lifecycle tails need a wider raw
+        // window before the next projected message is known.
+        until = Math.min(head, until + Math.max(until - scanAfter, FORWARD_INITIAL_EVENTS))
+      }
+      let remaining = entries
+      if (skip > 0) {
+        let dropped = 0
+        let start = 0
+        while (start < entries.length && dropped < skip && entries[start].lastSeq === afterSeq) {
+          start += 1
+          dropped += 1
+        }
+        if (dropped < skip) throw new HistoryCursorError('forward continuation boundary changed')
+        remaining = entries.slice(start)
+      }
+      const pageEntries = remaining.slice(0, limit)
+      const hasMore = remaining.length > limit
+      let nextCursor = null
+      if (hasMore) {
+        const baseSeq = pageEntries.at(-1).lastSeq
+        if (remaining[limit].lastSeq === baseSeq) {
+          let atBoundary = 0
+          for (let index = pageEntries.length - 1; index >= 0 && pageEntries[index].lastSeq === baseSeq; index -= 1) {
+            atBoundary += 1
+          }
+          // The continuation carries the cumulative already-emitted count for
+          // this event. When resuming inside the same event (`baseSeq` equals
+          // the cursor's seq) the previous `skip` entries count too; otherwise
+          // earlier pages ended before this event and only this page's trailing
+          // entries at `baseSeq` were emitted.
+          const alreadyEmitted = (baseSeq === afterSeq ? skip : 0) + atBoundary
+          nextCursor = `${FORWARD_CURSOR_PREFIX}${head}:${baseSeq}:${alreadyEmitted}`
+        } else {
+          nextCursor = `seq:${baseSeq}`
+        }
+      }
       const result = buildHistoryPage({
-        events,
-        projection,
+        events: [],
+        entries: pageEntries,
         limit,
         maxBytes,
         headSeq: head,
-        nextCursor: hasMore ? `seq:${end}` : null,
+        nextCursor,
         hasMore,
         projectionWindows,
         previousCursor: null,
@@ -771,18 +889,24 @@ export function createSessions(ctx, {
     const pages = []
     let throughSeq
     let beforeSeq
-    for (let index = 0; index < MAX_REPLY_PAGES; index += 1) {
+    for (let index = 0; index < maxReplyPages; index += 1) {
       const page = readNativePage(await controller.events({
         address: addressOf(sessionId), throughSeq, beforeSeq, maxMessages: MAX_REPLY_PAGE_SIZE,
       }, client.signal))
       pages.push(page.events)
+      // The exact submission is the oldest evidence correlation needs: older
+      // events cannot change how the submitted prompt settles, so stop as soon
+      // as its page arrives instead of walking the whole history.
+      if (page.events.some(event => replySubmissionMatches(event, submitted))) break
       if (!page.hasMore) break
       const oldest = page.events[0]?.seq
       if (!Number.isSafeInteger(oldest)) throw rpcError(ERROR.UNAVAILABLE, 'native history could not advance the page')
       throughSeq ??= page.cursor
       beforeSeq = oldest
     }
-    // Read newest-first above; evidence walks the stream chronologically.
+    // Read newest-first above; evidence walks the stream chronologically. A
+    // scan that exhausted the page budget without observing the submission is
+    // incomplete, so the observation fails closed as `uncertain`.
     const events = pages.reverse().flat()
     // The observation lets the evidence report a stopped session as uncertain
     // and an open turn waiting on this submission as input_required.
@@ -849,6 +973,7 @@ export function createSessions(ctx, {
     const mode = params.mode ?? 'queue'
     if (!['queue', 'steer'].includes(mode)) throw rpcError(ERROR.INVALID_PARAMS, 'invalid delivery mode')
     const content = contentParts(params.content ?? [], params.attachments)
+    await assertTurn(sessionId, params.expected_turn, client.signal)
     // A bare host command line is not prompt text: DSH executes it directly.
     // Skills are different: `/name` prose is expanded during the turn by DSH's
     // own user-invocation gesture, so it stays on the prompt path.
@@ -864,7 +989,6 @@ export function createSessions(ctx, {
         }
       }
     }
-    await assertTurn(sessionId, params.expected_turn, client.signal)
     const nativeContent = await nativePromptContent(content, {
       sessionId,
       fileUploads: optionalService(ctx, 'fileUploads'),

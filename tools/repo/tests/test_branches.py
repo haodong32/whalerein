@@ -17,7 +17,7 @@ def test_accepts_valid_standard_release_and_protected_branches():
         "feat/v2",
         "release/0.5.0",
         "release/1.2.3-rc.1",
-        "release/2.0.0-beta.12",
+        "release/10.20.30-rc.12",
     ):
         assert branches.branch_errors(name) == [], name
 
@@ -38,9 +38,44 @@ def test_rejects_empty_invalid_prefix_casing_and_separator_shapes():
         "release/v0.5.0",
         "release/0.5",
         "release/0.5.0-",
+        "release/2.0.0-beta.12",
+        "release/0.5.0-abc",
+        "release/01.02.003",
+        "release/1.2.3-rc.01",
+        "release/1.2.3-rc",
+        "release/1.2.3-rc.",
+        "release/1.2.3-rc.1.2",
+        "release/1.2.3-beta.1",
         "random-branch",
     ):
         assert branches.branch_errors(name), name
+
+
+def test_release_branch_accepts_only_stable_or_numbered_rc_versions():
+    valid = (
+        "release/0.5.0",
+        "release/1.2.3-rc.1",
+        "release/10.20.30-rc.12",
+    )
+    invalid = (
+        "release/2.0.0-beta.12",
+        "release/0.5.0-abc",
+        "release/0.5.0-rc.0.1",
+        "release/01.02.003",
+        "release/1.02.3",
+        "release/1.2.03",
+        "release/1.2.3-rc.01",
+        "release/1.2.3-RC.1",
+        "release/1.2",
+        "release/1.2.3.4",
+        "release/1.2.3+build",
+    )
+    for name in valid:
+        assert branches.branch_errors(name) == [], name
+    for name in invalid:
+        errors = branches.branch_errors(name)
+        assert errors, name
+        assert "release/<version>" in errors[0]
 
 
 def test_rejects_branch_name_exceeding_length_limit():

@@ -71,9 +71,11 @@ type fakeControl struct {
 	attaches    []*whalereinv1.HostRouteAttach
 	closes      []*whalereinv1.HostRouteClose
 	inventories []*whalereinv1.NodeInventory
+	registers   int
 	onAttach    func(*whalereinv1.HostRouteAttach) error
 	onClose     func(*whalereinv1.HostRouteClose) error
 	onInventory func(*whalereinv1.NodeInventory) (*whalereinv1.NodeInventoryAck, error)
+	onRegister  func() error
 }
 
 func (f *fakeControl) Attach(_ context.Context, req *whalereinv1.HostRouteAttach) error {
@@ -101,7 +103,13 @@ func (f *fakeControl) Inventory(_ context.Context, nodeID, incarnation string, r
 	return &whalereinv1.NodeInventoryAck{InventorySequence: 1}, nil
 }
 
-func (f *fakeControl) Register(context.Context) error { return nil }
+func (f *fakeControl) Register(context.Context) error {
+	f.registers++
+	if f.onRegister != nil {
+		return f.onRegister()
+	}
+	return nil
+}
 
 func TestAttachVerifiesAndForwardsTheExactTuple(t *testing.T) {
 	signing, private, noise, enrollment := fixture(t)

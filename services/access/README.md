@@ -439,7 +439,10 @@ Method handling is explicit:
 
 - A known path with the wrong method is `405` with an `Allow` header.
 - `OPTIONS` on a known path is `204` with `Allow`; on an unknown path it is `404`.
-- `HEAD` is served by the `GET` route with status and headers but no body.
+- `HEAD` is served by the `GET` route with status and headers but no body,
+  except `GET /v1/relay/objects/{object_id}`: that route streams and meters the
+  ciphertext, so it is `GET`-only and `HEAD` there is `405` (and `HEAD` is not
+  in its `Allow` header).
 - An unknown path is always `404 not_found`.
 
 The admin listener follows the same matrix after its admin bearer check:
@@ -809,7 +812,18 @@ Revocation fences new authorization and future plan issuance, but an S3 URL
 already issued can read ciphertext until its presign TTL expires; supported
 receivers reject late revoked results. Part grants report an expiry anchored to
 the clock sample taken before signing, so the reported `part_expires_at_unix_ms`
-never exceeds the object reservation. A real provider signs with its own clock
+never exceeds the object reservation. A prepared S3 reservation is fenced by
+reconciliation only after the later of `upload_timeout` and the presigned part
+grant window (`presign_ttl`, clamped by the object expiry), so a slow multi-part
+upload is not expired while its part grants are still valid; once that window
+passes, abandoned uploads are fenced and cleanup aborts them. S3 publication and
+verification hash the actually stored bytes with a bounded authenticated
+`GetObject`: the upload-time `whalerein-sha256` metadata is self-attested and is
+never accepted as content proof. `Finish`/`Recover` reject wrong stored bytes
+and cache the verified SHA-256 against the immutable `(key, ETag, length)`
+tuple in memory; `Stat` reuses that verified digest on an unchanged `HeadObject`
+ETag+length hit and falls back to streaming `GetObject` on a cold cache, ETag
+change, or missing ETag. A real provider signs with its own clock
 at call time, so the issued URL can outlive the reported expiry (and the object
 reservation) by at most the presign call duration, bounded by the provider read
 timeout; Access refuses to serve an expired object and cleanup aborts its

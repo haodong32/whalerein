@@ -373,6 +373,7 @@ pub fn history_messages(count: usize) -> Vec<HistoryMessage> {
             origin_attempt: None,
             authored_at_unix_ms: 0,
             message_id: format!("message-{index}"),
+            delivery_id: None,
             role: if index % 2 == 0 { "user" } else { "assistant" }.to_string(),
             text: format!("message {index}"),
             blocks: Vec::new(),

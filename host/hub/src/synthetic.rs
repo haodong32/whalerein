@@ -132,6 +132,9 @@ pub struct SyntheticInstanceSpec {
     pub attach_error: Option<fn() -> AdapterError>,
     #[cfg(any(test, feature = "test-support"))]
     pub approval_list_error: Option<fn() -> AdapterError>,
+    /// One-shot barrier that stalls an approval inventory read while the test
+    /// changes Host state (uncheck/re-attach the Agent).
+    pub approval_list_gate: Option<Gate>,
     #[cfg(test)]
     pub attachment_open_error: Option<fn() -> AdapterError>,
     #[cfg(test)]
@@ -181,6 +184,7 @@ impl SyntheticInstanceSpec {
             attach_error: None,
             #[cfg(any(test, feature = "test-support"))]
             approval_list_error: None,
+            approval_list_gate: None,
             #[cfg(test)]
             attachment_open_error: None,
             #[cfg(test)]
@@ -344,6 +348,12 @@ impl SyntheticInstanceSpec {
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_approval_list_error(mut self, error: fn() -> AdapterError) -> Self {
         self.approval_list_error = Some(error);
+        self
+    }
+
+    /// Stall one `approvals` inventory read while the test changes Host state.
+    pub fn with_approval_list_gate(mut self, gate: Gate) -> Self {
+        self.approval_list_gate = Some(gate);
         self
     }
 
@@ -1202,6 +1212,10 @@ impl AgentConnection for SyntheticConnection {
         {
             return Err(error());
         }
+        if let Some(gate) = &self.runtime.spec.approval_list_gate {
+            gate.signal_entered();
+            gate.wait_release().await;
+        }
         Ok(self
             .runtime
             .approvals
@@ -1415,6 +1429,7 @@ impl AgentConnection for SyntheticConnection {
                     origin_attempt: None,
                     authored_at_unix_ms: 0,
                     message_id: request_id.clone(),
+                    delivery_id: None,
                     role: "user".into(),
                     blocks: vec![HistoryBlock::Text { text: text.clone() }],
                     text,
@@ -1672,6 +1687,7 @@ mod tests {
                     origin_attempt: None,
                     authored_at_unix_ms: 0,
                     message_id: "m1".into(),
+                    delivery_id: None,
                     role: "user".into(),
                     text: "hello".into(),
                     blocks: Vec::new(),

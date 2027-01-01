@@ -26,12 +26,13 @@ def message_errors(text: str) -> list[str]:
     """Return format and private-key problems in a commit message."""
     errors: list[str] = []
     lines = _normalize(text)
-    # The hook receives the message file before git's final cleanup, and
-    # `git commit -F` (cleanup=whitespace by default) or `--cleanup=verbatim`
-    # keeps comment lines, so a key block there still reaches the commit.
-    # Scan every line git may store: only the scissors suffix, which marks the
-    # verbose diff, is excluded.
-    if _PEM.search("\n".join(_normalize(text, strip_comments=False))):
+    # The hook receives the message file before git's final cleanup.
+    # `git commit -F` (cleanup=whitespace by default) and `--cleanup=verbatim`
+    # store comment lines and everything after a scissors marker, so a key
+    # block anywhere in the raw text can reach the commit object. Scan the whole
+    # message rather than the formatted-only prefix; a key in a verbose diff is
+    # also caught by the staged diff scan, and the hook reports it once there.
+    if _PEM.search(text):
         errors.append("commit message contains a private key")
     if not lines:
         errors.append("commit message is empty")
@@ -154,7 +155,13 @@ def main(argv=None):
             raise RepoError("expected a commit message file")
         errors = message_errors(Path(arguments[0]).read_text())
         paths, patch = read_staged(find_root())
-        errors.extend(staged_errors(paths, patch))
+        staged = staged_errors(paths, patch)
+        if "staged diff contains a private key" in staged:
+            # A verbose diff containing a key is already reported by the
+            # staged diff scan; keep one actionable error instead of reporting
+            # the same key again as message content.
+            errors = [item for item in errors if item != "commit message contains a private key"]
+        errors.extend(staged)
         for error in errors:
             out.error(error)
         return int(bool(errors))

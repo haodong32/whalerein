@@ -163,4 +163,72 @@ struct MessageDisplaySegmentTests {
         #expect(!InlineImageAttachmentSupport.isImage(mediaType: "image"))
         #expect(!InlineImageAttachmentSupport.isImage(mediaType: ""))
     }
+
+    // BUG-123: user-authored rows must use the same inline-image/gallery
+    // presentation as assistant rows for committed raster images, while text
+    // stays in its own bubble block and non-image/optimistic attachments keep
+    // the attachment-card path.
+    @Test("a user message with two committed images merges them into one gallery segment")
+    func userScenarioImagesBecomeGallery() {
+        let segments = MessageDisplaySegments.userAttachmentSegments(for: [
+            textBlock("intro"),
+            imageBlock("i1", reference: "att-inline-1"),
+            imageBlock("i2", reference: "att-inline-2"),
+        ])
+        #expect(counts(segments) == ["gallery:2"])
+        guard case .imageGallery(let payloads) = segments.first else {
+            Issue.record("expected one user image gallery")
+            return
+        }
+        #expect(payloads.count == 2)
+    }
+
+    @Test("a user message with one committed image uses the inline attachment segment")
+    func userSingleImageUsesInlineAttachment() {
+        let segments = MessageDisplaySegments.userAttachmentSegments(for: [
+            textBlock("intro"),
+            imageBlock("i1", reference: "att-inline-1"),
+        ])
+        #expect(counts(segments) == ["attachment:i1"])
+    }
+
+    @Test("user file cards and image galleries keep their authored attachment order")
+    func userMixedAttachmentsPreserveOrder() {
+        let segments = MessageDisplaySegments.userAttachmentSegments(for: [
+            textBlock("intro"),
+            fileBlock("f1"),
+            imageBlock("i1"),
+            fileBlock("f2"),
+            imageBlock("i2"),
+            imageBlock("i3"),
+        ])
+        #expect(counts(segments) == [
+            "block:f1", "attachment:i1", "block:f2", "gallery:2",
+        ])
+    }
+
+    @Test("optimistic local user images stay on the attachment-card path")
+    func userOptimisticImagesStayCards() {
+        // Empty reference: the attachment has not been committed to Core yet,
+        // so there is no ensure identity; the optimistic local thumbnail card
+        // must keep rendering it.
+        let optimisticA = imageBlock("local-a", reference: "", localPath: "/tmp/local-a.png")
+        let optimisticB = imageBlock("local-b", reference: "", localPath: "/tmp/local-b.png")
+        let onlyOptimistic = MessageDisplaySegments.userAttachmentSegments(for: [
+            textBlock("intro"), optimisticA, optimisticB,
+        ])
+        #expect(counts(onlyOptimistic) == ["block:local-a", "block:local-b"])
+
+        let mixed = MessageDisplaySegments.userAttachmentSegments(for: [
+            optimisticA,
+            imageBlock("committed", reference: "att-1"),
+        ])
+        #expect(counts(mixed) == ["block:local-a", "attachment:committed"])
+    }
+
+    @Test("user text-only and empty messages produce no attachment segments")
+    func userTextOnlyHasNoAttachmentSegments() {
+        #expect(MessageDisplaySegments.userAttachmentSegments(for: []).isEmpty)
+        #expect(MessageDisplaySegments.userAttachmentSegments(for: [textBlock("t")]).isEmpty)
+    }
 }

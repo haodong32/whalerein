@@ -34,9 +34,9 @@ bindings](NATIVE-SERVICES.md) for the verified DSH service signatures.
 | `index.js` | Cordis entry (`apply`), identity start-up, kit transport/arbiter/dedupe wiring, capability assembly. |
 | `src/product.js` | The DSH `ProductSpec`: product keys, runtime directory names and legacy dirs, watch channels, known/fenced/idempotent/bulk method sets, error extensions, pipe base/executable. |
 | `src/identity.js` | Native DSH version detection, minimum-version gate, profile identity fields. |
-| `src/sessions.js` | Core method handlers: inventory, create/fork, history paging, state/wait, send/cancel, model catalog/read/select, queue, `session.message_reply`. |
+| `src/sessions.js` | Core method handlers: inventory, create/fork, history paging (including forward repair), state/wait, send/cancel, model catalog/read/select, queue, `session.message_reply`. |
 | `src/projector.js` | Native `session/event` and `agent/assistant-stream` frames to RFC v1 `Message`, `live.*`, `history.*` and `run_phase` records; reply evidence. |
-| `src/history.js` | Turn folding, projected cursors (`dsh-projected:<head>:<before>:<emitted>`), page byte budget and cursor replay removal. |
+| `src/history.js` | Turn folding, projected backward cursors (`dsh-projected:<head>:<before>:<emitted>`), page byte budget and cursor replay removal. Forward continuations are source-owned too (see History below). |
 | `src/tool-summary.js` | Bounded, privacy-safe tool call summaries and display text. |
 | `src/session-watches.js` | Per-client watch bridge: native `follow` iterator to projector notifications, gap/reset handling. |
 | `src/activity-watches.js` | Connection-wide `session.activity` watch (turn boundaries, question inventory changes). |
@@ -92,12 +92,28 @@ Behavior that is easy to get wrong:
   cursors are opaque and projected pages pin a cut. The adapter-only
   `max_bytes` parameter trims a backward page (absent/0 means no byte trim) and
   is not a client capability. A page that cannot be represented is `-32015`;
-  a read that cannot advance is `-32012`.
+  a read that cannot advance is `-32012`. Forward repair (`after_seq` /
+  `cursor:"history-start"`) pages over **projected messages**, not raw event
+  positions: every incomplete page advances, an empty or fully folded tail
+  completes without a self-cursor, and at most `limit` messages are returned.
+  At a multi-message event (for example two retry-cancelled notices projected
+  at one native seq) the page may split the notices and continue with the
+  source-owned opaque cursor `dsh-forward:<head>:<seq>:<cumulative-already-emitted>`
+  (the emitted count accumulates across every page of that event);
+  plain event boundaries keep the `seq:<n>` continuation. A single message
+  that cannot fit the frame budget is still `-32015`.
 - **Wait state.** `session.wait_state` and the `state` inside `session.wait`
   report `{active,running,queue_available,pending_input}` and include the
   approvals/questions this plugin brokers, not just native pending input.
 - **Reply evidence.** `session.message_reply` reports `committed`, `pending`,
-  `uncertain` or `input_required`. Its `projection_id` is the source projection
+  `uncertain` or `input_required`. It pages back past the newest event window
+  until the exact submitted prompt is observed (or history ends), then walks
+  the stream chronologically from that page; a short session still reads one
+  page, and the scan is bounded at 512 pages (102,400 events) as a fail-closed
+  safety valve that reports `uncertain` if exhausted. `pending` means the
+  submission was observed and is not committed yet in a running session; an
+  id the source never observed (or an incomplete scan) is `uncertain`, never
+  `pending`. Its `projection_id` is the source projection
   `whalerein/dsh/v1` (the handshake/history projection stays
   `whalerein/app-server/v1`), and a committed `source_locator` looks like
   `dsh:seq:<n>`.

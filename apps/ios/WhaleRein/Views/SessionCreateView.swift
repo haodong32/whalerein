@@ -125,7 +125,10 @@ struct SessionCreateView: View {
                     directory: directory,
                     bridge: bridge,
                     hostId: hostId,
-                    isHostOnline: bridge?.host(hostId)?.online == true,
+                    isHostOnline: SessionCreatePresentation.directoryBrowseMode(
+                        bridge: bridge,
+                        hostId: hostId
+                    ) == .remoteBrowser,
                     onSelectRecent: { directory = .recent($0) },
                     onSelectAgentDefault: { directory = .agentDefault },
                     onOpenCustomPath: openCustomPath,
@@ -241,7 +244,7 @@ struct SessionCreateView: View {
     // MARK: - Loading and submission
 
     func loadSupportIfNeeded() async {
-        guard let bridge, !bridge.createSupportKnown(hostId: hostId) else { return }
+        guard let bridge else { return }
         await SessionCreatePresentation.loadCreateSupport(bridge: bridge, hostId: hostId)
         agentId = SessionCreatePresentation.seededAgentId(
             current: agentId,

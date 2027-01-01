@@ -258,6 +258,46 @@ struct CloudHostSwitcherPresentationTests {
         #expect(presentation.connectingHostId == nil)
         #expect(!presentation.blocksOtherSwitches)
     }
+
+    @Test("switcher hosts follow projected presence, not raw Cloud online or access.online")
+    func switcherHostsFollowProjectedPresence() async throws {
+        let fake = ScriptedCloud()
+        fake.account = CloudTestFixtures.account
+        fake.connectGateEnabled = false
+        fake.landingOverride = .showPicker
+        fake.hosts = [
+            CloudTestFixtures.host(
+                id: "host-stale-online",
+                access: "none",
+                online: true,
+                displayState: .connectionError(code: "host_offline"),
+                displayedOnline: false,
+                canRemove: true
+            ),
+            CloudTestFixtures.host(
+                id: "host-raw-offline-connected",
+                access: "none",
+                online: false,
+                displayState: .online,
+                displayedOnline: true,
+                canRemove: false
+            ),
+            CloudTestFixtures.host(
+                id: "host-connecting",
+                access: "none",
+                online: true,
+                displayState: .connecting,
+                displayedOnline: false,
+                canRemove: true
+            ),
+        ]
+        let cloud = CloudTestFixtures.model(fake)
+        await cloud.restore()
+
+        let presentation = CloudHostSwitcherPresentation(cloud: cloud, pairedHostIds: [])
+
+        #expect(presentation.eligibleHosts.map(\.hostId) == ["host-raw-offline-connected"])
+    }
 }
 
 @Suite("Cloud paired-root wiring guards")

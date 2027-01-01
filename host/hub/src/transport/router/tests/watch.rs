@@ -672,6 +672,7 @@ async fn watch_events_are_sealed_for_the_device_channel() {
                 origin_attempt: None,
                 authored_at_unix_ms: 0,
                 message_id: "m1".into(),
+                delivery_id: None,
                 role: "assistant".into(),
                 text: "streamed".into(),
                 blocks: Vec::new(),

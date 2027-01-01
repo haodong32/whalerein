@@ -26,7 +26,7 @@ import {
 } from '@whalerein/app-server-kit'
 
 import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT, SOURCE_PROJECTION } from './constants.js'
-import { buildHistoryPage } from './history.js'
+import { buildHistoryPage, byteBudgetFor, parseMaxBytes } from './history.js'
 import { displayText, isSessionRunning, normalizeMessage, normalizeSessionSummary } from './normalize.js'
 
 const MAX_WATCHES = 64
@@ -37,6 +37,20 @@ const OPENCODE_MESSAGE_ID = /^msg_[A-Za-z0-9_-]+$/
 
 function stringOf(value) {
   return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+/**
+ * Resolve the directory that owns a native session.
+ *
+ * OpenCode v2 `Session.Info` and event payloads carry the workspace under
+ * `location.directory`; the flat `directory` field is kept for older callers
+ * and test fixtures. The plugin's profile/config directory is never a
+ * session workspace.
+ */
+function sessionDirectoryOf(value) {
+  const located = value.location?.directory
+  if (typeof located === 'string' && located.length > 0) return located
+  return stringOf(value.directory)
 }
 
 function optionalInteger(params, name, { min, max }) {
@@ -149,13 +163,12 @@ function blockIdOf(prefix, ordinal) {
  *
  * @param {object} options
  * @param {object} options.client wrapped OpenCode v2 client
- * @param {string} options.directory canonical served directory
  * @param {object} options.live live tracker
  * @param {object} options.approvals approval bridge
  * @param {object} options.models model bridge
  */
 export function createSessions({
-  client, directory, live, approvals, models, questions, workspaceImages = null,
+  client, live, approvals, models, questions, workspaceImages = null,
 } = {}) {
   const books = new Map()
   const bySession = new Map()
@@ -180,20 +193,41 @@ export function createSessions({
         lastAssistantId: null,
         lastOutcome: null,
         title: '',
+        directory: undefined,
       }
       books.set(sessionId, book)
     }
     return book
   }
 
-  function updateSessionInfo(value) {
+  function updateSessionInfo(value, fallbackDirectory) {
     if (!value || typeof value !== 'object') return undefined
     const id = stringOf(value.id) ?? stringOf(value.sessionID)
     if (!id) return undefined
     const book = bookOf(id)
     if (typeof value.title === 'string') book.title = value.title
-    if (typeof value.directory === 'string' && value.directory.length > 0) book.directory = value.directory
+    const resolvedDirectory = sessionDirectoryOf(value) ?? stringOf(fallbackDirectory)
+    if (resolvedDirectory) book.directory = resolvedDirectory
     return book
+  }
+
+  /**
+   * Workspace root for relative Markdown image promotion. Prefer the
+   * directory captured from list/create/events; if a watch or history read
+   * happens first, resolve the native session instead of guessing a root.
+   * An unknown workspace returns undefined so only explicit absolute images
+   * promote and relative paths never resolve against the plugin profile dir.
+   */
+  async function resolveWorkspaceRoot(sessionId) {
+    const book = bookOf(sessionId)
+    const known = stringOf(book.directory)
+    if (known) return known
+    try {
+      updateSessionInfo(await client.sessionGet(sessionId))
+    } catch {
+      // The native session could not be resolved; keep the workspace unknown.
+    }
+    return stringOf(book.directory)
   }
 
   async function syncMessages(sessionId) {
@@ -291,7 +325,7 @@ export function createSessions({
       book.cursor = cursor
       let delivered = message
       if (workspaceImages) {
-        const workspaceRoot = book.directory ?? directory
+        const workspaceRoot = await resolveWorkspaceRoot(sessionId)
         const [promoted] = await workspaceImages.promoteMessages([message], sessionId, workspaceRoot, {
           maxSerializedBytes: PAGE_BUDGET - 2048,
         })
@@ -353,11 +387,12 @@ export function createSessions({
     const limit = optionalInteger(params, 'limit', { min: 1, max: MAX_HISTORY_LIMIT }) ?? DEFAULT_HISTORY_LIMIT
     const sessions = await client.sessionList()
     const items = []
+    const fallbackDirectory = stringOf(client.directory)
     for (const session of Array.isArray(sessions) ? sessions : []) {
       if (!session || typeof session.id !== 'string' || session.id.length === 0) continue
       updateSessionInfo(session)
       items.push(normalizeSessionSummary(session, {
-        directory,
+        directory: fallbackDirectory,
         running: live.isRunning(session.id) || isSessionRunning(session),
         needsConfirmation: approvals.hasPending(session.id) || (questions?.hasOpen(session.id) ?? false),
       }))
@@ -421,9 +456,13 @@ export function createSessions({
     const messages = entries.map(entry => entry.message)
     const page = buildHistoryPage({ messages, params })
     if (workspaceImages) {
-      const workspaceRoot = bookOf(sessionId).directory ?? directory
+      const workspaceRoot = await resolveWorkspaceRoot(sessionId)
+      const callerBudget = byteBudgetFor(parseMaxBytes(params.max_bytes))
+      const promotionBudget = Number.isFinite(callerBudget)
+        ? Math.min(PAGE_BUDGET - 2048, callerBudget)
+        : PAGE_BUDGET - 2048
       page.messages = await workspaceImages.promoteMessages(page.messages, sessionId, workspaceRoot, {
-        maxSerializedBytes: PAGE_BUDGET - 2048,
+        maxSerializedBytes: promotionBudget,
         signal: transportClient?.signal,
       })
     }
@@ -433,40 +472,53 @@ export function createSessions({
   async function watch(params = {}, transportClient) {
     const sessionId = sessionIdOf(params)
     const fromSeq = optionalInteger(params, 'from_seq', { min: 0, max: MAX_SAFE })
-    const [entries] = await Promise.all([
-      syncMessages(sessionId),
-      approvals.hydrate(sessionId),
-      questions?.hydrate(sessionId),
-    ])
-    const baseline = entries.length
-    const entry = watches.open(transportClient, {
-      session_id: sessionId,
-      from_seq: fromSeq,
-      onClose: () => removeWatch(sessionId, entry),
-    })
-    addWatch(sessionId, entry)
-    const openingCursor = seqCursor(baseline)
-    setImmediate(() => {
-      if (entry.closed) return
-      transportClient.notify('history.batch', {
-        watch_id: entry.id,
+    // Snapshot messages, register the watch, and emit its opening batch in one
+    // per-session event-queue task. No message/turn event can be marked
+    // emitted or broadcast between the snapshot and registration, and no
+    // event frame can overtake the opening cursor. Approval/question hydration
+    // stays outside the queue so a slow native list call never blocks events;
+    // any event arriving during hydration is broadcast to the now-registered
+    // watch right after its opening batch.
+    const result = await enqueueSession(sessionId, async () => {
+      const entries = await syncMessages(sessionId)
+      const baseline = entries.length
+      const entry = watches.open(transportClient, {
         session_id: sessionId,
-        cursor: openingCursor,
-        messages: [],
+        from_seq: fromSeq,
+        onClose: () => removeWatch(sessionId, entry),
       })
-      if (fromSeq !== undefined && fromSeq !== baseline) {
-        transportClient.notify('session.gap', {
+      addWatch(sessionId, entry)
+      if (!entry.closed) {
+        transportClient.notify('history.batch', {
           watch_id: entry.id,
           session_id: sessionId,
-          reason: 'resume_unavailable',
-          latest_seq: baseline,
+          cursor: seqCursor(baseline),
+          messages: [],
         })
+        if (fromSeq !== undefined && fromSeq !== baseline) {
+          transportClient.notify('session.gap', {
+            watch_id: entry.id,
+            session_id: sessionId,
+            reason: 'resume_unavailable',
+            latest_seq: baseline,
+          })
+        }
+        for (const frame of live.replay(sessionId)) {
+          transportClient.notify(frame.method, { watch_id: entry.id, ...frame.params })
+        }
       }
-      for (const frame of live.replay(sessionId)) {
-        transportClient.notify(frame.method, { watch_id: entry.id, ...frame.params })
-      }
+      return { watch_id: entry.id, baseline_seq: baseline, live_epoch: watchEpoch }
     })
-    return { watch_id: entry.id, baseline_seq: baseline, live_epoch: watchEpoch }
+    try {
+      await Promise.all([
+        approvals.hydrate(sessionId),
+        questions?.hydrate(sessionId),
+      ])
+    } catch (error) {
+      watches.unwatch(transportClient, result.watch_id)
+      throw error
+    }
+    return result
   }
 
   function unwatch(params = {}, transportClient) {
@@ -493,7 +545,9 @@ export function createSessions({
       if (typeof targetDir !== 'string' || targetDir.length === 0) {
         throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
       }
-      if (typeof client.hasDirectory === 'function' ? !client.hasDirectory(targetDir) : targetDir !== directory) {
+      if (typeof client.hasDirectory === 'function'
+        ? !client.hasDirectory(targetDir)
+        : targetDir !== stringOf(client.directory)) {
         throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
       }
     }
@@ -515,7 +569,7 @@ export function createSessions({
     const created = await client.sessionCreate({}, targetDir === undefined ? undefined : { cwd: targetDir })
     const sessionId = stringOf(created?.id)
     if (!sessionId) throw rpcError(ERROR.UNAVAILABLE, 'unavailable')
-    updateSessionInfo(created)
+    updateSessionInfo(created, targetDir ?? stringOf(client.directory))
     if (agentId) await client.sessionSwitchAgent(sessionId, agentId)
     return { session_id: sessionId, disposition: 'created' }
   }
@@ -644,15 +698,9 @@ export function createSessions({
     return stringOf(data?.sessionID) ?? stringOf(data?.id)
   }
 
-  function handleEvent(event = {}) {
-    const type = event?.type
-    const data = event?.data ?? {}
-    const sessionId = type && (type.startsWith('session.') || type.startsWith('permission.'))
-      ? eventSessionId(data)
-      : undefined
-    if (!sessionId) return dispatchEvent(type, data)
+  function enqueueSession(sessionId, task) {
     const previous = sessionQueues.get(sessionId) ?? Promise.resolve()
-    const next = previous.catch(() => {}).then(() => dispatchEvent(type, data))
+    const next = previous.catch(() => {}).then(task)
     sessionQueues.set(sessionId, next)
     void next.finally(() => {
       if (sessionQueues.get(sessionId) === next) sessionQueues.delete(sessionId)
@@ -660,11 +708,27 @@ export function createSessions({
     return next
   }
 
-  async function dispatchEvent(type, data) {
+  function handleEvent(event = {}, workspaceDir) {
+    const type = event?.type
+    const data = event?.data ?? {}
+    const eventDirectory = stringOf(event?.location?.directory) ?? stringOf(workspaceDir)
+    const sessionId = type && (type.startsWith('session.') || type.startsWith('permission.'))
+      ? eventSessionId(data)
+      : undefined
+    if (!sessionId) return dispatchEvent(type, data, eventDirectory)
+    return enqueueSession(sessionId, () => dispatchEvent(type, data, eventDirectory))
+  }
+
+  async function dispatchEvent(type, data, eventDirectory) {
+    if (typeof type === 'string' && type.startsWith('session.') && eventDirectory) {
+      const sessionId = eventSessionId(data)
+      if (sessionId) updateSessionInfo({ sessionID: sessionId }, eventDirectory)
+    }
     switch (type) {
       case 'session.created':
-      case 'session.renamed': {
-        updateSessionInfo(data)
+      case 'session.renamed':
+      case 'session.moved': {
+        updateSessionInfo(data, eventDirectory)
         return
       }
       case 'session.deleted': {

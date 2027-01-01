@@ -176,6 +176,7 @@ mod tests {
     fn message(id: &str) -> HistoryMessage {
         HistoryMessage {
             message_id: id.into(),
+            delivery_id: None,
             role: "user".into(),
             text: String::new(),
             origin_attempt: None,

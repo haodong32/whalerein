@@ -1802,6 +1802,90 @@ struct AppRuntimeTests {
         #expect(runtime.conversation?.hostId == "host-b")
     }
 
+    @Test("explicit Host B switch survives a switcher refresh while a Host A conversation stays open")
+    func refreshSwitcherHonorsExplicitSelectionOverOpenConversation() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let bridge = try #require(runtime.bridge)
+
+        // Start from a settled paired shell instead of `launchRestore`, whose
+        // Core-owned background bootstrap branches can still publish a fresh
+        // single-Host shell over a synthetic fixture. Add a second authorized
+        // Host; the scenario backend only knows the original Host.
+        var shell = try #require(bridge.shell)
+        let hostA = try #require(shell.hosts.first)
+        var hostB = hostA
+        hostB.hostId = "host-b"
+        hostB.displayName = "Host B"
+        hostB.pairedLocally = true
+        hostB.inCloudDirectory = false
+        shell.hosts = [hostA, hostB]
+        shell.activeHost = hostA.hostId
+        shell.defaultHost = hostA.hostId
+        shell.landing = .paired(activeHostId: hostA.hostId, landingSession: nil)
+        shell.revision &+= 1
+        bridge.apply(.shell(shell))
+        bridge.hostsLoadStatus = .ready
+        defer { bridge.dispatchInterceptor = nil }
+
+        // Hold B's first page load (the one `selectHostInSwitcher` starts) so
+        // the list view's `prepare` window stays open: the selected Host is B
+        // while the loaded list still belongs to A.
+        var releaseB: CheckedContinuation<Void, Never>?
+        var bStarted = false
+        bridge.dispatchInterceptor = { action, _ in
+            switch action {
+            case .loadSessions(let hostId) where hostId == "host-b":
+                if !bStarted {
+                    bStarted = true
+                    await withCheckedContinuation { releaseB = $0 }
+                }
+                return false
+            case .loadSessions:
+                return false
+            default:
+                // Keep the synthetic two-Host shell authoritative and skip
+                // monitor/active-Host dispatches the scenario cannot model.
+                return true
+            }
+        }
+        await bridge.loadSessions(hostId: "host-local")
+
+        let session = try #require(bridge.sessionRows.first)
+        runtime.openConversation(hostId: "host-local", session: session)
+        #expect(runtime.conversation?.hostId == "host-local")
+        #expect(runtime.selectedHostId == "host-local")
+        #expect(bridge.hosts.map(\.hostId) == ["host-local", "host-b"])
+
+        var loads: [String] = []
+        runtime.sessionLoadProbe = { loads.append($0) }
+
+        let switchTask = Task { await runtime.selectHostInSwitcher("host-b") }
+        let enteredWindow = await waitUntil {
+            bStarted && releaseB != nil && runtime.selectedHostId == "host-b"
+        }
+        #expect(enteredWindow, "selecting Host B sets the explicit selection before B's page lands")
+        #expect(bridge.sessionHostId == "host-local", "the loaded list still belongs to A in this window")
+
+        // This is the window in which `SessionListView.prepare` observes
+        // `sessionHostId != selectedHostId` and calls `onRefresh` (refreshSwitcher).
+        await runtime.refreshSwitcher()
+
+        #expect(
+            runtime.selectedHostId == "host-b",
+            "pull-to-refresh must keep the explicit Host choice instead of snapping to the open conversation's Host"
+        )
+        #expect(bridge.selectedHostId == "host-b")
+        #expect(!loads.contains("host-local"), "refresh must not reload Host A over the explicit Host B selection")
+        #expect(runtime.conversation?.hostId == "host-local", "the open conversation keeps its own Host scope")
+
+        releaseB?.resume()
+        await switchTask.value
+        #expect(runtime.selectedHostId == "host-b")
+        #expect(bridge.sessionHostId == "host-b")
+        #expect(runtime.conversation?.hostId == "host-local")
+    }
+
     @Test("switching instances clears identity-scoped state owned by the old activation")
     func switchInstanceClearsIdentityScopedState() async throws {
         let json = """

@@ -225,8 +225,16 @@ type Service struct {
 	objects string
 	tmp     string
 
-	mu        sync.Mutex
-	staged    map[string]string
+	mu     sync.Mutex
+	staged map[string]string
+	// finishing counts in-flight Finish claims per object. While a claim is
+	// active, a retry that supersedes the staged path defers removing the old
+	// body until the Finish releases it, so verification/rename never races an
+	// unlink of the path it captured.
+	finishing map[string]int
+	// retired holds superseded staged paths waiting for the last in-flight
+	// Finish claim on the object to release.
+	retired   map[string][]string
 	cancelled map[string]struct{}
 }
 
@@ -255,6 +263,8 @@ func New(deps Dependencies) (*Service, error) {
 		logger:    logger,
 		now:       now,
 		staged:    make(map[string]string),
+		finishing: make(map[string]int),
+		retired:   make(map[string][]string),
 		cancelled: make(map[string]struct{}),
 	}
 	if !deps.Config.Enabled {
@@ -487,8 +497,11 @@ func (s *Service) Cancel(ctx context.Context, ref Ref) error {
 	if err != nil {
 		return err
 	}
-	s.discardStaged(ref.ObjectID)
 	s.markCancelled(ref.ObjectID)
+	// Mark the object cancelled before discarding its staged body so a nearby
+	// Write that is about to install a replacement observes the gate in
+	// setStaged instead of re-installing bytes after the discard.
+	s.discardStaged(ref.ObjectID)
 	s.observe(ctx)
 	return nil
 }
@@ -619,16 +632,72 @@ func (s *Service) stagedPath(objectID string) (string, bool) {
 	return path, ok
 }
 
-// setStaged installs a fully validated staged body and returns the path of the
-// body it superseded, if any. The caller removes that superseded file: the swap
-// is atomic with respect to stagedPath/Finish, so no attempt can observe a map
-// entry pointing at a deleted file.
-func (s *Service) setStaged(objectID, path string) string {
+// claimStaged captures the current staged body for one Finish and registers an
+// in-flight claim so a concurrent retry cannot unlink that path while Finish
+// is verifying or renaming it. The caller must call releaseStaged (or
+// completeStaged on a successful rename) exactly once.
+func (s *Service) claimStaged(objectID string) (string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	path, ok := s.staged[objectID]
+	if !ok {
+		return "", false
+	}
+	if s.finishing == nil {
+		s.finishing = make(map[string]int)
+	}
+	s.finishing[objectID]++
+	return path, true
+}
+
+// releaseStaged ends one Finish claim. The last release removes staged paths
+// that retries superseded while a claim was active.
+func (s *Service) releaseStaged(objectID string) {
+	s.mu.Lock()
+	if s.finishing[objectID] > 1 {
+		s.finishing[objectID]--
+		s.mu.Unlock()
+		return
+	}
+	delete(s.finishing, objectID)
+	retired := s.retired[objectID]
+	delete(s.retired, objectID)
+	s.mu.Unlock()
+	for _, path := range retired {
+		_ = os.Remove(path)
+	}
+}
+
+// setStaged installs a fully validated staged body. It returns paths the caller
+// may remove immediately. While a Finish claim is active, the superseded path
+// is retired instead and removed when the last claim releases, so Finish never
+// races an unlink of the body it captured. A cancelled object refuses the
+// install (installed=false) so a late retry cannot leak bytes past Cancel.
+func (s *Service) setStaged(objectID, path string) (superseded []string, installed bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, cancelled := s.cancelled[objectID]; cancelled {
+		return nil, false
+	}
+	// A concurrent Finish may have published this object while the retry was
+	// uploading. Once the final file exists, staged bytes are redundant and
+	// must not be installed behind a ready object.
+	if _, err := os.Stat(s.finalPath(objectID)); err == nil {
+		return nil, false
+	}
 	previous := s.staged[objectID]
 	s.staged[objectID] = path
-	return previous
+	if previous == "" || previous == path {
+		return nil, true
+	}
+	if s.finishing[objectID] > 0 {
+		if s.retired == nil {
+			s.retired = make(map[string][]string)
+		}
+		s.retired[objectID] = append(s.retired[objectID], previous)
+		return nil, true
+	}
+	return []string{previous}, true
 }
 
 func (s *Service) clearStaged(objectID string) {
@@ -637,13 +706,51 @@ func (s *Service) clearStaged(objectID string) {
 	delete(s.staged, objectID)
 }
 
+// discardFailedStaged removes a staged body whose Finish verification failed
+// and clears the mapping only when it still points at that exact failed path.
+// A retry may already have installed a newer verified body; that replacement
+// must stay finishable instead of becoming an orphan behind ErrNotStaged.
+func (s *Service) discardFailedStaged(objectID, failedPath string) {
+	s.mu.Lock()
+	if s.staged[objectID] == failedPath {
+		delete(s.staged, objectID)
+	}
+	s.mu.Unlock()
+	_ = os.Remove(failedPath)
+}
+
+// completeStaged ends a Finish claim after the verified body was renamed onto
+// the final path. The committed object supersedes any staged mapping (including
+// a replacement a retry installed while this Finish was publishing); the
+// returned paths are removed by the caller after the lock is released.
+func (s *Service) completeStaged(objectID string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var removals []string
+	if current, ok := s.staged[objectID]; ok {
+		removals = append(removals, current)
+		delete(s.staged, objectID)
+	}
+	removals = append(removals, s.retired[objectID]...)
+	delete(s.retired, objectID)
+	if s.finishing[objectID] > 1 {
+		s.finishing[objectID]--
+	} else {
+		delete(s.finishing, objectID)
+	}
+	return removals
+}
+
 func (s *Service) discardStaged(objectID string) {
-	path, ok := s.stagedPath(objectID)
+	s.mu.Lock()
+	path, ok := s.staged[objectID]
 	if !ok {
+		s.mu.Unlock()
 		return
 	}
+	delete(s.staged, objectID)
+	s.mu.Unlock()
 	_ = os.Remove(path)
-	s.clearStaged(objectID)
 }
 
 // DirEntryIDs extracts valid object ids from the managed directories so

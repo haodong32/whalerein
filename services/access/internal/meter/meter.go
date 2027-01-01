@@ -39,7 +39,9 @@ const (
 	// defaultMaxRefs bounds the retained per-connection baselines. A resolved
 	// reference is kept so a later cumulative line still charges the bytes
 	// since its last report; a quiet but live connection can idle for hours.
-	// Only extreme connection churn forces the oldest baselines out.
+	// Closed connections are dropped as soon as their final reading is
+	// processed, and only extreme churn among open connections forces the
+	// oldest baselines out into a bounded archive of last-charged counters.
 	defaultMaxRefs      = 65536
 	defaultTick         = time.Second
 	defaultIngestBuffer = 64
@@ -107,6 +109,9 @@ type Config struct {
 	RefIdleTimeout time.Duration
 	// MaxRefs bounds retained per-connection baselines. Zero selects the
 	// documented default; only extreme churn evicts the oldest baseline.
+	// Evicted baselines retain their last-charged counters in a bounded
+	// archive of the same size, so a live connection that reports again resumes
+	// from those counters instead of re-charging its cumulative bytes.
 	MaxRefs int
 }
 
@@ -144,8 +149,13 @@ type Meter struct {
 	now    func() time.Time
 	ingest chan []Sample
 
-	mu         sync.Mutex
-	refs       map[string]*refState
+	mu   sync.Mutex
+	refs map[string]*refState
+	// archive holds the last-charged counters of baselines evicted from refs
+	// under MaxRefs pressure. It is bounded by MaxRefs; a reference reporting
+	// again resumes from its archived counters so cumulative bytes that were
+	// already charged are never re-charged after an eviction.
+	archive    map[string]*refState
 	windows    map[windowKey]*window
 	unresolved int
 	// pending is the one failed batch retained for replay. Central
@@ -155,15 +165,20 @@ type Meter struct {
 }
 
 type refState struct {
-	kind      string
-	hostID    string
-	deviceID  string
-	epoch     string
-	in        uint64
-	out       uint64
-	connSeq   uint64
-	seenAt    time.Time
-	resolved  bool
+	kind     string
+	hostID   string
+	deviceID string
+	epoch    string
+	in       uint64
+	out      uint64
+	connSeq  uint64
+	seenAt   time.Time
+	resolved bool
+	// closed marks a reference whose transport connection delivered its final
+	// cumulative reading. The reference is never reported again, so expire
+	// drops the baseline instead of letting closed-connection churn evict a
+	// live connection's baseline.
+	closed    bool
 	workspace string
 	// pendingIn/pendingOut accumulate deltas that could not be attributed.
 	pendingIn  uint64
@@ -207,6 +222,7 @@ func New(cfg Config, resolver WorkspaceResolver, reporter Reporter, metrics *dia
 		now:        func() time.Time { return time.Now().UTC() },
 		ingest:     make(chan []Sample, defaultIngestBuffer),
 		refs:       map[string]*refState{},
+		archive:    map[string]*refState{},
 		windows:    map[windowKey]*window{},
 	}, nil
 }
@@ -318,6 +334,19 @@ func (m *Meter) handle(ctx context.Context, samples []Sample) {
 func (m *Meter) applyLocked(ctx context.Context, sample Sample, now time.Time) {
 	state := m.refs[sample.Reference]
 	if state == nil {
+		if archived := m.archive[sample.Reference]; archived != nil {
+			// A baseline evicted under MaxRefs pressure is retained in the
+			// bounded archive. Resume from its last-charged counters so the
+			// next cumulative reading only charges the growth since then.
+			delete(m.archive, sample.Reference)
+			restored := *archived
+			restored.pendingIn, restored.pendingOut = 0, 0
+			restored.pendingAt = time.Time{}
+			state = &restored
+			m.refs[sample.Reference] = state
+		}
+	}
+	if state == nil {
 		// The relay reports cumulative counters for one connection reference
 		// and starts its per-reference sequence at 1. Its counters start at
 		// zero and it omits a line until the first flush carries traffic, so a
@@ -332,7 +361,7 @@ func (m *Meter) applyLocked(ctx context.Context, sample Sample, now time.Time) {
 		state = &refState{
 			kind: sample.Kind, hostID: sample.HostID, deviceID: sample.DeviceID,
 			epoch: sample.Epoch, in: baselineIn, out: baselineOut,
-			connSeq: sample.ConnSeq, seenAt: now,
+			connSeq: sample.ConnSeq, seenAt: now, closed: sample.Closed,
 		}
 		m.refs[sample.Reference] = state
 	} else if sample.ConnSeq < state.connSeq ||
@@ -348,6 +377,7 @@ func (m *Meter) applyLocked(ctx context.Context, sample Sample, now time.Time) {
 		state.in = sample.InBytes
 		state.out = sample.OutBytes
 		state.seenAt = now
+		state.closed = sample.Closed
 		if !state.resolved {
 			m.resolveLocked(ctx, state, now)
 		}
@@ -364,6 +394,7 @@ func (m *Meter) applyLocked(ctx context.Context, sample Sample, now time.Time) {
 	state.out = sample.OutBytes
 	state.connSeq = sample.ConnSeq
 	state.seenAt = now
+	state.closed = sample.Closed
 	state.kind = sample.Kind
 	state.hostID = sample.HostID
 	state.deviceID = sample.DeviceID
@@ -494,9 +525,16 @@ func (m *Meter) expire(now time.Time) {
 			continue
 		}
 		if state.resolved {
+			if state.closed {
+				// The transport delivered this connection's final cumulative
+				// reading; the reference is never reported again. Drop the
+				// baseline so dead-connection churn cannot evict a live one.
+				delete(m.refs, key)
+				continue
+			}
 			// Keep the baseline: a live but quiet connection can report a much
-			// later cumulative line, and dropping the baseline would charge
-			// nothing for the bytes since the previous report.
+			// later cumulative line, and dropping the baseline would lose the
+			// bytes since the previous report.
 			continue
 		}
 		// An unresolved reference with nothing buffered can never attribute a
@@ -513,7 +551,9 @@ func (m *Meter) expire(now time.Time) {
 
 // evictOldestResolvedLocked removes count resolved baselines with the oldest
 // last-seen time. It runs only when the retained map exceeds MaxRefs, so normal
-// operation never drops a baseline.
+// operation never drops a baseline. Each evicted open baseline keeps its
+// last-charged counters in the bounded archive so a later reading resumes from
+// them instead of re-charging the whole cumulative counter.
 func (m *Meter) evictOldestResolvedLocked(count int) {
 	type candidate struct {
 		key    string
@@ -530,7 +570,45 @@ func (m *Meter) evictOldestResolvedLocked(count int) {
 		count = len(oldest)
 	}
 	for index := 0; index < count; index++ {
+		state := m.refs[oldest[index].key]
 		delete(m.refs, oldest[index].key)
+		if state == nil || state.closed || !state.resolved {
+			continue
+		}
+		m.archiveLocked(oldest[index].key, *state)
+	}
+}
+
+// archiveLocked remembers an evicted baseline's last-charged counters. The
+// archive is bounded by MaxRefs; its oldest entries are dropped first.
+func (m *Meter) archiveLocked(key string, state refState) {
+	if m.archive == nil {
+		m.archive = map[string]*refState{}
+	}
+	state.pendingIn, state.pendingOut = 0, 0
+	state.pendingAt = time.Time{}
+	copied := state
+	m.archive[key] = &copied
+	m.pruneArchiveLocked()
+}
+
+// pruneArchiveLocked bounds the archive to MaxRefs entries.
+func (m *Meter) pruneArchiveLocked() {
+	limit := m.cfg.MaxRefs
+	if len(m.archive) <= limit {
+		return
+	}
+	type candidate struct {
+		key    string
+		seenAt time.Time
+	}
+	oldest := make([]candidate, 0, len(m.archive))
+	for key, state := range m.archive {
+		oldest = append(oldest, candidate{key: key, seenAt: state.seenAt})
+	}
+	sort.Slice(oldest, func(i, j int) bool { return oldest[i].seenAt.Before(oldest[j].seenAt) })
+	for index := 0; index < len(oldest)-limit; index++ {
+		delete(m.archive, oldest[index].key)
 	}
 }
 

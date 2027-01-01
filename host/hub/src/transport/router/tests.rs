@@ -34,6 +34,7 @@ mod attachments;
 mod authority_handshake;
 mod catalog;
 mod direct_path;
+mod kind_boundary;
 mod pairing;
 mod picker;
 mod revocations;
@@ -592,14 +593,49 @@ fn aad(device: &Device, id: &str, expires: i64) -> Vec<u8> {
 }
 
 fn aad_with_command(device: &Device, id: &str, command_id: &str, expires: i64) -> Vec<u8> {
+    aad_for_kind(device, RequestKind::Query, id, command_id, expires)
+}
+
+fn aad_for_kind(
+    device: &Device,
+    kind: RequestKind,
+    id: &str,
+    command_id: &str,
+    expires: i64,
+) -> Vec<u8> {
     request_aad(&RequestAad {
         request_id: id,
         host_id: "host-1",
         device_id: &device.id,
-        kind: RequestKind::Query,
+        kind,
         command_id,
         expires_at_unix_ms: expires,
     })
+}
+
+/// Whether a fixture payload belongs on the durable COMMAND lane.
+///
+/// This is the independent test view of the protocol split Core's
+/// `Commands::control` uses. The shared `query`/`query_host` helpers predate
+/// SEC-2's payload/kind enforcement and were used for both reads and controls;
+/// they now seal each payload on its protocol-correct lane. Tests that
+/// deliberately offer a payload on the wrong lane (for example SEC-2's
+/// `kind_boundary` suite) build the mismatched frame directly instead.
+fn fixture_payload_needs_command_lane(payload: &RequestPayload) -> bool {
+    matches!(
+        payload.payload.as_ref(),
+        Some(
+            request_payload::Payload::SendMessage(_)
+                | request_payload::Payload::Interrupt(_)
+                | request_payload::Payload::ResolveApproval(_)
+                | request_payload::Payload::SelectSessionModel(_)
+                | request_payload::Payload::CreateSession(_)
+                | request_payload::Payload::UpdatePendingQueue(_)
+                | request_payload::Payload::AnswerQuestion(_)
+                | request_payload::Payload::CancelQuestion(_)
+                | request_payload::Payload::ForkSession(_)
+        )
+    )
 }
 
 #[tokio::test]
@@ -746,6 +782,10 @@ async fn attach_spec(
     adapter
 }
 
+/// Send one encrypted payload and return the Host result. Reads travel on the
+/// QUERY lane; control payloads travel on the durable COMMAND lane with the
+/// request id as the operation id, matching what Core's `Commands::control`
+/// sends. Deliberate lane-mismatch tests bypass this helper.
 async fn query_host(
     router: &HostRouter,
     device: &mut Device,
@@ -753,32 +793,17 @@ async fn query_host(
     payload: RequestPayload,
 ) -> HostResult {
     let expires = crate::util::now_unix_ms() + 30_000;
+    if fixture_payload_needs_command_lane(&payload) {
+        let aad = aad_for_kind(device, RequestKind::Command, id, id, expires);
+        let frame = device.seal(&aad, &payload);
+        let mut request = request(id, RequestKind::Command, device, frame.encode_to_vec());
+        request.command_id = id.to_string();
+        request.expires_at_unix_ms = expires;
+        return router.handle(request).await.unwrap();
+    }
     let aad = aad(device, id, expires);
     let frame = device.seal(&aad, &payload);
     let mut request = request(id, RequestKind::Query, device, frame.encode_to_vec());
-    request.expires_at_unix_ms = expires;
-    router.handle(request).await.unwrap()
-}
-
-/// Send one command that names an explicit operation id (`command_id`), so a
-/// retry can reuse the operation identity under a fresh request id.
-async fn query_host_with_command(
-    router: &HostRouter,
-    device: &mut Device,
-    request_id: &str,
-    command_id: &str,
-    payload: RequestPayload,
-) -> HostResult {
-    let expires = crate::util::now_unix_ms() + 30_000;
-    let aad = aad_with_command(device, request_id, command_id, expires);
-    let frame = device.seal(&aad, &payload);
-    let mut request = request(
-        request_id,
-        RequestKind::Query,
-        device,
-        frame.encode_to_vec(),
-    );
-    request.command_id = command_id.to_string();
     request.expires_at_unix_ms = expires;
     router.handle(request).await.unwrap()
 }
@@ -793,14 +818,13 @@ async fn command_host_with_id(
     payload: RequestPayload,
 ) -> HostResult {
     let expires = crate::util::now_unix_ms() + 30_000;
-    let aad = request_aad(&RequestAad {
+    let aad = aad_for_kind(
+        device,
+        RequestKind::Command,
         request_id,
-        host_id: "host-1",
-        device_id: &device.id,
-        kind: RequestKind::Command,
         command_id,
-        expires_at_unix_ms: expires,
-    });
+        expires,
+    );
     let frame = device.seal(&aad, &payload);
     let mut request = request(
         request_id,
@@ -826,7 +850,10 @@ fn send_command_payload(session: &str) -> RequestPayload {
     }
 }
 
-async fn query_with_command(
+/// Send one control payload over the durable COMMAND lane with an explicit
+/// operation id and return the decrypted response. Used by command tests that
+/// need to inspect the domain payload rather than only the Host result.
+async fn command_reply(
     router: &HostRouter,
     device: &mut Device,
     request_id: &str,
@@ -834,11 +861,17 @@ async fn query_with_command(
     payload: RequestPayload,
 ) -> ResponsePayload {
     let expires = crate::util::now_unix_ms() + 30_000;
-    let aad = aad_with_command(device, request_id, command_id, expires);
+    let aad = aad_for_kind(
+        device,
+        RequestKind::Command,
+        request_id,
+        command_id,
+        expires,
+    );
     let frame = device.seal(&aad, &payload);
     let mut request = request(
         request_id,
-        RequestKind::Query,
+        RequestKind::Command,
         device,
         frame.encode_to_vec(),
     );
@@ -886,9 +919,18 @@ async fn query(
     payload: RequestPayload,
 ) -> ResponsePayload {
     let expires = crate::util::now_unix_ms() + 30_000;
-    let aad = aad(device, id, expires);
+    let command_lane = fixture_payload_needs_command_lane(&payload);
+    let (kind, command_id) = if command_lane {
+        (RequestKind::Command, id)
+    } else {
+        (RequestKind::Query, "")
+    };
+    let aad = aad_for_kind(device, kind, id, command_id, expires);
     let frame = device.seal(&aad, &payload);
-    let mut request = request(id, RequestKind::Query, device, frame.encode_to_vec());
+    let mut request = request(id, kind, device, frame.encode_to_vec());
+    if command_lane {
+        request.command_id = command_id.to_string();
+    }
     request.expires_at_unix_ms = expires;
     let result = router.handle(request).await.unwrap();
     assert_eq!(
@@ -2298,7 +2340,7 @@ async fn a_duplicate_command_while_admitted_reports_explicit_in_progress() {
     // request with the same command id must surface the in-progress duplicate
     // as an explicit host_accepted status (with its detail preserved), not as a
     // terminal uncertain outcome.
-    let duplicate = query_host_with_command(
+    let duplicate = command_host_with_id(
         &router,
         &mut device,
         "dup-request",
@@ -2709,7 +2751,7 @@ async fn a_journal_finish_failure_after_fork_reports_an_unknown_lifecycle_receip
         .unwrap();
     drop(connection);
 
-    let reply = query_with_command(
+    let reply = command_reply(
         &router,
         &mut device,
         "q-fork-finish-failure",
@@ -2795,7 +2837,7 @@ async fn a_journal_finish_failure_after_an_approval_keeps_the_command_uncertain(
         .unwrap();
     drop(connection);
 
-    let reply = query_host_with_command(
+    let reply = command_host_with_id(
         &router,
         &mut device,
         "q-approval-finish-failure",
@@ -2834,7 +2876,7 @@ async fn a_journal_finish_failure_after_an_approval_keeps_the_command_uncertain(
 
     // The journal row stays admitted, so a duplicate re-decision is refused as
     // in progress without invoking the adapter a second time.
-    let retry = query_host_with_command(
+    let retry = command_host_with_id(
         &router,
         &mut device,
         "q-approval-finish-failure-retry",
@@ -3018,18 +3060,15 @@ async fn a_reused_command_id_with_a_different_payload_is_a_digest_mismatch() {
         whalerein_proto::OnlineStatus::Succeeded as i32,
         "{first:?}"
     );
-    let expires = crate::util::now_unix_ms() + 30_000;
-    let aad = request_aad(&RequestAad {
-        request_id: "q-dup-2",
-        host_id: "host-1",
-        device_id: &device.id,
-        kind: RequestKind::Query,
-        command_id: "q-dup-1",
-        expires_at_unix_ms: expires,
-    });
-    let frame = device.seal(
-        &aad,
-        &RequestPayload {
+    // A retry reusing the same durable command id with a different payload is
+    // rejected by the Host's journal digest fence. Both submissions travel on
+    // the COMMAND lane now that Query envelopes refuse control payloads.
+    let result = command_host_with_id(
+        &router,
+        &mut device,
+        "q-dup-2",
+        "q-dup-1",
+        RequestPayload {
             payload: Some(request_payload::Payload::SendMessage(
                 whalerein_proto::SendMessage {
                     session_id: session,
@@ -3039,16 +3078,8 @@ async fn a_reused_command_id_with_a_different_payload_is_a_digest_mismatch() {
                 },
             )),
         },
-    );
-    let mut duplicate = request(
-        "q-dup-2",
-        RequestKind::Query,
-        &device,
-        frame.encode_to_vec(),
-    );
-    duplicate.command_id = "q-dup-1".into();
-    duplicate.expires_at_unix_ms = expires;
-    let result = router.handle(duplicate).await.unwrap();
+    )
+    .await;
     assert_eq!(
         result.error_code,
         whalerein_proto::ErrorCode::PayloadDigestMismatch as i32,
@@ -3938,7 +3969,7 @@ async fn create_session_persistence_races_are_unknown_and_not_replayed() {
         // If a retry wrongly re-dispatches, this permit lets the native create
         // finish so the duplicate is counted instead of hanging the test.
         gate.release();
-        let retry = query_host_with_command(
+        let retry = command_host_with_id(
             &router,
             &mut device,
             &format!("{operation_id}-retry"),
@@ -4024,7 +4055,7 @@ async fn fork_persistence_races_are_unknown_and_not_replayed() {
             hub.set_checked(&agent_id, true).unwrap();
         }
         gate.release();
-        let retry = query_with_command(
+        let retry = command_reply(
             &router,
             &mut device,
             &format!("{operation_id}-retry"),
@@ -6376,6 +6407,7 @@ async fn history_reads_return_typed_text_changes() {
                 origin_attempt: None,
                 authored_at_unix_ms: 0,
                 message_id: "m1".into(),
+                delivery_id: None,
                 role: "user".into(),
                 text: "hello".into(),
                 blocks: Vec::new(),
@@ -6384,6 +6416,7 @@ async fn history_reads_return_typed_text_changes() {
                 origin_attempt: None,
                 authored_at_unix_ms: 0,
                 message_id: "m2".into(),
+                delivery_id: None,
                 role: "system".into(),
                 text: "notice".into(),
                 blocks: Vec::new(),
@@ -8172,6 +8205,7 @@ async fn a_failed_result_upload_falls_back_to_inline() {
             origin_attempt: None,
             authored_at_unix_ms: 0,
             message_id: format!("m{index}"),
+            delivery_id: None,
             role: "user".into(),
             text: "x".repeat(3000),
             blocks: Vec::new(),
@@ -8262,6 +8296,7 @@ async fn an_unuploadable_result_that_cannot_fit_one_frame_fails_explicitly() {
             origin_attempt: None,
             authored_at_unix_ms: 0,
             message_id: format!("m{index}"),
+            delivery_id: None,
             role: "user".into(),
             text: "x".repeat(6_000),
             blocks: Vec::new(),
@@ -8452,6 +8487,7 @@ fn rich_history_blocks_map_to_the_wire() {
         origin_attempt: None,
         authored_at_unix_ms: 123,
         message_id: "m".into(),
+        delivery_id: None,
         role: "assistant".into(),
         text: "fallback".into(),
         blocks: vec![
@@ -8534,6 +8570,121 @@ fn rich_history_blocks_map_to_the_wire() {
 }
 
 #[test]
+fn history_change_projects_delivery_id_for_user_messages_only() {
+    let projection = super::AttachmentProjection {
+        seal: &|_| "sealed".into(),
+        cache_key: &|_| "cache-key".into(),
+    };
+    let message = |role: &str, delivery_id: Option<&str>| {
+        let mut value = serde_json::json!({
+            "message_id": format!("m-{role}"),
+            "role": role,
+            "authored_at_unix_ms": 1,
+            "text": "fixture",
+        });
+        if let Some(delivery_id) = delivery_id {
+            value["delivery_id"] = serde_json::Value::String(delivery_id.to_owned());
+        }
+        serde_json::from_value::<crate::HistoryMessage>(value).expect("history message")
+    };
+
+    // A user message carries its submission identity into the proto field.
+    let user = history_change(message("user", Some("d1")), &projection)
+        .message
+        .expect("user message");
+    assert_eq!(user.role, whalerein_proto::MessageRole::User as i32);
+    assert_eq!(
+        user.delivery_id, "d1",
+        "a user message's RFC v1 delivery_id must reach ConversationMessage"
+    );
+
+    // Missing/empty delivery_id stays the empty string.
+    for delivery_id in [None, Some("")] {
+        let user = history_change(message("user", delivery_id), &projection)
+            .message
+            .expect("user message");
+        assert_eq!(user.delivery_id, "");
+    }
+
+    // Non-user roles never project delivery identity, even if the wire message
+    // carried one: Core consumes delivery_id only for user rows.
+    for role in ["assistant", "tool", "notice"] {
+        let change = history_change(message(role, Some("non-user-delivery")), &projection)
+            .message
+            .expect("non-user message");
+        assert_ne!(change.role, whalerein_proto::MessageRole::User as i32);
+        assert_eq!(
+            change.delivery_id, "",
+            "{role} rows must not carry a delivery identity"
+        );
+    }
+}
+
+#[test]
+fn event_batch_preserves_delivery_id_for_user_messages() {
+    let projection = super::AttachmentProjection {
+        seal: &|_| "sealed".into(),
+        cache_key: &|_| "cache-key".into(),
+    };
+    let parse = |value: serde_json::Value| {
+        serde_json::from_value::<crate::HistoryMessage>(value).expect("history message")
+    };
+    let messages = vec![
+        parse(serde_json::json!({
+            "message_id": "m-user",
+            "role": "user",
+            "authored_at_unix_ms": 1,
+            "text": "submitted",
+            "delivery_id": "d1",
+        })),
+        parse(serde_json::json!({
+            "message_id": "m-assistant",
+            "role": "assistant",
+            "authored_at_unix_ms": 2,
+            "text": "answer",
+            "origin_attempt": "attempt-1",
+            "delivery_id": "a1",
+        })),
+        parse(serde_json::json!({
+            "message_id": "m-missing",
+            "role": "user",
+            "authored_at_unix_ms": 3,
+            "text": "no delivery",
+        })),
+    ];
+    let batch = super::event_batch(
+        None,
+        messages,
+        &crate::HistoryCursor("cursor-to".into()),
+        "live-epoch",
+        &projection,
+    );
+    assert_eq!(batch.from_cursor, "history-start");
+    assert_eq!(batch.to_cursor, "cursor-to");
+    assert_eq!(batch.changes.len(), 3);
+    let user = batch.changes[0].message.as_ref().expect("user message");
+    assert_eq!(user.delivery_id, "d1");
+    let assistant = batch.changes[1]
+        .message
+        .as_ref()
+        .expect("assistant message");
+    assert_eq!(
+        assistant.delivery_id, "",
+        "assistant rows stay empty even when the wire carries delivery_id"
+    );
+    assert_eq!(
+        batch.changes[1]
+            .origin
+            .as_ref()
+            .map(|origin| origin.attempt_id.as_str()),
+        Some("attempt-1"),
+        "delivery projection must not disturb the origin-attempt mapping"
+    );
+    let missing = batch.changes[2].message.as_ref().expect("missing");
+    assert_eq!(missing.delivery_id, "");
+}
+
+#[test]
 fn sibling_attachment_blocks_get_distinct_positional_ids() {
     // Two images committed in one message previously shared the literal
     // `attachment` block id, so a shell that keys rows by id collapsed them.
@@ -8541,6 +8692,7 @@ fn sibling_attachment_blocks_get_distinct_positional_ids() {
         origin_attempt: None,
         authored_at_unix_ms: 1,
         message_id: "m".into(),
+        delivery_id: None,
         role: "user".into(),
         text: String::new(),
         blocks: (0..3)
@@ -9336,6 +9488,7 @@ async fn an_adapter_history_page_cannot_exceed_the_requested_message_bound() {
                 origin_attempt: None,
                 authored_at_unix_ms: 0,
                 message_id: "m1".into(),
+                delivery_id: None,
                 role: "user".into(),
                 text: "one".into(),
                 blocks: Vec::new(),
@@ -9344,6 +9497,7 @@ async fn an_adapter_history_page_cannot_exceed_the_requested_message_bound() {
                 origin_attempt: None,
                 authored_at_unix_ms: 0,
                 message_id: "m2".into(),
+                delivery_id: None,
                 role: "assistant".into(),
                 text: "two".into(),
                 blocks: Vec::new(),
@@ -9352,6 +9506,7 @@ async fn an_adapter_history_page_cannot_exceed_the_requested_message_bound() {
                 origin_attempt: None,
                 authored_at_unix_ms: 0,
                 message_id: "m3".into(),
+                delivery_id: None,
                 role: "assistant".into(),
                 text: "three".into(),
                 blocks: Vec::new(),
@@ -9521,6 +9676,79 @@ async fn history_response_keeps_source_cut_separate_from_page_token() {
         )
         .unwrap_err();
     assert_eq!(mismatch.0, whalerein_proto::ErrorCode::SnapshotRequired);
+}
+
+#[tokio::test]
+async fn history_response_projects_user_delivery_id_from_source_messages() {
+    let (_hub, router, _device) = fixture().await;
+    let session = crate::PublicSessionId::from_hex("0123456789abcdef0123456789abcdef").unwrap();
+    let receipt = crate::OperationReceipt {
+        operation_id: "op-delivery".into(),
+        state: crate::ReceiptState::Confirmed,
+        instance: None,
+        session: Some(session),
+        detail: None,
+        result: Some(serde_json::json!({
+            "messages": [
+                {
+                    "message_id": "m-user",
+                    "role": "user",
+                    "text": "submitted",
+                    "delivery_id": "d1",
+                    "blocks": [{"type": "text", "text": "submitted"}]
+                },
+                {
+                    "message_id": "m-assistant",
+                    "role": "assistant",
+                    "text": "answer",
+                    "delivery_id": "a1",
+                    "blocks": [{"type": "text", "text": "answer"}]
+                },
+                {
+                    "message_id": "m-plain",
+                    "role": "user",
+                    "text": "no identity",
+                    "blocks": [{"type": "text", "text": "no identity"}]
+                }
+            ],
+            "next_cursor": null,
+            "complete": true
+        })),
+    };
+    let response = router
+        .history_response(
+            &receipt,
+            "device",
+            &whalerein_proto::HistoryRead {
+                snapshot: true,
+                ..Default::default()
+            },
+        )
+        .expect("history response");
+    let response_payload::Payload::HistoryPage(page) = response.payload.unwrap() else {
+        panic!("history");
+    };
+    let batch = page.batch.expect("batch");
+    assert_eq!(batch.changes.len(), 3);
+    let delivery = |index: usize| {
+        batch.changes[index]
+            .message
+            .as_ref()
+            .expect("message")
+            .delivery_id
+            .clone()
+    };
+    assert_eq!(
+        delivery(0),
+        "d1",
+        "a committed user message's delivery_id must reach the proto history page"
+    );
+    assert_eq!(
+        delivery(1),
+        "",
+        "assistant rows keep an empty delivery_id even when the source carries one"
+    );
+    assert_eq!(delivery(2), "", "missing delivery_id projects empty");
 }
 
 #[tokio::test]

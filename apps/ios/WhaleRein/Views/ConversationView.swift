@@ -21,6 +21,7 @@ struct ConversationView: View {
     @State private var composerFocused = false
     @State private var attachExpanded = false
     @State private var showsRemoteBrowser = false
+    @State private var remoteBrowserSeedsDraftCards = false
     @State private var intake = ComposerAttachmentIntake()
     @State private var transcriptNearBottom = true
     @State private var hasUnreadBelow = false
@@ -70,6 +71,7 @@ struct ConversationView: View {
                         focused: $composerFocused,
                         attachExpanded: $attachExpanded,
                         showsRemoteBrowser: $showsRemoteBrowser,
+                        remoteBrowserSeedsDraftCards: $remoteBrowserSeedsDraftCards,
                         intake: intake
                     )
                     .modifier(ComposerBackdropModifier())
@@ -90,6 +92,7 @@ struct ConversationView: View {
                 attachExpanded: $attachExpanded,
                 composerFocused: $composerFocused,
                 showsRemoteBrowser: $showsRemoteBrowser,
+                remoteBrowserSeedsDraftCards: $remoteBrowserSeedsDraftCards,
                 intake: intake
             ))
             .task { StreamMarkdownEngine.warmUp() }

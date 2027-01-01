@@ -13,6 +13,7 @@ from pathlib import Path
 from time import monotonic, sleep
 from uuid import uuid4
 
+from .. import test_cost
 from ..errors import RepoError
 from ..integration_targets import (
     collection_paths,
@@ -26,17 +27,11 @@ from ..verification import Invocation, VerificationError, run_suite
 DEFAULT_RUN_TIMEOUT_SECONDS = 7200
 OWNER_LABEL = "org.whalerein.verification.run"
 PLATFORM_LABEL = "org.whalerein.verification.platform-inputs"
-AUTO_PARALLEL_TARGETS = frozenset({"integration", "chain", "native-dsh"})
+AUTO_PARALLEL_TARGETS = test_cost.AUTO_PARALLEL_TARGETS
 
 
 def _effective_parallel(target: str, request) -> int:
-    if request.parallel is not None:
-        return request.parallel
-    if request.list_only or request.only:
-        return 1
-    if target in AUTO_PARALLEL_TARGETS:
-        return min(4, max(1, os.cpu_count() or 1))
-    return 1
+    return test_cost.effective_parallel(target, request)
 
 
 def collect(root, runner, request, directory):

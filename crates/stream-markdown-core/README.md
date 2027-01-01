@@ -76,7 +76,11 @@ UniFFI projection and both mobile components:
   `price $5` out of math. `\(...\)` / `\[...\]` are rewritten to the dollar
   equivalents by the source pre-pass, which skips fenced and indented code
   (including blocks nested in blockquotes and list items), inline code and raw
-  HTML blocks.
+  HTML blocks. It also leaves the non-prose inline slots where `\(`/`\[` are
+  CommonMark backslash escapes or literal HTML text: link/image destinations
+  and titles, reference definitions, autolinks, and inline raw-HTML
+  tags/attributes (including incomplete destinations/titles in streaming
+  frames). Real math in link labels or around a tag still rewrites.
 - **Links/images.** `InlineLink.allowed` is `false` for any scheme outside
   `allowed_link_schemes` (so `javascript:`, `file:`, `data:` are rejected);
   scheme-less destinations (relative, anchor, protocol-relative) carry no
@@ -92,10 +96,15 @@ UniFFI projection and both mobile components:
   stays literal raw HTML in that container and is never hoisted. Any other raw
   HTML is passed through as safe text, and `<br>`/`<br/>`/`<br />` become
   `InlineKind::HardBreak` (including table cells).
-- **Highlight cache.** Bounded LRU (default 256 entries) keyed by
+- **Highlight cache.** Bounded LRU (default 256 entries **and 16 MiB**) keyed by
   `(canonical language, xxh3_64(code))`, O(1) operations, exposed through
   `StreamMarkdownEngine::cache_stats()` / `reset_cache_stats()` /
-  `cache_capacity()`. Streaming a document re-highlights closed code blocks from
+  `cache_capacity()`. The byte budget is the real memory bound and matches the
+  math raster cache: an entry is accounted for its span-buffer capacity
+  (`size_of::<HighlightSpan>()` per retained span), both key strings and fixed
+  entry/map metadata, and the least recently used entries are evicted until the
+  budget fits. One entry larger than the whole budget is kept alone until newer
+  data needs room. Streaming a document re-highlights closed code blocks from
   the cache, so the hit rate for closed blocks is 100 %.
 - **Thread safety.** `StreamMarkdownEngine` is `Send + Sync`; rubricator's
   `Lexer` handles are `&'static` and `Send + Sync`, so highlighting is

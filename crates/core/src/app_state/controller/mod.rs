@@ -109,6 +109,11 @@ struct Observation {
 struct PairingAttempt {
     /// Feeds the synchronous Core decision callback. `None` once answered.
     decision: Option<mpsc::UnboundedSender<PairingDecision>>,
+    /// True once an approval was handed to Core. The backend may already be
+    /// committing the device grant; cancelling now would abort an in-flight
+    /// commit and publish a false `cancelled` outcome, so `PairingCancel` is
+    /// refused until `finish_pairing` publishes the real result.
+    approved: bool,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -198,6 +203,28 @@ impl ScopeTokens {
 }
 
 /// State shared by every clone of the controller handle.
+/// The desired persisted state of one session's composer draft after a draft
+/// mutation. A newer target supersedes every older one for that session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DraftPersistTarget {
+    /// Persist one coherent text + attachment-metadata document.
+    Document(crate::app_state::backend::DraftDocument),
+    /// Remove the draft rows entirely (explicit clear with no attachments, or a
+    /// sent message moving its text and chips into the outbox).
+    Clear,
+    /// A `ClearDraft` that arrived after the conversation closed: clear only
+    /// the text row while preserving whatever attachment metadata is on disk.
+    ClearTextPreservingAttachments,
+}
+
+/// Latest draft write intent for one session.
+#[derive(Clone)]
+struct DraftWriteState {
+    /// Monotone revision of the latest accepted in-memory/persisted intent.
+    revision: u64,
+    latest: DraftPersistTarget,
+}
+
 struct Shared {
     backend: Arc<dyn CoreBackend>,
     state: Mutex<AppState>,
@@ -242,6 +269,12 @@ struct Shared {
     /// Short-TTL in-memory SWR cache of root `@` completion results keyed by
     /// `(host_id, workspace_root)`. Cleared on identity reset or Host removal.
     at_completion_cache: Mutex<HashMap<(String, String), CachedAtCompletion>>,
+    /// Per-session monotone draft revision + latest desired persisted target.
+    /// Composer saves, clears, attachment edits, completion refs, sends and
+    /// restores all record under the state lock so revision order matches the
+    /// in-memory draft order; the writer below skips stale targets and repairs
+    /// any write that a newer revision superseded while it was in flight.
+    draft_writes: Mutex<HashMap<String, DraftWriteState>>,
     wait_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     scenario: Option<String>,
 }
@@ -283,6 +316,33 @@ const SCOPES: [StoreScope; 7] = [
 ];
 
 impl Shared {
+    /// Record the newest desired persisted draft target for `session`.
+    ///
+    /// Callers that also mutate in-memory draft state must call this while
+    /// holding `self.state` so the revision order matches the in-memory order;
+    /// `draft_writes` is always taken after `state`, never before.
+    fn record_draft_change_locked(&self, session: &SessionRef, target: DraftPersistTarget) -> u64 {
+        let key = format!("{}/{}", session.host_id, session.session_id);
+        let mut writes = self.draft_writes.lock().expect("draft writes");
+        let state = writes.entry(key).or_insert_with(|| DraftWriteState {
+            revision: 0,
+            latest: target.clone(),
+        });
+        state.revision = state.revision.wrapping_add(1);
+        state.latest = target;
+        state.revision
+    }
+
+    /// Latest recorded target and its revision for `session`.
+    fn latest_draft_write(&self, session: &SessionRef) -> Option<(u64, DraftPersistTarget)> {
+        let key = format!("{}/{}", session.host_id, session.session_id);
+        self.draft_writes
+            .lock()
+            .expect("draft writes")
+            .get(&key)
+            .map(|state| (state.revision, state.latest.clone()))
+    }
+
     fn mutate<T>(&self, change: impl FnOnce(&mut AppState) -> T) -> (T, Vec<StoreSnapshot>) {
         let mut state = self.state.lock().expect("app state");
         let before: Vec<u64> = SCOPES
@@ -478,6 +538,12 @@ impl Shared {
             )),
             _ => None,
         };
+        let live_user_message = match &event.payload {
+            crate::api::SessionEventPayload::Conversation(
+                crate::conversation::ViewUpdate::Message { message, .. },
+            ) if message.role == crate::conversation::MessageRole::User => Some(message.clone()),
+            _ => None,
+        };
         let history_messages = match &event.payload {
             crate::api::SessionEventPayload::HistorySnapshot(snapshot) => {
                 Some(snapshot.page.messages.as_slice())
@@ -494,8 +560,10 @@ impl Shared {
                 queue_token,
                 seen_to_persist,
                 claimed_deferred_interrupt,
+                outbox_save,
                 sent_upload_seeds,
                 retired_outbox_ids,
+                retired_uploads,
             ),
             snapshots,
         ) = self.mutate(|state| {
@@ -517,31 +585,55 @@ impl Shared {
                         .conversation
                         .reconcile_carried_stops_with_messages(&session, messages);
                 }
-                return (Vec::new(), None, None, false, Vec::new(), Vec::new());
+                return (
+                    Vec::new(),
+                    None,
+                    None,
+                    false,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                );
             }
             let was_running = state.conversation.running();
-            let had_queued_items = state
-                .conversation
-                .snapshot()
-                .queue
-                .is_some_and(|queue| !queue.items.is_empty());
+            let had_queued_items = state.conversation.has_queued_items();
             let deltas = state.conversation.apply_event(&event);
-            let mut retired_outbox_ids = Vec::new();
+            // A committed user message (live echo or history baseline) is
+            // proof for any submission it identifies or matches as new: retire
+            // the durable outbox row and heal the conversation lane (hydrated
+            // pending bubble, failed/uncertain row, command banner) in the same
+            // transition so neither a duplicate bubble nor a stale failure
+            // survives.
+            let mut retired_entries = Vec::new();
             if let Some(messages) = history_messages {
-                for retired in state
-                    .outbox
-                    .retire_committed_for_session(&session, messages)
-                {
-                    retired_outbox_ids.push(retired.client_id);
-                }
+                retired_entries.extend(
+                    state
+                        .outbox
+                        .retire_committed_for_session(&session, messages),
+                );
             }
-            for delta in &deltas {
-                if let LiveDelta::MessageCommitted { item, .. } = delta {
-                    for retired in state.outbox.retire_committed_by_item(&session, item) {
-                        retired_outbox_ids.push(retired.client_id);
-                    }
-                }
+            if let Some(message) = live_user_message.as_ref() {
+                retired_entries
+                    .extend(state.outbox.retire_committed_for_message(&session, message));
             }
+            if !retired_entries.is_empty() {
+                let mut committed_messages: Vec<crate::conversation::ConversationMessage> =
+                    Vec::new();
+                if let Some(messages) = history_messages {
+                    committed_messages.extend(messages.iter().cloned());
+                }
+                if let Some(message) = live_user_message.as_ref() {
+                    committed_messages.push(message.clone());
+                }
+                state
+                    .conversation
+                    .reconcile_outbox_commits(&retired_entries, &committed_messages);
+            }
+            let retired_outbox_ids: Vec<String> = retired_entries
+                .iter()
+                .map(|retired| retired.entry.client_id.clone())
+                .collect();
             let mut sent_upload_seeds = Vec::new();
             if self.backend.attachment_cache_dir().is_some()
                 && state.conversation.has_pending_sent_uploads()
@@ -574,14 +666,42 @@ impl Shared {
                         }
                     }
                 }
-                if history_messages.is_some() && state.conversation.has_pending_sent_uploads() {
-                    sent_upload_seeds
-                        .extend(state.conversation.collect_sent_upload_seeds_from_timeline());
+                if let Some(messages) = history_messages {
+                    // Only the committed messages that actually proved retired
+                    // entries may consume their staged uploads. An unrelated
+                    // older attachment in the baseline must not seed the wrong
+                    // cache key or delete the new send's only local bytes.
+                    if !retired_entries.is_empty() {
+                        sent_upload_seeds.extend(
+                            state
+                                .conversation
+                                .take_sent_upload_seeds_for_retired(&retired_entries, messages),
+                        );
+                    }
                 }
             }
-            let conv = state.conversation.snapshot();
-            let now_running = conv.running;
-            sync_session_list_from_conversation(state, &session, &conv);
+            // Staging files of retired entries that seeding did not consume
+            // and that no surviving entry references are released after the
+            // transition. Seeded uploads are deleted by the seed helper only
+            // after their bytes are committed into Core's attachment cache.
+            let seeded_paths: std::collections::HashSet<&str> = sent_upload_seeds
+                .iter()
+                .map(|(upload, _, _, _)| upload.staging_path.as_str())
+                .collect();
+            let mut retired_uploads = Vec::new();
+            for retired in &retired_entries {
+                for upload in &retired.entry.attachments.local_uploads {
+                    if seeded_paths.contains(upload.staging_path.as_str()) {
+                        continue;
+                    }
+                    if state.outbox.references_staging_path(&upload.staging_path) {
+                        continue;
+                    }
+                    retired_uploads.push(upload.clone());
+                }
+            }
+            let (now_running, _, _) = state.conversation.live_session_status();
+            sync_conversation_session_list(state, &session);
             let seen_to_persist = committed_message_at.filter(|&ts| ts > 0);
             if let Some(seen_at) = seen_to_persist {
                 state
@@ -603,21 +723,47 @@ impl Shared {
             // A reopened conversation has no transient send row, so a live
             // commit that proves a carried stop dispatches it here instead
             // of waiting for a command lane that may never settle.
-            let claimed_deferred_interrupt = runtime.is_some()
-                && (state.conversation.claim_deferred_interrupt()
-                    || state
-                        .conversation
-                        .claim_live_committed_carried_stop_for_current());
+            let mut outbox_save = None;
+            let claimed_deferred_interrupt = if runtime.is_some() {
+                if state.conversation.claim_deferred_interrupt() {
+                    true
+                } else if let Some(client_id) = state
+                    .conversation
+                    .claim_live_committed_carried_stop_for_current()
+                {
+                    // The carried stop is now dispatched from this live-commit
+                    // proof; consume and persist the durable outbox arm in the
+                    // same transition so the later accepted receipt cannot
+                    // claim and dispatch the interrupt a second time.
+                    state.outbox.claim_interrupt(&client_id);
+                    outbox_save = state.outbox.entry_clone(&client_id);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
             (
                 deltas,
                 queue_token,
                 seen_to_persist,
                 claimed_deferred_interrupt,
+                outbox_save,
                 sent_upload_seeds,
                 retired_outbox_ids,
+                retired_uploads,
             )
         });
         self.publish(snapshots, deltas);
+        if let Some(entry) = outbox_save {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let shared = Arc::clone(self);
+                handle.spawn(async move {
+                    let _ = shared.backend.save_outbox_entry(&entry).await;
+                });
+            }
+        }
         if !retired_outbox_ids.is_empty() {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let shared = Arc::clone(self);
@@ -631,6 +777,7 @@ impl Shared {
         if !sent_upload_seeds.is_empty() {
             self.seed_sent_uploads_into_attachment_cache(&session, sent_upload_seeds);
         }
+        conversation::delete_staged_uploads(&retired_uploads);
         if let Some(seen_at) = seen_to_persist {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let shared = Arc::clone(self);
@@ -823,6 +970,7 @@ impl Shared {
             .lock()
             .expect("at completion cache")
             .clear();
+        self.draft_writes.lock().expect("draft writes").clear();
         self.abort_pairing();
         self.abort_bootstrap();
         self.abort_resume();
@@ -1187,6 +1335,7 @@ impl AppController {
                 composer_input_seq: std::sync::atomic::AtomicU64::new(0),
                 remote_browser_search_seq: std::sync::atomic::AtomicU64::new(0),
                 at_completion_cache: Mutex::new(HashMap::new()),
+                draft_writes: Mutex::new(HashMap::new()),
                 wait_task: Mutex::new(None),
                 scenario: self.shared.scenario.clone(),
             }),
@@ -1222,6 +1371,7 @@ impl AppController {
                 composer_input_seq: std::sync::atomic::AtomicU64::new(0),
                 remote_browser_search_seq: std::sync::atomic::AtomicU64::new(0),
                 at_completion_cache: Mutex::new(HashMap::new()),
+                draft_writes: Mutex::new(HashMap::new()),
                 wait_task: Mutex::new(None),
                 scenario,
             }),
@@ -1304,8 +1454,35 @@ impl AppController {
         self.shared.hub.subscribe()
     }
 
-    /// Apply one state transition without publishing. Reserved for scenario
-    /// seeding, where the initial snapshot is published by the caller.
+    /// Publish the current snapshot of every store that has been established.
+    ///
+    /// Scenario construction seeds its stores before a caller can subscribe, so
+    /// the snapshots emitted during seeding have no receiver. A consumer that
+    /// attaches after construction (the headless `app watch` stream) calls this
+    /// once to establish its event stream from the same projection
+    /// [`snapshot`](Self::snapshot) reports for each seeded scope. Later
+    /// transitions continue through the normal revision-compared publish path.
+    /// Returns the number of snapshots published.
+    pub fn publish_current_snapshots(&self) -> usize {
+        let snapshots = {
+            let mut state = self.shared.state.lock().expect("app state");
+            let now_unix_ms = self.shared.clock.now_unix_ms();
+            state.reconcile_activity(now_unix_ms);
+            SCOPES
+                .iter()
+                .filter(|scope| crate::app_state::stores::revision_of(&state, **scope) > 0)
+                .map(|scope| state.snapshot(*scope))
+                .collect::<Vec<StoreSnapshot>>()
+        };
+        let count = snapshots.len();
+        self.shared.publish(snapshots, Vec::new());
+        count
+    }
+
+    /// Apply one state transition, publishing changed store snapshots like any
+    /// other transition. Reserved for scenario seeding, which runs before a
+    /// subscriber exists; late subscribers replay the seeded projection with
+    /// [`publish_current_snapshots`](Self::publish_current_snapshots).
     pub(crate) fn update_state(&self, change: impl FnOnce(&mut AppState)) {
         self.shared.update(change);
     }
@@ -2158,8 +2335,14 @@ pub(super) fn sync_conversation_session_list(state: &mut AppState, session: &Ses
     if state.conversation.session() != Some(session) {
         return;
     }
-    let conv = state.conversation.snapshot();
-    sync_session_list_from_conversation(state, session, &conv);
+    let (running, needs_confirmation, queued_prompts) = state.conversation.live_session_status();
+    state.session_list.sync_live_status(
+        &session.host_id,
+        &session.session_id,
+        needs_confirmation,
+        running,
+        queued_prompts,
+    );
 }
 
 #[cfg(test)]

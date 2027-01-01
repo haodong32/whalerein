@@ -450,33 +450,159 @@ impl Store {
 
 fn backup_legacy_database(conn: &Connection, path: &Path, version: i64) -> StoreResult<()> {
     let backup_path = sqlite_sidecar(path, ".pre-agent-identity");
-    if !backup_path.exists() {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&backup_path)
-            .map_err(|_| StoreError::Corrupt("could not create private migration backup".into()))?;
-        secure_state_file(&backup_path)?;
-        conn.execute(
-            "VACUUM INTO ?1",
-            [backup_path.to_str().ok_or_else(|| {
+    let existing = if backup_path.exists() {
+        existing_backup_state(&backup_path, version)?
+    } else {
+        ExistingBackup::Missing
+    };
+    let needs_build = match existing {
+        ExistingBackup::Valid => false,
+        // An older build created the final sidecar before `VACUUM INTO`
+        // completed, so a crash/ENOSPC left an empty or partial file that
+        // would otherwise fail every later startup. The live database is
+        // still intact at the legacy version here, so rebuild from it.
+        ExistingBackup::Missing | ExistingBackup::Interrupted => true,
+        // A complete non-SQLite or wrong-version sidecar is a different backup
+        // and must never be silently clobbered.
+        ExistingBackup::Invalid => {
+            return Err(StoreError::Corrupt(
+                "migration backup failed integrity verification".into(),
+            ))
+        }
+    };
+    if needs_build {
+        let token = crate::util::random_bytes(8)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let temp_path = sqlite_sidecar(path, &format!(".pre-agent-identity.{token}.tmp"));
+        let built = (|| -> StoreResult<()> {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)
+                .map_err(|_| {
+                    StoreError::Corrupt("could not create private migration backup".into())
+                })?;
+            secure_state_file(&temp_path)?;
+            let temp_text = temp_path.to_str().ok_or_else(|| {
                 StoreError::Corrupt("migration backup path cannot be represented".into())
-            })?],
-        )?;
-    }
-    let backup =
-        Connection::open_with_flags(&backup_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let found: i64 = backup.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    let mut check = backup.prepare("PRAGMA integrity_check")?;
-    let findings = check
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    if found != version || findings.as_slice() != ["ok"] {
-        return Err(StoreError::Corrupt(
-            "migration backup failed integrity verification".into(),
-        ));
+            })?;
+            conn.execute("VACUUM INTO ?1", [temp_text])?;
+            if !backup_verifies(&temp_path, version) {
+                return Err(StoreError::Corrupt(
+                    "migration backup failed integrity verification".into(),
+                ));
+            }
+            // Publish only a complete, verified snapshot. A crash before this
+            // rename leaves the final path untouched (or the old interrupted
+            // sidecar, which the next startup recovers again).
+            #[cfg(windows)]
+            if backup_path.exists() {
+                std::fs::remove_file(&backup_path).map_err(|_| {
+                    StoreError::Corrupt("could not publish private migration backup".into())
+                })?;
+            }
+            std::fs::rename(&temp_path, &backup_path).map_err(|_| {
+                StoreError::Corrupt("could not publish private migration backup".into())
+            })?;
+            secure_state_file(&backup_path)?;
+            Ok(())
+        })();
+        if let Err(error) = built {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(error);
+        }
     }
     Ok(())
+}
+
+/// State of a pre-migration sidecar found at the final backup path.
+enum ExistingBackup {
+    /// No sidecar yet: this is the first migration attempt.
+    Missing,
+    /// Complete SQLite snapshot at the expected legacy schema version.
+    Valid,
+    /// Zero-length, truncated, or otherwise incomplete SQLite artifact from an
+    /// interrupted backup creation. Safe to rebuild from the intact legacy DB.
+    Interrupted,
+    /// Complete non-SQLite file or a SQLite database from a different schema
+    /// version. Never overwrite it: it is not our interrupted snapshot.
+    Invalid,
+}
+
+fn existing_backup_state(backup_path: &Path, version: i64) -> StoreResult<ExistingBackup> {
+    use std::io::Read;
+    const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
+    let mut file = std::fs::File::open(backup_path)
+        .map_err(|_| StoreError::Corrupt("could not read private migration backup".into()))?;
+    let mut bytes = Vec::with_capacity(SQLITE_MAGIC.len());
+    file.by_ref()
+        .take(SQLITE_MAGIC.len() as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| StoreError::Corrupt("could not read private migration backup".into()))?;
+    if bytes.is_empty() {
+        return Ok(ExistingBackup::Interrupted);
+    }
+    let looks_like_sqlite = if bytes.len() >= SQLITE_MAGIC.len() {
+        &bytes[..SQLITE_MAGIC.len()] == SQLITE_MAGIC
+    } else {
+        SQLITE_MAGIC.starts_with(&bytes)
+    };
+    if !looks_like_sqlite {
+        return Ok(ExistingBackup::Invalid);
+    }
+    // A file with the SQLite header that cannot be opened or queried is the
+    // partial output of an interrupted VACUUM INTO; rebuild it from the live
+    // database rather than treating it as an operator-supplied backup.
+    let Ok(backup) =
+        Connection::open_with_flags(backup_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return Ok(ExistingBackup::Interrupted);
+    };
+    let Ok(found) = backup.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)) else {
+        return Ok(ExistingBackup::Interrupted);
+    };
+    let findings = match backup
+        .prepare("PRAGMA integrity_check")
+        .and_then(|mut check| {
+            check
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()
+        }) {
+        Ok(findings) => findings,
+        Err(_) => return Ok(ExistingBackup::Interrupted),
+    };
+    if found == version && findings.as_slice() == ["ok"] {
+        return Ok(ExistingBackup::Valid);
+    }
+    if found != 0 && found != version {
+        // A complete database from another schema version is a real mismatch,
+        // not an interrupted empty/partial snapshot.
+        return Ok(ExistingBackup::Invalid);
+    }
+    Ok(ExistingBackup::Interrupted)
+}
+
+fn backup_verifies(backup_path: &Path, version: i64) -> bool {
+    let Ok(backup) =
+        Connection::open_with_flags(backup_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return false;
+    };
+    let Ok(found) = backup.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)) else {
+        return false;
+    };
+    let Ok(mut check) = backup.prepare("PRAGMA integrity_check") else {
+        return false;
+    };
+    let Ok(findings) = check
+        .query_map([], |row| row.get::<_, String>(0))
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+    else {
+        return false;
+    };
+    found == version && findings.as_slice() == ["ok"]
 }
 
 fn migrate_agents(tx: &Transaction<'_>) -> StoreResult<()> {

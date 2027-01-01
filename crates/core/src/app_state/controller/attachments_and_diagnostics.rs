@@ -912,8 +912,35 @@ impl super::Shared {
         if remembered.is_empty() {
             return;
         }
+        // Recording each seed enforces the cache byte budget and may evict
+        // older LRU rows/files — and, in one over-budget batch, even an earlier
+        // seed. Read the authoritative persistent index back and remember only
+        // keys that are still live; then retain the existing in-memory index
+        // against it so no visible block keeps a hydrated path to a file the
+        // seed just deleted (same invariant as `finish_cached_download`).
+        let live: Option<std::collections::HashSet<(SessionRef, String)>> =
+            self.backend.cached_attachments().ok().map(|records| {
+                records
+                    .into_iter()
+                    .map(|record| {
+                        (
+                            SessionRef::new(
+                                record.session.host_id.clone(),
+                                record.session.session_id.clone(),
+                            ),
+                            record.cache_key,
+                        )
+                    })
+                    .collect()
+            });
         let (_, snapshots) = self.mutate(|state| {
             for (stable_key, reference, local_path, ext, media_type, bytes, sha256) in remembered {
+                if live
+                    .as_ref()
+                    .is_some_and(|live| !live.contains(&(session.clone(), stable_key.clone())))
+                {
+                    continue;
+                }
                 state.attachments.remember_cached(
                     session,
                     &stable_key,
@@ -929,6 +956,11 @@ impl super::Shared {
                     state
                         .attachments
                         .remember_ref(session, &stable_key, &reference);
+                }
+            }
+            if let Some(live) = live.as_ref() {
+                if state.attachments.retain_cached(live) {
+                    state.reconcile_attachment_hydration();
                 }
             }
         });

@@ -14,6 +14,24 @@
   let busy = $state(false);
   let error = $state('');
 
+  // Clear a previous action error only when the observed device/pairing state
+  // actually changes, not on every 2-second poll that returns an identical
+  // snapshot with a new object reference.
+  const ownerSignature = $derived(
+    JSON.stringify({
+      clients: owner.clients.map((client) => [client.deviceId, client.watches]),
+      paired: owner.pairedDevices.map((device) => [device.deviceId, device.revoked])
+    })
+  );
+  let lastOwnerSignature: string | undefined;
+  $effect(() => {
+    const current = ownerSignature;
+    if (lastOwnerSignature !== undefined && lastOwnerSignature !== current) {
+      error = '';
+    }
+    lastOwnerSignature = current;
+  });
+
   const devices = $derived([
     ...owner.clients.map((client) => ({
       id: client.deviceId,

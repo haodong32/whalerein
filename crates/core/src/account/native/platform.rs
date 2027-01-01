@@ -7,8 +7,13 @@ impl AccountClient {
     ///
     /// Core generates the attempt ID, PKCE verifier/challenge and the local
     /// credential/revocation pair, asks Cloud for the hosted URL, then retains
-    /// the URL's state and deadline with the attempt in the SecretStore. Any
-    /// previous pending attempt is replaced, so its late callback cannot win.
+    /// the URL's state and deadline with the attempt in the SecretStore. An
+    /// unexpired pending attempt for the same platform is preserved and the
+    /// start is refused (`Conflict`) so a restart cannot overwrite the only
+    /// credential able to recover/revoke a session Cloud may have committed;
+    /// callers recover or cancel it first. An expired attempt (or a pending
+    /// attempt for the other platform, kept source-compatible for explicit
+    /// platform switching) is replaced so its late callback cannot win.
     pub async fn auth_start(&self) -> CoreResult<CloudAuthAttempt> {
         self.auth_start_platform(CloudAuthPlatform::Ios).await
     }
@@ -22,6 +27,21 @@ impl AccountClient {
         {
             let _lock = self.lock("account.lock").await?;
             let mut state = load_state(&self.secrets)?;
+            // A restarted client (or any second caller) must not overwrite an
+            // unexpired pending attempt: its credential/revocation material is
+            // the only way to recover or revoke a session Cloud may already
+            // have committed. Recovery happens before start in Core; direct
+            // callers must cancel or recover the retained attempt explicitly.
+            if state
+                .ios
+                .as_ref()
+                .is_some_and(|pending| pending.expires > unix_now() && pending.platform == platform)
+            {
+                return Err(CoreError::Conflict(
+                    "a pending Cloud sign-in attempt must be recovered or cancelled before starting another"
+                        .into(),
+                ));
+            }
             state.native_start = Some(attempt_id.clone());
             self.save(&state)?;
         }
@@ -257,6 +277,10 @@ impl AccountClient {
                 return Err(CoreError::Unauthorized);
             }
             if attempt.proof_key.is_empty() {
+                // This attempt has no recoverable proof material; retire the
+                // dead pending record while holding `account.lock` instead of
+                // leaving it on disk forever (state.ios was already taken).
+                self.save(&state)?;
                 return Err(CoreError::AuthenticationRequired);
             }
             attempt
@@ -268,7 +292,18 @@ impl AccountClient {
             .send()
             .await
             .map_err(request_error)?;
-        let active: ActiveSession = decode_success(response).await?;
+        let active: ActiveSession = match decode_success(response).await {
+            Ok(active) => active,
+            Err(error) if matches!(error, CoreError::Unauthorized | CoreError::Revoked) => {
+                // 401/403 (or a revoked device) is a definitive rejection of
+                // the attempt credential: Cloud consumed the attempt and will
+                // never yield a session from it, so retire the pending record.
+                // Uncertain failures (timeout, 5xx, transport) keep it above.
+                self.retire_pending_attempt(&attempt.attempt_id).await?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         if let Err(error) = self.validate_native_session(&active) {
             // The scoped `/me` answered for this attempt, so Cloud holds the
             // session; queue its revocation before retiring the attempt (a
@@ -291,6 +326,29 @@ impl AccountClient {
         let mut state = load_state(&self.secrets)?;
         self.check_native_attempt(&mut state, &attempt, &active.session_id)?;
         self.install_native_session(&mut state, &mut attempt, active)
+    }
+
+    /// Whether local durable state holds a pending native attempt (including
+    /// an expired one, which recovery retires). Used by Core's cold-restart
+    /// recovery decision without exposing any attempt credential.
+    pub(crate) fn has_pending_auth_attempt(&self) -> CoreResult<bool> {
+        Ok(load_state(&self.secrets)?.ios.is_some())
+    }
+
+    /// Remove a definitively dead pending attempt, only if it is still the
+    /// same attempt that was recovered (a concurrent cancel/new start wins).
+    async fn retire_pending_attempt(&self, attempt_id: &str) -> CoreResult<()> {
+        let _lock = self.lock("account.lock").await?;
+        let mut state = load_state(&self.secrets)?;
+        if state
+            .ios
+            .as_ref()
+            .is_some_and(|pending| pending.attempt_id == attempt_id)
+        {
+            state.ios = None;
+            self.save(&state)?;
+        }
+        Ok(())
     }
 
     fn validate_native_session(&self, active: &ActiveSession) -> CoreResult<()> {

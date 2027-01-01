@@ -544,6 +544,37 @@ func (s *Store) ClaimDueRequests(ctx context.Context, now time.Time, limit int, 
 	return out, nil
 }
 
+// ReleaseForwardClaim returns a row claimed for forwarding that was never
+// attempted (for example the remaining rows of a batch when the submitting
+// request's context expired) to the pending queue immediately.
+//
+// claimedUntil is the forward_after value written by ClaimDueRequests. Matching
+// it fences the release to this claim: a row another worker has since published
+// (published), finalised, or re-claimed with a different lease is untouched.
+// The claim's attempt increment is undone because no publish was attempted, so
+// a cancelled batch neither delays the row behind the claim lease nor spends
+// its bounded publish budget.
+func (s *Store) ReleaseForwardClaim(ctx context.Context, requestID string, claimedUntil, now time.Time) error {
+	if requestID == "" {
+		return nil
+	}
+	_, err := s.db.Exec(ctx, `
+		UPDATE requests
+		SET forward_state = 'pending',
+		    forward_after = ?2,
+		    forward_attempts = CASE WHEN forward_attempts > 0 THEN forward_attempts - 1 ELSE 0 END,
+		    updated_at = ?2
+		WHERE request_id = ?1
+		  AND status = 'received'
+		  AND forward_state = 'pending'
+		  AND forward_after = ?3`,
+		requestID, now, claimedUntil)
+	if err != nil {
+		return fmt.Errorf("release forward claim: %w", err)
+	}
+	return nil
+}
+
 // Internal pairing COMMIT rows (kind 5) retry until their deadline, rather
 // than exhausting a short command-delivery attempt budget.
 // RequeueDuePublished makes still-received published rows due again so an

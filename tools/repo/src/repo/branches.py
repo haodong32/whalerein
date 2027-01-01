@@ -13,7 +13,10 @@ PROTECTED_BRANCHES = frozenset({"main"})
 BRANCH_LIMIT = 64
 
 _STANDARD_BRANCH = re.compile(rf"^({'|'.join(TYPES)})/[a-z0-9]+(?:-[a-z0-9]+)*$")
-_RELEASE_BRANCH = re.compile(r"^release/[0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9]+(?:\.[a-z0-9]+)*)?$")
+_RELEASE_BRANCH = re.compile(
+    r"^release/(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+    r"(?:-rc\.(?:0|[1-9][0-9]*))?$"
+)
 _HEADS_PREFIX = "refs/heads/"
 
 
@@ -28,7 +31,8 @@ def branch_errors(name: str) -> list[str]:
         errors.append(f"branch name is {len(name)} characters; the limit is {BRANCH_LIMIT}")
     if _STANDARD_BRANCH.match(name) is None and _RELEASE_BRANCH.match(name) is None:
         errors.append(
-            "branch must match `<type>/<slug>` (lowercase kebab-case) or `release/<version>`. "
+            "branch must match `<type>/<slug>` (lowercase kebab-case) or `release/<version>` "
+            "(`x.y.z` or `x.y.z-rc.N`, without leading zeros). "
             f"type is {', '.join(TYPES)}, or {RELEASE_TYPE}. "
             "Rename with `git branch -m <new-name>`"
         )

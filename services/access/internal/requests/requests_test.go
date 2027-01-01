@@ -52,21 +52,27 @@ func (f *fakeGrantAuthority) AdmissionGrantFor(_ context.Context, hostID, device
 }
 
 type fakeStore struct {
-	rows           map[string]store.Request
-	createOverride func(store.Request) (store.CreateOutcome, error)
-	createErr      error
-	getErr         error
-	claimRows      []store.Request
-	claimErr       error
-	requeueCount   int64
-	requeueErr     error
-	published      []string
-	publishErr     error
-	failures       []string
-	failureErr     error
-	applyCalls     []store.HostResultUpdate
-	applyResult    *bool
-	applyErr       error
+	rows            map[string]store.Request
+	createOverride  func(store.Request) (store.CreateOutcome, error)
+	createErr       error
+	getErr          error
+	claimRows       []store.Request
+	claimErr        error
+	requeueCount    int64
+	requeueErr      error
+	published       []string
+	publishErr      error
+	failures        []string
+	failureErr      error
+	applyCalls      []store.HostResultUpdate
+	applyResult     *bool
+	applyErr        error
+	released        []releasedClaim
+	claimReleaseErr error
+	failureCtxErrs  []error
+	proofKeys       map[string]bool
+	proofErr        error
+	proofLookups    []string
 
 	renewCalls  []renewCall
 	renewResult bool
@@ -157,6 +163,35 @@ func (f *fakeStore) ClaimDueRequests(_ context.Context, _ time.Time, _ int, _ ti
 	return f.claimRows, f.claimErr
 }
 
+type releasedClaim struct {
+	requestID    string
+	claimedUntil time.Time
+	now          time.Time
+}
+
+// DeviceSessionHasProof models the optional durable policy read the command
+// lane uses to set HostRequest.proof_expected for a managed session. A missing
+// key behaves like an unknown session row.
+func (f *fakeStore) DeviceSessionHasProof(_ context.Context, id string) (bool, error) {
+	f.proofLookups = append(f.proofLookups, id)
+	if f.proofErr != nil {
+		return false, f.proofErr
+	}
+	expected, ok := f.proofKeys[id]
+	if !ok {
+		return false, store.ErrNotFound
+	}
+	return expected, nil
+}
+
+func (f *fakeStore) ReleaseForwardClaim(_ context.Context, requestID string, claimedUntil, now time.Time) error {
+	if f.claimReleaseErr != nil {
+		return f.claimReleaseErr
+	}
+	f.released = append(f.released, releasedClaim{requestID: requestID, claimedUntil: claimedUntil, now: now})
+	return nil
+}
+
 func (f *fakeStore) RequeueDuePublished(_ context.Context, _ time.Time, _ int) (int64, error) {
 	return f.requeueCount, f.requeueErr
 }
@@ -174,7 +209,8 @@ func (f *fakeStore) MarkPublished(_ context.Context, requestID string, _ time.Ti
 	return nil
 }
 
-func (f *fakeStore) MarkPublishFailure(_ context.Context, requestID string, _ time.Time, _ time.Duration, _ int) error {
+func (f *fakeStore) MarkPublishFailure(ctx context.Context, requestID string, _ time.Time, _ time.Duration, _ int) error {
+	f.failureCtxErrs = append(f.failureCtxErrs, ctx.Err())
 	if f.failureErr != nil {
 		return f.failureErr
 	}
@@ -247,11 +283,15 @@ type fakeRelay struct {
 	notices   []*whalereinv1.RequestStateNotice
 	noticeErr error
 	err       error
+	publish   func(ctx context.Context, request *whalereinv1.HostRequest) error
 }
 
-func (f *fakeRelay) PublishRequest(_ context.Context, hostID string, request *whalereinv1.HostRequest) error {
+func (f *fakeRelay) PublishRequest(ctx context.Context, hostID string, request *whalereinv1.HostRequest) error {
 	f.hosts = append(f.hosts, hostID)
 	f.published = append(f.published, request)
+	if f.publish != nil {
+		return f.publish(ctx, request)
+	}
 	return f.err
 }
 

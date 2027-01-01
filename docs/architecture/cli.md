@@ -312,3 +312,20 @@ targeting where provided.
 value is exactly the document the mobile projection exposes (store-tagged
 records with per-store `revision`). `app watch` writes one JSON event per line
 (`{"channel":"snapshot"|"delta",…}`) and finishes with the command envelope.
+
+Live `app open` restores the persisted composer draft after the conversation
+opens, mirroring the iOS shell's open-then-`LoadDraft` sequence: the returned
+conversation snapshot carries the saved draft text plus its staged local
+attachment and remote-reference chips. Draft restoration is best effort; an
+unreadable or corrupt draft never fails an otherwise healthy open (the draft is
+simply absent, and corrupt attachment metadata only drops the unreadable
+chips). Scenario `app open` does not read a persisted draft store; it projects
+only the fixture conversation that opening re-seeds.
+
+Live `app open` waits up to 15 seconds for the conversation and its first live
+history page to settle. If the first projection is still `loading` (or the
+conversation never becomes live) when that bound expires, the command exits 7
+with `error.code: "timeout"` and keeps the latest projection in `data.snapshot`,
+so a script never mistakes an unsettled partial snapshot for an authoritative
+empty conversation. Fast and failed opens return as soon as their state
+settles.

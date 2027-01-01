@@ -129,11 +129,12 @@ struct SessionProjectsSheetView: View {
                         .accessibilityHidden(true)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 5) {
                             Text(verbatim: workspace.name)
                                 .font(.body.weight(.medium))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.8)
                             if isSelected {
                                 Image(systemName: "checkmark")
                                     .font(.caption.weight(.bold))
@@ -152,21 +153,23 @@ struct SessionProjectsSheetView: View {
                                 .background(Color.accentColor.opacity(0.12), in: Capsule())
                                 .fixedSize()
                             }
-                        }
-                        HStack(spacing: 4) {
-                            Text(verbatim: WorkspaceAppearance.shortPath(workspace.cwd))
-                                .font(.caption)
+                            Spacer(minLength: 6)
+                            Text(verbatim: countLabel)
+                                .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
-                                .truncationMode(.middle)
-                            Text(verbatim: "·")
-                                .font(.caption)
-                                .foregroundStyle(.tertiary)
-                                .accessibilityHidden(true)
-                            Text(verbatim: countLabel)
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                                .fixedSize()
                         }
+                        // One truncation layer over the full cwd: the row owns
+                        // the only middle ellipsis, and the count moved to the
+                        // title line so the parent folder keeps its width.
+                        Text(verbatim: WorkspaceAppearance.projectsPathLabel(workspace.cwd))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

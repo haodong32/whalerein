@@ -51,7 +51,13 @@ pub async fn export_diagnostics<R: tauri::Runtime>(
 }
 
 pub(crate) fn logs_directory(state: &AppState) -> Result<std::path::PathBuf, CommandError> {
-    let directory = state.hub()?.config().state_dir.join("logs");
+    // Open Logs Folder is a diagnostic fallback while the runtime is absent
+    // (damaged identity, unusable state directory or a failed Hub open), so
+    // resolve `<data_dir>/host/logs` from the startup-recorded directory
+    // instead of requiring a live Hub runtime.
+    let Some(directory) = state.logs_dir() else {
+        return Err("The Hub logs folder is unavailable.".into());
+    };
     if !directory.is_dir() {
         return Err("The Hub logs folder is unavailable.".into());
     }

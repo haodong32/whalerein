@@ -295,12 +295,25 @@ func TestProviderContentRequiresMatchingCiphertextDigest(t *testing.T) {
 	badDigest := make([]byte, 32)
 	badDigest[0] = 1
 	object := store.PayloadObject{Length: 4, Digest: digest}
-	for _, invalid := range []providerHead{{Length: 4}, {Length: 4, Digest: badDigest}} {
-		if err := verifyProviderContent(object, invalid); !errors.Is(err, ErrFailed) {
-			t.Fatalf("unproved content = %v", err)
+	// Content proof is the digest of the actual stored bytes, never the
+	// self-attested upload metadata in providerHead.Digest.
+	for _, invalid := range []struct {
+		name         string
+		head         providerHead
+		storedLength int64
+		storedDigest []byte
+	}{
+		{name: "no stored digest", head: providerHead{Length: 4}, storedLength: 4},
+		{name: "wrong stored bytes", head: providerHead{Length: 4}, storedLength: 4, storedDigest: badDigest},
+		{name: "matching metadata but wrong stored bytes", head: providerHead{Length: 4, Digest: digest}, storedLength: 4, storedDigest: badDigest},
+		{name: "stored length differs", head: providerHead{Length: 4, Digest: digest}, storedLength: 5, storedDigest: digest},
+		{name: "provider head length differs", head: providerHead{Length: 5, Digest: digest}, storedLength: 4, storedDigest: digest},
+	} {
+		if err := matchStoredContent(object, invalid.head, invalid.storedLength, invalid.storedDigest); !errors.Is(err, ErrFailed) {
+			t.Fatalf("%s: unproved content = %v", invalid.name, err)
 		}
 	}
-	if err := verifyProviderContent(object, providerHead{Length: 4, Digest: digest}); err != nil {
+	if err := matchStoredContent(object, providerHead{Length: 4}, 4, digest); err != nil {
 		t.Fatalf("matching ciphertext = %v", err)
 	}
 }
@@ -322,5 +335,67 @@ func TestProviderOriginNormalizesValidAndRejectsInvalidConfig(t *testing.T) {
 	}
 	if _, err := ProviderOrigin(Config{}); err == nil {
 		t.Fatal("ProviderOrigin accepted empty config")
+	}
+}
+
+func TestVerifiedContentCacheGuardsAndEviction(t *testing.T) {
+	var nilService *Service
+	nilService.rememberVerifiedContent("k", `"e"`, 4, make([]byte, 32))
+	nilService.forgetVerifiedContent("k")
+	if _, ok := nilService.lookupVerifiedContent("k", `"e"`, 4); ok {
+		t.Fatal("nil service returned cache hit")
+	}
+
+	service := &Service{}
+	digest := make([]byte, 32)
+	digest[0] = 0x42
+	// Invalid inputs are ignored without panicking.
+	service.rememberVerifiedContent("", `"e"`, 4, digest)
+	service.rememberVerifiedContent("k", "", 4, digest)
+	service.rememberVerifiedContent("k", `"e"`, -1, digest)
+	service.rememberVerifiedContent("k", `"e"`, 4, []byte("short"))
+	if _, ok := service.lookupVerifiedContent("k", `"e"`, 4); ok {
+		t.Fatal("invalid inputs populated cache")
+	}
+	if _, ok := service.lookupVerifiedContent("", `"e"`, 4); ok {
+		t.Fatal("empty key returned hit")
+	}
+
+	// Fill to capacity + 1 to exercise bounded LRU eviction: touch key-0 so
+	// key-1 becomes least-recently-used and is evicted first.
+	keyAt := func(i int) string {
+		return "key-" + string(rune(i/256+1)) + "-" + string(rune(i%256+1))
+	}
+	for i := 0; i < maxVerifiedContentCache; i++ {
+		service.rememberVerifiedContent(keyAt(i), `"e"`, 4, digest)
+	}
+	if _, ok := service.lookupVerifiedContent(keyAt(0), `"e"`, 4); !ok {
+		t.Fatal("expected key-0 hit before eviction")
+	}
+	service.rememberVerifiedContent(keyAt(maxVerifiedContentCache), `"e"`, 4, digest)
+	if len(service.verified) != maxVerifiedContentCache {
+		t.Fatalf("verified cache size = %d, want %d", len(service.verified), maxVerifiedContentCache)
+	}
+	if _, ok := service.lookupVerifiedContent(keyAt(0), `"e"`, 4); !ok {
+		t.Fatal("recently touched key-0 was evicted")
+	}
+	if _, ok := service.lookupVerifiedContent(keyAt(1), `"e"`, 4); ok {
+		t.Fatal("least-recently-used key-1 was not evicted")
+	}
+	service.rememberVerifiedContent("target", `"e1"`, 4, digest)
+	service.rememberVerifiedContent("target", `"e1"`, 4, digest)
+	if _, ok := service.lookupVerifiedContent("target", `"e2"`, 4); ok {
+		t.Fatal("mismatched etag returned hit")
+	}
+	if _, ok := service.lookupVerifiedContent("target", `"e1"`, 5); ok {
+		t.Fatal("mismatched length returned hit")
+	}
+	got, ok := service.lookupVerifiedContent("target", `"e1"`, 4)
+	if !ok || len(got) != 32 || got[0] != 0x42 {
+		t.Fatalf("expected cache hit, got ok=%v len=%d", ok, len(got))
+	}
+	service.forgetVerifiedContent("target")
+	if _, ok := service.lookupVerifiedContent("target", `"e1"`, 4); ok {
+		t.Fatal("forgotten key still hit cache")
 	}
 }

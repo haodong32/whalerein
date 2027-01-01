@@ -133,11 +133,16 @@ final class CloudDirectoryModel {
             guard let host = owner.projection.directory.first(where: { $0.hostId == hostId }) else {
                 return
             }
+            // Core's base landing can still reflect raw Cloud presence; never
+            // auto-open a row the projected Host connection says is unreachable
+            // (CC-2 remains the Core owner of the landing rule itself).
+            guard CloudDirectoryRowPresentation.canAutoOpen(host) else { return }
             open(hostId: host.hostId)
         case .autoConnect(let hostId):
             guard let host = owner.projection.directory.first(where: { $0.hostId == hostId }) else {
                 return
             }
+            guard CloudDirectoryRowPresentation.canAutoConnect(host) else { return }
             let token = autoRouteFence
             owner.autoConnectingHostName = Self.displayLabel(for: host)
             await connect(host)
@@ -212,7 +217,8 @@ final class CloudDirectoryModel {
               owner.projection.phase == .signedIn,
               owner.projection.directoryFresh,
               isConnectingHostId == nil,
-              Self.access(of: host.hostId, in: owner.projection.directory) == .eligible(online: true)
+              let current = owner.projection.directory.first(where: { $0.hostId == host.hostId }),
+              CloudDirectoryRowPresentation.canConnect(current)
         else { return }
         let epoch = autoRouteFence
         connectingHostId = host.hostId
@@ -389,5 +395,52 @@ final class CloudDirectoryModel {
     ) -> String {
         guard let host = directory.first(where: { $0.hostId == hostId }) else { return hostId }
         return displayLabel(for: host)
+    }
+}
+
+/// Projected sections for the Cloud computer directory.
+struct CloudDirectorySections: Equatable {
+    let online: [CloudDirectoryHostEntry]
+    let offline: [CloudDirectoryHostEntry]
+
+    var onlineCount: Int { online.count }
+    var offlineCount: Int { offline.count }
+}
+
+/// Grouping and action eligibility for one Cloud-directory row.
+///
+/// Core resolves `displayed_online`, `display_state` and `can_remove` once by
+/// joining Cloud presence with this device's Host connection; the raw `online`
+/// and `CloudHostAccess` associated `online` bits are Cloud summary presence
+/// only and can disagree with the device's reachability. Sections and action
+/// gates therefore read the projected fields.
+enum CloudDirectoryRowPresentation {
+    static func sections(_ hosts: [CloudDirectoryHostEntry]) -> CloudDirectorySections {
+        CloudDirectorySections(
+            online: hosts.filter(\.displayedOnline),
+            offline: hosts.filter { !$0.displayedOnline }
+        )
+    }
+
+    static func canConnect(_ host: CloudDirectoryHostEntry) -> Bool {
+        guard case .eligible = host.access else { return false }
+        return host.displayedOnline
+    }
+
+    static func canActivate(_ host: CloudDirectoryHostEntry) -> Bool {
+        switch host.access {
+        case .authorized: return true
+        case .eligible: return host.displayedOnline
+        case .unavailable: return false
+        }
+    }
+
+    static func canAutoOpen(_ host: CloudDirectoryHostEntry) -> Bool {
+        guard case .authorized = host.access else { return false }
+        return host.displayedOnline
+    }
+
+    static func canAutoConnect(_ host: CloudDirectoryHostEntry) -> Bool {
+        canConnect(host)
     }
 }

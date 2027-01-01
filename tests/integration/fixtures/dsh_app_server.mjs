@@ -27,7 +27,7 @@ const INCARNATION_ID = /^[a-f0-9]{16,64}$/
 const MESSAGE_ROLES = new Set(['user', 'assistant', 'tool', 'notice'])
 const NOTICE_CATEGORIES = new Set([
   'unspecified', 'retry', 'max_output', 'compaction', 'command', 'context', 'omission',
-  'unsupported_content',
+  'unsupported_content', 'turn',
 ])
 const NOTICE_STATES = new Set([
   'unspecified', 'scheduled', 'started', 'cancelled', 'completed', 'failed', 'reached',

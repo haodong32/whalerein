@@ -606,3 +606,29 @@ finalize_results() {
         "$RUN_DIR/results.json" "$RUN_DIR/provenance.json" "$exit_code" \
         ${E2E_RESULTS[@]+"${E2E_RESULTS[@]}"}
 }
+
+# Finalize evidence and print the run verdict. A results-writer failure is
+# folded into the status before any PASS line so a missing results.json can
+# never be reported as success. Returns the effective exit status.
+conclude_run() {
+    local status="${1:-0}"
+    if ! finalize_results "$status"; then
+        printf 'ERROR: could not write %s\n' "$RUN_DIR/results.json" >&2
+        if [ "$status" -eq 0 ]; then
+            status=1
+        fi
+    fi
+    if [ "$status" -eq 0 ]; then
+        printf 'E2E_RESULT=PASS backend=%s\n' "$E2E_MODE"
+    elif [ "$status" -eq 3 ]; then
+        printf 'E2E_RESULT=BLOCKED exit=3 (strict mode; see RESULT lines)\n'
+        printf 'LOGS=%s\n' "$LOG_DIR"
+    else
+        printf 'E2E_RESULT=FAIL exit=%s\n' "$status"
+        printf 'LOGS=%s\n' "$LOG_DIR"
+    fi
+    if [ "$status" -eq 0 ] || [ "$E2E_KEEP" = 1 ]; then
+        printf 'WORK_DIR=%s\n' "$WORK_DIR"
+    fi
+    return "$status"
+}

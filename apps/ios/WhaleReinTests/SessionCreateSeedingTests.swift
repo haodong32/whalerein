@@ -160,3 +160,98 @@ struct SessionCreateSeedingTests {
         )
     }
 }
+
+/// OTH-3 / BUG-058: the create sheet's remote-browser vs custom-path choice
+/// must follow the authoritative Host connection projection, not the stale
+/// summary `HostRow.online` flag.
+@Suite("Create sheet directory browse mode")
+@MainActor
+struct SessionCreateDirectoryBrowseModeTests {
+    private func mismatchBridge(
+        online: Bool,
+        connection: HostConnectionState,
+        code: String? = nil
+    ) throws -> (bridge: AppStateBridge, hostId: String) {
+        let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
+        var shell = try #require(bridge.shell)
+        var host = try #require(shell.hosts.first)
+        host.online = online
+        host.connection = connection
+        host.connectionCode = code
+        shell.hosts = [host]
+        shell.revision &+= 1
+        bridge.apply(.shell(shell))
+        return (bridge, host.hostId)
+    }
+
+    @Test("projected connection status maps to the matching directory affordance")
+    func projectedStatusMapsToBrowseMode() {
+        let cases: [(HostConnectionStatus, SessionCreateDirectoryBrowseMode)] = [
+            (.connected, .remoteBrowser),
+            (.degraded, .remoteBrowser),
+            (.unknown, .customPath),
+            (.connecting, .customPath),
+            (.reconnecting, .customPath),
+            (.disconnected, .customPath),
+            (.offline, .customPath),
+            (.unavailable("revoked"), .customPath),
+            (.unavailable("host_offline"), .customPath),
+        ]
+        for (status, expected) in cases {
+            #expect(
+                SessionCreatePresentation.directoryBrowseMode(status: status) == expected,
+                "\(status)"
+            )
+        }
+    }
+
+    @Test("a Host connection snapshot outranks stale summary online for remote browse")
+    func authoritativeStatusOutranksStaleOnline() throws {
+        // Summary says online, but this device's connection is terminal offline:
+        // remote browsing must fall back to the custom-path sheet.
+        let offline = try mismatchBridge(
+            online: true,
+            connection: .offline,
+            code: "host_offline"
+        )
+        let offlineHost = try #require(offline.bridge.host(offline.hostId))
+        #expect(offlineHost.online, "fixture keeps the stale raw online flag")
+        #expect(
+            SessionCreatePresentation.directoryBrowseMode(
+                bridge: offline.bridge,
+                hostId: offline.hostId
+            ) == .customPath
+        )
+
+        // Summary says offline, but this device holds a connected snapshot:
+        // the live Host still gets the remote browser.
+        let connected = try mismatchBridge(online: false, connection: .connected)
+        let connectedHost = try #require(connected.bridge.host(connected.hostId))
+        #expect(!connectedHost.online, "fixture keeps the stale raw offline flag")
+        #expect(
+            SessionCreatePresentation.directoryBrowseMode(
+                bridge: connected.bridge,
+                hostId: connected.hostId
+            ) == .remoteBrowser
+        )
+    }
+
+    @Test("without a Host connection snapshot the summary online flag is the fallback")
+    func preSnapshotFallbackUsesSummaryOnline() throws {
+        let fallbackOnline = try mismatchBridge(online: true, connection: .neverOpened)
+        #expect(
+            SessionCreatePresentation.directoryBrowseMode(
+                bridge: fallbackOnline.bridge,
+                hostId: fallbackOnline.hostId
+            ) == .remoteBrowser
+        )
+
+        let fallbackOffline = try mismatchBridge(online: false, connection: .neverOpened)
+        #expect(
+            SessionCreatePresentation.directoryBrowseMode(
+                bridge: fallbackOffline.bridge,
+                hostId: fallbackOffline.hostId
+            ) == .customPath
+        )
+    }
+}

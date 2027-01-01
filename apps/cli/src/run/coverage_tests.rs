@@ -58,6 +58,13 @@ impl Fixture {
         core.select_default_host(default_host).await.unwrap();
     }
 
+    /// Open another Core over this fixture's profile and secret store, so a
+    /// test can seed persisted client state (for example a composer draft)
+    /// through the same live backend the CLI journeys use.
+    pub(super) fn open_core(&self) -> Core {
+        Core::open(&self.config, self.secrets.clone()).unwrap()
+    }
+
     pub(super) async fn run(&self, args: &[&str]) -> CliOutcome {
         self.run_with_interrupt(args, std::future::pending()).await
     }

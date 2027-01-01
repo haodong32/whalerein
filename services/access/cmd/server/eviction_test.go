@@ -149,7 +149,7 @@ func TestEvictHostsFencesCachedAdmissionGrants(t *testing.T) {
 
 	transport := &recordingEvictionTransport{}
 	evictor := hostEvictor{store: s, admission: admissionService, transport: transport}
-	if err := evictor.EvictHosts(ctx, []string{evictedHost}); err != nil {
+	if err := evictor.EvictHosts(ctx, []string{evictedHost}, time.Time{}); err != nil {
 		t.Fatalf("evict hosts: %v", err)
 	}
 
@@ -215,7 +215,7 @@ func TestEvictedGrantRevivesOnSameGenerationReturn(t *testing.T) {
 		t.Fatalf("warm grant: allowed=%v err=%v", allowed, err)
 	}
 	evictor := hostEvictor{store: s, admission: admissionService, transport: &recordingEvictionTransport{}}
-	if err := evictor.EvictHosts(ctx, []string{host}); err != nil {
+	if err := evictor.EvictHosts(ctx, []string{host}, time.Time{}); err != nil {
 		t.Fatalf("evict hosts: %v", err)
 	}
 	if allowed, err := admissionService.Authorize(ctx, host, device); err != nil || allowed {
@@ -279,7 +279,7 @@ func TestEvictHostsRunsTransportCleanupWhenAdmissionReconcileFails(t *testing.T)
 	fencer := &failingAdmissionFencer{err: reconcileErr}
 	transport := &recordingEvictionTransport{}
 	evictor := hostEvictor{store: s, admission: fencer, transport: transport}
-	err := evictor.EvictHosts(ctx, []string{host})
+	err := evictor.EvictHosts(ctx, []string{host}, time.Time{})
 	if !errors.Is(err, reconcileErr) {
 		t.Fatalf("EvictHosts error = %v, want wrapped %v", err, reconcileErr)
 	}
