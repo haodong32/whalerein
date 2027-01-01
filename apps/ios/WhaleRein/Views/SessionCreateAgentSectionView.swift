@@ -37,12 +37,12 @@ struct SessionCreateAgentSectionView: View {
                 Spacer(minLength: 8)
                 if option.id == selectedAgentId {
                     Image(systemName: "checkmark")
-                        .foregroundStyle(.tint)
+                        .foregroundStyle(Color.accentColor)
                 }
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .tint(Color(.label))
         .disabled(!option.isOnline)
         .accessibilityIdentifier("create.agent.\(option.id)")
     }

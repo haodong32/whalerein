@@ -127,7 +127,7 @@ struct ComposerModelOptionsListView: View {
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .tint(Color(.label))
         .disabled(isModelLoading || isSubmitting)
         .accessibilityLabel(Text(
             model.disambiguateProvider

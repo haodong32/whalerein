@@ -152,12 +152,12 @@ struct SettingsView: View {
                             if appState.shell?.defaultHost == host.hostId {
                                 Image(systemName: "checkmark")
                                     .fontWeight(.semibold)
-                                    .foregroundStyle(.tint)
+                                    .foregroundStyle(Color.accentColor)
                             }
                         }
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .tint(Color(.label))
                     .accessibilityIdentifier("settings.host.\(host.hostId)")
                 }
             if let defaultHostErrorKey {

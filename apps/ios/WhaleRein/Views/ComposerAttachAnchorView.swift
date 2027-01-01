@@ -1,11 +1,8 @@
-// Independent Liquid Glass (+) anchor button that rotates smoothly into (x).
+// Native system Menu (+) attachment anchor button.
 //
-// When `embedded` is false (standalone showcase/snapshots), the view also hosts
-// `ComposerAttachMenuCard` directly above the button. When `embedded` is true
-// (inside the full-width Liquid Glass composer pill), `ConversationView` hosts
-// `ComposerAttachMenuOverlay` outside the pill's `.liquidGlass` container so
-// iOS 26 never nests `.glassEffect` layers and tapping anywhere outside
-// dismisses the menu cleanly.
+// Uses SwiftUI's native `Menu` so the control supports iOS press-drag-release
+// selection, system item highlight and haptics, automatic keyboard avoidance,
+// and iOS 26 Liquid Glass presentation without custom overlay choreography.
 
 import SwiftUI
 
@@ -15,14 +12,11 @@ struct ComposerAttachAnchorView: View {
     let hasClipboardImage: Bool
     let isCameraAvailable: Bool
     let embedded: Bool
-    @Binding var isExpanded: Bool
     let onSelectRemoteFiles: () -> Void
     let onSelectPhotos: () -> Void
     let onSelectCamera: () -> Void
     let onSelectLocalFiles: () -> Void
     let onPasteClipboardImage: (() -> Void)?
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(
         hostName: String,
@@ -30,7 +24,6 @@ struct ComposerAttachAnchorView: View {
         hasClipboardImage: Bool = false,
         isCameraAvailable: Bool = true,
         embedded: Bool = false,
-        isExpanded: Binding<Bool>,
         onSelectRemoteFiles: @escaping () -> Void = {},
         onSelectPhotos: @escaping () -> Void = {},
         onSelectCamera: @escaping () -> Void = {},
@@ -42,7 +35,6 @@ struct ComposerAttachAnchorView: View {
         self.hasClipboardImage = hasClipboardImage
         self.isCameraAvailable = isCameraAvailable
         self.embedded = embedded
-        self._isExpanded = isExpanded
         self.onSelectRemoteFiles = onSelectRemoteFiles
         self.onSelectPhotos = onSelectPhotos
         self.onSelectCamera = onSelectCamera
@@ -50,69 +42,67 @@ struct ComposerAttachAnchorView: View {
         self.onPasteClipboardImage = onPasteClipboardImage
     }
 
-    private var transitionAnimation: Animation {
-        reduceMotion
-            ? .easeInOut(duration: 0.16)
-            : .spring(response: 0.28, dampingFraction: 0.86)
-    }
-
     private var buttonSize: CGFloat { embedded ? 34 : 44 }
 
     var body: some View {
-        ZStack(alignment: .bottomLeading) {
-            if !embedded && isExpanded {
-                ComposerAttachMenuCard(
-                    hostName: hostName,
-                    isHostOnline: isHostOnline,
-                    hasClipboardImage: hasClipboardImage,
-                    isCameraAvailable: isCameraAvailable,
-                    onSelectRemoteFiles: { collapseAndRun(onSelectRemoteFiles) },
-                    onSelectPhotos: { collapseAndRun(onSelectPhotos) },
-                    onSelectCamera: { collapseAndRun(onSelectCamera) },
-                    onSelectLocalFiles: { collapseAndRun(onSelectLocalFiles) },
-                    onPasteClipboardImage: onPasteClipboardImage.map { action in
-                        { collapseAndRun(action) }
+        Menu {
+            Section {
+                Button(action: onSelectRemoteFiles) {
+                    Text(
+                        isHostOnline
+                            ? L10nKey.composerAttachHostFiles.string
+                            : L10nKey.composerAttachHostOffline.string
+                    )
+                    if !hostName.isEmpty {
+                        Text(verbatim: hostName)
                     }
-                )
-                .liquidGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .offset(x: 0, y: -52)
-                .transition(
-                    reduceMotion
-                        ? .opacity
-                        : .scale(scale: 0.90, anchor: UnitPoint(x: 0.12, y: 1.0))
-                            .combined(with: .opacity)
-                )
-            }
-
-            Button {
-                withAnimation(transitionAnimation) {
-                    isExpanded.toggle()
+                    Image(systemName: "laptopcomputer")
                 }
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: embedded ? 16 : 18, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .rotationEffect(.degrees(isExpanded ? 45 : 0))
-                    .frame(width: buttonSize, height: buttonSize)
-                    .contentShape(Circle())
+                .disabled(!isHostOnline)
+                .accessibilityIdentifier("composer.attach.remote")
             }
-            .buttonStyle(.plain)
-            .modifier(AnchorCircleSurface(embedded: embedded))
-            .accessibilityLabel(
-                isExpanded
-                    ? L10nKey.composerAttachClose.string
-                    : L10nKey.composerAttachAdd.string
-            )
-            .accessibilityIdentifier("composer.attach.button")
-        }
-        .frame(width: buttonSize, height: buttonSize, alignment: .bottomLeading)
-    }
 
-    private func collapseAndRun(_ action: @escaping () -> Void) {
-        withAnimation(transitionAnimation) {
-            isExpanded = false
+            Section {
+                if hasClipboardImage, let onPasteClipboardImage {
+                    Button(action: onPasteClipboardImage) {
+                        Label(
+                            L10nKey.composerAttachPasteImage.key,
+                            systemImage: "doc.on.clipboard"
+                        )
+                    }
+                }
+                Button(action: onSelectPhotos) {
+                    Label(
+                        L10nKey.composerAttachPhotoLibrary.key,
+                        systemImage: "photo.on.rectangle"
+                    )
+                }
+                if isCameraAvailable {
+                    Button(action: onSelectCamera) {
+                        Label(
+                            L10nKey.composerAttachCamera.key,
+                            systemImage: "camera"
+                        )
+                    }
+                }
+                Button(action: onSelectLocalFiles) {
+                    Label(
+                        L10nKey.composerAttachLocalFiles.key,
+                        systemImage: "doc"
+                    )
+                }
+            }
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: embedded ? 16 : 18, weight: .semibold))
+                .foregroundStyle(.primary)
+                .frame(width: buttonSize, height: buttonSize)
+                .modifier(AnchorCircleSurface(embedded: embedded))
+                .contentShape(Circle())
         }
-        action()
+        .tint(.primary)
+        .accessibilityLabel(L10nKey.composerAttachAdd.key)
+        .accessibilityIdentifier("composer.attach.button")
     }
 }
 

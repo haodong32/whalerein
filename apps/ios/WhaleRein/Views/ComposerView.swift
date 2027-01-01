@@ -10,7 +10,6 @@ struct ComposerView: View {
     let sessionId: String
     var isCached: Bool = false
     @Binding var focused: Bool
-    @Binding var attachExpanded: Bool
     @Binding var showsRemoteBrowser: Bool
     @Binding var remoteBrowserSeedsDraftCards: Bool
     let intake: ComposerAttachmentIntake
@@ -26,7 +25,6 @@ struct ComposerView: View {
         sessionId: String,
         isCached: Bool = false,
         focused: Binding<Bool>,
-        attachExpanded: Binding<Bool> = .constant(false),
         showsRemoteBrowser: Binding<Bool> = .constant(false),
         remoteBrowserSeedsDraftCards: Binding<Bool> = .constant(false),
         intake: ComposerAttachmentIntake? = nil
@@ -36,7 +34,6 @@ struct ComposerView: View {
         self.sessionId = sessionId
         self.isCached = isCached
         self._focused = focused
-        self._attachExpanded = attachExpanded
         self._showsRemoteBrowser = showsRemoteBrowser
         self._remoteBrowserSeedsDraftCards = remoteBrowserSeedsDraftCards
         self.intake = intake ?? ComposerAttachmentIntake()
@@ -119,7 +116,6 @@ struct ComposerView: View {
                 hostId: hostId,
                 sessionId: sessionId,
                 focused: $focused,
-                attachExpanded: $attachExpanded,
                 intake: intake,
                 previewingItem: $previewingItem,
                 showsRemoteBrowser: $showsRemoteBrowser,
@@ -131,12 +127,6 @@ struct ComposerView: View {
         }
         .onChange(of: focused) { _, isFocused in
             if isFocused && queueExpanded { queueExpanded = false }
-        }
-        .onChange(of: attachExpanded) { _, isExpanded in
-            if isExpanded && queueExpanded { queueExpanded = false }
-        }
-        .onChange(of: queueExpanded) { _, isExpanded in
-            if isExpanded && attachExpanded { attachExpanded = false }
         }
         .onChange(of: bridge.composerCompletionPresentation != nil) { _, hasCompletion in
             if hasCompletion && queueExpanded { queueExpanded = false }
