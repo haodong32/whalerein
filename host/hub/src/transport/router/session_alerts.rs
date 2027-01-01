@@ -1333,11 +1333,13 @@ async fn run_activity_stream_monitor(
                             }
                         }
                     }
+                    let tick_now = Instant::now();
                     if tracked.values().any(|state| {
                         !state.needs_baseline
                             && (state.refresh_due || state.tracker.has_pending_attention())
-                    }) {
-                        let now = Instant::now();
+                    }) || question_batch_cache.has_zero_revalidation_due(tick_now)
+                    {
+                        let now = tick_now;
                         let now_ms = now_unix_ms();
                         match read_instance_attention_maps(
                             &attached,
@@ -1496,6 +1498,12 @@ impl QuestionBatchCache {
     fn invalidate(&mut self, native_id: &str) {
         self.sessions.remove(native_id);
         self.retire_checked.remove(native_id);
+    }
+
+    fn has_zero_revalidation_due(&self, now: Instant) -> bool {
+        self.sessions
+            .values()
+            .any(|entry| entry.zero_revalidation_due(now))
     }
 
     /// Fold a scoped event-read count into the cache. A known session keeps its

@@ -91,20 +91,30 @@
     return parts.join(' · ') || 'Attached';
   });
 
+  let loadedAgentId: string | null = null;
+
   function resetDetails() {
     detailsRequest += 1;
     loadingDetails = false;
     incarnation = null;
+    loadedAgentId = null;
   }
 
   async function loadDetails(agentId: string) {
     const req = ++detailsRequest;
-    loadingDetails = true;
+    const isSameLoaded = loadedAgentId === agentId && incarnation !== null;
+    if (!isSameLoaded) loadingDetails = true;
     try {
       const result = await bridge.ownerAgentIncarnation(agentId);
-      if (detailsRequest === req) incarnation = result;
+      if (detailsRequest === req) {
+        incarnation = result;
+        loadedAgentId = agentId;
+      }
     } catch {
-      if (detailsRequest === req) incarnation = null;
+      if (detailsRequest === req) {
+        incarnation = null;
+        loadedAgentId = null;
+      }
     } finally {
       if (detailsRequest === req) loadingDetails = false;
     }
@@ -113,8 +123,10 @@
   // Expanded details describe the current incarnation/endpoint. Re-read them
   // whenever the parent's Agent projection changes while the panel is open
   // (failure, restart/new incarnation, or an agentId change) and clear stale
-  // facts immediately when the row is no longer ready. `untrack` keeps the
-  // fetch state writes from retriggering this effect.
+  // facts immediately when the row is no longer ready. When the same ready
+  // agentId refreshes on the 2-second poll, update in place without wiping the
+  // displayed details to a loading placeholder. `untrack` keeps the fetch
+  // state writes from retriggering this effect.
   $effect(() => {
     if (!expanded) {
       untrack(resetDetails);
@@ -124,14 +136,18 @@
     const agentId = current.agentId;
     const ready = current.status === 'ready';
     untrack(() => {
-      resetDetails();
-      if (agentId && ready) void loadDetails(agentId);
+      if (!agentId || !ready) {
+        resetDetails();
+        return;
+      }
+      if (loadedAgentId !== agentId) resetDetails();
+      void loadDetails(agentId);
     });
   });
 
   function toggleDetails() {
     expanded = !expanded;
-    resetDetails();
+    if (!expanded) resetDetails();
   }
 </script>
 

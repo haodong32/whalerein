@@ -532,12 +532,18 @@ enum ExistingBackup {
 }
 
 fn existing_backup_state(backup_path: &Path, version: i64) -> StoreResult<ExistingBackup> {
-    let bytes = std::fs::read(backup_path)
+    use std::io::Read;
+    const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
+    let mut file = std::fs::File::open(backup_path)
+        .map_err(|_| StoreError::Corrupt("could not read private migration backup".into()))?;
+    let mut bytes = Vec::with_capacity(SQLITE_MAGIC.len());
+    file.by_ref()
+        .take(SQLITE_MAGIC.len() as u64)
+        .read_to_end(&mut bytes)
         .map_err(|_| StoreError::Corrupt("could not read private migration backup".into()))?;
     if bytes.is_empty() {
         return Ok(ExistingBackup::Interrupted);
     }
-    const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
     let looks_like_sqlite = if bytes.len() >= SQLITE_MAGIC.len() {
         &bytes[..SQLITE_MAGIC.len()] == SQLITE_MAGIC
     } else {
