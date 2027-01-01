@@ -71,11 +71,11 @@ enum SessionListPresentation {
     nonisolated static func overlayTopClearance(
         showsAgentsAttention: Bool,
         showsWorkspaceRail: Bool,
-        showsActiveAgentChip: Bool = false
+        showsAgentSwitcher: Bool = false
     ) -> CGFloat {
-        let showsFilterRow = showsWorkspaceRail || showsActiveAgentChip
-        switch (showsAgentsAttention, showsFilterRow) {
-        case (true, true): return 88
+        let showsScopeRow = showsAgentsAttention || showsAgentSwitcher
+        switch (showsScopeRow, showsWorkspaceRail) {
+        case (true, true): return 92
         case (true, false): return 44
         case (false, true): return 52
         case (false, false): return 0

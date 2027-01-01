@@ -60,6 +60,8 @@ _STATE_TIERS: tuple[tuple[str, ...], ...] = (
         "healthy",
         "content",
         "many-workspaces",
+        "multi-agent-all",
+        "multi-agent-filtered",
         "workspace-filtered",
         "cold-workspace",
         "syncing",
