@@ -1978,7 +1978,7 @@ impl LineScanInfo {
         let mut next_pi = vec![SCAN_NONE; n + 1];
         let mut next_attr_hint = vec![SCAN_NONE; n + 1];
         let mut tag_end = vec![SCAN_NONE; n + 1];
-        let mut last_quote: Option<(u8, u32)> = None;
+        let mut last_double = SCAN_NONE;
         let mut last_single = SCAN_NONE;
         for pos in (0..n).rev() {
             let byte = bytes[pos];
@@ -2010,13 +2010,10 @@ impl LineScanInfo {
             } else {
                 next_attr_hint[pos + 1]
             };
-            let next_double = match last_quote {
-                Some((b'"', at)) => at,
-                _ => SCAN_NONE,
-            };
+            let next_double = last_double;
             let next_single = last_single;
             if byte == b'"' {
-                last_quote = Some((b'"', cur));
+                last_double = cur;
             }
             if byte == b'\'' {
                 last_single = cur;
@@ -2145,7 +2142,6 @@ fn inline_html_or_autolink_end(
             {
                 index += 1;
             }
-            let name_end = index;
             while matches!(rb.get(index), Some(b' ' | b'\t')) {
                 index += 1;
             }
@@ -2154,11 +2150,9 @@ fn inline_html_or_autolink_end(
             if rb.get(index) == Some(&b'>') {
                 return Some(InlineHtmlEnd::Complete(start + 1 + index + 1));
             }
-            // Closing tag cut off at end of line: `</a` / `</a ` is a
-            // streaming prefix when no other `<` begins before EOL.
-            if rb.get(name_end).is_some_and(|b| *b == b' ' || *b == b'\t')
-                && !rb[name_end..].contains(&b'<')
-            {
+            // Closing tag cut off at end of line: `</a` / `</a ` is a valid
+            // streaming prefix only when nothing follows the optional spaces.
+            if index == rb.len() {
                 return Some(InlineHtmlEnd::Incomplete);
             }
             None

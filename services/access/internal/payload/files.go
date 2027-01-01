@@ -259,7 +259,7 @@ func (s *Service) publishedBySibling(ctx context.Context, object Object, finalPa
 	if err != nil || length != object.Length || !bytes.Equal(digest, object.Digest) {
 		return Object{}, false
 	}
-	published, err := s.publishCommitted(ctx, object)
+	published, err := s.publishVerifiedCommitted(ctx, object, length, digest)
 	if err != nil {
 		return Object{}, false
 	}
@@ -278,6 +278,10 @@ func (s *Service) publishCommitted(ctx context.Context, object Object) (Object, 
 	if length != object.Length || !bytes.Equal(digest, object.Digest) {
 		return Object{}, ErrDigestMismatch
 	}
+	return s.publishVerifiedCommitted(ctx, object, length, digest)
+}
+
+func (s *Service) publishVerifiedCommitted(ctx context.Context, object Object, length int64, digest []byte) (Object, error) {
 	// Reconciliation may publish a file written before digests were recorded
 	// beside objects. The digest just recomputed is authoritative.
 	if _, ok := readDigestSidecar(s.digestSidecarPath(object.ObjectID)); !ok {

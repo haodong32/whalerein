@@ -68,9 +68,6 @@ struct ComposerModelOptionsListView: View {
                         .accessibilityIdentifier("composer.model.reloadEmpty")
                 }
             }
-            if !failuresFirst, !picker.failures.isEmpty {
-                failureSection(picker.failures)
-            }
             if picker.stale {
                 Section {
                     Text(L10nKey.modelStale.string)

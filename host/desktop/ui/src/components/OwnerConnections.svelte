@@ -14,14 +14,22 @@
   let busy = $state(false);
   let error = $state('');
 
-  // The parent replaces `owner` after each successful refresh. An action error
-  // belongs to the previous owner snapshot; once a fresh snapshot arrives,
-  // clear it instead of leaving a stale alert beside current device rows.
-  // While the service is unreachable the parent keeps the old snapshot, so
-  // the error stays visible until recovery.
+  // Clear a previous action error only when the observed device/pairing state
+  // actually changes, not on every 2-second poll that returns an identical
+  // snapshot with a new object reference.
+  const ownerSignature = $derived(
+    JSON.stringify({
+      clients: owner.clients.map((client) => [client.deviceId, client.watches]),
+      paired: owner.pairedDevices.map((device) => [device.deviceId, device.revoked])
+    })
+  );
+  let lastOwnerSignature: string | undefined;
   $effect(() => {
-    void owner;
-    error = '';
+    const current = ownerSignature;
+    if (lastOwnerSignature !== undefined && lastOwnerSignature !== current) {
+      error = '';
+    }
+    lastOwnerSignature = current;
   });
 
   const devices = $derived([
