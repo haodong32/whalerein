@@ -291,7 +291,18 @@ is therefore unrelated to how long an agent runs.
 
 ### Turn sealing and `stopReason`
 
-When `session/prompt` answers, the turn is sealed exactly once:
+When `session/prompt` answers, the turn is sealed exactly once.
+
+Settlement is **queued onto the connection's own dispatch loop** rather than run
+on the task that awaited the response. The reader task and the dispatch loop run
+concurrently, so a prompt response can resolve while earlier `session/update`
+frames are still queued; sealing first would publish `Live::Ended` ahead of the
+last chunks and drop them from the committed message. Posting the settlement to
+the same FIFO queue makes it observe every frame that preceded the response.
+(The real-agent probe caught exactly this: a two-chunk turn lost its second
+chunk before the fix.)
+
+The seal itself:
 
 1. The turn's aggregate text and reasoning become one assistant history row
    carrying `origin_attempt = <attempt>`, emitted only when the turn produced
@@ -561,12 +572,18 @@ unsupported commands, inline images and empty prompts are refused.
 
 The contract suite never contacts a real Antigravity installation; the fixture
 speaks the same wire protocol. `examples/real_agent_probe.rs` is the manual
-tool for a real agent: it drives discover, attach, inventory, create and an
-optional turn, printing structural facts only. It has been run against
-**Gemini CLI 0.74.1** (`gemini --acp`): the handshake, capability decoding, the
-`-32601` inventory fallback, the `-32000` → `Unauthorized` mapping and
-`kill_on_drop` reaping were verified against that real agent. A full real turn
-needs a signed-in agent and is still manual.
+tool for a real agent: it drives discover, attach, inventory, create, an
+optional turn and optional approval resolution (`allow`/`reject`/`none`),
+printing structural facts only. Three real agents have been exercised with it:
+
+| Agent | Verified |
+| --- | --- |
+| **Gemini CLI 0.74.1** (`gemini --acp`, signed out) | handshake and capability decoding, `sessionCapabilities.list` absent, `-32601` inventory fallback, `-32000` → `Unauthorized`, `kill_on_drop` reaping within ~400 ms |
+| **ACP reference agent** (canonical Rust SDK example) | a complete turn: create, send, streamed chunks, `end_turn`, committed assistant row, no chunk lost, deterministic seeding when `loadSession` is absent |
+| **Canonical-SDK permission agent** (small agent written on the official SDK) | `session/request_permission` round trip: our reply is accepted by the SDK's own deserializer for both approve (`allow_once`) and reject (`reject_once`), then the turn seals committed |
+
+A full real turn with **Antigravity itself** still needs a signed-in `agy`
+release; the design's Antigravity preset remains unexercised on this machine.
 
 ## Current limits
 

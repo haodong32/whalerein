@@ -1462,7 +1462,7 @@ mod transport_tests {
                 assert_eq!(method, "session/update");
                 assert_eq!(params, json!({ "a": 1 }));
             }
-            Incoming::Request { .. } => panic!("expected a notification"),
+            Incoming::Request { .. } | Incoming::Work(_) => panic!("expected a notification"),
         }
         let request = incoming.recv().await.expect("request");
         match request {
@@ -1470,7 +1470,7 @@ mod transport_tests {
                 assert_eq!(id, json!(900));
                 assert_eq!(method, "session/request_permission");
             }
-            Incoming::Notification { .. } => panic!("expected a request"),
+            Incoming::Notification { .. } | Incoming::Work(_) => panic!("expected a request"),
         }
         assert!(client.is_alive());
     }
@@ -1802,7 +1802,7 @@ mod connection_tests {
         let rpc = RpcClient::start(
             Box::new(Writer(hub_out)),
             Box::new(Feed(from_hub)),
-            incoming_tx,
+            incoming_tx.clone(),
             Duration::from_secs(2),
         );
         let identity = whalerein_hub::types::InstanceIdentity {
@@ -1817,6 +1817,7 @@ mod connection_tests {
             capabilities_for(&init),
             init,
             Arc::clone(&rpc),
+            incoming_tx.clone(),
             incoming_rx,
             None,
             StderrTail::default(),
@@ -3680,6 +3681,95 @@ mod connection_tests {
             }
         }
         false
+    }
+    #[tokio::test]
+    async fn chunks_streamed_before_the_prompt_response_are_not_lost() {
+        // The reader task and the dispatch loop run concurrently, so a prompt
+        // response can resolve while earlier `session/update` frames are still
+        // queued. Settlement must observe them: neither the live deltas nor the
+        // committed assistant message may drop the tail.
+        let handler: Handler = Arc::new(|method: &str, _params: &Value| match method {
+            "session/new" => Script::Result(json!({ "sessionId": "s-30" })),
+            "session/prompt" => Script::Notify(vec![
+                (
+                    "session/update".into(),
+                    json!({ "sessionId": "s-30", "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "part one " } } }),
+                ),
+                (
+                    "session/update".into(),
+                    json!({ "sessionId": "s-30", "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "part two" } } }),
+                ),
+            ]),
+            _ => Script::Result(json!({})),
+        });
+        let (connection, _scripted) = connect(init(false, false), handler).await;
+        let session = NativeSessionId("s-30".into());
+        connection
+            .create_session(CreateRequest {
+                request_id: "c".into(),
+                preferred_session: None,
+                cwd: None,
+                workspace: None,
+                preset: None,
+            })
+            .await
+            .expect("create");
+        let mut watch = connection
+            .watch(
+                &session,
+                Interests {
+                    conversation: true,
+                    questions: false,
+                    approvals: true,
+                },
+            )
+            .await
+            .expect("watch");
+        connection
+            .execute(NativeCommand::Send {
+                request_id: "r".into(),
+                session: session.clone(),
+                input: TurnInput::Text("hi".into()),
+            })
+            .await
+            .expect("send");
+        let mut events = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline - tokio::time::Instant::now();
+            let Ok(Some(event)) = tokio::time::timeout(remaining, watch.events.recv()).await else {
+                break;
+            };
+            let finished = matches!(event, SourceEvent::RunPhaseChanged { running: false, .. });
+            events.push(event);
+            if finished {
+                break;
+            }
+        }
+        let streamed: String = events
+            .iter()
+            .filter_map(|event| match event {
+                SourceEvent::Live {
+                    update: whalerein_hub::types::LiveUpdate::Delta { kind, text, .. },
+                    ..
+                } if *kind == whalerein_hub::types::LiveBlockKind::Text => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            streamed, "part one part two",
+            "every streamed chunk must arrive"
+        );
+        let committed = events
+            .iter()
+            .filter_map(|event| match event {
+                SourceEvent::HistoryBatch { messages, .. } => Some(messages.clone()),
+                _ => None,
+            })
+            .flatten()
+            .find(|message| message.role == "assistant")
+            .expect("committed assistant message");
+        assert_eq!(committed.text, "part one part two");
     }
 }
 

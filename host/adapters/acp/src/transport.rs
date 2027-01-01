@@ -346,6 +346,9 @@ impl RpcFailure {
 
 pub(crate) type RpcReply = Result<Value, RpcError>;
 
+/// A unit of work the connection posts onto its own dispatch loop.
+pub(crate) type BoxedWork = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
 /// One frame the agent pushed without being asked, or a response to a request
 /// the Hub never made.
 pub(crate) enum Incoming {
@@ -358,6 +361,16 @@ pub(crate) enum Incoming {
         method: String,
         params: Value,
     },
+    /// Work queued behind every frame the reader already forwarded.
+    ///
+    /// The transport never produces this. Turn settlement uses it because the
+    /// reader task and the dispatcher run concurrently: a `session/prompt`
+    /// response can resolve while earlier `session/update` notifications are
+    /// still queued, and sealing the turn first would publish `Live::Ended`
+    /// ahead of the last chunks and drop them from the committed message.
+    /// Posting the settlement onto the same FIFO channel makes it observe every
+    /// earlier frame.
+    Work(BoxedWork),
 }
 
 pub(crate) struct RpcClient {

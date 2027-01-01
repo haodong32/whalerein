@@ -50,7 +50,7 @@ use crate::protocol::{
     RequestPermissionParams, SessionListResult, SessionUpdate, SessionUpdateNotification,
     StopReason, ToolCallContent,
 };
-use crate::transport::{now_unix_ms, Incoming, RpcClient, RpcFailure, StderrTail};
+use crate::transport::{now_unix_ms, BoxedWork, Incoming, RpcClient, RpcFailure, StderrTail};
 
 /// Most sessions one `session/list` page may return to the adapter.
 const SESSION_PAGE_SIZE: usize = 200;
@@ -157,6 +157,9 @@ impl SessionMeta {
 }
 
 struct State {
+    /// The connection's own dispatch queue. A prompt settlement is posted here
+    /// so it runs after every frame the reader already forwarded.
+    incoming: mpsc::UnboundedSender<Incoming>,
     sessions: AsyncMutex<HashMap<String, SessionMeta>>,
     history: HistoryStore,
     approvals: ApprovalRegistry,
@@ -227,6 +230,7 @@ impl AcpConnection {
         capabilities: CapabilitySet,
         init: InitializeResult,
         rpc: Arc<RpcClient>,
+        incoming_tx: mpsc::UnboundedSender<Incoming>,
         mut incoming: mpsc::UnboundedReceiver<Incoming>,
         child: Option<tokio::process::Child>,
         stderr: StderrTail,
@@ -235,6 +239,7 @@ impl AcpConnection {
         let (events, _) = broadcast::channel(512);
         let (activity, _) = broadcast::channel(256);
         let state = Arc::new(State {
+            incoming: incoming_tx,
             sessions: AsyncMutex::new(HashMap::new()),
             history: HistoryStore::new(),
             approvals: ApprovalRegistry::new(),
@@ -282,6 +287,10 @@ impl AcpConnection {
 
     async fn dispatch(&self, frame: Incoming) {
         match frame {
+            Incoming::Work(work) => {
+                // Runs after every frame the reader forwarded ahead of it.
+                work.await;
+            }
             Incoming::Notification { method, params } => {
                 if method == method::SESSION_UPDATE {
                     self.on_session_update(params).await;
@@ -1630,7 +1639,17 @@ impl whalerein_hub::AgentConnection for AcpConnection {
 // Turn sealing
 // ---------------------------------------------------------------------------
 
-/// Await one `session/prompt` and seal its turn exactly once.
+/// One prompt turn's outcome, captured before it is sealed.
+struct TurnOutcome {
+    committed: bool,
+    notice: Option<(NoticeCategory, NoticeState, String)>,
+}
+
+/// Await one `session/prompt`, then hand settlement to the dispatch loop.
+///
+/// Sealing must observe every `session/update` that arrived before the prompt
+/// response, so it cannot run on this task: the settlement is posted onto the
+/// connection's FIFO dispatch queue and runs after those frames.
 async fn run_prompt(
     state: Arc<State>,
     rpc: Arc<RpcClient>,
@@ -1642,20 +1661,22 @@ async fn run_prompt(
     let reply = rpc
         .request_with_timeout(method::SESSION_PROMPT, params, state.prompt_timeout)
         .await;
-    let mut notice: Option<(NoticeCategory, NoticeState, String)> = None;
-    let mut committed = false;
+    let mut outcome = TurnOutcome {
+        committed: false,
+        notice: None,
+    };
     match reply {
         Ok(Ok(value)) => {
             let result: PromptResult = protocol::decode_object(value);
             let stop = result.stop_reason();
-            committed = stop.committed();
+            outcome.committed = stop.committed();
             if let Some(summary) = stop.notice_summary() {
                 let category = if stop == StopReason::MaxTokens {
                     NoticeCategory::MaxOutput
                 } else {
                     NoticeCategory::Turn
                 };
-                notice = Some((category, NoticeState::Reached, summary.to_string()));
+                outcome.notice = Some((category, NoticeState::Reached, summary.to_string()));
             }
         }
         Ok(Err(error)) => {
@@ -1668,35 +1689,55 @@ async fn run_prompt(
             } else {
                 "The agent rejected this turn."
             };
-            notice = Some((
+            outcome.notice = Some((
                 NoticeCategory::Turn,
                 NoticeState::Failed,
                 summary.to_string(),
             ));
         }
         Err(RpcFailure::Closed) | Err(RpcFailure::Io(_)) => {
-            notice = Some((
+            outcome.notice = Some((
                 NoticeCategory::Turn,
                 NoticeState::Failed,
                 "The agent connection ended before this turn finished.".to_string(),
             ));
         }
         Err(RpcFailure::Timeout) => {
-            notice = Some((
+            outcome.notice = Some((
                 NoticeCategory::Turn,
                 NoticeState::Failed,
                 "The agent did not answer this turn in time.".to_string(),
             ));
         }
         Err(RpcFailure::Protocol(detail)) => {
-            notice = Some((
+            outcome.notice = Some((
                 NoticeCategory::Turn,
                 NoticeState::Failed,
                 format!("The agent connection reported a protocol error: {detail}"),
             ));
         }
     }
+    let incoming = Arc::clone(&state).incoming.clone();
+    let work: BoxedWork = Box::pin(seal_turn(state, rpc, session_id, attempt, outcome));
+    // A closed queue means the connection is gone; there is nothing to seal.
+    let _ = incoming.send(Incoming::Work(work));
+}
 
+/// Seal one turn exactly once, on the dispatch loop.
+///
+/// Runs after every `session/update` the reader forwarded before the prompt
+/// response, so the committed message and `Live::Ended` see the full output.
+async fn seal_turn(
+    state: Arc<State>,
+    rpc: Arc<RpcClient>,
+    session_id: String,
+    attempt: String,
+    outcome: TurnOutcome,
+) {
+    let TurnOutcome {
+        mut committed,
+        notice,
+    } = outcome;
     let blocks = {
         let mut sessions = state.sessions.lock().await;
         let Some(meta) = sessions.get_mut(&session_id) else {

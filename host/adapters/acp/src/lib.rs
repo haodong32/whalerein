@@ -299,7 +299,7 @@ impl AgentAdapter for AcpAdapter {
         let rpc = RpcClient::start(
             transport.parts.writer,
             transport.parts.reader,
-            incoming_tx,
+            incoming_tx.clone(),
             self.config.request_timeout,
         );
         let init = self.startup_handshake(&rpc).await?;
@@ -317,6 +317,7 @@ impl AgentAdapter for AcpAdapter {
             capabilities.clone(),
             init,
             Arc::clone(&rpc),
+            incoming_tx,
             incoming_rx,
             Some(transport.child),
             stderr,

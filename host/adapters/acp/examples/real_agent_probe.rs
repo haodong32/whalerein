@@ -14,7 +14,9 @@
 //!   cargo run -p whalerein-hub-acp --example real_agent_probe
 //! ```
 //!
-//! `WHALEREIN_ACP_PROBE_ARGS` is a comma-separated list. `WHALEREIN_ACP_PROBE_PROMPT`
+//! Set `WHALEREIN_ACP_PROBE_APPROVAL` to `allow` (the default), `reject` or
+//! `none` to decide how a `session/request_permission` is answered during the
+//! turn. `WHALEREIN_ACP_PROBE_ARGS` is a comma-separated list. `WHALEREIN_ACP_PROBE_PROMPT`
 //! is optional: without it the probe stops after the inventory and create
 //! attempt, which is enough to verify the handshake, capability decoding and
 //! the authentication mapping of a signed-out agent.
@@ -31,7 +33,7 @@ use std::time::Duration;
 use whalerein_hub::adapter::AgentConnection as _;
 use whalerein_hub::adapter::{AgentAdapter, CreateRequest};
 use whalerein_hub::types::{
-    ExecutionOutcome, Interests, LiveUpdate, NativeCommand, SourceEvent, TurnInput,
+    Decision, ExecutionOutcome, Interests, LiveUpdate, NativeCommand, SourceEvent, TurnInput,
 };
 use whalerein_hub_acp::{AcpAdapter, AcpAgentEntry, AcpConfig};
 
@@ -66,6 +68,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_default();
     let cwd = env("WHALEREIN_ACP_PROBE_CWD").map(PathBuf::from);
     let prompt = env("WHALEREIN_ACP_PROBE_PROMPT");
+    let approval_mode = env("WHALEREIN_ACP_PROBE_APPROVAL").unwrap_or_else(|| "allow".to_string());
     let agents_file = env("WHALEREIN_ACP_PROBE_AGENTS_FILE").map(PathBuf::from);
 
     let entry = AcpAgentEntry {
@@ -244,7 +247,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .filter(|message| message.role == "tool")
                     .count();
             }
-            SourceEvent::ApprovalRequested(_) => approvals += 1,
+            SourceEvent::ApprovalRequested(request) => {
+                approvals += 1;
+                println!(
+                    "approval: call={} tool_bytes={}",
+                    request.call_id,
+                    request.tool_name.len()
+                );
+                let decision = match approval_mode.as_str() {
+                    "allow" => Some(Decision::Approve),
+                    "reject" => Some(Decision::Reject),
+                    _ => None,
+                };
+                if let Some(decision) = decision {
+                    match connection.resolve_approval(&request, decision).await {
+                        Ok(outcome) => {
+                            println!("approval reply: confirmed={}", outcome.is_confirmed())
+                        }
+                        Err(error) => println!("approval reply failed: {error}"),
+                    }
+                }
+            }
             SourceEvent::Gap { .. } => {}
             _ => {}
         }
