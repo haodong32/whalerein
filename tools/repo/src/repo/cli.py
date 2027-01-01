@@ -755,7 +755,7 @@ def dispatch(args, root, runner):
             return testing.saved_test_result(result, runner.out)
         if args.fast and (kind != "ios" or target.name != "ios-unit"):
             raise UsageError("--fast is only supported for ios-unit")
-        if args.record and target.name not in ("ios-snapshot", "hub-snapshot"):
+        if args.record and (target is None or target.name not in ("ios-snapshot", "hub-snapshot")):
             raise UsageError("--record is only supported for ios-snapshot and hub-snapshot")
         if kind == "hub-snapshot":
             import os

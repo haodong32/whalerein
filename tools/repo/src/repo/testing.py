@@ -265,6 +265,25 @@ def run(root, projects, runner, request, output=None):
         runner.progress = None
     interrupted = stop_event.is_set()
     blocked = blocked_flag.is_set()
+    if not request.only and not request.list_only:
+        # A complete unfiltered scope with no discovered cases is not evidence
+        # that the suite passed: the tests may have disappeared through a
+        # renamed file, build tag, removed module or changed target list. Other
+        # runners already report this as an error; enforce the same gate for
+        # every language at the shared outcome boundary. Filtered no-match
+        # keeps its dedicated usage failure below, and discovery (`--list`) is
+        # allowed to find nothing.
+        for scope in scopes:
+            if (
+                scope.get("completeness") == "complete"
+                and not scope["tests"]
+                and not scope.get("errors")
+            ):
+                scope.setdefault("errors", []).append(
+                    "No test cases discovered; an unfiltered unit scope must "
+                    "observe at least one case"
+                )
+                scope["completeness"] = "incomplete"
     unmatched = (
         request.only
         and all(
@@ -275,7 +294,9 @@ def run(root, projects, runner, request, output=None):
     if unmatched:
         scopes[0].setdefault("errors", []).append("No test cases match --only")
     configuration = asdict(request)
-    configuration["parallel"] = request.parallel or 1
+    configuration["parallel"] = test_cost.effective_parallel(
+        request.group or request.suite, request
+    )
     document = {
         "schema_version": VERSION,
         "generated_at": datetime.now(UTC).isoformat(),

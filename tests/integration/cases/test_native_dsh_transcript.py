@@ -69,10 +69,17 @@ def _assistant(history):
 
 
 def _attachments(history):
-    return [
-        block for message in history for block in message.get("blocks", ())
-        if block.get("type") == "attachment"
-    ]
+    """Committed attachments, including tool results nested in tool_activity."""
+    attachments = []
+    for message in history:
+        for block in message.get("blocks", ()):
+            if block.get("type") == "attachment":
+                attachments.append(block)
+            elif block.get("type") == "tool_activity":
+                attachments.extend(
+                    part for part in block.get("result", ()) if part.get("type") == "attachment"
+                )
+    return attachments
 
 
 def _attachment_refs(history):

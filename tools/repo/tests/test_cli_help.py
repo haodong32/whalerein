@@ -101,6 +101,7 @@ def test_test_help_describes_real_targets_and_prerequisites(capsys):
         ["test", "integration", "--only", "chosen"],
         ["test", "protocol", "--list"],
         ["test", "core", "--parallel", "2"],
+        ["test", "--record"],
         ["test", "core", "--only", " "],
         ["test", "core", "--simulator", "target"],
         ["test", "protocol-vectors", "--coverage"],
@@ -433,6 +434,18 @@ def test_record_is_rejected_for_other_test_targets(monkeypatch, capsys):
     payload = json.loads(capsys.readouterr().out)
     assert payload["error"]["code"] == "usage_error"
     assert "--record is only supported for ios-snapshot" in payload["error"]["message"]
+
+
+def test_bare_record_is_a_usage_error_not_an_internal_crash(monkeypatch, capsys):
+    monkeypatch.setattr(cli.testing, "run", forbid_dispatch)
+    monkeypatch.setattr(cli.toolchain, "run", forbid_dispatch)
+    assert cli.main(["test", "--record", "--json"]) == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"]["code"] == "usage_error"
+    assert (
+        "--record is only supported for ios-snapshot and hub-snapshot"
+        in payload["error"]["message"]
+    )
 
 
 def test_report_snapshots_embeds_images_in_one_file(monkeypatch, capsys, tmp_path):

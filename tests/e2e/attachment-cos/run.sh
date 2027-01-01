@@ -152,10 +152,6 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-case ",$E2E_SCENARIOS," in
-    *,pairing,*) [ "$E2E_SCENARIOS" = pairing ] || die "pairing must run by itself" ;;
-esac
-
 case "$E2E_BACKEND" in
     files | cos | auto) ;;
     *) die "--backend must be files, cos or auto" ;;
@@ -164,6 +160,53 @@ case "$E2E_TOTAL_TIMEOUT" in
     *[!0-9]* | "") die "WHALEREIN_E2E_TOTAL_TIMEOUT must be a positive integer" ;;
 esac
 [ "$E2E_TOTAL_TIMEOUT" -gt 0 ] || die "WHALEREIN_E2E_TOTAL_TIMEOUT must be positive"
+
+E2E_SCENARIO_NAMES="baseline image restart devices limits presign multipart retention enospc pairing agent-identity"
+
+# Validate --scenario at the public argument boundary before any credentials
+# decision, work directory, build or dry-run can report success. A typo, an
+# empty value or `all` combined with other names must never run fewer (or zero)
+# scenarios and still print a passing result.
+validate_scenarios() {
+    local raw="$1" remaining token all_count=0 normalized=""
+    if [ -z "${raw//[[:space:]]/}" ]; then
+        die "--scenario requires a scenario name (valid: all, $E2E_SCENARIO_NAMES)"
+    fi
+    remaining="$raw"
+    while :; do
+        token="${remaining%%,*}"
+        token="${token#"${token%%[![:space:]]*}"}"
+        token="${token%"${token##*[![:space:]]}"}"
+        if [ -z "$token" ]; then
+            die "--scenario contains an empty scenario name (valid: all, $E2E_SCENARIO_NAMES)"
+        fi
+        if [ "$token" = all ]; then
+            all_count=$((all_count + 1))
+        else
+            case " $E2E_SCENARIO_NAMES " in
+                *" $token "*) ;;
+                *) die "unknown scenario '$token' (valid: all, $E2E_SCENARIO_NAMES)" ;;
+            esac
+        fi
+        normalized="${normalized:+$normalized,}$token"
+        case "$remaining" in
+            *,*) remaining="${remaining#*,}" ;;
+            *) break ;;
+        esac
+    done
+    if [ "$all_count" -gt 0 ] && [ "$normalized" != all ]; then
+        die "--scenario all must run by itself (got: $raw)"
+    fi
+    case ",$normalized," in
+        *,pairing,*) [ "$normalized" = pairing ] || die "pairing must run by itself" ;;
+    esac
+    case ",$normalized," in
+        *,agent-identity,*) [ "$normalized" = agent-identity ] ||
+            die "agent-identity must run as its own scenario" ;;
+    esac
+    E2E_SCENARIOS="$normalized"
+}
+validate_scenarios "$E2E_SCENARIOS"
 
 COS_BUCKET=${COS_BUCKET:-whalerein-staging-1310819294}
 COS_REGION=${COS_REGION:-ap-beijing}
@@ -215,11 +258,6 @@ if [ "$E2E_BACKEND" = cos ]; then
             ;;
     esac
 fi
-
-case ",$E2E_SCENARIOS," in
-    *,agent-identity,*) [ "$E2E_SCENARIOS" = agent-identity ] ||
-        die "agent-identity must run as its own scenario" ;;
-esac
 
 SCENARIO_LIST=${E2E_SCENARIOS//,/ }
 scenario_selected() {
@@ -367,6 +405,80 @@ PY
     check client_reference_window grep -Fq '    window: monthly' "$WORK_DIR/access.yaml"
     check admin_listen grep -Fq "admin_listen: \"127.0.0.1:$ADMIN_PORT\"" "$WORK_DIR/access.yaml"
     check ws_public_url grep -Fq "  public_url: \"ws://127.0.0.1:$WS_PORT/v1/ws\"" "$WORK_DIR/access.yaml"
+
+    # Scenario vocabulary: unknown, empty and malformed selections fail at the
+    # argument boundary before any dry-run can report PASS; valid baseline/all
+    # selections still dry-run cleanly.
+    local scenario_failures=0 scenario_work
+    for bad in bogus "" "all,foo" "all,baseline" "baseline," "pairing,baseline" "agent-identity,baseline"; do
+        scenario_work=$(mktemp -d "$test_dir/scenario.XXXXXX")/wd
+        if WORK_DIR="$scenario_work" WHALEREIN_E2E_MIN_FREE_BYTES=1 \
+            bash "$SCRIPT_DIR/run.sh" --backend files --dry-run --scenario "$bad" \
+            >"$test_dir/scenario-reject.out" 2>&1; then
+            e2e_log "SELFTEST scenario_reject[$bad] FAIL accepted"
+            scenario_failures=$((scenario_failures + 1))
+        elif ! grep -q '^ERROR: ' "$test_dir/scenario-reject.out"; then
+            e2e_log "SELFTEST scenario_reject[$bad] FAIL missing error"
+            scenario_failures=$((scenario_failures + 1))
+        fi
+    done
+    for good in baseline all; do
+        scenario_work=$(mktemp -d "$test_dir/scenario.XXXXXX")/wd
+        if WORK_DIR="$scenario_work" WHALEREIN_E2E_MIN_FREE_BYTES=1 \
+            bash "$SCRIPT_DIR/run.sh" --backend files --dry-run --scenario "$good" \
+            >"$test_dir/scenario-valid.out" 2>&1 &&
+            grep -q '^DRY_RUN=PASS' "$test_dir/scenario-valid.out"; then
+            :
+        else
+            e2e_log "SELFTEST scenario_valid[$good] FAIL"
+            scenario_failures=$((scenario_failures + 1))
+        fi
+    done
+    if [ "$scenario_failures" -eq 0 ]; then
+        e2e_log "SELFTEST scenario_vocabulary PASS"
+    else
+        failures=$((failures + scenario_failures))
+    fi
+
+    # The Python results writer refuses a passing verdict with zero scenarios
+    # and leaves no PASS results.json behind.
+    local writer_status=0
+    python3 "$REPO_ROOT/tools/repo/src/repo/attachment_cos.py" results \
+        "$test_dir/empty-results.json" "$test_dir/missing-provenance.json" 0 \
+        >"$test_dir/empty-writer.out" 2>&1 || writer_status=$?
+    check writer_empty_rejected test "$writer_status" -ne 0
+    check writer_empty_no_file test ! -e "$test_dir/empty-results.json"
+
+    # Final verdict: normal writer success prints PASS and writes results;
+    # a results-writer failure is folded into the status before any PASS line.
+    E2E_RESULTS=("selftest|PASS|")
+    local normal_status=0 normal_output writer_output writer_exit=0 real_python3
+    normal_output=$(conclude_run 0) || normal_status=$?
+    check finalize_normal_status test "$normal_status" = 0
+    check finalize_normal_pass grep -Fq 'E2E_RESULT=PASS' <<<"$normal_output"
+    check finalize_normal_written grep -Fq '"result": "PASS"' "$RUN_DIR/results.json"
+    check finalize_normal_records grep -Fq '"name": "selftest"' "$RUN_DIR/results.json"
+    rm -f "$RUN_DIR/results.json"
+    real_python3=$(command -v python3)
+    mkdir -p "$test_dir/writer-shim"
+    cat >"$test_dir/writer-shim/python3" <<SH
+#!/usr/bin/env bash
+for arg in "\$@"; do
+    case "\$arg" in
+        *attachment_cos.py) exit 1 ;;
+    esac
+done
+exec "$real_python3" "\$@"
+SH
+    chmod +x "$test_dir/writer-shim/python3"
+    writer_output=$(PATH="$test_dir/writer-shim:$PATH" conclude_run 0 2>"$test_dir/writer-error.log") ||
+        writer_exit=$?
+    check finalize_writer_status test "$writer_exit" -ne 0
+    check finalize_writer_fail grep -Fq 'E2E_RESULT=FAIL' <<<"$writer_output"
+    check finalize_writer_not_pass bash -c '! grep -Fq "E2E_RESULT=PASS" <<<"$1"' _ "$writer_output"
+    check finalize_writer_no_results test ! -e "$RUN_DIR/results.json"
+    check finalize_writer_error grep -Fq 'could not write' "$test_dir/writer-error.log"
+    E2E_RESULTS=()
 
     trap - EXIT
     rm -rf "$test_dir"
@@ -524,22 +636,11 @@ cleanup() {
         printf 'ERROR: run exceeded the total timeout of %ss\n' "$E2E_TOTAL_TIMEOUT" >&2
         status=1
     fi
-    if [ "$status" -eq 0 ] && [ "$E2E_SCENARIOS" = pairing ] && [ -z "${E2E_RESULTS[*]:-}" ]; then
+    if [ "$status" -eq 0 ] && [ "${E2E_DRY_RUN:-0}" != 1 ] && [ -z "${E2E_RESULTS[*]:-}" ]; then
+        printf 'ERROR: the run recorded no scenario results\n' >&2
         status=1
     fi
-    finalize_results "$status" || true
-    if [ "$status" -eq 0 ]; then
-        printf 'E2E_RESULT=PASS backend=%s\n' "$E2E_MODE"
-    elif [ "$status" -eq 3 ]; then
-        printf 'E2E_RESULT=BLOCKED exit=3 (strict mode; see RESULT lines)\n'
-        printf 'LOGS=%s\n' "$LOG_DIR"
-    else
-        printf 'E2E_RESULT=FAIL exit=%s\n' "$status"
-        printf 'LOGS=%s\n' "$LOG_DIR"
-    fi
-    if [ "$status" -eq 0 ] || [ "$E2E_KEEP" = 1 ]; then
-        printf 'WORK_DIR=%s\n' "$WORK_DIR"
-    fi
+    conclude_run "$status" || status=$?
     exit "$status"
 }
 trap cleanup EXIT

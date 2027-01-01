@@ -114,6 +114,13 @@ gates so a partially implemented contract cannot be mistaken for green.
 
 `--scenario all` (default) runs every scenario; `retention` runs last because it
 restarts Access with short lifetimes.
+`--scenario` accepts only the names in this table: `all` must appear alone,
+`pairing` and `agent-identity` each run alone, and unknown, empty or
+comma-malformed selections fail before any dry-run, build or service starts.
+A non-dry-run invocation that records no scenario results exits non-zero, and
+the results writer refuses to emit a passing `results.json` with zero
+scenarios. If `results.json` cannot be written, the run reports `FAIL` and
+exits non-zero instead of printing `E2E_RESULT=PASS`.
 
 ## What the harness asserts
 
