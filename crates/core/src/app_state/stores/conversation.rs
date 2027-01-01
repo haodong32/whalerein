@@ -1821,6 +1821,56 @@ impl ConversationStore {
         self.bump();
     }
 
+    /// Refresh sealed attachment handles on existing timeline items after a
+    /// history re-read yields freshly sealed handles for expired ones.
+    pub(crate) fn update_attachment_refs(
+        &mut self,
+        fresh: &std::collections::HashMap<String, String>,
+    ) -> bool {
+        if fresh.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for item in &mut self.timeline {
+            for block in &mut item.blocks {
+                match &mut block.payload {
+                    crate::app_state::snapshot::BlockPayload::Attachment {
+                        cache_key,
+                        reference,
+                        ..
+                    } => {
+                        let key = super::attachments::stable_attachment_key(cache_key, reference);
+                        if let Some(updated) = fresh.get(&key) {
+                            if !updated.is_empty() && reference != updated {
+                                *reference = updated.clone();
+                                changed = true;
+                            }
+                        }
+                    }
+                    crate::app_state::snapshot::BlockPayload::Tool { attachments, .. } => {
+                        for attachment in attachments.iter_mut() {
+                            let key = super::attachments::stable_attachment_key(
+                                &attachment.cache_key,
+                                &attachment.reference,
+                            );
+                            if let Some(updated) = fresh.get(&key) {
+                                if !updated.is_empty() && &attachment.reference != updated {
+                                    attachment.reference = updated.clone();
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if changed {
+            self.bump();
+        }
+        changed
+    }
+
     /// Validate the current draft payload before a submission starts.
     pub(crate) fn validate_draft_attachments(&self) -> Result<(), AppError> {
         validate_send_attachments(&self.draft_local_uploads, &self.draft_remote_refs)

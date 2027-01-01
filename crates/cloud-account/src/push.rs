@@ -353,7 +353,11 @@ async fn expect_no_content(response: reqwest::Response) -> Result<(), AccountErr
         Some("host_not_authorized") => AccountError::InvalidInput(
             "the host is not authorized for this push registration".into(),
         ),
-        Some("device_not_found" | "client_not_found") => AccountError::NotFound,
+        Some("device_revoked") => AccountError::NotFound,
+        // `device_not_found` / `client_not_found` can occur when push
+        // registration races ahead of pairing committing the client row. Keep
+        // it retryable instead of permanently discarding push for this install.
+        Some("device_not_found" | "client_not_found") => AccountError::DeviceNotRegistered,
         _ if status == StatusCode::UPGRADE_REQUIRED => AccountError::Protocol,
         _ if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN => {
             AccountError::Unauthorized

@@ -1240,7 +1240,11 @@ impl AccountClient {
                     state.push.registration_reconcile_hold = None;
                 }
             }
-            Err(error @ (AccountError::Timeout | AccountError::Unavailable)) => {
+            Err(
+                error @ (AccountError::Timeout
+                | AccountError::Unavailable
+                | AccountError::DeviceNotRegistered),
+            ) => {
                 state.push.registration_error = Some(sync_error_code(&error).to_owned());
             }
             Err(error @ (AccountError::Unauthorized | AccountError::SessionExpired)) => {
@@ -1311,7 +1315,11 @@ impl AccountClient {
                     state.push.live_activity_reconcile_hold = None;
                 }
             }
-            Err(error @ (AccountError::Timeout | AccountError::Unavailable)) => {
+            Err(
+                error @ (AccountError::Timeout
+                | AccountError::Unavailable
+                | AccountError::DeviceNotRegistered),
+            ) => {
                 state.push.live_activity_error = Some(sync_error_code(&error).to_owned());
             }
             Err(error @ (AccountError::Unauthorized | AccountError::SessionExpired)) => {
@@ -1343,6 +1351,7 @@ fn sync_error_code(error: &AccountError) -> &'static str {
         AccountError::Timeout => "timeout",
         AccountError::Protocol => "protocol",
         AccountError::NotFound => "rejected",
+        AccountError::DeviceNotRegistered => "device_not_registered",
         AccountError::InvalidInput(_) => "rejected",
         AccountError::Unavailable => "unavailable",
     }

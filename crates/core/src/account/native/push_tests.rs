@@ -842,6 +842,10 @@ async fn sync_error_codes_are_content_free() {
     assert_eq!(sync_error_code(&AccountError::Protocol), "protocol");
     assert_eq!(sync_error_code(&AccountError::NotFound), "rejected");
     assert_eq!(
+        sync_error_code(&AccountError::DeviceNotRegistered),
+        "device_not_registered"
+    );
+    assert_eq!(
         sync_error_code(&AccountError::InvalidInput("x".to_owned())),
         "rejected"
     );

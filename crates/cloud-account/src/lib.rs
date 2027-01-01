@@ -151,12 +151,21 @@ pub enum AccountError {
     /// The Cloud session already expired; the user should sign in again.
     #[error("account session has expired")]
     SessionExpired,
-    /// Cloud does not know the addressed device or session row.
+    /// Cloud does not know the addressed device or session row, or the device
+    /// installation was revoked.
     ///
     /// Repeating the request cannot create it: the caller must drop the local
     /// registration instead of retrying.
     #[error("account resource no longer exists")]
     NotFound,
+    /// Cloud has not committed this device's client installation row yet
+    /// (`404 device_not_found` / `client_not_found`).
+    ///
+    /// Unlike `NotFound` (`device_revoked`), this can occur during a
+    /// registration race before pairing finishes, so push sync keeps the
+    /// desired registration pending for retry instead of discarding it.
+    #[error("device installation is not registered yet")]
+    DeviceNotRegistered,
     /// Central answered with a contract this client cannot use.
     #[error("account service contract is incompatible")]
     Protocol,
@@ -174,7 +183,10 @@ pub enum AccountError {
 impl AccountError {
     /// Whether retrying the same call later can succeed.
     pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::Timeout | Self::Unavailable)
+        matches!(
+            self,
+            Self::Timeout | Self::Unavailable | Self::DeviceNotRegistered
+        )
     }
 }
 

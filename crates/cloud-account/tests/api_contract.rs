@@ -86,6 +86,7 @@ fn error_kind(error: &AccountError) -> &'static str {
         AccountError::Unauthorized => "unauthorized",
         AccountError::SessionExpired => "session_expired",
         AccountError::NotFound => "not_found",
+        AccountError::DeviceNotRegistered => "device_not_registered",
         AccountError::Protocol => "protocol",
         AccountError::Timeout => "timeout",
         AccountError::Unavailable => "unavailable",
@@ -131,7 +132,11 @@ fn session_states_render_and_decode_as_snake_case() {
 
 #[test]
 fn only_timeout_and_unavailable_are_retryable() {
-    for error in [AccountError::Timeout, AccountError::Unavailable] {
+    for error in [
+        AccountError::Timeout,
+        AccountError::Unavailable,
+        AccountError::DeviceNotRegistered,
+    ] {
         assert!(error.is_retryable(), "{error} should be retryable");
     }
     for error in [
@@ -966,5 +971,42 @@ async fn push_invalid_inputs_never_open_a_connection() {
             .await
             .is_err(),
         "invalid push input must not open a connection"
+    );
+}
+
+#[tokio::test]
+async fn push_404_distinguishes_registration_race_from_revocation() {
+    let reg = registration(&valid_device_token());
+
+    let (origin, _) = respond_once(
+        "404 Not Found",
+        "Content-Type: application/json\r\n",
+        br#"{"code":"device_not_found","error":"not registered yet"}"#.to_vec(),
+    )
+    .await;
+    let error = api(origin)
+        .put_push_token("session-bearer", "device_1", &reg)
+        .await
+        .expect_err("device_not_found must error");
+    assert_eq!(error_kind(&error), "device_not_registered");
+    assert!(
+        error.is_retryable(),
+        "device_not_found is a registration race and must stay retryable"
+    );
+
+    let (origin, _) = respond_once(
+        "404 Not Found",
+        "Content-Type: application/json\r\n",
+        br#"{"code":"device_revoked","error":"revoked"}"#.to_vec(),
+    )
+    .await;
+    let error = api(origin)
+        .put_push_token("session-bearer", "device_1", &reg)
+        .await
+        .expect_err("device_revoked must error");
+    assert_eq!(error_kind(&error), "not_found");
+    assert!(
+        !error.is_retryable(),
+        "device_revoked is terminal and must not retry"
     );
 }
