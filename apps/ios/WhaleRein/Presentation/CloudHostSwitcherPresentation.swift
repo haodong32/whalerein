@@ -52,7 +52,7 @@ struct CloudHostSwitcherPresentation: Equatable {
         }
         eligibleHosts = cloud.directory.state.hosts.filter { candidate in
             !pairedHostIds.contains(candidate.hostId)
-                && candidate.access == .eligible(online: true)
+                && CloudDirectoryRowPresentation.canConnect(candidate)
         }
     }
 

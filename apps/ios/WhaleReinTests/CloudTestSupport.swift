@@ -23,7 +23,10 @@ enum CloudTestFixtures {
     static func host(
         id: String = "host-a",
         access: String = "ready",
-        online: Bool = true
+        online: Bool = true,
+        displayState: CloudHostDisplayState? = nil,
+        displayedOnline: Bool? = nil,
+        canRemove: Bool? = nil
     ) -> CloudDirectoryHostEntry {
         let eligible = access == "none" || access == "absent" || access == "pending"
         return CloudDirectoryHostEntry(
@@ -41,9 +44,9 @@ enum CloudTestFixtures {
             pairingEligible: true,
             deviceAccess: access,
             access: classifiedAccess(for: access, enrolled: !eligible, online: online),
-            displayState: online ? .online : .offline,
-            displayedOnline: online,
-            canRemove: !online
+            displayState: displayState ?? (online ? .online : .offline),
+            displayedOnline: displayedOnline ?? online,
+            canRemove: canRemove ?? !online
         )
     }
 

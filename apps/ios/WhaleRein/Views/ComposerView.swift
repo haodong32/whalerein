@@ -12,6 +12,7 @@ struct ComposerView: View {
     @Binding var focused: Bool
     @Binding var attachExpanded: Bool
     @Binding var showsRemoteBrowser: Bool
+    @Binding var remoteBrowserSeedsDraftCards: Bool
     let intake: ComposerAttachmentIntake
 
     @State private var showsOptions = false
@@ -27,6 +28,7 @@ struct ComposerView: View {
         focused: Binding<Bool>,
         attachExpanded: Binding<Bool> = .constant(false),
         showsRemoteBrowser: Binding<Bool> = .constant(false),
+        remoteBrowserSeedsDraftCards: Binding<Bool> = .constant(false),
         intake: ComposerAttachmentIntake? = nil
     ) {
         self.bridge = bridge
@@ -36,6 +38,7 @@ struct ComposerView: View {
         self._focused = focused
         self._attachExpanded = attachExpanded
         self._showsRemoteBrowser = showsRemoteBrowser
+        self._remoteBrowserSeedsDraftCards = remoteBrowserSeedsDraftCards
         self.intake = intake ?? ComposerAttachmentIntake()
     }
 
@@ -119,7 +122,8 @@ struct ComposerView: View {
                 attachExpanded: $attachExpanded,
                 intake: intake,
                 previewingItem: $previewingItem,
-                showsRemoteBrowser: $showsRemoteBrowser
+                showsRemoteBrowser: $showsRemoteBrowser,
+                remoteBrowserSeedsDraftCards: $remoteBrowserSeedsDraftCards
             )
         }
         .onChange(of: queueCount) { _, count in
@@ -171,7 +175,11 @@ struct ComposerView: View {
             ComposerDraftPreviewSheet(item: item)
         }
         .sheet(isPresented: $showsRemoteBrowser) {
-            RemoteBrowserSheetView(bridge: bridge, mode: .multiSelectReference)
+            RemoteBrowserSheetView(
+                bridge: bridge,
+                mode: .multiSelectReference,
+                seedFromDraftCards: remoteBrowserSeedsDraftCards
+            )
         }
         .composerAttachmentPickers(
             intake,

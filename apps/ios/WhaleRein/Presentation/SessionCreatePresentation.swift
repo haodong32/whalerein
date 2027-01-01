@@ -15,6 +15,14 @@ enum SessionCreateDirectoryChoice: Equatable {
     case custom(String)
 }
 
+/// Which directory affordance the create sheet offers for its Host.
+enum SessionCreateDirectoryBrowseMode: Equatable {
+    /// The remote Host browser, available only while the Host is live.
+    case remoteBrowser
+    /// The plain custom-path sheet fallback for an offline/unknown Host.
+    case customPath
+}
+
 /// One selectable Agent in the create sheet.
 struct SessionCreateAgentOption: Identifiable, Equatable {
     let id: String
@@ -112,6 +120,29 @@ enum SessionCreatePresentation {
     }
 
     // MARK: - Directories
+
+    /// Browse mode for one already-projected Host connection status. A remote
+    /// Host browser needs a live Host; every non-online status keeps the plain
+    /// custom-path sheet fallback.
+    static func directoryBrowseMode(status: HostConnectionStatus) -> SessionCreateDirectoryBrowseMode {
+        status.isOnline ? .remoteBrowser : .customPath
+    }
+
+    /// Browse mode for the create sheet's Host. Uses the same authoritative
+    /// `hostStatus(for:fallbackOnline:)` projection as the session list and
+    /// Settings: a Host connection snapshot (including offline/error) wins over
+    /// the stale summary `online` flag; the list/Cloud flag is only the
+    /// pre-snapshot fallback.
+    static func directoryBrowseMode(
+        bridge: AppStateBridge?,
+        hostId: String
+    ) -> SessionCreateDirectoryBrowseMode {
+        guard let bridge else { return .customPath }
+        let fallbackOnline = bridge.host(hostId)?.online == true
+        return directoryBrowseMode(
+            status: bridge.hostStatus(for: hostId, fallbackOnline: fallbackOnline)
+        )
+    }
 
     /// Seed the create sheet's directory choice.
     ///
@@ -226,9 +257,16 @@ enum SessionCreatePresentation {
         )
     }
 
-    /// Load the Host's create support when the projection is not known yet.
+    /// Load or re-read the Host's create support unless the projection already
+    /// confirms this Host can create.
+    ///
+    /// `createSupportKnown` alone cannot gate this read: Core marks a failed
+    /// probe as known (`fail_create_agents`) and an empty Agent list is also a
+    /// known answer that can become available later. Every other state leaves
+    /// create unavailable, so the list refresh / create sheet re-issues the
+    /// same `LoadSessionCreateAgents` read Core already supports to recover it.
     static func loadCreateSupport(bridge: AppStateBridge, hostId: String) async {
-        guard !bridge.createSupportKnown(hostId: hostId) else { return }
+        guard !bridge.canCreateSession(hostId: hostId) else { return }
         await bridge.loadCreateSupport(hostId: hostId)
     }
 

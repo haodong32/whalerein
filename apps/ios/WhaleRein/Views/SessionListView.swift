@@ -145,7 +145,7 @@ struct SessionListView: View {
                     onSelectAgent: { chip in Task { await bridge.setSessionAgentFilter(chip.isAll ? nil : chip.id) } },
                     onOpenDirectory: { showsProjectsSheet = true },
                     onToggleArchived: { bridge.setShowsArchived(!bridge.showsArchived) },
-                    onRefresh: { Task { await onRefresh() } },
+                    onRefresh: { Task { await refreshList() } },
                     onAddHost: onAddHost,
                     onSettings: onSettings,
                     onCreate: { host, workspace in openCreateSheet(for: host.hostId, workspace: workspace) }
@@ -153,6 +153,7 @@ struct SessionListView: View {
             }
             .cloudDevicesSheet(cloud)
             .task(id: bridge.selectedHostId) { await prepare() }
+            .modifier(SessionListCreateSupportReconcileModifier(bridge: bridge, hostId: host?.hostId))
             .sheet(isPresented: $showsAgentsSheet) {
                 HostAgentsSheetView(
                     hostName: host?.displayName,
@@ -231,7 +232,7 @@ struct SessionListView: View {
                 onSelect: onSelect,
                 onDetails: onDetails,
                 onFork: onFork,
-                onRefresh: { Task { await onRefresh() } }
+                onRefresh: { Task { await refreshList() } }
             )
         }
         .listStyle(.insetGrouped)
@@ -247,7 +248,7 @@ struct SessionListView: View {
                     hostsPresentation: hostsPresentation,
                     overlay: sessionOverlay,
                     searchText: searchText,
-                    onRetry: { Task { await onRefresh() } },
+                    onRetry: { Task { await refreshList() } },
                     onCreate: { openCreateSheet(for: $0.hostId, workspace: selectedWorkspace) }
                 )
                 .padding(.top, SessionListPresentation.overlayTopClearance(
@@ -260,13 +261,13 @@ struct SessionListView: View {
                     bridge: bridge,
                     presentation: hostsPresentation,
                     onAddHost: onAddHost,
-                    onRetry: { Task { await onRefresh() } }
+                    onRetry: { Task { await refreshList() } }
                 )
             }
         }
         .modifier(SessionListSearchableModifier(isEnabled: hostsPresentation == .content, text: $searchText))
-        .refreshable { await onRefresh() }
-        .modifier(SessionListRefreshShortcutModifier(isEnabled: hostsPresentation == .content, onRefresh: onRefresh))
+        .refreshable { await refreshList() }
+        .modifier(SessionListRefreshShortcutModifier(isEnabled: hostsPresentation == .content, onRefresh: { await refreshList() }))
         .task(id: searchText) { await submitSearch() }
     }
 
@@ -286,10 +287,13 @@ struct SessionListView: View {
 
     private func prepare() async {
         guard let host else { return }
-        let needsSupport = !bridge.createSupportKnown(hostId: host.hostId) || bridge.agents(for: host.hostId).isEmpty
-        let needsRefresh = bridge.sessionHostId != host.hostId
-        async let support: Void = needsSupport ? bridge.loadCreateSupport(hostId: host.hostId) : ()
-        async let refresh: Void = needsRefresh ? onRefresh() : ()
+        async let support: Void = SessionCreatePresentation.loadCreateSupport(bridge: bridge, hostId: host.hostId)
+        async let refresh: Void = bridge.sessionHostId != host.hostId ? onRefresh() : ()
         _ = await (support, refresh)
+    }
+
+    /// Refresh the page and reconcile create support through the shared list coordinator.
+    private func refreshList() async {
+        await SessionListPresentation.refreshList(bridge: bridge, hostId: host?.hostId, refresh: onRefresh)
     }
 }

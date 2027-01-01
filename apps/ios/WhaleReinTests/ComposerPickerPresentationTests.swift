@@ -167,4 +167,110 @@ struct ComposerPickerPresentationTests {
                 .contains("MacBook Pro")
         )
     }
+
+    @Test func partialProviderFailuresLeadTheModelOptionsList() {
+        #expect(
+            ComposerModelOptionsPresentation.showsFailuresBeforeGroups(failureCount: 1),
+            "the partial-provider warning and Reload must stay above the model groups and disclosure footer"
+        )
+        #expect(!ComposerModelOptionsPresentation.showsFailuresBeforeGroups(failureCount: 0))
+    }
+}
+
+@Suite("Remote browser session seeding")
+@MainActor
+struct RemoteBrowserSessionSeedingTests {
+    private func waitUntil(
+        _ condition: @MainActor () -> Bool,
+        timeout: Duration = .seconds(2)
+    ) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return condition()
+    }
+
+    private let draftCardPath = "/Users/me/whalerein/README.md"
+
+    @Test("mention browse from the @ footer starts empty and leaves existing draft cards untouched")
+    func mentionBrowseStartsEmptyAndKeepsDraftCards() async throws {
+        let bridge = try AppStateBridge.scenario("picker.draft-mixed-attachments")
+        let draftPaths = bridge.conversation?.draftRemoteRefs.map(\.fullPath) ?? []
+        #expect(draftPaths == [draftCardPath], "scenario must carry an existing remote attachment card")
+
+        // The @ completion footer's "Browse <Host>…" action.
+        bridge.openRemoteBrowserForSession(mode: .multiSelectReference)
+        let opened = await waitUntil {
+            guard let presentation = bridge.remoteBrowserPresentation else { return false }
+            return presentation.hostId == "host-local" && !presentation.entries.isEmpty
+        }
+        #expect(opened, "the remote browser must open and load the Host workspace")
+        let presentation = try #require(bridge.remoteBrowserPresentation)
+
+        #expect(presentation.selectedPaths.isEmpty, "mention browse must not seed existing attachment cards")
+        #expect(
+            bridge.conversation?.draftRemoteRefs.map(\.fullPath) == draftPaths,
+            "opening mention browse must leave existing cards untouched"
+        )
+    }
+
+    @Test("Host Files from + keeps existing draft cards preselected")
+    func hostFilesSeedsDraftCards() async throws {
+        let bridge = try AppStateBridge.scenario("picker.draft-mixed-attachments")
+        let draftPaths = bridge.conversation?.draftRemoteRefs.map(\.fullPath) ?? []
+        #expect(draftPaths == [draftCardPath])
+
+        // The composer `+` → Host Files action.
+        bridge.openRemoteBrowserForSession(
+            mode: .multiSelectReference,
+            seedFromDraftCards: true
+        )
+        let opened = await waitUntil {
+            guard let presentation = bridge.remoteBrowserPresentation else { return false }
+            return presentation.hostId == "host-local" && !presentation.entries.isEmpty
+        }
+        #expect(opened, "the remote browser must open and load the Host workspace")
+        let presentation = try #require(bridge.remoteBrowserPresentation)
+
+        #expect(presentation.selectedPaths == draftPaths.sorted(), "Host Files must keep existing cards selected")
+        #expect(bridge.conversation?.draftRemoteRefs.map(\.fullPath) == draftPaths)
+    }
+
+    @Test("empty confirm is allowed only when the browser was seeded with draft cards")
+    func emptyConfirmDerivesFromActualSeed() {
+        let draftPaths = [draftCardPath]
+        let hostFilesSeed = RemoteBrowserSeed.paths(
+            draftRemotePaths: draftPaths,
+            mode: .multiSelectReference,
+            seedFromDraftCards: true
+        )
+        #expect(hostFilesSeed == draftPaths)
+        #expect(RemoteBrowserSeed.allowsEmptyConfirm(seedPaths: hostFilesSeed))
+
+        let mentionSeed = RemoteBrowserSeed.paths(
+            draftRemotePaths: draftPaths,
+            mode: .multiSelectReference,
+            seedFromDraftCards: false
+        )
+        #expect(mentionSeed.isEmpty)
+        #expect(!RemoteBrowserSeed.allowsEmptyConfirm(seedPaths: mentionSeed))
+
+        // Single-directory browsing and a first-time Host Files open with no
+        // cards never seed a replaceable selection.
+        let directorySeed = RemoteBrowserSeed.paths(
+            draftRemotePaths: draftPaths,
+            mode: .singleDirectory,
+            seedFromDraftCards: true
+        )
+        #expect(directorySeed.isEmpty)
+        #expect(!RemoteBrowserSeed.allowsEmptyConfirm(seedPaths: directorySeed))
+        let emptyHostFilesSeed = RemoteBrowserSeed.paths(
+            draftRemotePaths: [],
+            mode: .multiSelectReference,
+            seedFromDraftCards: true
+        )
+        #expect(!RemoteBrowserSeed.allowsEmptyConfirm(seedPaths: emptyHostFilesSeed))
+    }
 }

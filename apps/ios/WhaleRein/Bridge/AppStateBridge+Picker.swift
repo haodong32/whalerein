@@ -163,17 +163,27 @@ extension AppStateBridge {
         )))
     }
 
-    /// Opens the browser for the open conversation: the workspace roots the
-    /// `@` picker and the current draft remote references seed the selection.
-    func openRemoteBrowserForSession(mode: RemoteBrowserMode) {
+    /// Opens the browser for the open conversation.
+    ///
+    /// `+` → Host Files passes `seedFromDraftCards: true` so existing remote
+    /// attachment cards are preselected for management. The `@` completion
+    /// footer's "Browse <Host>…" keeps the default `false` so mention browse
+    /// starts empty and never re-emits old cards as duplicate inline mentions.
+    func openRemoteBrowserForSession(
+        mode: RemoteBrowserMode,
+        seedFromDraftCards: Bool = false
+    ) {
         guard let session = conversation?.session else { return }
+        let draftPaths = conversation?.draftRemoteRefs.map(\.fullPath) ?? []
         openRemoteBrowser(
             hostId: session.hostId,
             mode: mode,
             workspacePath: openSessionWorkspace,
-            initialSelectedPaths: mode == .multiSelectReference
-                ? (conversation?.draftRemoteRefs.map(\.fullPath) ?? [])
-                : []
+            initialSelectedPaths: RemoteBrowserSeed.paths(
+                draftRemotePaths: draftPaths,
+                mode: mode,
+                seedFromDraftCards: seedFromDraftCards
+            )
         )
     }
 

@@ -376,4 +376,122 @@ struct SessionCreateFlowTests {
         #expect(retained == nil)
         #expect(runtime.notice == nil)
     }
+
+    // MARK: - Create support recovery (BUG-009)
+
+    /// Publish the exact `SessionManagementSnapshot` shape Core commits when
+    /// `LoadSessionCreateAgents` fails (`fail_create_agents`) or answers with
+    /// no create-capable Agents (`apply_create_agents(empty)`). The scenario
+    /// backend always answers create-agent reads, so the already-published
+    /// failure/empty projection is injected at Core's live revision through
+    /// the bridge's existing projection seam; Core's next commit advances past
+    /// it, so a real retry reaches `begin_agents` and publishes fresh Agents.
+    private func injectCreateSupportUnavailable(
+        _ bridge: AppStateBridge,
+        hostId: String,
+        failed: Bool
+    ) throws {
+        let current = try #require(bridge.sessionManagement)
+        var snapshot = current
+        snapshot.agents = []
+        snapshot.agentsHostId = hostId
+        snapshot.agentsStatus = failed ? .failed : .ready
+        let error: AppError? = failed ? AppError(code: .hostOffline, retryable: true) : nil
+        snapshot.agentsError = error
+        snapshot.createSupported = false
+        snapshot.createSupportedKnown = true
+        snapshot.createSupportedError = error
+        snapshot.canCreate = false
+        bridge.apply(.sessionManagement(snapshot))
+    }
+
+    private func createSupportLoadCounter(_ bridge: AppStateBridge) -> () -> Int {
+        var loads = 0
+        bridge.actionObserver = { action in
+            if case .loadSessionCreateAgents = action { loads += 1 }
+        }
+        return { loads }
+    }
+
+    @Test("a failed create-support probe is retried and restores create")
+    func failedCreateSupportProbeRecoversOnReload() async throws {
+        let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
+        let hostId = try #require(bridge.shell?.hosts.first?.hostId)
+        await bridge.loadSessions(hostId: hostId)
+        try injectCreateSupportUnavailable(bridge, hostId: hostId, failed: true)
+
+        #expect(bridge.createSupportKnown(hostId: hostId), "Core marks a failed probe as known")
+        #expect(!bridge.canCreateSession(hostId: hostId))
+        #expect(bridge.agents(for: hostId).isEmpty)
+        // The list itself is healthy and shows the Host's online Agent, so the
+        // create-support read is the only stale half of the projection.
+        let catalogHasOnlineAgent = bridge.sessionAgents(forHost: hostId).contains(where: \.isOnline)
+        #expect(catalogHasOnlineAgent)
+        let loads = createSupportLoadCounter(bridge)
+
+        await SessionCreatePresentation.loadCreateSupport(bridge: bridge, hostId: hostId)
+
+        #expect(loads() == 1, "a failed create-support probe must be re-read instead of trusted forever")
+        #expect(bridge.canCreateSession(hostId: hostId))
+        #expect(bridge.agents(for: hostId).map(\.agentId) == ["agent-1"])
+        #expect(bridge.sessionManagement?.agentsStatus == .ready)
+        #expect(bridge.sessionManagement?.createSupportedError == nil)
+    }
+
+    @Test("an empty create-agent probe is reconciled once the catalog exposes an online Agent")
+    func emptyCreateSupportProbeRecoversWhenAgentAvailable() async throws {
+        let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
+        let hostId = try #require(bridge.shell?.hosts.first?.hostId)
+        await bridge.loadSessions(hostId: hostId)
+        // Zero Agents at first probe, then an Agent becomes available on the
+        // Host and the session list's catalog carries it.
+        try injectCreateSupportUnavailable(bridge, hostId: hostId, failed: false)
+
+        #expect(bridge.createSupportKnown(hostId: hostId))
+        #expect(!bridge.canCreateSession(hostId: hostId))
+        let catalogHasOnlineAgent = bridge.sessionAgents(forHost: hostId).contains(where: \.isOnline)
+        #expect(catalogHasOnlineAgent)
+        let loads = createSupportLoadCounter(bridge)
+
+        await SessionCreatePresentation.loadCreateSupport(bridge: bridge, hostId: hostId)
+
+        #expect(loads() == 1)
+        #expect(bridge.canCreateSession(hostId: hostId))
+        #expect(bridge.sessionManagement?.createSupported == true)
+    }
+
+    @Test("opening the create sheet retries a failed create-support probe")
+    func createSheetLoadRetriesFailedSupport() async throws {
+        let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
+        let hostId = try #require(bridge.shell?.hosts.first?.hostId)
+        await bridge.loadSessions(hostId: hostId)
+        try injectCreateSupportUnavailable(bridge, hostId: hostId, failed: true)
+        let loads = createSupportLoadCounter(bridge)
+        let view = SessionCreateView(
+            hostId: hostId,
+            bridge: bridge,
+            openConversation: { _, _ in }
+        )
+
+        await view.loadSupportIfNeeded()
+
+        #expect(loads() == 1)
+        #expect(bridge.canCreateSession(hostId: hostId))
+        #expect(view.effectiveAgentId == "agent-1")
+    }
+
+    @Test("a confirmed create projection is not re-probed on every refresh")
+    func confirmedCreateSupportIsNotReloaded() async throws {
+        let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
+        let hostId = try #require(bridge.shell?.hosts.first?.hostId)
+        await bridge.loadSessions(hostId: hostId)
+        await bridge.loadCreateSupport(hostId: hostId)
+        #expect(bridge.canCreateSession(hostId: hostId))
+        let loads = createSupportLoadCounter(bridge)
+
+        await SessionCreatePresentation.loadCreateSupport(bridge: bridge, hostId: hostId)
+
+        #expect(loads() == 0, "a healthy create projection must not issue an extra Host read")
+        #expect(bridge.canCreateSession(hostId: hostId))
+    }
 }

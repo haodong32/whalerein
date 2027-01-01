@@ -202,8 +202,9 @@ struct CloudDirectoryView: View {
             .filter { $0.value > 1 }
             .keys
         )
-        let onlineHosts = hosts.filter(\.online)
-        let offlineHosts = hosts.filter { !$0.online }
+        let sections = CloudDirectoryRowPresentation.sections(hosts)
+        let onlineHosts = sections.online
+        let offlineHosts = sections.offline
 
         return List {
             if cloud.logoutPending {

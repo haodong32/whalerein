@@ -31,6 +31,12 @@ enum SessionListHostsPresentation: Equatable {
     case noHosts
 }
 
+/// Actions offered by the confirmed healthy-empty session overlay.
+enum SessionEmptyAction: Equatable {
+    case create
+    case retry
+}
+
 /// Rules for the root session list overlays and header layout.
 enum SessionListPresentation {
     /// True when the content page must keep the list surface instead of
@@ -159,21 +165,44 @@ enum WorkspaceAppearance {
         }
     }
 
-    /// Compute the Top-N Workspace Rail slice, promoting a cold selected
-    /// workspace to index 0 while preserving the total rail cap.
+    /// Compute the Top-N Workspace Rail slice.
+    ///
+    /// Pinned workspaces keep guaranteed slots up to the rail cap; the cap
+    /// grows from `defaultRailLimit` to fit every pinned workspace and every
+    /// active unpinned workspace, up to `maxPinnedRailLimit`. When the cap
+    /// cannot hold them all, pins win the available slots (highest-ranked
+    /// first), then active unpinned workspaces by rank/recency, then recent
+    /// workspaces. The chosen slice is rendered in the documented activity
+    /// order: active > pinned > recent.
+    ///
+    /// A cold selected workspace is promoted to index 0 while preserving the
+    /// total rail cap. Promotion evicts a non-pinned slot first and drops a
+    /// pinned slot only when every slot is pinned.
     nonisolated static func railSlice(
         from workspaces: [WorkspaceSummaryView],
         selectedCwd: String?,
         pinnedCwds: Set<String>
     ) -> WorkspaceRailSlice {
         let rankedAll = ranked(workspaces, pinnedCwds: pinnedCwds)
-        let pinnedCount = rankedAll.filter { pinnedCwds.contains($0.cwd) }.count
-        let limit = min(maxPinnedRailLimit, max(defaultRailLimit, pinnedCount))
+        let pinned = rankedAll.filter { pinnedCwds.contains($0.cwd) }
+        let activeUnpinned = rankedAll.filter {
+            !pinnedCwds.contains($0.cwd) && $0.activeCount > 0
+        }
+        let limit = min(
+            maxPinnedRailLimit,
+            max(defaultRailLimit, pinned.count + activeUnpinned.count)
+        )
         let showsAnchor = rankedAll.count > limit
-        let top = Array(rankedAll.prefix(limit))
+        // Reserve slots for pinned workspaces first, then active unpinned
+        // workspaces, then fill the rest from the overall ranked order.
+        var pickedCwds: Set<String> = []
+        for candidate in pinned + activeUnpinned + rankedAll where pickedCwds.count < limit {
+            pickedCwds.insert(candidate.cwd)
+        }
+        let top = rankedAll.filter { pickedCwds.contains($0.cwd) }
         guard let selectedCwd,
               let selected = rankedAll.first(where: { $0.cwd == selectedCwd }),
-              !top.contains(where: { $0.cwd == selectedCwd })
+              !pickedCwds.contains(selectedCwd)
         else {
             return WorkspaceRailSlice(
                 totalCount: rankedAll.count,
@@ -183,11 +212,19 @@ enum WorkspaceAppearance {
                 coldSelectedCwd: nil
             )
         }
+        var retained = top
+        if retained.count >= limit {
+            if let unpinnedIndex = retained.lastIndex(where: { !pinnedCwds.contains($0.cwd) }) {
+                retained.remove(at: unpinnedIndex)
+            } else {
+                retained.removeLast()
+            }
+        }
         return WorkspaceRailSlice(
             totalCount: rankedAll.count,
             railLimit: limit,
             showsDirectoryAnchor: showsAnchor,
-            displayed: [selected] + top.prefix(max(0, limit - 1)),
+            displayed: [selected] + retained,
             coldSelectedCwd: selected.cwd
         )
     }
@@ -213,13 +250,13 @@ enum WorkspaceAppearance {
         return matched
     }
 
-    /// Compact disambiguated path showing the last two components (e.g.
-    /// `.../workspace/whalerein`) so worktrees and similarly named folders stay
-    /// distinguishable on narrow screens.
-    nonisolated static func shortPath(_ raw: String) -> String {
-        let parts = raw.split(whereSeparator: { $0 == "/" || $0 == "\\" })
-        guard parts.count > 2 else { return raw }
-        return ".../\(parts[parts.count - 2])/\(parts[parts.count - 1])"
+    /// Subtitle label for a workspace row in the Projects directory sheet.
+    ///
+    /// The row renders this label with one middle truncation over the full
+    /// cwd; pre-shortening here would stack a second ellipsis on top of the
+    /// first and shatter the parent folder that distinguishes worktrees.
+    nonisolated static func projectsPathLabel(_ raw: String) -> String {
+        raw
     }
 
     private nonisolated static func priorityRank(
@@ -247,6 +284,39 @@ enum WorkspacePinStorage {
 }
 
 extension SessionListPresentation {
+    /// Actions the healthy-empty session overlay offers. `Retry` is a failure /
+    /// offline recovery action, not a next step for a confirmed healthy empty
+    /// list; an online Host offers creation when create support is ready.
+    nonisolated static func emptyStateActions(
+        hostIsOnline: Bool,
+        canCreateSession: Bool
+    ) -> [SessionEmptyAction] {
+        guard hostIsOnline else { return [.retry] }
+        if canCreateSession { return [.create] }
+        return []
+    }
+
+    /// Refresh the visible Host's session page and reconcile its create support
+    /// together. Every list retry surface funnels through here, so a failed or
+    /// empty create-support probe is re-read alongside the page it belongs to.
+    @MainActor
+    static func refreshList(
+        bridge: AppStateBridge,
+        hostId: String?,
+        refresh: () async -> Void
+    ) async {
+        guard let hostId else {
+            await refresh()
+            return
+        }
+        async let listRefresh: Void = refresh()
+        async let supportRefresh: Void = SessionCreatePresentation.loadCreateSupport(
+            bridge: bridge,
+            hostId: hostId
+        )
+        _ = await (listRefresh, supportRefresh)
+    }
+
     /// Classify the Host-load strip. An empty list is only authoritative after
     /// a successful load; `.idle`/`.loading` stay loading and a failed load
     /// reports the failure rather than claiming the account has no Hosts.
@@ -311,6 +381,23 @@ extension SessionListPresentation {
             case nil:
                 if isSearching { return .searchEmpty }
                 return filterActive ? .filteredEmpty : .content
+            }
+        }
+    }
+}
+
+/// Re-reads an unavailable create-support projection whenever the loaded
+/// Host's Agent catalog changes (for example an Agent is enabled later or
+/// comes back online), so Create follows the catalog without a relaunch.
+struct SessionListCreateSupportReconcileModifier: ViewModifier {
+    let bridge: AppStateBridge
+    let hostId: String?
+
+    func body(content: Content) -> some View {
+        content.onChange(of: bridge.sessionAgents) { _, _ in
+            guard let hostId, bridge.sessionHostId == hostId else { return }
+            Task {
+                await SessionCreatePresentation.loadCreateSupport(bridge: bridge, hostId: hostId)
             }
         }
     }

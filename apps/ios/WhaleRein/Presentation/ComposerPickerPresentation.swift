@@ -171,3 +171,40 @@ enum AppCompletionItemKindPresentation: Equatable {
     case remoteFile
     case remoteDirectory
 }
+
+/// Shell seed policy for the composer's remote Host file browser.
+///
+/// The two entry points have different commit contracts in Core:
+/// `+` → Host Files manages the draft's remote attachment cards, so the browser
+/// opens with those cards selected and confirming an empty selection clears
+/// them; the `@` completion footer's "Browse <Host>…" only inserts the picked
+/// mentions at the caret, so it must start empty and must never treat existing
+/// cards as part of the mention insertion.
+enum RemoteBrowserSeed {
+    /// Paths Core should seed into the browser's selection for this entry.
+    static func paths(
+        draftRemotePaths: [String],
+        mode: RemoteBrowserMode,
+        seedFromDraftCards: Bool
+    ) -> [String] {
+        guard seedFromDraftCards, mode == .multiSelectReference else { return [] }
+        return draftRemotePaths
+    }
+
+    /// Empty confirm is allowed only when the browser was actually seeded with
+    /// existing cards (the `+` → Host Files replacement contract).
+    static func allowsEmptyConfirm(seedPaths: [String]) -> Bool {
+        !seedPaths.isEmpty
+    }
+}
+
+/// Section-order policy for the composer model-options sheet.
+enum ComposerModelOptionsPresentation {
+    /// Partial provider failures are shown before the provider/model groups so
+    /// the warning and its Reload action stay readable above the fold in the
+    /// medium-detent sheet. The default-effect disclosure footer stays on the
+    /// last provider group and remains reachable by scrolling.
+    static func showsFailuresBeforeGroups(failureCount: Int) -> Bool {
+        failureCount > 0
+    }
+}

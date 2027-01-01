@@ -103,14 +103,7 @@ struct CloudDirectoryHostRow: View {
     }
 
     private var canActivate: Bool {
-        switch host.access {
-        case .authorized:
-            return true
-        case .eligible(let online):
-            return online
-        case .unavailable:
-            return false
-        }
+        CloudDirectoryRowPresentation.canActivate(host)
     }
 
     private var isActivationDisabled: Bool {
@@ -127,7 +120,7 @@ struct CloudDirectoryHostRow: View {
         switch host.access {
         case .authorized:
             cloud.directory.openHost(host)
-        case .eligible(let online) where online:
+        case .eligible where CloudDirectoryRowPresentation.canConnect(host):
             Task { await cloud.directory.connect(host) }
         case .eligible, .unavailable:
             break

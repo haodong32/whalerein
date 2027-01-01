@@ -216,7 +216,11 @@ final class CloudSignInModel {
             guard stillCurrent() else { return }
             transientPhase = nil
             if reconcileAccountReset() { return }
-            guard projection.phase != .signedIn else { return }
+            // A retained signed-in account survives a transient status-read
+            // failure; surface the typed error on the directory surface so an
+            // empty directory cannot sit on an endless spinner with no request
+            // in flight. A manual refresh (or the next verified restore)
+            // clears it.
             errorCode = Self.code(for: error)
         }
     }

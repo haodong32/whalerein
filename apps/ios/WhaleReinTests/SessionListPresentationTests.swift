@@ -163,10 +163,10 @@ struct SessionListPresentationTests {
             #expect(merged[0].latestUpdatedAtUnixMs == 2_000)
         }
         #expect(WorkspaceAppearance.deduplicatedByCwd([]).isEmpty)
-        #expect(WorkspaceAppearance.shortPath("/Volumes/dev/workspace/whalerein") == ".../workspace/whalerein")
-        #expect(WorkspaceAppearance.shortPath("/work/alpha") == "/work/alpha")
-        #expect(WorkspaceAppearance.shortPath(#"C:\Users\dev\repo"#) == ".../dev/repo")
-        #expect(WorkspaceAppearance.shortPath("/") == "/")
+        #expect(WorkspaceAppearance.projectsPathLabel("/Volumes/dev/workspace/whalerein") == "/Volumes/dev/workspace/whalerein")
+        #expect(WorkspaceAppearance.projectsPathLabel("/work/alpha") == "/work/alpha")
+        #expect(WorkspaceAppearance.projectsPathLabel(#"C:\Users\dev\repo"#) == #"C:\Users\dev\repo"#)
+        #expect(WorkspaceAppearance.projectsPathLabel("/") == "/")
     }
 
     @Test("workspace pin storage round-trips deterministically")
@@ -249,6 +249,130 @@ struct SessionListPresentationTests {
         ])
         #expect(WorkspaceAppearance.matching(workspaces, query: "worktrees alpha").isEmpty)
         #expect(WorkspaceAppearance.matching(workspaces, query: "   ").isEmpty)
+    }
+
+    // MARK: - Workspace rail pin slots (BUG-010)
+
+    private func railWorkspaces(active: Set<Int> = [], count: Int = 12) -> [WorkspaceSummaryView] {
+        (1...count).map { index in
+            WorkspaceSummaryView(
+                cwd: "/work/p\(String(format: "%02d", index))",
+                name: "p\(String(format: "%02d", index))",
+                instanceId: "agent-1",
+                sessionCount: 1,
+                activeCount: active.contains(index) ? 1 : 0,
+                latestUpdatedAtUnixMs: Int64(1000 - index)
+            )
+        }
+    }
+
+    private func railCwds(_ indices: ClosedRange<Int>) -> Set<String> {
+        Set(indices.map { "/work/p\(String(format: "%02d", $0))" })
+    }
+
+    private func railCwd(_ index: Int) -> String {
+        "/work/p\(String(format: "%02d", index))"
+    }
+
+    @Test("five pins plus an active unpinned workspace keeps every pinned pill in the rail")
+    func railSliceKeepsPinsWhenActiveUnpinnedWouldFillCap() {
+        let slice = WorkspaceAppearance.railSlice(
+            from: railWorkspaces(active: [6], count: 6),
+            selectedCwd: nil,
+            pinnedCwds: railCwds(1...5)
+        )
+        // Pins get guaranteed slots; the active unpinned workspace takes the
+        // remaining slot under the raised cap instead of evicting a pin.
+        #expect(slice.railLimit == 6)
+        #expect(slice.displayed.map(\.cwd) == [
+            railCwd(6),
+            railCwd(1), railCwd(2), railCwd(3), railCwd(4), railCwd(5),
+        ])
+        #expect(!slice.showsDirectoryAnchor)
+    }
+
+    @Test("one pin plus five active unpinned workspaces keeps the pin in the rail")
+    func railSliceKeepsSinglePinAmongManyActive() {
+        let slice = WorkspaceAppearance.railSlice(
+            from: railWorkspaces(active: [1, 2, 3, 4, 6], count: 6),
+            selectedCwd: nil,
+            pinnedCwds: [railCwd(5)]
+        )
+        // Active workspaces stay in display order ahead of the idle pin, and
+        // the cap grows so neither the pin nor an active workspace is dropped.
+        #expect(slice.railLimit == 6)
+        #expect(slice.displayed.map(\.cwd) == [
+            railCwd(1), railCwd(2), railCwd(3), railCwd(4), railCwd(6), railCwd(5),
+        ])
+        #expect(!slice.showsDirectoryAnchor)
+    }
+
+    @Test("pins filling the cap are all kept and evict the active unpinned workspace")
+    func railSlicePinsAtCapKeepPinnedSlots() {
+        let atCap = WorkspaceAppearance.railSlice(
+            from: railWorkspaces(active: [11], count: 11),
+            selectedCwd: nil,
+            pinnedCwds: railCwds(1...10)
+        )
+        #expect(atCap.railLimit == 10)
+        #expect(atCap.displayed.map(\.cwd) == (1...10).map(railCwd))
+        #expect(atCap.showsDirectoryAnchor)
+
+        // More pins than the cap: only the highest-ranked (most recent) pins
+        // fit, and the cap is fully reserved for them.
+        let overCap = WorkspaceAppearance.railSlice(
+            from: railWorkspaces(active: [13], count: 13),
+            selectedCwd: nil,
+            pinnedCwds: railCwds(1...12)
+        )
+        #expect(overCap.railLimit == 10)
+        #expect(overCap.displayed.map(\.cwd) == (1...10).map(railCwd))
+        #expect(overCap.showsDirectoryAnchor)
+    }
+
+    @Test("without active workspaces pins still lead and recency fills the default rail")
+    func railSliceWithoutActiveKeepsPinOrderAndRecentFill() {
+        let slice = WorkspaceAppearance.railSlice(
+            from: railWorkspaces(count: 8),
+            selectedCwd: nil,
+            pinnedCwds: [railCwd(7), railCwd(2), railCwd(5)]
+        )
+        #expect(slice.railLimit == 5)
+        #expect(slice.displayed.map(\.cwd) == [
+            railCwd(2), railCwd(5), railCwd(7), railCwd(1), railCwd(3),
+        ])
+        #expect(slice.showsDirectoryAnchor)
+    }
+
+    @Test("cold-selection promotion evicts an unpinned slot before any pinned workspace")
+    func railSliceColdSelectionPreservesPinnedSlots() {
+        let slice = WorkspaceAppearance.railSlice(
+            from: railWorkspaces(active: [6], count: 12),
+            selectedCwd: railCwd(12),
+            pinnedCwds: railCwds(1...5)
+        )
+        #expect(slice.railLimit == 6)
+        #expect(slice.coldSelectedCwd == railCwd(12))
+        #expect(slice.displayed.map(\.cwd) == [
+            railCwd(12),
+            railCwd(1), railCwd(2), railCwd(3), railCwd(4), railCwd(5),
+        ])
+    }
+
+    @Test("cold selection at a fully pinned cap drops only the lowest-ranked pin")
+    func railSliceColdSelectionAtFullyPinnedCap() {
+        let slice = WorkspaceAppearance.railSlice(
+            from: railWorkspaces(count: 11),
+            selectedCwd: railCwd(11),
+            pinnedCwds: railCwds(1...10)
+        )
+        #expect(slice.railLimit == 10)
+        #expect(slice.coldSelectedCwd == railCwd(11))
+        #expect(slice.displayed.map(\.cwd) == [
+            railCwd(11),
+            railCwd(1), railCwd(2), railCwd(3), railCwd(4),
+            railCwd(5), railCwd(6), railCwd(7), railCwd(8), railCwd(9),
+        ])
     }
 
     @Test("host display title trims .local suffix safely and clearance accounts for active agent chip")
@@ -384,6 +508,141 @@ struct SessionListPresentationTests {
             filterActive: filterActive,
             isSearching: isSearching,
             hasInlineError: hasInlineError
+        )
+    }
+}
+
+/// S5 / BUG-107: the Projects sheet must not pre-shorten a cwd and then
+/// truncate it a second time in the compressed row. The label helper returns
+/// the full path so SwiftUI owns exactly one truncation layer.
+@Suite("Projects sheet path labels")
+struct ProjectsPathLabelTests {
+    @Test("long and nested POSIX cwds keep their full parent and leaf")
+    func fullPosixPathsStayIntact() {
+        let cases = [
+            "/Volumes/dev/workspace/whalerein",
+            "/Volumes/dev/worktrees/ios-sim-pool",
+            "/Volumes/dev/worktrees/worktree-a",
+            "/Volumes/dev/worktrees/worktree-b",
+            "/work/services/billing-api",
+            "/work/services/nested/deep/service",
+        ]
+        for raw in cases {
+            let label = WorkspaceAppearance.projectsPathLabel(raw)
+            #expect(label == raw, "no pre-truncation for \(raw)")
+            #expect(!label.contains("..."), "ASCII ellipsis must not be pre-baked into \(label)")
+            #expect(!label.contains("…"), "Unicode ellipsis must not be pre-baked into \(label)")
+        }
+    }
+
+    @Test("worktree siblings and nested service paths remain distinguishable")
+    func worktreesAndNestedServicesStayDistinguishable() {
+        let worktreeA = WorkspaceAppearance.projectsPathLabel("/Volumes/dev/worktrees/worktree-a")
+        let worktreeB = WorkspaceAppearance.projectsPathLabel("/Volumes/dev/worktrees/worktree-b")
+        #expect(worktreeA != worktreeB)
+        #expect(worktreeA.hasSuffix("/worktrees/worktree-a"))
+        #expect(worktreeB.hasSuffix("/worktrees/worktree-b"))
+
+        let billing = WorkspaceAppearance.projectsPathLabel("/work/services/billing-api")
+        let design = WorkspaceAppearance.projectsPathLabel("/work/design-system")
+        let nested = WorkspaceAppearance.projectsPathLabel("/work/services/nested/deep/service")
+        #expect(billing.hasSuffix("/services/billing-api"))
+        #expect(design.hasSuffix("/design-system"))
+        #expect(nested.hasSuffix("/services/nested/deep/service"))
+        #expect(Set([billing, design, nested]).count == 3)
+    }
+
+    @Test("short paths, roots, Windows drives and UNC paths pass through unchanged")
+    func shortAndForeignPathsPassThrough() {
+        let cases: [(String, String)] = [
+            ("/work/alpha", "/work/alpha"),
+            ("/work", "/work"),
+            ("/", "/"),
+            (#"C:\Users\dev\repo"#, #"C:\Users\dev\repo"#),
+            (#"C:\"#, #"C:\"#),
+            (#"C:\work\deep\service"#, #"C:\work\deep\service"#),
+            (#"\\fileserver\share\team\repo"#, #"\\fileserver\share\team\repo"#),
+            ("", ""),
+        ]
+        for (raw, expected) in cases {
+            #expect(WorkspaceAppearance.projectsPathLabel(raw) == expected, "\(raw)")
+        }
+    }
+}
+
+/// S6 / BUG-108: a healthy, confirmed-empty session list is not a failure.
+/// Retry belongs to offline/unknown Hosts; an online Host offers creation when
+/// create support is ready and no failure-styled main action otherwise.
+@Suite("Session empty state actions")
+@MainActor
+struct SessionEmptyStateActionTests {
+    @Test("healthy online empty list offers only New Session when creation is available")
+    func healthyEmptyOffersOnlyCreation() {
+        let actions = SessionListPresentation.emptyStateActions(
+            hostIsOnline: true,
+            canCreateSession: true
+        )
+        #expect(actions == [.create])
+        #expect(!actions.contains(.retry))
+    }
+
+    @Test("healthy online empty list without create support does not promote Retry")
+    func healthyEmptyWithoutCreateHasNoRetry() {
+        let actions = SessionListPresentation.emptyStateActions(
+            hostIsOnline: true,
+            canCreateSession: false
+        )
+        #expect(actions.isEmpty)
+        #expect(!actions.contains(.retry))
+    }
+
+    @Test("an offline or unknown Host keeps Retry as the empty-list recovery action")
+    func offlineEmptyKeepsRetry() {
+        #expect(
+            SessionListPresentation.emptyStateActions(
+                hostIsOnline: false,
+                canCreateSession: true
+            ) == [.retry]
+        )
+        #expect(
+            SessionListPresentation.emptyStateActions(
+                hostIsOnline: false,
+                canCreateSession: false
+            ) == [.retry]
+        )
+    }
+
+    @Test("only a confirmed empty result maps to the healthy empty overlay; failures keep their own state")
+    func stateMatrixSeparatesHealthyEmptyFromFailure() {
+        #expect(
+            SessionListPresentation.sessionOverlayState(
+                displayState: .empty,
+                emptyReason: nil,
+                visibleRowCount: 0,
+                filterActive: false,
+                isSearching: false,
+                hasInlineError: false
+            ) == .empty
+        )
+        #expect(
+            SessionListPresentation.sessionOverlayState(
+                displayState: .failed,
+                emptyReason: nil,
+                visibleRowCount: 0,
+                filterActive: false,
+                isSearching: false,
+                hasInlineError: false
+            ) == .failed
+        )
+        #expect(
+            SessionListPresentation.sessionOverlayState(
+                displayState: .empty,
+                emptyReason: .noEnabledAgents,
+                visibleRowCount: 0,
+                filterActive: false,
+                isSearching: false,
+                hasInlineError: false
+            ) == .noEnabledAgents
         )
     }
 }
