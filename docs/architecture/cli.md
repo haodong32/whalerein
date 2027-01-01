@@ -293,7 +293,7 @@ backend.
 | `app refresh` | Reload the shell and print it. |
 | `app sessions` | Load the switcher through the controller. |
 | `app open SESSION_ID [--host HOST_ID]` | Open a conversation and wait for its first projection. |
-| `app models` | Load the model catalog and effective-model badge. |
+| `app models` | Load the model catalog and effective-model badge for the open conversation (scenario-only; returns `NotOpen` live). |
 | `app send TEXT [--delivery MODE]` | Send through the shared composer policy. |
 | `app approve APPROVAL_ID` | Resolve one pending approval. |
 | `app answer BATCH_ID --answer ID=LABEL` | Answer one question batch. |
@@ -301,8 +301,8 @@ backend.
 
 Live (non-scenario) `app` invocations are one-shot: each starts a fresh
 controller, so commands that act on an open conversation (`send`, `approve`,
-`reject`, `answer`, `interrupt`, `queue`, `fork`, `older-history`, and
-`select-model` without `--session`) return `NotOpen` live. `ack-alert` acts on
+`reject`, `answer`, `interrupt`, `queue`, `fork`, `older-history`, `models`,
+and `select-model` without `--session`) return `NotOpen` live. `ack-alert` acts on
 shell reminders and remains live-safe (an unknown id is a no-op). Use a
 scenario for scripted multi-step state, or a command's `--session`/`--host`
 targeting where provided.
