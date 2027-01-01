@@ -1,0 +1,32 @@
+[package]
+name = "whalerein-hub-acp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version = "1.87"
+description = "WhaleRein Hub connector for stdio Agent Client Protocol (ACP) agents"
+publish = false
+
+[dependencies]
+whalerein-adapter-jsonrpc = { path = "../jsonrpc" }
+whalerein-hub = { path = "../../hub" }
+async-trait = "0.1"
+hex = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+# Cross-process contract fixture: a real ACP agent speaking NDJSON on stdio.
+# It lives outside `src/` because it is a test fixture, never shipped.
+[[bin]]
+name = "fake-acp-agent"
+path = "tests/fixtures/fake_acp_agent.rs"
+test = false

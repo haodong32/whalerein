@@ -7295,6 +7295,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "whalerein-hub-acp"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "whalerein-adapter-jsonrpc",
+ "whalerein-hub",
+]
+
+[[package]]
 name = "whalerein-hub-app"
 version = "0.1.0"
 dependencies = [
@@ -7324,6 +7341,7 @@ dependencies = [
  "whalerein-cloud-account",
  "whalerein-endpoint",
  "whalerein-hub",
+ "whalerein-hub-acp",
  "whalerein-hub-app-server",
  "whalerein-hub-codex",
  "whalerein-hub-dsh",

@@ -1,3 +1,5 @@
+import acpIcon from '../assets/acp.svg';
+import antigravityIcon from '../assets/antigravity.svg';
 import codexIcon from '../assets/codex.svg';
 import deepseekIcon from '../assets/deepseek.svg';
 import opencodeIcon from '../assets/opencode.svg';
@@ -22,6 +24,24 @@ export interface ProductPresentation {
   appServer: boolean;
 }
 
+/**
+ * First-class Antigravity mark, and the neutral mark shared by every other
+ * agent that speaks ACP through a user-configured `acp-agents.json` entry.
+ */
+const ANTIGRAVITY_ICON: NonNullable<ProductPresentation['icon']> = {
+  src: antigravityIcon,
+  alt: 'Antigravity',
+  width: 26,
+  height: 26
+};
+
+const ACP_ICON: NonNullable<ProductPresentation['icon']> = {
+  src: acpIcon,
+  alt: 'ACP',
+  width: 26,
+  height: 26
+};
+
 const PRODUCTS: Readonly<Record<string, ProductPresentation>> = {
   codex: {
     displayName: 'Codex',
@@ -43,12 +63,47 @@ const PRODUCTS: Readonly<Record<string, ProductPresentation>> = {
       className: 'opencode-icon'
     },
     appServer: true
+  },
+  acp: {
+    displayName: 'Antigravity',
+    icon: ANTIGRAVITY_ICON,
+    appServer: false
   }
 };
 
 /** Product keys are backend identifiers and are compared case-insensitively. */
 function productKey(product: string): string {
   return product.trim().toLowerCase();
+}
+
+/**
+ * Row facts that identify which agent of a multi-agent product is shown. ACP
+ * is one product key shared by the first-class Antigravity agent and every
+ * custom agent, so the row itself decides the mark.
+ */
+export interface ProductIconContext {
+  label?: string | null;
+  profile?: string | null;
+}
+
+function mentionsAntigravity({ label, profile }: ProductIconContext): boolean {
+  return [label, profile].some((value) => value?.toLowerCase().includes('antigravity'));
+}
+
+/**
+ * Product mark for one agent row. Custom ACP agents must never wear the
+ * Antigravity mark, so `acp` rows fall back to the neutral mark unless their
+ * own label or profile names Antigravity. Every other product keeps its
+ * single presentation mark.
+ */
+export function productIcon(
+  product: string,
+  context: ProductIconContext = {}
+): ProductPresentation['icon'] {
+  const presentation = productPresentation(product);
+  if (!presentation) return null;
+  if (productKey(product) !== 'acp') return presentation.icon;
+  return mentionsAntigravity(context) ? ANTIGRAVITY_ICON : ACP_ICON;
 }
 
 export function productPresentation(product: string): ProductPresentation | null {

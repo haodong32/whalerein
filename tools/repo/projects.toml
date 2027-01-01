@@ -107,6 +107,12 @@ path = "host/adapters/opencode"
 kind = "rust"
 
 [[projects]]
+id = "hub-acp"
+depends_on = ["hub", "adapter-jsonrpc"]
+path = "host/adapters/acp"
+kind = "rust"
+
+[[projects]]
 id = "hub-dsh"
 depends_on = ["hub", "hub-app-server", "dsh-app-server", "dsh-app-server-pipe", "adapter-jsonrpc"]
 path = "host/adapters/dsh"
@@ -114,7 +120,7 @@ kind = "rust"
 
 [[projects]]
 id = "hub-app"
-depends_on = ["hub", "hub-codex", "hub-dsh", "hub-opencode", "cloud-account", "endpoint"]
+depends_on = ["hub", "hub-acp", "hub-codex", "hub-dsh", "hub-opencode", "cloud-account", "endpoint"]
 path = "host/desktop"
 kind = "rust"
 

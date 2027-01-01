@@ -1164,6 +1164,39 @@ test('OpenCode App Server update, ready, unsupported and missing-binary rows sta
   await expect(missingRow).toContainText('OpenCode is not installed on this device.');
 });
 
+test('ACP rows show the Antigravity mark only for Antigravity agents', async (t) => {
+  const antigravity = await windowTest(t, { scenario: 'acp-ready' });
+  const antigravityRow = antigravity.locator('li.agent[data-agent-id="acp_antigravity"]');
+  await expect(antigravityRow.getByRole('img', { name: 'Antigravity' })).toBeVisible();
+  const toggle = antigravityRow.getByRole('switch', {
+    name: 'Remote control for Antigravity'
+  });
+  await expect(toggle).toBeChecked();
+  await toggle.click();
+  await waitForCall(antigravity, 'set_source_remote_enabled', {
+    id: 'acp_antigravity',
+    enabled: false
+  });
+
+  const off = await windowTest(t, { scenario: 'acp-off' });
+  const offRow = off.locator('li.agent[data-agent-id="acp_antigravity"]');
+  await expect(offRow.getByRole('img', { name: 'Antigravity' })).toBeVisible();
+  await expect(
+    offRow.getByRole('switch', { name: 'Remote control for Antigravity' })
+  ).not.toBeChecked();
+  await expect(offRow.getByRole('button', { name: /App Server/ })).toHaveCount(0);
+
+  // Custom ACP agents share the `acp` product key but must not wear the
+  // first-class Antigravity mark.
+  const custom = await windowTest(t, { scenario: 'acp-custom' });
+  const customRow = custom.locator('li.agent[data-agent-id="acp_gemini"]');
+  await expect(customRow.getByRole('img', { name: 'ACP' })).toBeVisible();
+  await expect(customRow.getByRole('img', { name: 'Antigravity' })).toHaveCount(0);
+  await expect(
+    customRow.getByRole('switch', { name: 'Remote control for Gemini CLI' })
+  ).toBeChecked();
+});
+
 test('Diagnostics redact raw secrets and endpoints and stay inside Advanced', async (t) => {
   const page = await windowTest(t, { scenario: 'errors' });
   await expect(button(page, 'Sign in with browser')).toBeVisible();

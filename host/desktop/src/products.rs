@@ -369,6 +369,53 @@ impl ProductExtension for OpencodeProduct {
     }
 }
 
+/// Agent Client Protocol support.
+///
+/// Every configured ACP agent (the built-in Antigravity preset and any owner
+/// entry from `acp-agents.json`) is a plain remote-control switch: the adapter
+/// starts the agent lazily on enable and reaps it on disable. There is no App
+/// Server plugin to install and nothing to restart.
+struct AcpProduct;
+
+#[async_trait]
+impl ProductExtension for AcpProduct {
+    fn product_key(&self) -> &'static str {
+        "acp"
+    }
+
+    fn candidate_state(&self, install: &InstallState, _live: bool) -> SourceState {
+        match install {
+            InstallState::Installed => off_state(),
+            InstallState::NotInstalled => SourceState {
+                status: SourceStatus::NeedsSetup,
+                remote_enabled: false,
+                can_toggle: false,
+                detail: Some("Install Antigravity or configure an ACP agent to set up this agent."),
+            },
+            InstallState::Unsupported => {
+                unsupported_state("This ACP agent is not supported on this device.")
+            }
+            InstallState::InstalledWithoutPlugin => {
+                unsupported_state("This ACP agent is not supported.")
+            }
+        }
+    }
+
+    fn owner_row_id(&self, source: &DiscoveredSource) -> String {
+        if !source.candidate.agent_key.is_empty() {
+            format!("acp-profile:{}", source.candidate.agent_key)
+        } else {
+            source.candidate.registration_key.clone()
+        }
+    }
+
+    // ACP agents are discovered from the filesystem, so no live runtime is
+    // required before the row can be shown.
+    fn requires_live_discovery(&self) -> bool {
+        false
+    }
+}
+
 struct CodexProduct;
 
 /// Shown when Codex is installed but its home directory has not been created
@@ -429,6 +476,7 @@ impl ProductRegistry {
         };
         registry.register(dsh);
         registry.register(opencode);
+        registry.register(Arc::new(AcpProduct));
         registry.register(Arc::new(CodexProduct));
         registry
     }
@@ -704,6 +752,53 @@ mod tests {
         candidate.candidate.agent_key.clear();
         assert_eq!(opencode.owner_row_id(&candidate), "opencode-registration");
         assert!(opencode.detail_override(&off_state(), &candidate).is_none());
+    }
+
+    #[test]
+    fn acp_is_a_plain_lazy_toggle_with_no_plugin_setup() {
+        let acp = AcpProduct;
+        assert_eq!(acp.product_key(), "acp");
+        assert!(!acp.requires_live_discovery());
+        // ACP agents carry no App Server plugin, so the row never offers one.
+        assert_eq!(acp.setup_menu(), ("share", "Install plugin…"));
+
+        for live in [true, false] {
+            let state = acp.candidate_state(&InstallState::Installed, live);
+            assert_eq!(state.status, SourceStatus::Off, "live: {live}");
+            assert!(state.can_toggle, "live: {live}");
+            assert!(!state.remote_enabled);
+            assert_eq!(state.detail, None);
+        }
+
+        let missing = acp.candidate_state(&InstallState::NotInstalled, false);
+        assert_eq!(missing.status, SourceStatus::NeedsSetup);
+        assert!(!missing.can_toggle);
+        assert_eq!(
+            missing.detail,
+            Some("Install Antigravity or configure an ACP agent to set up this agent.")
+        );
+
+        let unsupported = acp.candidate_state(&InstallState::Unsupported, false);
+        assert_eq!(unsupported.status, SourceStatus::Unsupported);
+        assert!(!unsupported.can_toggle);
+        assert_eq!(
+            unsupported.detail,
+            Some("This ACP agent is not supported on this device.")
+        );
+        let plugin_missing = acp.candidate_state(&InstallState::InstalledWithoutPlugin, true);
+        assert_eq!(plugin_missing.status, SourceStatus::Unsupported);
+        assert_eq!(
+            plugin_missing.detail,
+            Some("This ACP agent is not supported.")
+        );
+
+        // The durable profile key names the row so a re-attached runtime maps
+        // back to the same owner row.
+        let mut candidate = source("acp", StoreKind::Isolated, InstallState::Installed, false);
+        assert_eq!(acp.owner_row_id(&candidate), "acp-profile:acp-agent");
+        assert!(acp.detail_override(&off_state(), &candidate).is_none());
+        candidate.candidate.agent_key.clear();
+        assert_eq!(acp.owner_row_id(&candidate), "acp-registration");
     }
 
     #[test]

@@ -1670,6 +1670,15 @@ fn register_builtin_adapters<R: tauri::Runtime>(
         whalerein_hub_codex::CodexAdapter::new(whalerein_hub_codex::CodexAdapterConfig::default());
     let _ = hub.register_adapter(Arc::new(codex));
 
+    // ACP agents (Antigravity first) are discovered from the filesystem, so the
+    // adapter is always registered: `discover()` returns no candidate when no
+    // agent is installed and no `acp-agents.json` is configured.
+    let acp = whalerein_hub_acp::AcpAdapter::new(whalerein_hub_acp::AcpConfig {
+        data_dir: Some(state_dir.clone()),
+        ..whalerein_hub_acp::AcpConfig::default()
+    });
+    let _ = hub.register_adapter(Arc::new(acp));
+
     BuiltinAdapters {
         dsh: register_dsh_adapter(hub, app, &state_dir),
         opencode: register_opencode_adapter(hub, app, &state_dir),

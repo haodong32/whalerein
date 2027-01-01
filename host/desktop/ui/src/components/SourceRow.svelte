@@ -5,7 +5,7 @@
   import { bridge, type AgentIncarnation } from '../lib/bridge';
   import { agentStatusLabel, formatUptime, plainDetail, type Agent } from '../lib/format';
   import { copyText } from '../lib/desktop';
-  import { productDisplayName, productPresentation } from '../lib/products';
+  import { productDisplayName, productIcon } from '../lib/products';
 
   let {
     agent,
@@ -30,7 +30,9 @@
   } = $props();
 
   const productName = $derived(productDisplayName(agent.product));
-  const icon = $derived(productPresentation(agent.product)?.icon ?? null);
+  // The `acp` product key covers the first-class Antigravity agent and every
+  // custom ACP agent, so the row's own label/profile picks its mark.
+  const icon = $derived(productIcon(agent.product, { label: agent.label, profile: agent.profile }));
   // App Server copy names the product, so every product's rows read as its own
   // setup/update/restart flow instead of the DSH one.
   const appServerStates = $derived({
