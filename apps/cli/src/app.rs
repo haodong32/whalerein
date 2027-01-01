@@ -22,6 +22,15 @@ use whalerein_core::app_state::{
 use crate::cli::{AppCommand, AppStore, Command, Delivery};
 use crate::output::CliOutcome;
 
+/// Bound on how long `app open` waits for the first authoritative projection.
+///
+/// A cold first attach over a relay can take far longer than a local cache
+/// paint; the bound is generous enough for that path while still giving scripts
+/// a finite, typed `timeout` (exit 7) instead of an unsettled success. The
+/// wait is a wall-clock deadline, not a fixed number of timer ticks, so a slow
+/// or loaded machine cannot silently shorten it.
+const OPEN_READY_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Entry point for `--scenario` journeys. No Core, profile or network is opened.
 pub async fn run_scenario(
     scenario: &str,
@@ -90,6 +99,32 @@ async fn execute(
     json: bool,
     output: &mut (impl Write + Send),
 ) -> CliOutcome {
+    execute_with_open_budget(
+        controller,
+        host,
+        action,
+        command,
+        json,
+        output,
+        OPEN_READY_TIMEOUT,
+    )
+    .await
+}
+
+/// Run one `app` action with an explicit `app open` wait budget.
+///
+/// Production always passes [`OPEN_READY_TIMEOUT`]; the parameter is a seam so
+/// tests can pin the deadline contract without holding a real gate for the full
+/// production budget.
+async fn execute_with_open_budget(
+    controller: &AppController,
+    host: &str,
+    action: &AppCommand,
+    command: &Command,
+    json: bool,
+    output: &mut (impl Write + Send),
+    open_budget: Duration,
+) -> CliOutcome {
     match action {
         AppCommand::Scenarios => scenarios_outcome(command),
         AppCommand::Snapshot { store } => {
@@ -116,12 +151,28 @@ async fn execute(
         AppCommand::Open { session } => {
             let session = SessionRef::new(host.to_owned(), session.clone());
             if let Err(error) = controller
-                .dispatch(AppAction::OpenConversation { session })
+                .dispatch(AppAction::OpenConversation {
+                    session: session.clone(),
+                })
                 .await
             {
                 return failure(command, &error);
             }
-            wait_ready(controller).await;
+            if controller.scenario_id().is_none() {
+                // Mirror the iOS shell: once the conversation opens, restore the
+                // persisted composer draft (text plus staged/remote attachment
+                // metadata) from Core. The dispatch is awaited so the snapshot
+                // below deterministically includes the restored draft. Draft
+                // restoration is best effort: an unreadable or corrupt draft
+                // must never fail an otherwise healthy open, so the error is
+                // deliberately ignored and the conversation keeps `draft: null`.
+                //
+                // Scenario fixtures seed their draft directly into the
+                // projection and have no persisted draft store to reload; they
+                // keep their seeded composer state untouched.
+                let _ = controller.dispatch(AppAction::LoadDraft { session }).await;
+            }
+            wait_ready(controller, open_budget).await;
             let snapshot = controller.snapshot(StoreScope::Conversation);
             if let StoreSnapshot::Conversation(conversation) = &snapshot {
                 if let Some((error, message)) = open_projection_failure(conversation) {
@@ -316,8 +367,9 @@ async fn execute(
     }
 }
 
-async fn wait_ready(controller: &AppController) {
-    for _ in 0..200 {
+async fn wait_ready(controller: &AppController, budget: Duration) {
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
         if let StoreSnapshot::Conversation(snapshot) = controller.snapshot(StoreScope::Conversation)
         {
             if snapshot.status == LoadStatus::Failed {
@@ -330,7 +382,11 @@ async fn wait_ready(controller: &AppController) {
                 return;
             }
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10).min(deadline - now)).await;
     }
 }
 
@@ -363,12 +419,19 @@ async fn watch(
         return failure(command, &AppError::new(ErrorCode::InvalidInput));
     }
     let mut events = controller.subscribe_events();
-    // A one-shot scenario process has no background traffic of its own.
-    // Publish the scenario's current projection once after subscribing, so the
-    // stream carries its establishing StoreSnapshot instead of silently
-    // reporting zero events for a scenario that looks idle.
     if controller.scenario_id().is_some() {
-        if let Err(error) = controller.dispatch(AppAction::RefreshShell).await {
+        // A one-shot scenario process has no background traffic of its own, and
+        // its seeded stores were populated before this receiver existed. Replay
+        // the current projection once after subscribing so the stream carries
+        // the complete establishing StoreSnapshots instead of only a transient
+        // Shell refresh.
+        controller.publish_current_snapshots();
+    } else {
+        // A live one-shot controller starts cold. Cold-start it through the
+        // normal controller entry point so the cache-first projection and later
+        // transitions reach the stream; a local shell-read failure is reported
+        // instead of exiting successfully with an empty stream.
+        if let Err(error) = controller.dispatch(AppAction::Bootstrap).await {
             return failure(command, &error);
         }
     }
@@ -892,6 +955,24 @@ mod tests {
                 store: AppStore::All,
             },
         }
+    }
+
+    fn watch_ndjson(output: &[u8]) -> Vec<Value> {
+        String::from_utf8(output.to_vec())
+            .expect("watch output is UTF-8")
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<Value>(line)
+                    .unwrap_or_else(|error| panic!("invalid NDJSON line {line:?}: {error}"))
+            })
+            .collect()
+    }
+
+    fn establishing_snapshot<'a>(events: &'a [Value], store: &str) -> &'a Value {
+        events
+            .iter()
+            .find(|event| event["channel"] == "snapshot" && event["store"] == store)
+            .unwrap_or_else(|| panic!("the stream never established the {store} store: {events:?}"))
     }
 
     #[tokio::test]
@@ -1422,12 +1503,54 @@ mod tests {
         );
         // The stream itself is NDJSON on the command output, independent of the
         // final CLI envelope.
-        let text = String::from_utf8(output).expect("utf8");
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len() as u64, events, "one NDJSON line per event");
-        for line in lines {
-            assert!(serde_json::from_str::<Value>(line).is_ok(), "line {line}");
+        let parsed = watch_ndjson(&output);
+        assert_eq!(parsed.len() as u64, events, "one NDJSON line per event");
+        for event in &parsed {
+            assert!(
+                matches!(event["channel"].as_str(), Some("snapshot" | "delta")),
+                "every line is one AppEvent: {event}"
+            );
         }
+        // The establishing projection covers every store the scenario seeds,
+        // not merely a transient Shell loader state.
+        let stores: Vec<&str> = parsed
+            .iter()
+            .filter(|event| event["channel"] == "snapshot")
+            .filter_map(|event| event["store"].as_str())
+            .collect();
+        assert_eq!(
+            stores,
+            [
+                "shell",
+                "session_list",
+                "conversation",
+                "session_management"
+            ],
+            "the running scenario establishes its seeded stores in canonical order"
+        );
+        let shell = establishing_snapshot(&parsed, "shell");
+        assert_eq!(shell["state"]["auth"], "paired");
+        assert_eq!(
+            shell["state"]["loading"], false,
+            "the seeded shell is already loaded; a transient loader must not be the stream"
+        );
+        let conversation = establishing_snapshot(&parsed, "conversation");
+        assert_eq!(
+            conversation["state"]["session"]["session_id"],
+            "session-running"
+        );
+        assert_eq!(
+            conversation["state"]["timeline"].as_array().map(Vec::len),
+            Some(2),
+            "the seeded conversation timeline reaches the stream"
+        );
+        assert_eq!(conversation["state"]["status"], "ready");
+        let list = establishing_snapshot(&parsed, "session_list");
+        assert_eq!(
+            list["state"]["rows"].as_array().map(Vec::len),
+            Some(1),
+            "the seeded session switcher reaches the stream"
+        );
     }
 
     // A scenario with no live activity still publishes its establishing
@@ -1448,11 +1571,124 @@ mod tests {
         let data = outcome.data.expect("data");
         let events = data["events"].as_u64().expect("events");
         assert!(events > 0, "the establishing snapshot is streamed: {data}");
-        let text = String::from_utf8(output).expect("utf8");
+        let parsed = watch_ndjson(&output);
+        assert_eq!(parsed.len() as u64, events, "one NDJSON line per event");
+        let stores: Vec<&str> = parsed
+            .iter()
+            .filter(|event| event["channel"] == "snapshot")
+            .filter_map(|event| event["store"].as_str())
+            .collect();
         assert_eq!(
-            text.lines().count() as u64,
-            events,
-            "one NDJSON line per event"
+            stores,
+            [
+                "shell",
+                "session_list",
+                "conversation",
+                "session_management"
+            ],
+            "the static scenario's establishing projection is complete"
+        );
+
+        // The seeded conversation, approval and question projections reach the
+        // stream with their real content, not just a Shell loading transition.
+        let conversation = establishing_snapshot(&parsed, "conversation");
+        let state = &conversation["state"];
+        assert_eq!(state["session"]["session_id"], "session-idle");
+        assert_eq!(state["status"], "ready");
+        let timeline = state["timeline"].as_array().expect("timeline");
+        assert_eq!(timeline.len(), 2, "both seeded messages are present");
+        assert_eq!(timeline[0]["role"], "user");
+        assert_eq!(timeline[1]["role"], "assistant");
+        let approvals = state["approvals"].as_array().expect("approvals");
+        assert_eq!(
+            approvals.len(),
+            1,
+            "the seeded approval is pending: {approvals:?}"
+        );
+        assert_eq!(approvals[0]["approval_id"], "approval-1");
+        assert_eq!(approvals[0]["state"], "APPROVAL_STATE_PENDING");
+        assert_eq!(approvals[0]["actionable"], true);
+        let batches = state["questions"]["batches"]
+            .as_array()
+            .expect("question batches");
+        assert_eq!(batches.len(), 1, "the seeded question batch is pending");
+        assert_eq!(batches[0]["batch_id"], "batch-1");
+        assert_eq!(batches[0]["phase"], "QUESTION_OPEN");
+        assert_eq!(batches[0]["questions"][0]["question"], "Continue?");
+
+        let list = establishing_snapshot(&parsed, "session_list");
+        let rows = list["state"]["rows"].as_array().expect("session rows");
+        assert_eq!(
+            rows.len(),
+            2,
+            "both seeded sessions reach the switcher stream"
+        );
+        assert!(rows.iter().any(|row| row["title"] == "Release checklist"));
+        assert!(rows.iter().any(|row| row["title"] == "Investigate flake"));
+
+        let shell = establishing_snapshot(&parsed, "shell");
+        assert_eq!(shell["state"]["auth"], "paired");
+        assert_eq!(
+            shell["state"]["loading"], false,
+            "a static scenario must not stream a transient loading shell"
+        );
+        assert!(
+            parsed
+                .iter()
+                .all(|event| { event["store"] != "shell" || event["state"]["loading"] != true }),
+            "no event may report the shell as loading: {parsed:?}"
+        );
+    }
+
+    // A live one-shot controller starts cold: without an explicit establishing
+    // action it emits nothing and `app watch` used to exit 0 with `events: 0`.
+    // Watch must bootstrap the real controller so the NDJSON stream carries the
+    // cache-first shell projection (or fail with a typed error).
+    #[tokio::test]
+    async fn watch_live_publishes_the_bootstrap_projection_instead_of_a_silent_empty_stream() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let data_dir = dir.path().join("state");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let config_path = dir.path().join("client.toml");
+        let config = whalerein_core::api::ClientConfig::new(
+            whalerein_core::api::ClientService::Standalone,
+            &data_dir,
+        );
+        whalerein_core::api::Core::write_config(&config_path, &config).expect("config");
+        let core = whalerein_core::api::Core::open(
+            &config_path,
+            std::sync::Arc::new(whalerein_core::api::MemorySecretStore::new()),
+        )
+        .expect("core");
+        let mut output = Vec::new();
+        let outcome = run_live(
+            &core,
+            None,
+            &AppCommand::Watch { seconds: 0.2 },
+            &command(),
+            true,
+            &mut output,
+        )
+        .await;
+        assert_eq!(
+            outcome.exit, 0,
+            "a valid live profile must stream its bootstrap or fail explicitly: {:?}",
+            outcome.error
+        );
+        let data = outcome.data.expect("data");
+        assert_eq!(data["scenario"], Value::Null);
+        let events = data["events"].as_u64().expect("events");
+        assert!(
+            events > 0,
+            "live watch must publish the bootstrap projection instead of events: 0: {data}"
+        );
+        let parsed = watch_ndjson(&output);
+        assert_eq!(parsed.len() as u64, events, "one NDJSON line per event");
+        let shell = establishing_snapshot(&parsed, "shell");
+        assert_eq!(shell["state"]["loading"], false);
+        assert_eq!(
+            shell["state"]["auth"], "signed_out",
+            "the cache-first bootstrap projection reaches the live stream"
         );
     }
 
@@ -2092,5 +2328,366 @@ mod tests {
                 Some("invalid_argument")
             );
         }
+    }
+
+    /// Paired live Core over the fake Access/Host used by the CLI journey
+    /// tests, for driving `execute` with a gated or wrapped live backend.
+    async fn paired_live_core() -> (
+        tempfile::TempDir,
+        Arc<whalerein_core::api::test_support::FakeAccess>,
+        Core,
+    ) {
+        use whalerein_core::api::test_support::FakeAccess;
+        use whalerein_core::api::{
+            ClientConfig, ClientService, MemorySecretStore, PairingDecision, SecretStore,
+        };
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let config_path = directory.path().join("client.toml");
+        let config = ClientConfig::new(ClientService::Standalone, "instance");
+        Core::write_config(&config_path, &config).expect("config");
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let access = FakeAccess::start().await;
+        let core = Core::open(&config_path, secrets.clone()).expect("core");
+        core.connect_standalone(&access.pairing_uri(), |_| PairingDecision::approve())
+            .await
+            .expect("pair");
+        (directory, Arc::new(access), core)
+    }
+
+    mod draft_failure {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Arc;
+
+        use whalerein_core::api::*;
+        use whalerein_core::app_state::{
+            AttachmentRequest, CoreBackend, SessionSubscription, ShellStatus,
+        };
+        use whalerein_core::history::HistoryPage;
+
+        type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = CoreResult<T>> + Send + 'a>>;
+
+        /// The live backend with an unreadable persisted draft. Every other
+        /// call is forwarded unchanged, so a successful open here proves only
+        /// the draft load failed.
+        pub(super) struct UnreadableDraftBackend {
+            inner: Arc<dyn CoreBackend>,
+        }
+
+        impl UnreadableDraftBackend {
+            pub(super) fn new(inner: Arc<dyn CoreBackend>) -> Self {
+                Self { inner }
+            }
+        }
+
+        impl CoreBackend for UnreadableDraftBackend {
+            fn load_draft(&self, _key: &SessionKey) -> BackendFuture<'_, Option<String>> {
+                Box::pin(async {
+                    Err(CoreError::Internal("synthetic unreadable draft".to_owned()))
+                })
+            }
+            fn load_shell(&self) -> BackendFuture<'_, ShellStatus> {
+                self.inner.load_shell()
+            }
+            fn connect_host(&self, host_id: &str) -> BackendFuture<'_, ConnectionSnapshot> {
+                self.inner.connect_host(host_id)
+            }
+            fn disconnect_host(&self, host_id: &str) {
+                self.inner.disconnect_host(host_id)
+            }
+            fn load_session_page(
+                &self,
+                request: &SessionListRequest,
+            ) -> BackendFuture<'_, SessionList> {
+                self.inner.load_session_page(request)
+            }
+            fn load_session_capabilities(
+                &self,
+                key: &SessionKey,
+            ) -> BackendFuture<'_, Option<SessionCapabilities>> {
+                self.inner.load_session_capabilities(key)
+            }
+            fn load_model_catalog(&self, key: &SessionKey) -> BackendFuture<'_, ModelCatalog> {
+                self.inner.load_model_catalog(key)
+            }
+            fn read_session_model(&self, key: &SessionKey) -> BackendFuture<'_, SessionModel> {
+                self.inner.read_session_model(key)
+            }
+            fn select_session_model(
+                &self,
+                key: &SessionKey,
+                provider: &str,
+                model: &str,
+                effort: Option<&str>,
+            ) -> BackendFuture<'_, CommandHandle> {
+                self.inner
+                    .select_session_model(key, provider, model, effort)
+            }
+            fn create_session(
+                &self,
+                host_id: &str,
+                input: CreateSessionInput,
+                instance_id: Option<&str>,
+            ) -> BackendFuture<'_, CommandHandle> {
+                self.inner.create_session(host_id, input, instance_id)
+            }
+            fn fork_session(&self, key: &SessionKey) -> BackendFuture<'_, ForkOutcome> {
+                self.inner.fork_session(key)
+            }
+            fn load_history(
+                &self,
+                key: &SessionKey,
+                continuation: Option<String>,
+            ) -> BackendFuture<'_, HistoryPage> {
+                self.inner.load_history(key, continuation)
+            }
+            fn send_message(
+                &self,
+                key: &SessionKey,
+                text: &str,
+                delivery: DeliveryMode,
+            ) -> BackendFuture<'_, CommandHandle> {
+                self.inner.send_message(key, text, delivery)
+            }
+            fn load_queue(&self, key: &SessionKey) -> BackendFuture<'_, PendingQueue> {
+                self.inner.load_queue(key)
+            }
+            fn mutate_queue(
+                &self,
+                key: &SessionKey,
+                item_id: &str,
+                action: PendingQueueAction,
+                text: &str,
+            ) -> BackendFuture<'_, CommandHandle> {
+                self.inner.mutate_queue(key, item_id, action, text)
+            }
+            fn interrupt(&self, key: &SessionKey) -> BackendFuture<'_, CommandHandle> {
+                self.inner.interrupt(key)
+            }
+            fn wait_for_quiescence(
+                &self,
+                key: &SessionKey,
+                timeout_ms: u64,
+            ) -> BackendFuture<'_, WaitObservation> {
+                self.inner.wait_for_quiescence(key, timeout_ms)
+            }
+            fn resolve_approval(
+                &self,
+                host_id: &str,
+                approval_id: &str,
+                approve: bool,
+                digest: &[u8],
+                version: i64,
+            ) -> BackendFuture<'_, CommandHandle> {
+                self.inner
+                    .resolve_approval(host_id, approval_id, approve, digest, version)
+            }
+            fn answer_questions(
+                &self,
+                key: &SessionKey,
+                batch: &QuestionBatchInfo,
+                answers: Vec<QuestionAnswer>,
+            ) -> BackendFuture<'_, CommandHandle> {
+                self.inner.answer_questions(key, batch, answers)
+            }
+            fn observe(
+                &self,
+                key: &SessionKey,
+                interests: ObservationInterests,
+            ) -> BackendFuture<'_, SessionSubscription> {
+                self.inner.observe(key, interests)
+            }
+            fn load_diagnostics(&self) -> BackendFuture<'_, DiagnosticsSnapshot> {
+                self.inner.load_diagnostics()
+            }
+            fn export_diagnostics(&self, path: &str) -> BackendFuture<'_, ExportManifest> {
+                self.inner.export_diagnostics(path)
+            }
+            fn download_attachment(
+                &self,
+                request: AttachmentRequest,
+                progress: tokio::sync::mpsc::UnboundedSender<DownloadProgress>,
+                cancellation: Cancellation,
+            ) -> BackendFuture<'_, DownloadOutcome> {
+                self.inner
+                    .download_attachment(request, progress, cancellation)
+            }
+        }
+    }
+
+    // BUG-032: a first attach that has not settled by the `app open` deadline
+    // must not exit 0 with a partial `loading` projection. The typed timeout
+    // (exit 7) keeps the latest projection in `data.snapshot` so scripts can
+    // tell an unsettled open apart from an authoritative empty conversation.
+    // The explicit budget keeps the deadline contract deterministic and fast;
+    // production passes the documented 15 s bound.
+    #[tokio::test]
+    async fn open_deadline_reports_a_typed_timeout_with_the_unsettled_snapshot() {
+        use whalerein_core::api::test_support::HistoryReadGate;
+
+        let (_directory, access, core) = paired_live_core().await;
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        access.host.lock().unwrap().history_reverse_gate = Some(HistoryReadGate {
+            entered: entered_tx,
+            release: release_rx,
+        });
+        let controller = AppController::new(live_backend(Arc::new(core)));
+        let action = AppCommand::Open {
+            session: "session-1".to_owned(),
+        };
+        let command = Command::App {
+            scenario: None,
+            action: action.clone(),
+        };
+        let task = tokio::spawn(async move {
+            let mut output = Vec::new();
+            let outcome = execute_with_open_budget(
+                &controller,
+                "host-1",
+                &action,
+                &command,
+                true,
+                &mut output,
+                Duration::from_millis(150),
+            )
+            .await;
+            (outcome, output)
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("the first history read must reach the Host")
+            .expect("gate entered signal");
+        let (outcome, output) = task.await.expect("open task");
+        assert_eq!(
+            outcome.exit, 7,
+            "an unsettled open must exit in the timeout band: {outcome:?}"
+        );
+        let error = outcome.error.as_ref().expect("typed timeout error");
+        assert_eq!(error.code, "timeout", "{outcome:?}");
+        let data = outcome
+            .data
+            .as_ref()
+            .expect("the unsettled snapshot is preserved as data");
+        let state = &data["snapshot"]["state"];
+        assert!(
+            state["status"] == "loading" || state["history"]["loading"] == true,
+            "the returned snapshot must expose the unsettled projection: {data}"
+        );
+        assert!(
+            state["timeline"]
+                .as_array()
+                .is_some_and(|timeline| timeline.is_empty()),
+            "no history page has settled, so no timeline may be fabricated: {data}"
+        );
+        assert!(
+            output.is_empty(),
+            "JSON mode emits only the final envelope for app open"
+        );
+        let _ = release_tx.send(());
+    }
+
+    // BUG-031: draft restoration is best effort, like the iOS shell. A live
+    // backend whose persisted draft cannot be read must not fail an otherwise
+    // healthy open; the conversation still opens ready with no draft.
+    #[tokio::test]
+    async fn open_keeps_an_unreadable_draft_from_failing_the_conversation() {
+        let (_directory, _access, core) = paired_live_core().await;
+        let backend: Arc<dyn whalerein_core::app_state::CoreBackend> = Arc::new(
+            draft_failure::UnreadableDraftBackend::new(live_backend(Arc::new(core))),
+        );
+        let controller = AppController::new(backend);
+        let action = AppCommand::Open {
+            session: "session-1".to_owned(),
+        };
+        let command = Command::App {
+            scenario: None,
+            action: action.clone(),
+        };
+        let mut output = Vec::new();
+        let outcome = execute(&controller, "host-1", &action, &command, true, &mut output).await;
+        assert_eq!(
+            outcome.exit, 0,
+            "an unreadable draft must not fail app open: {outcome:?}"
+        );
+        let data = outcome.data.expect("data");
+        let state = &data["snapshot"]["state"];
+        assert_eq!(state["status"], "ready", "{data}");
+        assert_eq!(state["draft"], Value::Null, "{data}");
+        assert!(
+            state["timeline"]
+                .as_array()
+                .is_some_and(|timeline| !timeline.is_empty()),
+            "the conversation projection itself must still be complete: {data}"
+        );
+    }
+
+    // Scenario fixtures seed their composer draft straight into the projection
+    // and have no persisted draft store to reload. `app open --scenario` keeps
+    // its existing fixture-driven contract: opening re-seeds the scenario's
+    // conversation (so the one-shot open projection has no persisted draft),
+    // while the seeded draft remains visible to `app snapshot`. The live-only
+    // draft restore must not change any of that.
+    #[tokio::test]
+    async fn scenario_open_keeps_its_fixture_projection_without_a_persisted_draft() {
+        let scenario = "picker.draft-mixed-attachments";
+        let action = AppCommand::Open {
+            session: "session-picker".to_owned(),
+        };
+        let command = Command::App {
+            scenario: Some(scenario.to_owned()),
+            action: action.clone(),
+        };
+        let mut output = Vec::new();
+        let outcome = run_scenario(scenario, &action, &command, true, &mut output).await;
+        assert_eq!(outcome.exit, 0, "{outcome:?}");
+        let data = outcome.data.expect("data");
+        let state = &data["snapshot"]["state"];
+        assert_eq!(state["status"], "ready", "{data}");
+        assert_eq!(state["session"]["session_id"], "session-picker", "{data}");
+        assert_eq!(state["draft"], Value::Null, "{data}");
+        assert_eq!(
+            state["draft_local_uploads"],
+            serde_json::json!([]),
+            "{data}"
+        );
+        assert_eq!(state["draft_remote_refs"], serde_json::json!([]), "{data}");
+
+        // The fixture itself still carries the seeded composer state for
+        // commands that read the seeded projection directly.
+        let snapshot_action = AppCommand::Snapshot {
+            store: AppStore::Conversation,
+        };
+        let snapshot_command = Command::App {
+            scenario: Some(scenario.to_owned()),
+            action: snapshot_action.clone(),
+        };
+        let mut snapshot_output = Vec::new();
+        let snapshot = run_scenario(
+            scenario,
+            &snapshot_action,
+            &snapshot_command,
+            true,
+            &mut snapshot_output,
+        )
+        .await;
+        assert_eq!(snapshot.exit, 0, "{snapshot:?}");
+        let snapshot_data = snapshot.data.expect("snapshot data");
+        let seeded = &snapshot_data["snapshot"]["state"];
+        assert_eq!(
+            seeded["draft"], "/review Please check the attached logs",
+            "the fixture's seeded draft is unchanged: {snapshot_data}"
+        );
+        assert_eq!(
+            seeded["draft_local_uploads"].as_array().map(Vec::len),
+            Some(2),
+            "{snapshot_data}"
+        );
+        assert_eq!(
+            seeded["draft_remote_refs"].as_array().map(Vec::len),
+            Some(1),
+            "{snapshot_data}"
+        );
     }
 }
