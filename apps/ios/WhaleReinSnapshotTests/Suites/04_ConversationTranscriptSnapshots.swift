@@ -354,6 +354,47 @@ final class ConversationBucketMessageRowSnapshots: XCTestCase {
         )
     }
 
+    func test_userUncertain() throws {
+        let bridge = try ConversationFixtures.makeBridge()
+        assertSnapshotView(
+            ConversationFixtures.messageRowSurface(
+                item: ConversationFixtures.userTextItem(
+                    id: "item-user-uncertain",
+                    text: "Check whether the attachment upload landed.",
+                    state: .uncertain
+                ),
+                bridge: bridge
+            ),
+            bucket: .conversation,
+            kind: .component,
+            component: "message-row-user",
+            state: "uncertain",
+            canvas: CGSize(width: 393, height: 168)
+        )
+    }
+
+    /// The uncertain affordance carries the longest verb of the three row
+    /// states; at AX3 it must wrap or shrink instead of being clipped.
+    func test_userUncertain_largeFont() throws {
+        let bridge = try ConversationFixtures.makeBridge()
+        assertSnapshotView(
+            ConversationFixtures.messageRowSurface(
+                item: ConversationFixtures.userTextItem(
+                    id: "item-user-uncertain-largefont",
+                    text: "Check whether the attachment upload landed.",
+                    state: .uncertain
+                ),
+                bridge: bridge
+            ),
+            bucket: .conversation,
+            kind: .component,
+            component: "message-row-user",
+            state: "uncertain",
+            variant: .largeFont,
+            canvas: CGSize(width: 393, height: 460)
+        )
+    }
+
     func test_assistantMarkdown() throws {
         let bridge = try ConversationFixtures.makeBridge()
         assertSnapshotView(

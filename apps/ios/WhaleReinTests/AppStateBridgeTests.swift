@@ -528,6 +528,84 @@ final class AppStateBridgeTests: XCTestCase {
         }
     }
 
+    func testCloseFollowedImmediatelyByOpenStillPersistsTheClosingDraft() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        await bridge.openConversation(
+            hostId: "host-local",
+            sessionId: "session-idle",
+            title: "Idle"
+        )
+        bridge.draftText = "typed just before leaving"
+
+        // Leaving and immediately opening another session in the same runloop
+        // turn must not drop the text: the closing draft belongs to the session
+        // being left, not to the lifecycle task generation the open supersedes.
+        bridge.closeConversation()
+        await bridge.openConversation(
+            hostId: "host-local",
+            sessionId: "session-idle",
+            title: "Idle"
+        )
+
+        XCTAssertEqual(
+            try bridge.readDraft(hostId: "host-local", sessionId: "session-idle"),
+            "typed just before leaving"
+        )
+    }
+
+    func testCommittingACompletionProjectsCoreCaretWithTheRewrittenDraft() async throws {
+        let bridge = try AppStateBridge.scenario("picker.completion-at")
+        let conversation = try XCTUnwrap(bridge.conversation)
+        XCTAssertNotNil(conversation.completion, "the scenario seeds an open popup")
+
+        // What Core publishes after the commit: the popup closes, the draft is
+        // rewritten and the caret lands after the inserted reference.
+        var committed = conversation
+        committed.revision = conversation.revision + 1
+        committed.completion = nil
+        committed.draft = "please review @README.md done"
+        committed.draftCursorUtf16 = 28
+        bridge.apply(.conversation(committed))
+
+        XCTAssertEqual(bridge.draftText, "please review @README.md done")
+        XCTAssertEqual(
+            bridge.pendingDraftCursorUTF16,
+            28,
+            "the rewritten draft must carry Core's caret, not jump to the end"
+        )
+    }
+
+    func testASecondOpenOfTheInFlightTargetDoesNotReopenIt() async throws {
+        let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
+        var opens = 0
+        let dispatched = expectation(description: "first open dispatched")
+        bridge.actionObserver = { action in
+            if case .openConversation = action {
+                opens += 1
+                dispatched.fulfill()
+            }
+        }
+        defer { bridge.actionObserver = nil }
+
+        let first = bridge.startOpeningConversation(
+            hostId: "host-local",
+            sessionId: "session-a",
+            title: "Alpha task"
+        )
+        // Wait until Core has actually received the first open; a tap arriving
+        // now must join it, not cancel it and reopen the same session.
+        await fulfillment(of: [dispatched], timeout: 5)
+        let second = bridge.startOpeningConversation(
+            hostId: "host-local",
+            sessionId: "session-a",
+            title: "Alpha task"
+        )
+        await second.value
+        await first.value
+
+        XCTAssertEqual(opens, 1, "a second open of the in-flight target must join it")
+    }
+
     func testSendClearsDraftAndBumpsScrollNonce() async throws {
         let bridge = try AppStateBridge.scenario("conversation.idle-ready")
         let initialNonce = bridge.scrollToBottomNonce
@@ -592,6 +670,25 @@ final class AppStateBridgeTests: XCTestCase {
         XCTAssertEqual(
             try bridge.readDraft(hostId: "host-local", sessionId: "session-idle"),
             "draft behind a lifecycle action"
+        )
+    }
+
+    func testOpeningAgainAfterAPauseIsNotMistakenForAnInFlightOpen() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        await bridge.openConversation(hostId: "host-local", sessionId: "session-idle", title: "Idle")
+        XCTAssertEqual(bridge.conversation?.availability, .live)
+
+        await bridge.pauseConversation()
+        XCTAssertEqual(bridge.conversation?.availability, .reconnecting)
+
+        // The pause has finished; its task must not keep the lifecycle marker, or
+        // the next open joins a task that will never run and the page stays
+        // reconnecting with no dispatch.
+        await bridge.openConversation(hostId: "host-local", sessionId: "session-idle", title: "Idle")
+        XCTAssertEqual(
+            bridge.conversation?.availability,
+            .live,
+            "a finished pause must not be treated as an in-flight open"
         )
     }
 

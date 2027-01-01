@@ -234,6 +234,20 @@ enum InlineImageAttachmentModel {
         ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
     }
 
+    /// Title for the manual-download capsule.
+    ///
+    /// A zero size means the Host did not report a byte count, not an empty
+    /// file, so the capsule must fall back to the size-less verb instead of
+    /// claiming "Download Zero KB".
+    static func downloadCapsuleTitle(
+        size: UInt64,
+        sizedFormat: String,
+        sizeLess: String
+    ) -> String {
+        guard size > 0 else { return sizeLess }
+        return String(format: sizedFormat, byteCount(size))
+    }
+
     private static func hydratedURL(
         for attachment: InlineImageAttachment,
         fileExists: (URL) -> Bool

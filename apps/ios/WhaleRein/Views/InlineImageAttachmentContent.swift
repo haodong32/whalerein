@@ -22,6 +22,11 @@ struct InlineImageAttachmentContent: View {
     @Environment(\.displayScale) private var displayScale
     @State private var decoded: UIImage?
     @State private var decodedURL: URL?
+    /// Set once both decode attempts for the current URL failed. A verified
+    /// transfer can still carry bytes the raster pipeline cannot read (a
+    /// mislabeled or partially written file); without this the frame keeps a
+    /// spinner up forever because the state says `.loaded`.
+    @State private var decodeFailed = false
 
     var body: some View {
         content
@@ -59,9 +64,10 @@ struct InlineImageAttachmentContent: View {
                 Color(.tertiarySystemFill)
                 capsule(
                     icon: "arrow.down.circle",
-                    title: String(
-                        format: L10n.conversationImageDownload.string,
-                        InlineImageAttachmentModel.byteCount(size)
+                    title: InlineImageAttachmentModel.downloadCapsuleTitle(
+                        size: size,
+                        sizedFormat: L10n.conversationImageDownload.string,
+                        sizeLess: L10n.conversationAttachmentDownload.string
                     ),
                     action: { onDownload?() }
                 )
@@ -74,27 +80,33 @@ struct InlineImageAttachmentContent: View {
                 }
             }
         case .unavailable:
-            ZStack {
-                Color(.tertiarySystemFill)
-                if isCompact {
-                    Image(systemName: "photo")
-                        .font(.system(size: 16, weight: .regular))
-                        .foregroundStyle(.secondary)
-                } else {
-                    VStack(spacing: 4) {
-                        Image(systemName: "photo")
-                            .font(.system(size: 18, weight: .regular))
-                        Text(verbatim: L10n.conversationImageUnavailable.string)
-                            .font(.caption2)
-                            .multilineTextAlignment(.center)
-                            .lineLimit(2)
-                    }
-                    .foregroundStyle(.secondary)
-                    .padding(8)
-                }
-            }
-            .opacity(0.55)
+            unavailableBody
         }
+    }
+
+    /// The shared unavailable surface: a verified attachment whose bytes the
+    /// client cannot show (gone from the source, or not a decodable image).
+    private var unavailableBody: some View {
+        ZStack {
+            Color(.tertiarySystemFill)
+            if isCompact {
+                Image(systemName: "photo")
+                    .font(.system(size: 16, weight: .regular))
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(spacing: 4) {
+                    Image(systemName: "photo")
+                        .font(.system(size: 18, weight: .regular))
+                    Text(verbatim: L10n.conversationImageUnavailable.string)
+                        .font(.caption2)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                }
+                .foregroundStyle(.secondary)
+                .padding(8)
+            }
+        }
+        .opacity(0.55)
     }
 
     private func loadedImage(_ url: URL) -> some View {
@@ -106,6 +118,8 @@ struct InlineImageAttachmentContent: View {
                     .resizable()
                     .scaledToFill()
                     .transition(.opacity)
+            } else if decodeFailed {
+                unavailableBody
             } else {
                 ProgressView()
                     .controlSize(.small)
@@ -127,6 +141,9 @@ struct InlineImageAttachmentContent: View {
 
     private func decode(_ url: URL) async {
         guard decoded == nil || decodedURL != url else { return }
+        if decodedURL != url {
+            decodeFailed = false
+        }
         if let image = await ImagePipeline.shared.displayImage(
             at: url,
             fitting: frame.width,
@@ -142,13 +159,20 @@ struct InlineImageAttachmentContent: View {
         // A process-wide purge (identity switch, memory warning) can fence the
         // decode this frame started. Retry once so a cached-elsewhere frame
         // cannot leave the image stuck on its placeholder.
-        guard !Task.isCancelled,
-              let retried = await ImagePipeline.shared.displayImage(
-                  at: url,
-                  fitting: frame.width,
-                  scale: displayScale
-              )
-        else { return }
+        guard !Task.isCancelled else { return }
+        guard let retried = await ImagePipeline.shared.displayImage(
+            at: url,
+            fitting: frame.width,
+            scale: displayScale
+        ) else {
+            // Both attempts failed on bytes that exist: the file is not a
+            // decodable image. Show the unavailable surface instead of a
+            // placeholder that can never resolve.
+            withAnimation(.easeOut(duration: 0.15)) {
+                decodeFailed = true
+            }
+            return
+        }
         withAnimation(.easeOut(duration: 0.15)) {
             decoded = retried
             decodedURL = url
