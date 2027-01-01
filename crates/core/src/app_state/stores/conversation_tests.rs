@@ -262,8 +262,8 @@ fn state_updates_running_and_approvals() {
     assert_eq!(snapshot.approvals[0].state, "APPROVAL_STATE_PENDING");
     assert!(store.approval("approval-1").is_some());
     assert_eq!(store.approval("approval-1").expect("approval").version, 2);
-    assert!(store.remove_approval("approval-1"));
-    assert!(!store.remove_approval("approval-1"));
+    assert!(store.remove_approval("approval-1", 2));
+    assert!(!store.remove_approval("approval-1", 2));
     assert!(store.running());
 }
 
@@ -991,7 +991,7 @@ fn a_stale_state_event_does_not_revive_a_resolved_approval() {
         vec![approval.clone()],
     ))));
     assert_eq!(store.snapshot().approvals.len(), 1);
-    assert!(store.remove_approval("approval-1"));
+    assert!(store.remove_approval("approval-1", 2));
     assert!(store.snapshot().approvals.is_empty());
 
     // A State snapshot queued before the approval command settled arrives
@@ -1117,7 +1117,7 @@ fn a_stale_questions_event_does_not_revive_an_answered_batch() {
     );
     store.apply_event(&event(SessionEventPayload::Questions(view.clone())));
     assert_eq!(store.snapshot().questions.batches.len(), 1);
-    assert!(store.remove_question("batch"));
+    assert!(store.remove_question("batch", 1));
     assert!(store.snapshot().questions.batches.is_empty());
 
     store.apply_event(&event(SessionEventPayload::Questions(view)));
@@ -2927,6 +2927,153 @@ fn interrupt_during_in_flight_send_defers_until_receipt_and_clears_running() {
     assert!(store.claim_deferred_interrupt());
 }
 
+fn queued_store(texts: &[&str]) -> ConversationStore {
+    let mut store = opened();
+    let token = store.begin_queue();
+    store.apply_queue(
+        token,
+        &PendingQueue {
+            session_id: "session".into(),
+            available: true,
+            running: false,
+            items: texts
+                .iter()
+                .map(|text| PendingQueueItem {
+                    item_id: (*text).to_owned(),
+                    placement: "QUEUE_PLACEMENT_BACK".into(),
+                    delivery_id: None,
+                    blocks: vec![PendingQueueBlock::Text {
+                        text: (*text).to_owned(),
+                    }],
+                    actions: Vec::new(),
+                })
+                .collect(),
+        },
+    );
+    store
+}
+
+fn queued_ids(store: &ConversationStore) -> Vec<String> {
+    store
+        .snapshot()
+        .queue
+        .expect("queue")
+        .items
+        .iter()
+        .map(|item| item.item_id.clone())
+        .collect()
+}
+
+#[test]
+fn overlapping_queue_rollbacks_restore_every_refused_row_in_order() {
+    // Both Host calls are refused. Each refusal undoes only its own delta, so
+    // one rollback must not clobber the other's row (or drop it) the way a
+    // whole-snapshot restore would — and the execution order must survive
+    // whichever refusal settles first.
+    for settle_second_first in [true, false] {
+        let mut store = queued_store(&["a", "b", "c"]);
+        let first = store.begin_queue_mutation("a", PendingQueueAction::Remove, "");
+        let second = store.begin_queue_mutation("b", PendingQueueAction::Remove, "");
+        assert_eq!(queued_ids(&store), ["c"]);
+
+        if settle_second_first {
+            assert!(store.rollback_queue_mutation(second));
+            assert!(store.rollback_queue_mutation(first));
+        } else {
+            assert!(store.rollback_queue_mutation(first));
+            assert!(store.rollback_queue_mutation(second));
+        }
+
+        assert_eq!(
+            queued_ids(&store),
+            ["a", "b", "c"],
+            "settle_second_first={settle_second_first}"
+        );
+    }
+}
+
+#[test]
+fn an_authoritative_queue_read_supersedes_a_pending_rollback() {
+    let mut store = queued_store(&["a", "b"]);
+    let rollback = store.begin_queue_mutation("a", PendingQueueAction::Remove, "");
+    assert_eq!(queued_ids(&store), ["b"]);
+
+    let token = store.begin_queue();
+    store.apply_queue(
+        token,
+        &PendingQueue {
+            session_id: "session".into(),
+            available: true,
+            running: false,
+            items: vec![PendingQueueItem {
+                item_id: "b".into(),
+                placement: "QUEUE_PLACEMENT_BACK".into(),
+                delivery_id: None,
+                blocks: vec![PendingQueueBlock::Text { text: "b".into() }],
+                actions: Vec::new(),
+            }],
+        },
+    );
+
+    assert!(
+        !store.rollback_queue_mutation(rollback),
+        "a read that landed after the projection is newer truth"
+    );
+    assert_eq!(queued_ids(&store), ["b"]);
+}
+
+#[test]
+fn a_hydrated_uncertain_send_does_not_latch_the_deferred_stop_gate() {
+    let mut store = opened();
+    // A crash during a send leaves a durable entry whose outcome this client
+    // never learned. It can never receive a command-lane receipt, so it must
+    // not own the deferred-stop gate for the rest of the conversation.
+    store.hydrate_outbox_entries(&[crate::app_state::stores::outbox::OutboxEntry {
+        client_id: "local-uncertain".into(),
+        sequence: 1,
+        operation_id: "op-uncertain".into(),
+        session: session(),
+        text: "maybe delivered".into(),
+        delivery: AppDeliveryChoice::Send,
+        attachments: crate::app_state::backend::SendAttachments::default(),
+        created_at_unix_ms: 1,
+        state: crate::app_state::stores::outbox::OutboxState::Uncertain {
+            command_id: None,
+            error: None,
+        },
+        interrupt_after_send: false,
+        stop_dispatched: false,
+        queued_behind_turn: false,
+        accepted_pending_host_sync: false,
+        baseline_user_ids: None,
+        baseline_complete: false,
+    }]);
+
+    let client_id = store.begin_send("next", 10, AppDeliveryChoice::Send);
+    assert!(
+        !store.request_interrupt(),
+        "the stop defers until the receipt"
+    );
+    store.apply_send_receipt(
+        &client_id,
+        &CommandHandle {
+            request_id: "req-1".into(),
+            command_id: "cmd-1".into(),
+            status: OnlineStatus::Succeeded,
+            message_id: Some("m-next".into()),
+            delivery_id: None,
+            model_selection: None,
+            lifecycle_receipt: None,
+            question_receipt: None,
+        },
+    );
+    assert!(
+        store.deferred_interrupt_ready(),
+        "the receipt must be able to claim the deferred stop despite the hydrated uncertain row"
+    );
+    assert!(store.claim_deferred_interrupt());
+}
+
 #[test]
 fn unavailable_or_failed_conversation_clears_running_state() {
     let mut store = opened();
@@ -3285,8 +3432,8 @@ fn active_tool_label_and_question_can_cancel_projection() {
     assert!(batches[0].can_cancel);
     assert!(!batches[1].can_cancel);
 
-    assert!(store.remove_question("b-open"));
-    assert!(!store.remove_question("b-open"));
+    assert!(store.remove_question("b-open", 1));
+    assert!(!store.remove_question("b-open", 1));
     assert_eq!(store.snapshot().questions.batches.len(), 1);
     assert_eq!(store.snapshot().questions.batches[0].batch_id, "b-cont");
 }
@@ -4913,4 +5060,95 @@ fn resend_payload_prefers_the_retained_send_and_falls_back_to_the_draft() {
     store.set_send_attachments(&id, retained.clone());
     assert_eq!(store.resend_attachments(Some(&id)), retained);
     assert_eq!(store.send_attachments("missing"), None);
+}
+#[test]
+fn answering_an_older_approval_version_does_not_swallow_the_superseding_prompt() {
+    let mut store = opened();
+    let mut superseded = approval();
+    superseded.version = 2;
+    store.apply_event(&conversation(ViewUpdate::State(state(
+        true,
+        vec![superseded],
+    ))));
+    let mut superseding = approval();
+    superseding.version = 3;
+    superseding.digest = vec![1; 32];
+    store.apply_event(&conversation(ViewUpdate::State(state(
+        true,
+        vec![superseding],
+    ))));
+    assert_eq!(
+        store
+            .approval("approval-1")
+            .map(|approval| approval.version),
+        Some(3)
+    );
+
+    // The v2 decision settles after the Host re-asked with a new guard.
+    assert!(store.remove_approval("approval-1", 2));
+    assert!(
+        store.approval("approval-1").is_some(),
+        "a settled older version must not retire the superseding prompt"
+    );
+}
+
+#[test]
+fn answering_an_older_question_version_does_not_swallow_the_superseding_batch() {
+    fn batch(version: u64) -> QuestionBatchInfo {
+        QuestionBatchInfo {
+            session_id: "session".into(),
+            batch_id: "batch".into(),
+            source_epoch: "epoch".into(),
+            version,
+            digest: vec![0; 32],
+            phase: "QUESTION_OPEN".into(),
+            questions: vec![QuestionItemInfo {
+                id: "q1".into(),
+                question: "Continue?".into(),
+                detail: None,
+                header: None,
+                options: Vec::new(),
+                multi_select: false,
+                intent: None,
+            }],
+            answerable: true,
+            content_unavailable: false,
+        }
+    }
+
+    fn view(version: u64) -> QuestionView {
+        QuestionView::current(
+            QuestionStamp {
+                observation_epoch: "epoch".into(),
+                revision: 1,
+            },
+            vec![batch(version)],
+        )
+    }
+
+    let mut store = opened();
+    store.apply_event(&event(SessionEventPayload::Questions(view(1))));
+    // The Host re-asks the same batch with a bumped version while the answer to
+    // the first one is still in flight.
+    store.apply_event(&event(SessionEventPayload::Questions(view(2))));
+    assert_eq!(
+        store.question_batch("batch").map(|batch| batch.version),
+        Some(2)
+    );
+
+    // The v1 answer settles. It resolves v1 only; the v2 card is still open.
+    assert!(store.remove_question("batch", 1));
+    assert_eq!(
+        store.snapshot().questions.batches.len(),
+        1,
+        "a settled older version must not retire the superseding batch"
+    );
+
+    // Every later authoritative delivery of v2 must keep it visible.
+    store.apply_event(&event(SessionEventPayload::Questions(view(2))));
+    assert_eq!(
+        store.snapshot().questions.batches.len(),
+        1,
+        "the resolved marker must be scoped to the answered version"
+    );
 }

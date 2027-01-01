@@ -80,6 +80,23 @@ pub struct OutboxEntry {
     /// message/delivery identity, never on text or attachments alone.
     #[serde(default)]
     pub baseline_user_ids: Option<Vec<String>>,
+    /// Whether `baseline_user_ids` is the complete set of committed user
+    /// messages visible at submission time. It is `false` for a session whose
+    /// baseline was windowed: a message outside a truncated baseline may still
+    /// be older history, so it can never prove that *this* submission
+    /// committed. Retiring on such a guess replaces the user's unsent text (and
+    /// deletes its staged files) with an older look-alike message.
+    ///
+    /// A record written before this field existed keeps the permissive legacy
+    /// behavior: an upgrade must not strand an already-failed bubble that the
+    /// previous version could still retire.
+    #[serde(default = "baseline_complete_for_legacy_entries")]
+    pub baseline_complete: bool,
+}
+
+/// Legacy rows predate `baseline_complete`; keep their previous behavior.
+fn baseline_complete_for_legacy_entries() -> bool {
+    true
 }
 
 /// One outbox entry retired by a committed-message proof, paired with the
@@ -698,6 +715,13 @@ fn message_is_new_for_entry(entry: &OutboxEntry, message: &ConversationMessage) 
             if baseline.iter().any(|id| id == &message.message_id) {
                 return false;
             }
+            if !entry.baseline_complete {
+                // A windowed baseline cannot prove newness for a message it no
+                // longer names; only a trustworthy timestamp can.
+                return authored_is_epoch
+                    && entry.created_at_unix_ms > 0
+                    && authored.saturating_add(AUTHORED_SKEW_MS) >= entry.created_at_unix_ms;
+            }
             if authored_is_epoch
                 && entry.created_at_unix_ms > 0
                 && authored.saturating_add(AUTHORED_SKEW_MS) < entry.created_at_unix_ms
@@ -815,7 +839,24 @@ mod tests {
             queued_behind_turn: false,
             accepted_pending_host_sync: false,
             baseline_user_ids: None,
+            baseline_complete: false,
         }
+    }
+
+    #[test]
+    fn a_legacy_row_without_the_baseline_flag_stays_permissive() {
+        let entry = sample_entry("client-legacy", "session", None);
+        let mut value = serde_json::to_value(&entry).expect("serialize");
+        // A row written before `baseline_complete` existed carries no such key.
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("baseline_complete");
+        let decoded: OutboxEntry = serde_json::from_value(value).expect("legacy row");
+        assert!(
+            decoded.baseline_complete,
+            "an upgraded client must keep retiring rows its previous version could"
+        );
     }
 
     #[test]

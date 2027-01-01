@@ -783,6 +783,46 @@ async fn older_history_and_queue_actions_are_projected() {
 }
 
 #[tokio::test]
+async fn an_answer_that_names_no_question_is_rejected_and_keeps_the_batch() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    let error = controller
+        .dispatch(AppAction::AnswerQuestions {
+            batch_id: "batch-1".to_owned(),
+            answers: vec![QuestionAnswerInput {
+                id: "unknown".to_owned(),
+                selected: vec!["Yes".to_owned()],
+                custom: None,
+            }],
+        })
+        .await
+        .expect_err("an answer for a question outside the batch must be rejected");
+    assert_eq!(error.code, ErrorCode::InvalidInput);
+    assert_eq!(
+        conversation(&controller).questions.batches.len(),
+        1,
+        "a rejected answer must leave the batch answerable"
+    );
+}
+
+#[tokio::test]
+async fn an_answer_with_a_label_the_batch_does_not_offer_is_rejected() {
+    let (controller, _) = scenario_controller("conversation.idle-ready");
+    let error = controller
+        .dispatch(AppAction::AnswerQuestions {
+            batch_id: "batch-1".to_owned(),
+            answers: vec![QuestionAnswerInput {
+                id: "q1".to_owned(),
+                selected: vec!["Nope".to_owned()],
+                custom: None,
+            }],
+        })
+        .await
+        .expect_err("a label the question does not offer must be rejected");
+    assert_eq!(error.code, ErrorCode::InvalidInput);
+    assert_eq!(conversation(&controller).questions.batches.len(), 1);
+}
+
+#[tokio::test]
 async fn approvals_resolve_and_questions_answer() {
     let (controller, _) = scenario_controller("conversation.idle-ready");
     controller
@@ -6065,6 +6105,8 @@ struct BarrierBackend {
     diagnostics_capture: Option<crate::api::DiagnosticsSnapshot>,
     history_entered: Arc<tokio::sync::Notify>,
     history_release: Arc<tokio::sync::Notify>,
+    /// Number of older-history reads that reached the backend gate.
+    history_calls: std::sync::atomic::AtomicUsize,
     /// Cached baseline returned by `load_cached_history`; `None` models a
     /// cold cache miss.
     cached_history: std::sync::Mutex<Option<Vec<crate::conversation::ConversationMessage>>>,
@@ -6109,6 +6151,11 @@ struct BarrierBackend {
         std::collections::VecDeque<crate::api::CoreResult<crate::api::PendingQueue>>,
     >,
     queue_calls: std::sync::atomic::AtomicUsize,
+    /// Gates one queue mutation so a test can observe the optimistic
+    /// projection while the Host round trip is still in flight.
+    mutate_entered: Option<Arc<tokio::sync::Notify>>,
+    mutate_release: Option<Arc<tokio::sync::Notify>>,
+    mutate_calls: std::sync::atomic::AtomicUsize,
     interrupt_calls: std::sync::atomic::AtomicUsize,
     /// Session identities passed to `interrupt`, in call order.
     interrupt_sessions: std::sync::Mutex<Vec<String>>,
@@ -6317,6 +6364,7 @@ impl BarrierBackend {
             diagnostics_capture: None,
             history_entered: Arc::new(tokio::sync::Notify::new()),
             history_release: Arc::new(tokio::sync::Notify::new()),
+            history_calls: std::sync::atomic::AtomicUsize::new(0),
             cached_history: std::sync::Mutex::new(None),
             send_entered: Arc::new(tokio::sync::Notify::new()),
             send_release: Arc::new(tokio::sync::Notify::new()),
@@ -6346,6 +6394,9 @@ impl BarrierBackend {
             queue_release: None,
             queue_results: std::sync::Mutex::new(std::collections::VecDeque::new()),
             queue_calls: std::sync::atomic::AtomicUsize::new(0),
+            mutate_entered: None,
+            mutate_release: None,
+            mutate_calls: std::sync::atomic::AtomicUsize::new(0),
             interrupt_calls: std::sync::atomic::AtomicUsize::new(0),
             interrupt_sessions: std::sync::Mutex::new(Vec::new()),
             interrupt_entered: None,
@@ -7471,6 +7522,8 @@ impl CoreBackend for BarrierBackend {
         let session = session.clone();
         let entered = Arc::clone(&self.history_entered);
         let release = Arc::clone(&self.history_release);
+        self.history_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move {
             entered.notify_one();
             release.notified().await;
@@ -7822,11 +7875,36 @@ impl CoreBackend for BarrierBackend {
         &self,
         _key: &crate::api::SessionKey,
         _item_id: &str,
-        _action: crate::api::PendingQueueAction,
+        action: crate::api::PendingQueueAction,
         _text: &str,
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::api::CommandHandle>>
     {
-        Box::pin(async { Err(crate::api::CoreError::Unsupported) })
+        self.mutate_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let entered = self.mutate_entered.clone();
+        let release = self.mutate_release.clone();
+        Box::pin(async move {
+            if let (Some(entered), Some(release)) = (entered, release) {
+                entered.notify_one();
+                release.notified().await;
+            }
+            Ok(crate::api::CommandHandle {
+                request_id: "req-queue".to_owned(),
+                command_id: "cmd-queue".to_owned(),
+                status: match action {
+                    crate::api::PendingQueueAction::Edit
+                    | crate::api::PendingQueueAction::Remove
+                    | crate::api::PendingQueueAction::Promote => {
+                        crate::api::OnlineStatus::Succeeded
+                    }
+                },
+                message_id: None,
+                delivery_id: None,
+                model_selection: None,
+                lifecycle_receipt: None,
+                question_receipt: None,
+            })
+        })
     }
     fn interrupt(
         &self,
@@ -8132,6 +8210,46 @@ impl CoreBackend for BarrierBackend {
             })
         })
     }
+}
+
+#[tokio::test]
+async fn a_second_older_history_request_joins_the_one_in_flight() {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: SessionRef::new("host", "session-a"),
+        })
+        .await
+        .expect("open");
+
+    // The header button and the scroll prefetch can both ask for the older page
+    // in the same frame. One read is enough; a second one overwrites the first
+    // request slot, so the first reply clears the spinner and the surviving page
+    // is dropped without an error.
+    let first = tokio::spawn({
+        let controller = controller.clone();
+        async move { controller.dispatch(AppAction::LoadOlderHistory).await }
+    });
+    backend.history_entered.notified().await;
+    let second = tokio::spawn({
+        let controller = controller.clone();
+        async move { controller.dispatch(AppAction::LoadOlderHistory).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        backend
+            .history_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the same page must not be requested twice"
+    );
+    assert!(conversation(&controller).history.loading);
+
+    backend.history_release.notify_waiters();
+    first.await.expect("first join").expect("first");
+    second.await.expect("second join").expect("second");
+    assert!(!conversation(&controller).history.loading);
 }
 
 #[tokio::test]
@@ -10876,19 +10994,26 @@ async fn a_user_commit_before_the_send_receipt_still_settles_and_dispatches_the_
 }
 
 fn queue_with_item(text: &str) -> crate::api::PendingQueue {
+    queue_with_items(&[text])
+}
+
+fn queue_with_items(texts: &[&str]) -> crate::api::PendingQueue {
     crate::api::PendingQueue {
         session_id: "session-1".into(),
         available: true,
         running: false,
-        items: vec![crate::api::PendingQueueItem {
-            item_id: format!("item-{text}"),
-            placement: "QUEUE_PLACEMENT_BACK".into(),
-            delivery_id: None,
-            blocks: vec![crate::api::PendingQueueBlock::Text {
-                text: text.to_owned(),
-            }],
-            actions: Vec::new(),
-        }],
+        items: texts
+            .iter()
+            .map(|text| crate::api::PendingQueueItem {
+                item_id: format!("item-{text}"),
+                placement: "QUEUE_PLACEMENT_BACK".into(),
+                delivery_id: None,
+                blocks: vec![crate::api::PendingQueueBlock::Text {
+                    text: (*text).to_owned(),
+                }],
+                actions: Vec::new(),
+            })
+            .collect(),
     }
 }
 
@@ -10940,6 +11065,130 @@ async fn an_older_slow_queue_refresh_cannot_overwrite_a_newer_refresh() {
         settled.queue.expect("queue").items[0].text,
         "new",
         "a stale slow queue refresh must not overwrite the newer queue state"
+    );
+}
+
+#[tokio::test]
+async fn a_successful_queue_mutation_is_not_reported_as_a_failed_follow_up_read() {
+    let backend = BarrierBackend::new();
+    backend
+        .queue_results
+        .lock()
+        .expect("queue results")
+        .extend([
+            Ok(queue_with_items(&["remove-me", "keep-me"])),
+            Err(crate::api::CoreError::Unavailable(
+                "queue read failed".into(),
+            )),
+        ]);
+    let controller = Arc::new(AppController::new(Arc::new(backend)));
+    let session = SessionRef::new("host", "session-1");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    controller
+        .dispatch(AppAction::RefreshQueue)
+        .await
+        .expect("load queue");
+
+    controller
+        .dispatch(AppAction::QueueAction {
+            item_id: "item-remove-me".to_owned(),
+            action: QueueItemAction::Remove,
+            text: None,
+        })
+        .await
+        .expect(
+            "the Host accepted the removal; a failed follow-up read must not report it as a failure",
+        );
+}
+
+#[tokio::test]
+async fn removing_a_queued_item_projects_immediately_and_a_failed_reload_keeps_it_removed() {
+    let mutate_entered = Arc::new(tokio::sync::Notify::new());
+    let mutate_release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.mutate_entered = Some(Arc::clone(&mutate_entered));
+    backend.mutate_release = Some(Arc::clone(&mutate_release));
+    backend
+        .queue_results
+        .lock()
+        .expect("queue results")
+        .extend([
+            Ok(queue_with_items(&["remove-me", "keep-me"])),
+            Err(crate::api::CoreError::Unavailable(
+                "queue read failed".into(),
+            )),
+        ]);
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(backend.clone()));
+    let session = SessionRef::new("host", "session-1");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    controller
+        .dispatch(AppAction::RefreshQueue)
+        .await
+        .expect("load queue");
+    assert_eq!(
+        conversation(&controller).queue.expect("queue").items.len(),
+        2
+    );
+
+    let remove = {
+        let controller = Arc::clone(&controller);
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::QueueAction {
+                    item_id: "item-remove-me".to_owned(),
+                    action: QueueItemAction::Remove,
+                    text: None,
+                })
+                .await
+        })
+    };
+    mutate_entered.notified().await;
+    let projected = conversation(&controller)
+        .queue
+        .expect("queue while the mutation is in flight");
+    assert_eq!(
+        projected
+            .items
+            .iter()
+            .map(|item| item.item_id.as_str())
+            .collect::<Vec<_>>(),
+        ["item-keep-me"],
+        "removing a queued row must project before the Host round trip completes"
+    );
+
+    mutate_release.notify_one();
+    remove.await.expect("join remove").expect(
+        "a successful removal must not be reported as a failure when the follow-up read fails",
+    );
+
+    assert_eq!(
+        backend
+            .mutate_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    let settled = conversation(&controller);
+    assert_eq!(
+        settled
+            .queue
+            .expect("queue after the failed reload")
+            .items
+            .iter()
+            .map(|item| item.item_id.as_str())
+            .collect::<Vec<_>>(),
+        ["item-keep-me"],
+        "a failed follow-up read must keep the authoritative removal instead of resurrecting the row"
     );
 }
 
@@ -17741,6 +17990,7 @@ async fn bootstrap_hydrates_persisted_outbox_and_projects_failed_send_badge() {
             queued_behind_turn: false,
             accepted_pending_host_sync: false,
             baseline_user_ids: None,
+            baseline_complete: false,
         },
         crate::app_state::stores::outbox::OutboxEntry {
             client_id: "local-11".to_owned(),
@@ -17757,6 +18007,7 @@ async fn bootstrap_hydrates_persisted_outbox_and_projects_failed_send_badge() {
             queued_behind_turn: false,
             accepted_pending_host_sync: false,
             baseline_user_ids: None,
+            baseline_complete: false,
         },
     ]);
 
@@ -17941,6 +18192,7 @@ fn outbox_entry(
         queued_behind_turn: false,
         accepted_pending_host_sync: false,
         baseline_user_ids: None,
+        baseline_complete: false,
     }
 }
 
@@ -18704,6 +18956,81 @@ async fn out4_old_same_text_history_does_not_retire_new_accepted_entry_or_delete
     assert!(
         user.iter().all(|item| item.item_id != "msg-session-idle"),
         "the new send is not committed yet and must not render as committed: {user:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_send_in_a_long_session_is_not_retired_by_an_older_look_alike() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let photo = dir.path().join("Camera-long-session.jpg");
+    std::fs::write(&photo, b"fake-jpeg-bytes").expect("write photo");
+    let cache_dir = dir.path().join("cache");
+    std::fs::create_dir_all(&cache_dir).expect("cache dir");
+
+    // A session with more committed user messages than the baseline window
+    // keeps. The oldest repeats the text the user is about to send, and none
+    // carry a Host timestamp (the adapters that omit it author them at 0).
+    let history: Vec<_> = (0..65)
+        .map(|index| {
+            committed_user_message_at(
+                &format!("msg-{index:02}"),
+                if index == 0 { "repeat" } else { "older" },
+                0,
+            )
+        })
+        .collect();
+    let mut backend = BarrierBackend::new();
+    backend.attachment_cache_dir = Some(cache_dir);
+    backend.cached_history = std::sync::Mutex::new(Some(history));
+    backend.send_failure = SendFailure::HostRejected;
+    let (controller, backend) = barrier_scenario_controller(backend);
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("load baseline history");
+    stage_photo(&controller, &photo, "Camera-long-session.jpg").await;
+    let send_task = spawn_send(&controller, "repeat", AppDeliveryChoice::Send);
+    backend.send_entered.notified().await;
+    backend.send_release.notify_one();
+    let _ = send_task.await.expect("join send");
+    let saved = outbox_snapshot(&backend);
+    assert_eq!(saved.len(), 1);
+    assert!(
+        matches!(
+            &saved[0].state,
+            crate::app_state::stores::outbox::OutboxState::Failed { .. }
+        ),
+        "precondition: a definitive rejection leaves a retryable failed entry: {:?}",
+        saved[0].state
+    );
+    assert!(
+        !saved[0].baseline_complete,
+        "precondition: the baseline window could not name the oldest user message"
+    );
+
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("reopen");
+
+    let saved = outbox_snapshot(&backend);
+    assert_eq!(
+        saved.len(),
+        1,
+        "an older look-alike outside the baseline window must not retire a failed send: {saved:?}"
+    );
+    assert!(
+        photo.is_file(),
+        "the failed send's staged photo must not be deleted by a look-alike retire"
     );
 }
 
@@ -21363,4 +21690,123 @@ async fn bug073_carried_proof_disarmed_even_when_reopened_again_before_accepted_
         1,
         "a disarmed carried stop must not be reclaimed from the closed branch"
     );
+}
+
+#[tokio::test]
+async fn retrying_a_cancelled_cached_download_does_not_leak_a_dispatch_slot() {
+    use crate::app_state::action::NetworkTier;
+
+    let mut backend = BarrierBackend::new();
+    let dir = std::env::temp_dir().join(format!(
+        "whalerein-slot-retry-{}",
+        crate::util::random_id(8)
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    backend.attachment_cache_dir = Some(dir);
+    let first = Arc::new(tokio::sync::Notify::new());
+    let second = Arc::new(tokio::sync::Notify::new());
+    backend.download_gates =
+        std::sync::Mutex::new(vec![Arc::clone(&first), Arc::clone(&second)].into());
+    let backend = Arc::new(backend);
+    let scenario =
+        crate::app_state::scenario::scenario_by_id("conversation.idle-ready").expect("scenario");
+    let controller = AppController::with_parts(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>,
+        Arc::new(FixedClock::new(scenario.now_unix_ms)),
+        Some("conversation.idle-ready".to_owned()),
+    );
+    controller.seed(&scenario);
+    let session = SessionRef::new("host-local", "session-idle");
+    let ensure = |reference: &str| AppAction::EnsureAttachmentCached {
+        session: session.clone(),
+        cache_key: "retried".to_owned(),
+        attachment_ref: reference.to_owned(),
+        media_type: "image/png".to_owned(),
+        name: "retried.png".to_owned(),
+        size: 1024,
+        network_tier: NetworkTier::Unconstrained,
+        manual: true,
+    };
+    controller
+        .dispatch(ensure("ref-one"))
+        .await
+        .expect("first ensure");
+    wait_until(&controller, |_| {
+        backend
+            .download_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    })
+    .await;
+
+    // The user cancels the placeholder and retries before the first transfer
+    // settles. The retry replaces the tracked task for the same stable key.
+    controller
+        .dispatch(AppAction::CancelAttachment {
+            session: session.clone(),
+            attachment_ref: "ref-one".to_owned(),
+        })
+        .await
+        .expect("cancel");
+    controller.dispatch(ensure("ref-two")).await.expect("retry");
+    wait_until(&controller, |_| {
+        backend
+            .download_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 2
+    })
+    .await;
+
+    // Both tasks settle. The stale one no longer owns the tracked task, but its
+    // dispatch slot is still Core's to release.
+    first.notify_one();
+    second.notify_one();
+    wait_until(&controller, |controller| {
+        controller
+            .shared
+            .update(|state| state.attachments.get(&session, "retried").cloned())
+            .is_some_and(|transfer| transfer.state == TransferState::Completed)
+    })
+    .await;
+    // Let the stale task observe the replacement and settle.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let running = controller
+        .shared
+        .update(|state| state.attachments.running_count());
+    assert_eq!(
+        running, 0,
+        "a superseded dispatch must release its slot so the concurrency budget cannot leak"
+    );
+}
+
+#[tokio::test]
+async fn a_memory_only_client_rejects_an_uncacheable_ensure_instead_of_spinning() {
+    use crate::app_state::action::NetworkTier;
+
+    // No attachment cache directory: Core cannot own the bytes, so an ensure
+    // that would otherwise report success must tell the shell instead of
+    // leaving the row on a loading placeholder forever.
+    let backend = Arc::new(BarrierBackend::new());
+    let scenario =
+        crate::app_state::scenario::scenario_by_id("conversation.idle-ready").expect("scenario");
+    let controller = AppController::with_parts(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>,
+        Arc::new(FixedClock::new(scenario.now_unix_ms)),
+        Some("conversation.idle-ready".to_owned()),
+    );
+    controller.seed(&scenario);
+    let error = controller
+        .dispatch(AppAction::EnsureAttachmentCached {
+            session: SessionRef::new("host-local", "session-idle"),
+            cache_key: "uncacheable".to_owned(),
+            attachment_ref: "ref-uncacheable".to_owned(),
+            media_type: "image/png".to_owned(),
+            name: "demo.png".to_owned(),
+            size: 12,
+            network_tier: NetworkTier::Unconstrained,
+            manual: true,
+        })
+        .await
+        .expect_err("a client without a cache directory cannot download the attachment");
+    assert_eq!(error.code, ErrorCode::Unsupported);
 }

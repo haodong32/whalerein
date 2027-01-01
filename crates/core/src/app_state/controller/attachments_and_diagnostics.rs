@@ -502,8 +502,12 @@ impl AppController {
         }
         if self.shared.backend.attachment_cache_dir().is_none() {
             // Memory-only environment (CLI, single-shot consumers): there is no
-            // durable destination to own, so automatic caching stays off.
-            return Ok(());
+            // durable destination to own, so automatic caching stays off. The
+            // refusal is reported instead of returning success: a shell that
+            // cannot distinguish "started" from "did nothing" would otherwise
+            // render a loading placeholder that never resolves, and the
+            // documented fallback for this client class is a retry capsule.
+            return Err(AppError::new(ErrorCode::Unsupported));
         }
         if !manual && !network_tier.allows_automatic_download(size) {
             self.shared.mutate_mut(|state| {
@@ -737,7 +741,19 @@ impl AppController {
                 Some(current) if current.same(cancellation) => {
                     downloads.remove(&key);
                 }
-                _ => return,
+                _ => {
+                    // This task no longer owns the tracked download: a retry for
+                    // the same stable key replaced it, or the Host removal path
+                    // dropped it. Its dispatch slot is still accounted to this
+                    // task, so it must be released here exactly once; otherwise
+                    // every cancel-and-retry permanently retires one slot until
+                    // the concurrency budget is exhausted and no image can ever
+                    // be downloaded again.
+                    drop(downloads);
+                    self.shared
+                        .mutate_mut(|state| state.attachments.release_slot());
+                    return;
+                }
             }
         }
         let mut persist: Option<crate::app_state::backend::CachedAttachment> = None;
