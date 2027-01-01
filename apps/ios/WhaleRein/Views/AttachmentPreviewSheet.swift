@@ -130,7 +130,7 @@ struct AttachmentPreviewSheet: View {
                             .padding()
                     }
                 } else if case .tooLarge? = model.content {
-                    unavailablePreview
+                    tooLargePreview
                         .accessibilityIdentifier("attachment.preview.tooLarge")
                 } else if case .unavailable? = model.content {
                     unavailablePreview
@@ -171,6 +171,18 @@ struct AttachmentPreviewSheet: View {
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+    }
+
+    private var tooLargePreview: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "doc.text.magnifyingglass")
+                .foregroundStyle(.secondary)
+            Text(L10n.conversationAttachmentTooLarge.string)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .padding()
     }
 
     private var unavailablePreview: some View {

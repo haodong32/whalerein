@@ -22,11 +22,11 @@ struct InlineImageAttachmentContent: View {
     @Environment(\.displayScale) private var displayScale
     @State private var decoded: UIImage?
     @State private var decodedURL: URL?
-    /// Set once both decode attempts for the current URL failed. A verified
-    /// transfer can still carry bytes the raster pipeline cannot read (a
-    /// mislabeled or partially written file); without this the frame keeps a
-    /// spinner up forever because the state says `.loaded`.
-    @State private var decodeFailed = false
+    /// URL whose decode attempts both failed. Keying by URL (matching
+    /// `decodedURL`) avoids flashing the unavailable surface on the first frame
+    /// when a reused view switches to a new URL, and prevents a prior failure
+    /// from leaking across URL changes.
+    @State private var decodeFailedURL: URL?
 
     var body: some View {
         content
@@ -118,7 +118,7 @@ struct InlineImageAttachmentContent: View {
                     .resizable()
                     .scaledToFill()
                     .transition(.opacity)
-            } else if decodeFailed {
+            } else if decodeFailedURL == url {
                 unavailableBody
             } else {
                 ProgressView()
@@ -141,8 +141,8 @@ struct InlineImageAttachmentContent: View {
 
     private func decode(_ url: URL) async {
         guard decoded == nil || decodedURL != url else { return }
-        if decodedURL != url {
-            decodeFailed = false
+        if decodeFailedURL == url {
+            decodeFailedURL = nil
         }
         if let image = await ImagePipeline.shared.displayImage(
             at: url,
@@ -169,7 +169,7 @@ struct InlineImageAttachmentContent: View {
             // decodable image. Show the unavailable surface instead of a
             // placeholder that can never resolve.
             withAnimation(.easeOut(duration: 0.15)) {
-                decodeFailed = true
+                decodeFailedURL = url
             }
             return
         }

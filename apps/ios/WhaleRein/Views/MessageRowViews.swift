@@ -4,11 +4,6 @@ import SwiftUI
 import WhaleReinMobile
 
 struct MessageRowView: View {
-    /// Width of the recovery column beside the bubble. It scales with Dynamic
-    /// Type so an accessibility size cannot break the verb mid-word; at the
-    /// default size it is the 58 pt the bubble width was tuned against.
-    @ScaledMetric(relativeTo: .caption2) private var statusColumnWidth: CGFloat = 58
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let bridge: AppStateBridge
     let item: TimelineItem
     let reasoningVisible: Bool
@@ -127,17 +122,9 @@ struct MessageRowView: View {
                 HStack(alignment: .center, spacing: 2) {
                     Spacer(minLength: 44)
                     if isUncertain {
-                        statusButton(
-                            symbol: "questionmark.circle.fill",
-                            color: .orange,
-                            title: L10n.conversationMessageCheck.key
-                        )
+                        statusButton(symbol: "questionmark.circle.fill", color: .orange)
                     } else if item.state == .failed {
-                        statusButton(
-                            symbol: "exclamationmark.circle.fill",
-                            color: .red,
-                            title: L10n.conversationMessageResend.key
-                        )
+                        statusButton(symbol: "exclamationmark.circle.fill", color: .red)
                     }
                     if hasContent {
                         VStack(alignment: .leading, spacing: 8) {
@@ -298,37 +285,15 @@ struct MessageRowView: View {
         return "doc"
     }
 
-    /// A failed or uncertain outgoing message shows the icon *and* the verb its
-    /// tap performs. A bare red glyph does not tell a reader whether the message
-    /// was sent, is pending, or failed, so the recovery affordance has to name
-    /// itself; the assistant path states its failure in words already.
-    private func statusButton(
-        symbol: String,
-        color: Color,
-        title: LocalizedStringKey
-    ) -> some View {
+    private func statusButton(symbol: String, color: Color) -> some View {
         Button {
             showsFailure = true
         } label: {
-            VStack(spacing: 2) {
-                Image(systemName: symbol)
-                    .font(.body)
-                // At accessibility sizes the verb cannot fit beside the bubble
-                // without breaking mid-word and squeezing the message, so the
-                // glyph (already accessibility-labelled with the verb) stands
-                // alone and the bubble keeps its width.
-                if !dynamicTypeSize.isAccessibilitySize {
-                    Text(title)
-                        .font(.caption2.weight(.medium))
-                        .lineLimit(2)
-                        .multilineTextAlignment(.center)
-                        .minimumScaleFactor(0.75)
-                }
-            }
-            .foregroundStyle(color)
-            .frame(width: dynamicTypeSize.isAccessibilitySize ? nil : statusColumnWidth)
-            .frame(minHeight: 32)
-            .contentShape(Rectangle())
+            Image(systemName: symbol)
+                .font(.body)
+                .foregroundStyle(color)
+                .frame(minWidth: 32, minHeight: 32)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(Text(isUncertain

@@ -8,6 +8,7 @@ import WhaleReinMobile
 struct PendingQueueStrip: View {
     let bridge: AppStateBridge
     var onToggleExpanded: (() -> Void)? = nil
+    var onEdit: ((QueueItemView) -> Void)? = nil
     @State private var expanded: Bool
     @State private var editingItem: QueueItemView?
     @State private var editingText = ""
@@ -16,10 +17,12 @@ struct PendingQueueStrip: View {
     init(
         bridge: AppStateBridge,
         initialExpanded: Bool = false,
-        onToggleExpanded: (() -> Void)? = nil
+        onToggleExpanded: (() -> Void)? = nil,
+        onEdit: ((QueueItemView) -> Void)? = nil
     ) {
         self.bridge = bridge
         self.onToggleExpanded = onToggleExpanded
+        self.onEdit = onEdit
         _expanded = State(initialValue: initialExpanded)
     }
 
@@ -146,8 +149,7 @@ struct PendingQueueStrip: View {
 
             if canEdit {
                 Button {
-                    editingText = item.text
-                    editingItem = item
+                    beginEdit(item)
                 } label: {
                     rowText(item.text)
                 }
@@ -177,8 +179,7 @@ struct PendingQueueStrip: View {
                     Menu {
                         if canEdit {
                             Button {
-                                editingText = item.text
-                                editingItem = item
+                                beginEdit(item)
                             } label: {
                                 Label(L10n.conversationMessageEdit.key, systemImage: "pencil")
                             }
@@ -206,6 +207,15 @@ struct PendingQueueStrip: View {
             }
         }
         .padding(.vertical, 6)
+    }
+
+    private func beginEdit(_ item: QueueItemView) {
+        if let onEdit {
+            onEdit(item)
+        } else {
+            editingText = item.text
+            editingItem = item
+        }
     }
 
     private func rowText(_ text: String) -> some View {

@@ -318,9 +318,15 @@ extension AppStateBridge {
         conversationGeneration &+= 1
         lifecycleEpoch &+= 1
         let generation = conversationGeneration
+        let epoch = lifecycleEpoch
         let previous = conversationLifecycleTask
         previous?.cancel()
         conversationLifecycleTask = Task { [weak self] in
+            defer {
+                if let self, self.lifecycleEpoch == epoch {
+                    self.conversationLifecycleTask = nil
+                }
+            }
             // Serialize behind any in-flight open so an already-launched
             // OpenConversation cannot run after CloseConversation and resurrect the session.
             await previous?.value
