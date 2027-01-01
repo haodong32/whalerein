@@ -45,39 +45,26 @@ enum MessageDisplaySegments {
     /// (empty reference, not yet known to Core) stay on the attachment-card
     /// path.
     static func userAttachmentSegments(for blocks: [TimelineBlock]) -> [MessageDisplaySegment] {
-        var result: [MessageDisplaySegment] = []
-        var imageRun: [TimelineBlock] = []
-
-        func flushImageRun() {
-            guard !imageRun.isEmpty else { return }
-            if imageRun.count == 1, let block = imageRun.first {
-                result.append(.attachment(block))
-            } else {
-                result.append(.imageGallery(imageRun.map(\.payload)))
-            }
-            imageRun.removeAll(keepingCapacity: true)
+        let attachmentBlocks = blocks.filter {
+            if case .attachment = $0.payload { return true }
+            return false
         }
-
-        for block in blocks {
-            guard case .attachment = block.payload else { continue }
-            if let attachment = InlineImageAttachment(block.payload),
-               attachment.isImage,
-               !attachment.reference.isEmpty {
-                imageRun.append(block)
-            } else {
-                // Non-image files and optimistic local attachments break an
-                // image run and keep the existing attachment-card rendering.
-                flushImageRun()
-                result.append(.block(block))
-            }
+        return groupImageRuns(in: attachmentBlocks) { payload in
+            guard let attachment = InlineImageAttachment(payload) else { return false }
+            return attachment.isImage && !attachment.reference.isEmpty
         }
-        flushImageRun()
-        return result
     }
 
     /// Groups `blocks` for display. Only consecutive image attachments merge;
     /// a text or file block always breaks the run.
     static func segments(for blocks: [TimelineBlock]) -> [MessageDisplaySegment] {
+        groupImageRuns(in: blocks, isInlineImage: InlineImageAttachmentSupport.isImage)
+    }
+
+    private static func groupImageRuns(
+        in blocks: [TimelineBlock],
+        isInlineImage: (BlockPayload) -> Bool
+    ) -> [MessageDisplaySegment] {
         var result: [MessageDisplaySegment] = []
         var run: [TimelineBlock] = []
 
@@ -92,7 +79,7 @@ enum MessageDisplaySegments {
         }
 
         for block in blocks {
-            if InlineImageAttachmentSupport.isImage(block.payload) {
+            if isInlineImage(block.payload) {
                 run.append(block)
                 continue
             }
