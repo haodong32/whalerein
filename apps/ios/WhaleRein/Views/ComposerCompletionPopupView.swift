@@ -163,7 +163,7 @@ struct ComposerCompletionPopupView: View {
             .padding(.vertical, 9)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(CompletionRowButtonStyle())
     }
 
     private func footer(title: String, action: @escaping () -> Void) -> some View {
@@ -182,6 +182,14 @@ struct ComposerCompletionPopupView: View {
             .padding(.vertical, 10)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(CompletionRowButtonStyle())
+    }
+}
+
+private struct CompletionRowButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(configuration.isPressed ? Color(.quaternarySystemFill) : Color.clear)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }

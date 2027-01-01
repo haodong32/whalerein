@@ -94,12 +94,12 @@ struct SettingsServiceView: View {
                 Spacer()
                 if active {
                     Image(systemName: "checkmark")
-                        .foregroundStyle(.tint)
+                        .foregroundStyle(Color.accentColor)
                 }
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .tint(Color(.label))
         .disabled(active || isSwitching)
         .accessibilityIdentifier("settings.service.option.\(option.id)")
         .accessibilityValue(active ? L10n.serviceActive.string : "")
