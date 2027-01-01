@@ -50,7 +50,7 @@ use crate::protocol::{
     self as acp_protocol, method, AgentCapabilities, InitializeResult, PRODUCT_KEY,
     PROTOCOL_VERSION,
 };
-use crate::registry::{os, DiscoveryConfig};
+use crate::registry::DiscoveryConfig;
 use crate::transport::{Incoming, RpcClient};
 
 /// How long the adapter waits for an agent to answer one ordinary request.
@@ -395,11 +395,6 @@ pub fn binary_env_name() -> &'static str {
 /// Probe the process environment for an Antigravity binary.
 pub fn probe_antigravity() -> Option<PathBuf> {
     registry::resolve_antigravity_binary(&AntigravityProbe::from_env())
-}
-
-/// The OS string view used by callers that hold the binary override as text.
-pub fn environment_value(value: &str) -> &std::ffi::OsStr {
-    os(value)
 }
 
 /// Capability set an ACP connection advertises.

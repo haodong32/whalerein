@@ -88,8 +88,12 @@ row.
 ### `acp-agents.json`
 
 The optional file lives at `<hub-data-dir>/acp-agents.json` (or an explicit
-`AcpConfig::agents_file`). A missing file is not an error and contributes no
-custom agents. The document is one object with an `agents` array:
+`AcpConfig::agents_file`). The Hub registers the adapter with its own state
+directory, so on macOS that is
+`~/Library/Application Support/com.whalerein.hub/host/acp-agents.json` — the
+`host` subdirectory, alongside the rest of Hub state, not the application data
+root. A missing file is not an error and contributes no custom agents. The
+document is one object with an `agents` array:
 
 ```json
 {
@@ -200,7 +204,7 @@ or admission.
 | --- | --- | --- |
 | `discover` | none | Local probe and `acp-agents.json` only. |
 | `attach` | `initialize` | Spawn, handshake, version gate, incarnation. |
-| `list_sessions` | `session/list` | When the agent advertises `sessionCapabilities.list` and no page cursor is supplied: one page of at most 200 sessions, newest first, `Completeness::Complete`. A `-32601` answer falls back to the local inventory; a closed transport is a `Transport` error, and an auth or other RPC error fails the read. Otherwise the local inventory of sessions this connection created or observed is returned, newest first. |
+| `list_sessions` | `session/list` | When the agent advertises `sessionCapabilities.list`: one page of at most 200 sessions, newest first, and the agent's own `nextCursor` is forwarded with `Completeness::Partial` so the Hub keeps paging until the page is complete. A `-32601` answer falls back to the local inventory; a closed transport is a `Transport` error, and an auth or other RPC error fails the read. Otherwise the local inventory of sessions this connection created or observed is returned, newest first. |
 | `create_session` | `session/new` | `{ cwd, mcpServers: [] }` with `cwd` from the request, then the configured default, then `$HOME` (`%USERPROFILE%`). A non-empty workspace or preset is `Rejected(Unsupported)`; `preferred_session` is `Unsupported`. The created session is marked loaded and created by this runtime, and its models/config options are cached. |
 | `read_history`, `read_history_at` | none | `ensure_session_loaded`, then the local bounded window and its cursor algebra. |
 | `read_state` | none | Cached phase (`idle`/`running`/`cancelling`), current turn, selected model and effort. |
@@ -572,11 +576,13 @@ enable the switch on the Hub) remains manual.
 - **Prompts have no adapter deadline by default.** An agent that never answers
   keeps the turn running until the child dies or the Hub configures a
   `prompt_timeout`.
-- **`session/list` is a single page.** At most 200 sessions are projected and
-  the adapter reports the page as complete; it does not follow an agent cursor.
+- **`session/list` pages through the agent's cursor, but one page is capped.**
+  At most 200 sessions are projected per page; the agent's `nextCursor` is
+  forwarded so the Hub continues paging.
 - **Approval expiry has no native reply.** A pending permission is answerable
   for 24 hours by default. An entry pruned after its TTL is never answered
-  natively, so that agent request stays open until the child exits; a later
+  natively; the next `approvals()` call publishes `ApprovalResolved` so a
+  watching client drops the prompt instead of leaving it on screen., so that agent request stays open until the child exits; a later
   decision reports `Expired`. Entries still registered when the turn ends or the
   connection drops are settled as `cancelled`.
 - **Windows behavior is unverified.** The probe understands

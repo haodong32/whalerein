@@ -171,6 +171,22 @@ impl ApprovalRegistry {
         })
     }
 
+    /// Drop every entry whose TTL elapsed and return the native ids that were
+    /// removed, so a caller can publish their resolution.
+    pub fn prune_expired(&self) -> Vec<String> {
+        let now = now_unix_ms();
+        let mut pending = self.lock();
+        let expired: Vec<String> = pending
+            .iter()
+            .filter(|(_, entry)| entry.request.expires_at_unix_ms <= now)
+            .map(|(native_id, _)| native_id.clone())
+            .collect();
+        for native_id in &expired {
+            pending.remove(native_id);
+        }
+        expired
+    }
+
     /// Drop and return every pending permission of one session. The transport
     /// replies `cancelled` for each returned id.
     pub fn drain_session(&self, session: &NativeSessionId) -> Vec<Resolution> {

@@ -11,7 +11,6 @@
 //! never logged, formatted or forwarded to diagnostics.
 
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
@@ -541,10 +540,4 @@ pub fn discover_entries(config: &DiscoveryConfig) -> Result<Vec<AcpAgentEntry>, 
         }
     }
     Ok(entries)
-}
-
-/// The `OsStr` view of an optional environment value, for tests and callers
-/// that hold a `String`.
-pub fn os(value: &str) -> &OsStr {
-    OsStr::new(value)
 }

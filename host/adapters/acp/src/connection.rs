@@ -1066,11 +1066,15 @@ impl whalerein_hub::AgentConnection for AcpConnection {
                 "the ACP agent connection is closed".into(),
             ));
         }
-        if self.state.capabilities.session_capabilities.list && cursor.is_none() {
-            let params = serde_json::json!({});
+        if self.state.capabilities.session_capabilities.list {
+            let params = match &cursor {
+                Some(cursor) => serde_json::json!({ "cursor": cursor }),
+                None => serde_json::json!({}),
+            };
             match self.rpc.request(method::SESSION_LIST, params).await {
                 Ok(Ok(value)) => {
                     let mut list: SessionListResult = protocol::decode_object(value);
+                    let next_cursor = list.next_cursor.take();
                     let mut sessions = Vec::with_capacity(list.sessions.len());
                     {
                         let mut known = self.state.sessions.lock().await;
@@ -1108,10 +1112,18 @@ impl whalerein_hub::AgentConnection for AcpConnection {
                             .cmp(&left.updated_at_unix_ms)
                             .then_with(|| left.native_id.0.cmp(&right.native_id.0))
                     });
+                    // Forward the agent's own page cursor: a device with more
+                    // sessions than one page must never be reported as a
+                    // complete inventory.
+                    let completeness = if next_cursor.is_some() {
+                        Completeness::Partial
+                    } else {
+                        Completeness::Complete
+                    };
                     return Ok(whalerein_hub::types::SessionPage {
                         sessions,
-                        next_cursor: None,
-                        completeness: Completeness::Complete,
+                        next_cursor,
+                        completeness,
                     });
                 }
                 Ok(Err(error)) if error.code == protocol::METHOD_NOT_FOUND => {
@@ -1459,6 +1471,24 @@ impl whalerein_hub::AgentConnection for AcpConnection {
         &self,
         session: Option<&NativeSessionId>,
     ) -> Result<Vec<ApprovalRequest>, AdapterError> {
+        // An expired permission is no longer answerable, so tell every watcher
+        // it is gone instead of letting a stale prompt linger on a client that
+        // is not polling the list.
+        let expired = self.state.approvals.prune_expired();
+        if !expired.is_empty() {
+            for native_id in &expired {
+                self.publish(SourceEvent::ApprovalResolved {
+                    native_id: native_id.clone(),
+                });
+            }
+            if let Some(session) = session {
+                self.publish_activity(ActivityEvent::AttentionChanged {
+                    session: session.clone(),
+                });
+            } else {
+                self.publish_activity(ActivityEvent::AttentionChangedAll);
+            }
+        }
         Ok(self.state.approvals.snapshot(session))
     }
 

@@ -349,7 +349,6 @@ mod registry_tests {
             crate::registry::agents_file(Path::new("/data/hub")),
             PathBuf::from("/data/hub/acp-agents.json")
         );
-        assert_eq!(crate::registry::os("x"), std::ffi::OsStr::new("x"));
     }
 }
 
@@ -1685,6 +1684,14 @@ mod connection_tests {
     }
 
     async fn connect(init: InitializeResult, handler: Handler) -> (Arc<AcpConnection>, Scripted) {
+        connect_config(init, handler, connection_config()).await
+    }
+
+    async fn connect_config(
+        init: InitializeResult,
+        handler: Handler,
+        config: ConnectionConfig,
+    ) -> (Arc<AcpConnection>, Scripted) {
         let (to_hub, from_hub) = mpsc::unbounded_channel::<Value>();
         let (hub_out, mut hub_out_rx) = mpsc::unbounded_channel::<Value>();
         let (incoming_tx, incoming_rx) = mpsc::unbounded_channel::<Incoming>();
@@ -1710,7 +1717,7 @@ mod connection_tests {
             incoming_rx,
             None,
             StderrTail::default(),
-            connection_config(),
+            config,
         );
         let scripted = Scripted {
             feed: to_hub.clone(),
@@ -3444,6 +3451,133 @@ mod connection_tests {
             .join()
             .expect("drop thread");
     }
+    #[tokio::test]
+    async fn session_inventory_pages_are_forwarded_instead_of_truncated() {
+        let handler: Handler = Arc::new(|method: &str, params: &Value| match method {
+            "session/list" => {
+                if params.get("cursor").is_none() {
+                    Script::Result(json!({
+                        "sessions": [{ "sessionId": "a", "title": "A" }],
+                        "nextCursor": "page-2"
+                    }))
+                } else {
+                    Script::Result(json!({
+                        "sessions": [{ "sessionId": "b", "title": "B" }]
+                    }))
+                }
+            }
+            _ => Script::Result(json!({})),
+        });
+        let (connection, scripted) = connect(init(false, true), handler).await;
+        let first = connection.list_sessions(None).await.expect("first page");
+        assert_eq!(
+            first.completeness,
+            whalerein_hub::types::Completeness::Partial
+        );
+        assert_eq!(first.next_cursor.as_deref(), Some("page-2"));
+        assert_eq!(first.sessions.len(), 1);
+        let second = connection
+            .list_sessions(first.next_cursor.clone())
+            .await
+            .expect("second page");
+        assert_eq!(
+            second.completeness,
+            whalerein_hub::types::Completeness::Complete
+        );
+        assert!(second.next_cursor.is_none());
+        assert_eq!(second.sessions[0].native_id.0, "b");
+        assert!(
+            wait_for(&scripted, |frames| {
+                frames.iter().any(|frame| {
+                    frame.get("method").and_then(Value::as_str) == Some("session/list")
+                        && frame["params"]["cursor"] == "page-2"
+                })
+            })
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn an_expired_permission_is_announced_and_dropped() {
+        let mut config = connection_config();
+        config.approval_ttl = Duration::from_millis(150);
+        let (connection, scripted) =
+            connect_config(init(false, false), create("s-20"), config).await;
+        connection
+            .create_session(CreateRequest {
+                request_id: "c".into(),
+                preferred_session: None,
+                cwd: None,
+                workspace: None,
+                preset: None,
+            })
+            .await
+            .expect("create");
+        let mut watch = connection
+            .watch(
+                &NativeSessionId("s-20".into()),
+                Interests {
+                    conversation: true,
+                    questions: false,
+                    approvals: true,
+                },
+            )
+            .await
+            .expect("watch");
+        scripted.send(json!({
+            "jsonrpc": "2.0",
+            "id": 960,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "s-20",
+                "toolCall": { "toolCallId": "call-exp", "title": "Expired tool" },
+                "options": [{ "optionId": "allow-once", "kind": "allow_once" }]
+            }
+        }));
+        // Wait until the request was registered, then let the TTL elapse.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while connection
+            .approvals(None)
+            .await
+            .expect("approvals")
+            .is_empty()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the permission never arrived"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        // The same call now sees nothing answerable and announces the loss.
+        let pending = connection.approvals(None).await.expect("approvals");
+        assert!(
+            pending.is_empty(),
+            "an expired permission is not answerable"
+        );
+        let resolved = collect_approval_resolution(&mut watch.events).await;
+        assert!(resolved);
+        assert!(connection
+            .approvals(Some(&NativeSessionId("s-20".into())))
+            .await
+            .expect("approvals")
+            .is_empty());
+    }
+
+    /// Drain a watch until an `ApprovalResolved` arrives or the bound expires.
+    async fn collect_approval_resolution(events: &mut mpsc::Receiver<SourceEvent>) -> bool {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline - tokio::time::Instant::now();
+            let Ok(Some(event)) = tokio::time::timeout(remaining, events.recv()).await else {
+                return false;
+            };
+            if matches!(event, SourceEvent::ApprovalResolved { .. }) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 mod extra_tests {
@@ -3847,7 +3981,6 @@ mod lib_tests {
         assert_eq!(adapter.default_cwd(), AcpConfig::default().cwd.as_deref());
         assert_eq!(crate::ACP_PRODUCT, "acp");
         assert_eq!(crate::binary_env_name(), "WHALEREIN_ANTIGRAVITY_BIN");
-        assert_eq!(crate::environment_value("x"), std::ffi::OsStr::new("x"));
         assert_eq!(
             Path::new("/tmp").join("x"),
             PathBuf::from("/tmp/x"),
