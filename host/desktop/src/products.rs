@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use whalerein_hub::{DiscoveredSource, InstallState};
+use whalerein_hub::{DiscoveredSource, HubError, InstallState};
 
 use crate::commands::{SourceState, SourceStatus, SourceView};
 
@@ -57,6 +57,18 @@ pub(crate) trait ProductExtension: Send + Sync {
     }
 
     fn detail_override(&self, _state: &SourceState, _source: &DiscoveredSource) -> Option<String> {
+        None
+    }
+
+    /// Owner-facing copy for an attach failure the product can explain.
+    ///
+    /// A generic "authorization failed" leaves the owner with nothing to do; a
+    /// product that knows its own sign-in flow should name the command.
+    fn attach_failure_detail(
+        &self,
+        _error: &HubError,
+        _source: &DiscoveredSource,
+    ) -> Option<String> {
         None
     }
 
@@ -369,6 +381,76 @@ impl ProductExtension for OpencodeProduct {
     }
 }
 
+/// Agent Client Protocol support.
+///
+/// Every configured ACP agent (the built-in Antigravity preset and any owner
+/// entry from `acp-agents.json`) is a plain remote-control switch: the adapter
+/// starts the agent lazily on enable and reaps it on disable. There is no App
+/// Server plugin to install and nothing to restart.
+struct AcpProduct;
+
+#[async_trait]
+impl ProductExtension for AcpProduct {
+    fn product_key(&self) -> &'static str {
+        "acp"
+    }
+
+    fn candidate_state(&self, install: &InstallState, _live: bool) -> SourceState {
+        match install {
+            InstallState::Installed => off_state(),
+            InstallState::NotInstalled => SourceState {
+                status: SourceStatus::NeedsSetup,
+                remote_enabled: false,
+                can_toggle: false,
+                detail: Some("Install Antigravity or configure an ACP agent to set up this agent."),
+            },
+            InstallState::Unsupported => {
+                unsupported_state("This ACP agent is not supported on this device.")
+            }
+            InstallState::InstalledWithoutPlugin => {
+                unsupported_state("This ACP agent is not supported.")
+            }
+        }
+    }
+
+    fn owner_row_id(&self, source: &DiscoveredSource) -> String {
+        if !source.candidate.agent_key.is_empty() {
+            format!("acp-profile:{}", source.candidate.agent_key)
+        } else {
+            source.candidate.registration_key.clone()
+        }
+    }
+
+    // ACP agents are discovered from the filesystem, so no live runtime is
+    // required before the row can be shown.
+    fn requires_live_discovery(&self) -> bool {
+        false
+    }
+
+    /// ACP agents keep their own login state, so the only thing the Hub can do
+    /// is tell the owner how to sign in. Antigravity names its CLI; any other
+    /// configured agent is named by its own label.
+    fn attach_failure_detail(&self, error: &HubError, source: &DiscoveredSource) -> Option<String> {
+        if !matches!(error, HubError::SourceUnauthorized) {
+            return None;
+        }
+        let label = source.candidate.label.trim();
+        let is_antigravity = [label, source.candidate.profile.as_str()]
+            .iter()
+            .any(|value| value.to_ascii_lowercase().contains("antigravity"));
+        Some(if is_antigravity {
+            "Sign in to Antigravity first (`agy auth login` or `agy acp --login`).".to_string()
+        } else {
+            let label = if label.is_empty() {
+                "this agent"
+            } else {
+                label
+            };
+            format!("Sign in to {label} first, then enable remote control again.")
+        })
+    }
+}
+
 struct CodexProduct;
 
 /// Shown when Codex is installed but its home directory has not been created
@@ -429,6 +511,7 @@ impl ProductRegistry {
         };
         registry.register(dsh);
         registry.register(opencode);
+        registry.register(Arc::new(AcpProduct));
         registry.register(Arc::new(CodexProduct));
         registry
     }
@@ -704,6 +787,88 @@ mod tests {
         candidate.candidate.agent_key.clear();
         assert_eq!(opencode.owner_row_id(&candidate), "opencode-registration");
         assert!(opencode.detail_override(&off_state(), &candidate).is_none());
+    }
+
+    #[test]
+    fn acp_is_a_plain_lazy_toggle_with_no_plugin_setup() {
+        let acp = AcpProduct;
+        assert_eq!(acp.product_key(), "acp");
+        assert!(!acp.requires_live_discovery());
+        // ACP agents carry no App Server plugin, so the row never offers one.
+        assert_eq!(acp.setup_menu(), ("share", "Install plugin…"));
+
+        for live in [true, false] {
+            let state = acp.candidate_state(&InstallState::Installed, live);
+            assert_eq!(state.status, SourceStatus::Off, "live: {live}");
+            assert!(state.can_toggle, "live: {live}");
+            assert!(!state.remote_enabled);
+            assert_eq!(state.detail, None);
+        }
+
+        let missing = acp.candidate_state(&InstallState::NotInstalled, false);
+        assert_eq!(missing.status, SourceStatus::NeedsSetup);
+        assert!(!missing.can_toggle);
+        assert_eq!(
+            missing.detail,
+            Some("Install Antigravity or configure an ACP agent to set up this agent.")
+        );
+
+        let unsupported = acp.candidate_state(&InstallState::Unsupported, false);
+        assert_eq!(unsupported.status, SourceStatus::Unsupported);
+        assert!(!unsupported.can_toggle);
+        assert_eq!(
+            unsupported.detail,
+            Some("This ACP agent is not supported on this device.")
+        );
+        let plugin_missing = acp.candidate_state(&InstallState::InstalledWithoutPlugin, true);
+        assert_eq!(plugin_missing.status, SourceStatus::Unsupported);
+        assert_eq!(
+            plugin_missing.detail,
+            Some("This ACP agent is not supported.")
+        );
+
+        // The durable profile key names the row so a re-attached runtime maps
+        // back to the same owner row.
+        let mut candidate = source("acp", StoreKind::Isolated, InstallState::Installed, false);
+        assert_eq!(acp.owner_row_id(&candidate), "acp-profile:acp-agent");
+        assert!(acp.detail_override(&off_state(), &candidate).is_none());
+        candidate.candidate.agent_key.clear();
+        assert_eq!(acp.owner_row_id(&candidate), "acp-registration");
+    }
+
+    #[test]
+    fn acp_explains_a_signed_out_agent_instead_of_a_generic_failure() {
+        let acp = AcpProduct;
+        let mut antigravity = source("acp", StoreKind::Isolated, InstallState::Installed, false);
+        antigravity.candidate.label = "Antigravity".to_string();
+        antigravity.candidate.profile = "Antigravity".to_string();
+        assert_eq!(
+            acp.attach_failure_detail(&HubError::SourceUnauthorized, &antigravity)
+                .as_deref(),
+            Some("Sign in to Antigravity first (`agy auth login` or `agy acp --login`).")
+        );
+
+        let mut custom = antigravity.clone();
+        custom.candidate.label = "Gemini CLI".to_string();
+        custom.candidate.profile = "Gemini CLI".to_string();
+        assert_eq!(
+            acp.attach_failure_detail(&HubError::SourceUnauthorized, &custom)
+                .as_deref(),
+            Some("Sign in to Gemini CLI first, then enable remote control again.")
+        );
+
+        // Every other failure keeps the Hub's own message: only a missing
+        // sign-in is something this product can explain.
+        for error in [
+            HubError::Adapter("transport".into()),
+            HubError::Unsupported,
+            HubError::SessionNotFound,
+        ] {
+            assert!(
+                acp.attach_failure_detail(&error, &antigravity).is_none(),
+                "{error:?}"
+            );
+        }
     }
 
     #[test]

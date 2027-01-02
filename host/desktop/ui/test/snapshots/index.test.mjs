@@ -502,6 +502,97 @@ describe('hub-01-settings', () => {
     });
   }
 
+  // Component: ACP source rows. The `acp` product key is shared by the
+  // first-class Antigravity agent and user-configured ACP agents, so these
+  // goldens pin the per-row mark: Antigravity only for the Antigravity row.
+  const acpRowStates = [
+    {
+      state: 'acp-ready',
+      scenario: 'acp-ready',
+      agentId: 'acp_antigravity',
+      assert: async (row) => {
+        await expect(row.getByRole('img', { name: 'Antigravity' })).toBeVisible();
+        await expect(
+          row.getByRole('switch', { name: 'Remote control for Antigravity' })
+        ).toBeChecked();
+      }
+    },
+    {
+      state: 'acp-off',
+      scenario: 'acp-off',
+      agentId: 'acp_antigravity',
+      assert: async (row) => {
+        await expect(row.getByRole('img', { name: 'Antigravity' })).toBeVisible();
+        await expect(
+          row.getByRole('switch', { name: 'Remote control for Antigravity' })
+        ).not.toBeChecked();
+      }
+    },
+    {
+      state: 'acp-custom',
+      scenario: 'acp-custom',
+      agentId: 'acp_gemini',
+      assert: async (row) => {
+        await expect(row.getByRole('img', { name: 'ACP' })).toBeVisible();
+        await expect(row.getByRole('img', { name: 'Antigravity' })).toHaveCount(0);
+        await expect(
+          row.getByRole('switch', { name: 'Remote control for Gemini CLI' })
+        ).toBeChecked();
+      }
+    }
+  ];
+
+  for (const spec of acpRowStates) {
+    test(`source-row/${spec.state}`, async (t) => {
+      await withWindow(
+        t,
+        { route: '/settings', width: 520, height: 580, scenario: spec.scenario },
+        async (page) => {
+          const row = page.locator(`li.agent[data-agent-id="${spec.agentId}"]`);
+          await expect(row).toBeVisible();
+          await spec.assert(row);
+          await harness.assertSnapshot({
+            page,
+            locator: row,
+            bucket: 'hub-01-settings',
+            kind: 'component',
+            component: 'source-row',
+            state: spec.state,
+            variant: 'desktop_light',
+            testName: `hub-01-settings/source-row/${spec.state}`
+          });
+        }
+      );
+    });
+  }
+
+  test('source-row/acp-ready__desktop_dark', async (t) => {
+    await withWindow(
+      t,
+      {
+        route: '/settings',
+        width: 520,
+        height: 580,
+        colorScheme: 'dark',
+        scenario: 'acp-ready'
+      },
+      async (page) => {
+        const row = page.locator('li.agent[data-agent-id="acp_antigravity"]');
+        await expect(row).toBeVisible();
+        await harness.assertSnapshot({
+          page,
+          locator: row,
+          bucket: 'hub-01-settings',
+          kind: 'component',
+          component: 'source-row',
+          state: 'acp-ready',
+          variant: 'desktop_dark',
+          testName: 'hub-01-settings/source-row/acp-ready__desktop_dark'
+        });
+      }
+    );
+  });
+
   test('source-row/opencode-ready__desktop_dark', async (t) => {
     await withWindow(
       t,

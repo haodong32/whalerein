@@ -209,7 +209,19 @@ pub(crate) async fn enable_source(
             if !source.candidate.live && !source.can_start {
                 return Err("Connect this agent before enabling sharing.".into());
             }
-            hub.attach(source).await?;
+            // A product that knows its own sign-in flow explains an
+            // authorization failure instead of showing a generic error.
+            if let Err(error) = hub.attach(source).await {
+                if let Some(ext) = products.get(&source.product_key) {
+                    if let Some(detail) = ext.attach_failure_detail(&error, source) {
+                        return Err(CommandError {
+                            code: "forbidden",
+                            message: detail,
+                        });
+                    }
+                }
+                return Err(error.into());
+            }
         }
     }
     ensure_sharing_authority_unchanged(state, &hub, &target)?;

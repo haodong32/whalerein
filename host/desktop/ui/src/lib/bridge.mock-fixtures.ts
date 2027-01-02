@@ -56,7 +56,10 @@ export type Scenario =
   | 'opencode-ready'
   | 'opencode-unsupported'
   | 'opencode-not-installed'
-  | 'opencode-mixed';
+  | 'opencode-mixed'
+  | 'acp-ready'
+  | 'acp-off'
+  | 'acp-custom';
 
 export const SCENARIOS = new Set<Scenario>([
   'default',
@@ -103,7 +106,10 @@ export const SCENARIOS = new Set<Scenario>([
   'opencode-ready',
   'opencode-unsupported',
   'opencode-not-installed',
-  'opencode-mixed'
+  'opencode-mixed',
+  'acp-ready',
+  'acp-off',
+  'acp-custom'
 ]);
 
 type MockAgentState =
@@ -387,6 +393,37 @@ function opencodeUnsupported(detail: string | null): MockAgent {
   };
 }
 
+/**
+ * ACP product fixtures. The `acp` product key is shared by the first-class
+ * Antigravity agent and every custom `acp-agents.json` agent, so these rows
+ * pin the per-row mark: only the Antigravity row wears the Antigravity mark.
+ */
+function acpAntigravity(enabled: boolean): MockAgent {
+  return {
+    id: 'acp_antigravity',
+    product: 'ACP',
+    label: 'Antigravity',
+    status: enabled ? 'ready' : 'off',
+    runtime: 'attached',
+    remoteEnabled: enabled,
+    canToggle: true,
+    detail: null
+  };
+}
+
+function acpCustom(): MockAgent {
+  return {
+    id: 'acp_gemini',
+    product: 'ACP',
+    label: 'Gemini CLI',
+    status: 'ready',
+    runtime: 'attached',
+    remoteEnabled: true,
+    canToggle: true,
+    detail: null
+  };
+}
+
 function dshLive(): MockAgent {
   return {
     id: 'dsh_3080',
@@ -564,6 +601,9 @@ export function demoAgents(scenario: Scenario): MockAgent[] {
       opencodeUpdate('sandbox')
     ];
   }
+  if (scenario === 'acp-ready') return [acpAntigravity(true)];
+  if (scenario === 'acp-off') return [acpAntigravity(false)];
+  if (scenario === 'acp-custom') return [acpCustom()];
   if (scenario === 'empty') return [];
   if (scenario === 'identity-unstable') {
     return [

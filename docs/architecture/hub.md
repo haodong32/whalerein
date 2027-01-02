@@ -19,6 +19,7 @@ Build and debug commands live in the
 | `host/adapters/app-server` | Product-agnostic [App Server Protocol v1](../specs/app-server-protocol-v1.md) client: discovery, handshake, fencing, normalized record mapping, health and installation, parameterized by a `ProductSpec`. |
 | `host/adapters/dsh` | Thin `whalerein-hub-dsh` wrapper: the DSH `ProductSpec`, Cordis plugin install/layout and compatibility re-exports. |
 | `host/adapters/opencode` | Thin `whalerein-hub-opencode` wrapper: the OpenCode `ProductSpec`, binary probe, global plugin-file install layout and compatibility re-exports. |
+| `host/adapters/acp` | 1:1 stdio [Agent Client Protocol v1](acp-adapter.md) adapter: first-class Antigravity preset, owner-configured agents, turn/stream/approval mapping. |
 | `host/adapters/jsonrpc` | Shared bounded line framing and request correlation for the local adapter protocols. |
 | `host/plugins/dsh-app-server` | Cordis bindings, DSH normalization (App Server Protocol v1 history/live records) and the local DSH App Server endpoint. |
 | `host/plugins/opencode-app-server` | Native OpenCode plugin: OpenCode message/part/permission normalization (App Server Protocol v1 history/live records and event-sourced approvals) and the local OpenCode App Server endpoint. |
@@ -89,10 +90,19 @@ its approvals are event-sourced from the moment the plugin starts and an
 approval raised before that is not recoverable. See
 [OpenCode plugin](opencode-plugin.md#known-limitations).
 
-Agent names are `DSH · <profile>`, `OpenCode · <workspace>` or
-`Codex · <display label>`. The Host removes control characters, collapses
-whitespace, limits each display segment to 64 characters, and uses `default`
-for an empty segment. Existing names keep
+ACP is one product with a 1:1 stdio connection: the Hub owns exactly one agent
+child per attached ACP profile, and the agent multiplexes its sessions over that
+single stream. The adapter derives `agent_key` from the durable profile id (the
+built-in `antigravity` preset or the owner's `acp-agents.json` id) and reports
+profile `Antigravity` or the entry label. The adapter is registered
+unconditionally and starts nothing until the owner enables the switch; the child
+belongs to the connection (`kill_on_drop`), and a device with neither `agy` nor a
+configured entry has no ACP row. See [ACP adapter](acp-adapter.md).
+
+Agent names are `DSH · <profile>`, `OpenCode · <workspace>`,
+`Codex · <display label>` or `ACP · <profile>`. The Host removes control
+characters, collapses whitespace, limits each display segment to 64 characters,
+and uses `default` for an empty segment. Existing names keep
 their collision suffix when another Agent is disabled or explicitly forgotten.
 Disabling or restarting retains the Agent ID and established name. An
 explicit owner forget removes the mapping after sharing is disabled.
@@ -128,7 +138,9 @@ anything. The transport wire rules are in [Wire contract](../../proto/v1/WIRE.md
 Codex has no workspace selector on `thread/start`, so a `CreateSession`
 carrying `workspace_id` is rejected as `unsupported` at the adapter boundary
 rather than silently ignored or reinterpreted as a `cwd`; see the
-[Codex App Server adapter](../codex-app-server.md).
+[Codex App Server adapter](../codex-app-server.md). ACP has no workspace,
+preset or preferred-session concept either, so a request that carries one is
+rejected the same way.
 `SelectSessionModel.instance_id`, when present, must name the Agent that owns
 the session: a checked but different Agent is a scope denial, while an unknown
 or unchecked Agent is unavailable. A matching or absent selector keeps the
@@ -808,3 +820,10 @@ the private Host state directory.
   this release. Its plugin is installed as one global file and requires an
   OpenCode restart. See
   [OpenCode limitations](opencode-plugin.md#known-limitations).
+- **The ACP product is narrower than DSH and Codex.** It advertises no
+  attachments, fork, queue, questions or composer catalog, and inline images are
+  refused rather than dropped. ACP is strictly version 1: a different
+  `protocolVersion` is refused at the handshake. History is an in-memory window
+  per connection (500 rows, 64 sessions) reconstructed by `session/load` replay,
+  so an agent without `loadSession` exposes no older history. See
+  [ACP adapter](acp-adapter.md#current-limits).

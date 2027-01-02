@@ -15,6 +15,7 @@ members = [
   "host/adapters/app-server",
   "host/adapters/dsh",
   "host/adapters/opencode",
+  "host/adapters/acp",
   "host/plugins/dsh-app-server/native",
   "host/desktop",
 ]

@@ -17,5 +17,6 @@
 - [WhaleRein App Server Protocol v1](specs/app-server-protocol-v1.md): the public, agent-agnostic contract for a local App Server plugin (discovery, transport, normalized conversation, watches and approvals).
 - [OpenCode App Server plugin](architecture/opencode-plugin.md): native OpenCode plugin loading, workspace-directory profiles, App Server Protocol v1 mapping, event-sourced approvals and known limits.
 - [Codex App Server adapter](codex-app-server.md): verified protocol surface, lazy stdio lifecycle, item and error mapping.
+- [ACP adapter](architecture/acp-adapter.md): 1:1 stdio Agent Client Protocol v1, Antigravity and owner-configured agents, turn, streaming and approval mapping.
 - [Live conversation streaming](streaming.md): preview ownership, history budgets and recovery.
 - [Access deployment and identity redesign](architecture/access-evolution.md): proposed self-hosting, managed identity, regional roles and implementation gates.
