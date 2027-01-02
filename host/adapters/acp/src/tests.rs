@@ -3865,6 +3865,16 @@ mod connection_tests {
         assert_eq!(roles, vec!["user", "assistant", "tool", "assistant"]);
         assert!(history.messages[1].text.contains("before tool"));
         assert_eq!(history.messages[3].text, "after tool");
+
+        // Fallback title is seeded from the first prompt when the agent never
+        // pushes a `session_info_update`.
+        let list = connection.list_sessions(None).await.expect("list");
+        let summary = list
+            .sessions
+            .iter()
+            .find(|s| s.native_id == session)
+            .expect("session summary");
+        assert_eq!(summary.title, "run tool");
     }
 
     #[tokio::test]

@@ -996,9 +996,17 @@ impl AcpConnection {
                 role: "user".into(),
                 authored_at_unix_ms: now_unix_ms(),
                 text: text.clone(),
-                blocks: vec![HistoryBlock::Text { text }],
+                blocks: vec![HistoryBlock::Text { text: text.clone() }],
             },
         );
+        {
+            let mut sessions = self.state.sessions.lock().await;
+            if let Some(meta) = sessions.get_mut(&session_id) {
+                if meta.title.trim().is_empty() {
+                    meta.title = fallback_session_title(&text);
+                }
+            }
+        }
         self.state.history.set_running(&session_id, true);
         self.publish(SourceEvent::HistoryBatch {
             session: session.clone(),
@@ -2369,6 +2377,24 @@ pub(crate) fn normalize_model_id<'a>(profile: &str, model: &'a str) -> &'a str {
         .and_then(|rest| rest.strip_prefix('/'))
         .filter(|rest| !rest.is_empty())
         .unwrap_or(model)
+}
+
+/// Derive a short fallback title from the first user prompt when the agent has
+/// not pushed a `session_info_update` title yet.
+fn fallback_session_title(prompt: &str) -> String {
+    const MAX_CHARS: usize = 60;
+    let first_line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let mut chars = first_line.chars();
+    let prefix: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
 }
 
 /// Flush any accumulated live assistant blocks into history before a tool card

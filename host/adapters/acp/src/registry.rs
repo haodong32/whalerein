@@ -319,7 +319,9 @@ pub fn load_custom_agents(path: &Path) -> Result<CustomAgents, RegistryError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if metadata.mode() & 0o022 != 0 {
+        // Refuse world-writable files (0o002) while permitting normal 0664
+        // files created under `umask 002` on macOS/Linux.
+        if metadata.mode() & 0o002 != 0 {
             return Err(RegistryError::InsecurePermissions);
         }
         // SAFETY: `geteuid` has no preconditions and cannot fail.

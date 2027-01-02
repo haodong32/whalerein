@@ -36,7 +36,7 @@ pub use whalerein_hub::{adapter, types};
 
 pub use registry::{AcpAgentEntry, AntigravityProbe, RegistryError};
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -113,17 +113,30 @@ impl Default for AcpConfig {
 /// attachment owns its own child process.
 pub struct AcpAdapter {
     config: AcpConfig,
-    /// Serializes lazy launches so a supervisor reattach and an owner toggle
-    /// cannot spawn two agents for the same profile at once.
-    attach: tokio::sync::Mutex<()>,
+    /// Per-registration lazy-launch locks so a slow handshake on one agent
+    /// never blocks attaching a different ACP agent, while still preventing
+    /// duplicate concurrent launches of the same profile.
+    attach_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl AcpAdapter {
     pub fn new(config: AcpConfig) -> Self {
         Self {
             config,
-            attach: tokio::sync::Mutex::new(()),
+            attach_locks: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    fn attach_lock_for(&self, registration_key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .attach_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            locks
+                .entry(registration_key.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 
     /// The configured default working directory, if any.
@@ -284,7 +297,8 @@ impl AgentAdapter for AcpAdapter {
                 "the ACP agent executable is no longer available".into(),
             ));
         }
-        let _launch = self.attach.lock().await;
+        let attach_lock = self.attach_lock_for(&candidate.registration_key);
+        let _launch = attach_lock.lock().await;
         let cwd = entry
             .cwd
             .clone()
