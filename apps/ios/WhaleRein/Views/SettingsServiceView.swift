@@ -83,26 +83,43 @@ struct SettingsServiceView: View {
 
     private func optionRow(_ option: AppServiceOption) -> some View {
         let active = isActive(option)
-        return Button {
-            guard !active else { return }
-            pending = option
-            showConfirmation = true
-        } label: {
-            HStack {
-                Text(option.titleKey.key)
-                    .foregroundStyle(.primary)
-                Spacer()
-                if active {
-                    Image(systemName: "checkmark")
-                        .foregroundStyle(Color.accentColor)
+        return Group {
+            if active || isSwitching {
+                // Non-actionable rows keep the `.plain` disabled rendering.
+                // A disabled default-style button dims its label to ~26%
+                // black, which washed the selected service name out to
+                // ~1.9:1 on white while leaving the checkmark vivid.
+                Button {} label: {
+                    optionLabel(option, active: active)
                 }
+                .buttonStyle(.plain)
+                .disabled(true)
+            } else {
+                // Actionable rows keep native press feedback.
+                Button {
+                    pending = option
+                    showConfirmation = true
+                } label: {
+                    optionLabel(option, active: false)
+                }
+                .tint(Color(.label))
             }
-            .contentShape(Rectangle())
         }
-        .tint(Color(.label))
-        .disabled(active || isSwitching)
         .accessibilityIdentifier("settings.service.option.\(option.id)")
         .accessibilityValue(active ? L10n.serviceActive.string : "")
+    }
+
+    private func optionLabel(_ option: AppServiceOption, active: Bool) -> some View {
+        HStack {
+            Text(option.titleKey.key)
+                .foregroundStyle(.primary)
+            Spacer()
+            if active {
+                Image(systemName: "checkmark")
+                    .foregroundStyle(Color.accentColor)
+            }
+        }
+        .contentShape(Rectangle())
     }
 
     private func switchTo(_ option: AppServiceOption) async {

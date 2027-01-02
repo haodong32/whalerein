@@ -620,6 +620,27 @@ impl AccountClient {
         Ok(Some((session.credential.clone(), scope_key(&session))))
     }
 
+    /// Resolve the push credential for a write that would otherwise treat the
+    /// installation as signed out.
+    ///
+    /// A cached `expires` that passed is only a hint: Cloud's sliding renewal
+    /// may already have extended the session through a native call that did
+    /// not return the new expiry (ADR 0002). When a proof-bearing row is still
+    /// retained, attempt one authoritative `/me` recovery before giving up, so
+    /// a pending registration or a fresh desired state is not stranded or
+    /// dropped on a stale local timestamp. A 401 discards the row and yields
+    /// `None` exactly like a genuinely ended session.
+    async fn authoritative_push_credential(&self) -> CoreResult<Option<(String, String)>> {
+        if let Some(credential) = self.push_credential()? {
+            return Ok(Some(credential));
+        }
+        if !AccountClient::local_session_state(&self.instance, &self.secrets)?.is_stale() {
+            return Ok(None);
+        }
+        let _ = self.status().await;
+        self.push_credential()
+    }
+
     /// Persist one desired registration (or its removal) and try to sync it.
     ///
     /// Without a usable Cloud App session, storing a token is a safe no-op
@@ -636,7 +657,16 @@ impl AccountClient {
         device_id: &str,
         input: Option<PushRegistrationInput>,
     ) -> CoreResult<PushRegistrationStatus> {
-        let Some((_, scope)) = self.push_credential()? else {
+        // Registration intent must attempt one authoritative recovery for a
+        // stale retained session before concluding the app is signed out. An
+        // explicit opt-out stays a safe local clear (the DELETE remains queued
+        // for the next sign-in/retry) and therefore opens no `/me` round trip.
+        let credential = if input.is_some() {
+            self.authoritative_push_credential().await?
+        } else {
+            self.push_credential()?
+        };
+        let Some((_, scope)) = credential else {
             if input.is_none() {
                 self.mutate_push(|push| {
                     let had_state = push.registration.is_some()
@@ -760,7 +790,12 @@ impl AccountClient {
         input: Option<LiveActivityRegistrationInput>,
     ) -> CoreResult<PushRegistrationStatus> {
         let _ = session_scope;
-        let Some((_, scope)) = self.push_credential()? else {
+        let credential = if input.is_some() {
+            self.authoritative_push_credential().await?
+        } else {
+            self.push_credential()?
+        };
+        let Some((_, scope)) = credential else {
             if input.is_none() {
                 self.mutate_push(|push| {
                     let had_live_activity = push.live_activity.is_some()
@@ -1034,7 +1069,7 @@ impl AccountClient {
     /// only arrived to observe a settlement therefore never touches the
     /// network.
     async fn flush_push_registration(&self, device_id: &str) -> CoreResult<PushRegistrationStatus> {
-        let Some((_credential, scope)) = self.push_credential()? else {
+        let Some((_credential, scope)) = self.authoritative_push_credential().await? else {
             return self.push_status();
         };
         let journal = load_state(&self.secrets)?.push;

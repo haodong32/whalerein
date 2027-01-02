@@ -116,6 +116,12 @@ final class AppStateBridge {
     /// Core's remote Host browser page. Kept after close so the create sheet can
     /// read the applied directory, exactly like `StoreScope::RemoteBrowser`.
     private(set) var remoteBrowser: RemoteBrowserSnapshot?
+    /// One-shot arm flag for the picker browser's `ApplySelection`. Core's apply
+    /// closes the page, so a duplicate activation for the same opened browser
+    /// would read a closed page and replace the draft's remote references with
+    /// an empty selection. Armed when the picker opens the browser; consumed by
+    /// the first apply and left unarmed until the next open.
+    @ObservationIgnored var remoteBrowserApplyArmed = true
     private(set) var live = LiveReplyState()
     var lastErrorCode: ErrorCode?
     /// Called when Core's authoritative shell access state changes.

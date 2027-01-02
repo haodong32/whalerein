@@ -5,7 +5,7 @@ import { ERROR, rpcError } from './constants.js'
 
 const DEFAULT_CHUNK = 1024 * 1024
 const MAX_CHUNK = 4 * DEFAULT_CHUNK
-const MAX_HANDLES = 4
+const MAX_HANDLES = 16
 const FALLBACK_MEDIA_TYPE = 'application/octet-stream'
 
 export function normalizeMediaType(value) {
@@ -95,7 +95,22 @@ export function createAttachments(
     if (typeof session_id !== 'string' || !session_id) throw rpcError(ERROR.INVALID_PARAMS, 'invalid_params')
     const ref = parseReference(attachment_ref)
     const table = handles(client)
-    if (table.size >= MAX_HANDLES) throw rpcError(ERROR.LIMIT_EXCEEDED, 'limit_exceeded')
+    if (table.size >= MAX_HANDLES) {
+      // Evict the oldest idle completed handle before rejecting so a busy
+      // multi-device Host does not hit the cap because of finished transfers
+      // waiting for their TTL.
+      let evicted = false
+      for (const [existingHandle, existing] of table.entries()) {
+        if (existing.last?.final && !existing.pulling && !existing.opening) {
+          await close({ handle: existingHandle }, client)
+          evicted = true
+          break
+        }
+      }
+      if (!evicted && table.size >= MAX_HANDLES) {
+        throw rpcError(ERROR.LIMIT_EXCEEDED, 'limit_exceeded')
+      }
+    }
     const handle = randomBytes(16).toString('hex')
     const controller = new AbortController()
     const signal = AbortSignal.any([client.signal, controller.signal])
@@ -104,7 +119,7 @@ export function createAttachments(
     const isImage = mediaType.startsWith('image/') || (Number.isFinite(ref.width) && Number.isFinite(ref.height))
     const entry = {
       controller, reserved: 0, total: ref.bytes, offset: 0, remaining: Buffer.alloc(0), ended: false,
-      pullingLimit: 0, hash: createHash('sha256'), expires: Date.now() + ttlMs,
+      pullingOffset: null, pullingLimit: 0, hash: createHash('sha256'), expires: Date.now() + ttlMs,
     }
     table.set(handle, entry)
     entry.timer = setTimeout(() => { void close({ handle }, client).catch(() => {}) }, ttlMs).unref()
@@ -153,6 +168,8 @@ export function createAttachments(
       await close({ handle }, client)
       if (error.code === 'ATTACHMENT_NOT_FOUND' || error.code === 'ENOENT') throw rpcError(ERROR.NOT_FOUND, 'not_found')
       throw error
+    } finally {
+      entry.opening = null
     }
     return {
       handle, media_type: mediaType, name: typeof ref.name === 'string' ? ref.name : '', size: entry.total,
@@ -178,6 +195,9 @@ export function createAttachments(
     }
     if (offset !== entry.offset || entry.last?.final) throw rpcError(ERROR.INVALID_PARAMS, 'invalid_params')
     if (entry.pulling) {
+      // A concurrent pull may only replay the chunk that is actually in flight
+      // at the same offset; any other position is a non-sequential request.
+      if (offset !== entry.pullingOffset) throw rpcError(ERROR.INVALID_PARAMS, 'invalid_params')
       if (entry.pullingLimit > limit) {
         throw rpcError(ERROR.GUARD_MISMATCH, 'max_bytes is smaller than the chunk being read')
       }
@@ -206,6 +226,7 @@ export function createAttachments(
     }
 
     try {
+      entry.pullingOffset = offset
       entry.pullingLimit = limit
       entry.pulling = read()
       return await entry.pulling
@@ -216,6 +237,7 @@ export function createAttachments(
       throw error
     } finally {
       entry.pulling = null
+      entry.pullingOffset = null
       entry.pullingLimit = 0
     }
   }

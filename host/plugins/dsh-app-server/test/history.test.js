@@ -357,7 +357,7 @@ test('history limits expose the native paging bounds', () => {
     RETRY_SEED_PAGE_LIMIT: 200,
     RAW_BATCH_LIMIT: 200,
     MAX_RAW_BATCHES: 6,
-    MAX_TURN_BATCHES: 64,
+    MAX_TURN_BATCHES: 128,
     MAX_TURN_CHASE_BYTES: 8 * 1024 * 1024,
   })
   assert.equal(Object.isFrozen(HISTORY_LIMITS), true)

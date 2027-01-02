@@ -368,6 +368,10 @@ impl OutboxStore {
     }
 
     /// Mark an entry as `Uncertain`.
+    ///
+    /// Unlike a terminal failure, an uncertain outcome keeps any already-armed
+    /// deferred stop: if a late or recovered accepted proof lands, that
+    /// pre-timeout Stop must still be claimable once.
     pub(crate) fn mark_uncertain(
         &mut self,
         client_id: &str,
@@ -406,16 +410,35 @@ impl OutboxStore {
         Some(entry.clone())
     }
 
-    /// Mark any in-flight entries for `session` as already stopped when a
-    /// manual stop RPC is dispatched directly, preventing a late send receipt
-    /// from dispatching a duplicate interrupt.
-    pub(crate) fn mark_stop_dispatched_for_session(&mut self, session: &SessionRef) {
+    /// Mark any in-flight or outcome-unknown entries for `session` as already
+    /// stopped when a manual stop RPC is dispatched directly, preventing a
+    /// late or recovered send receipt from dispatching a duplicate interrupt.
+    /// An `Uncertain` entry may still carry an armed pre-timeout stop and can
+    /// still receive a late accepted receipt, so the direct stop must consume
+    /// that arming exactly like it does for a `Sending` entry.
+    ///
+    /// Returns the entries whose durable state changed so the caller persists
+    /// the consumed arming; a stale armed row reloaded after a restart could
+    /// otherwise replay the stop when a late accepted proof lands.
+    pub(crate) fn mark_stop_dispatched_for_session(
+        &mut self,
+        session: &SessionRef,
+    ) -> Vec<OutboxEntry> {
+        let mut changed = Vec::new();
         for entry in &mut self.entries {
-            if &entry.session == session && matches!(entry.state, OutboxState::Sending) {
+            if &entry.session == session
+                && matches!(
+                    entry.state,
+                    OutboxState::Sending | OutboxState::Uncertain { .. }
+                )
+                && (entry.interrupt_after_send || !entry.stop_dispatched)
+            {
                 entry.interrupt_after_send = false;
                 entry.stop_dispatched = true;
+                changed.push(entry.clone());
             }
         }
+        changed
     }
 
     /// Claim and consume an armed deferred stop on `client_id` once its send

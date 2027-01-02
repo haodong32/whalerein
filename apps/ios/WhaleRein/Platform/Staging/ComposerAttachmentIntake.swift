@@ -172,7 +172,13 @@ final class ComposerAttachmentIntake {
                     record(error)
                 }
             }
-        case .failure:
+        case let .failure(error):
+            // Dismissing the system document picker reports `NSUserCancelledError`
+            // through the same `.failure` channel as a real read error. Cancel is
+            // not an attachment failure: return silently like the CA importers do
+            // (`CertificatePEMFile.read`). Genuine picker/read errors still map to
+            // the unreadable-file alert.
+            guard !Self.isUserCancellation(error) else { return }
             failure = .unreadableFile
         }
     }
@@ -217,6 +223,12 @@ final class ComposerAttachmentIntake {
 
     private func record(_ error: Error) {
         failure = Self.failure(for: error)
+    }
+
+    /// A user cancel through `fileImporter` arrives as `NSUserCancelledError`;
+    /// it is not an unreadable-file failure.
+    private static func isUserCancellation(_ error: Error) -> Bool {
+        (error as NSError).code == NSUserCancelledError
     }
 
     /// One exhaustive error → presentation mapping. An unexpected staging error

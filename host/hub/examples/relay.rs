@@ -306,6 +306,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &host_id,
         identity.clone(),
     ));
+    // The embedded example composes a Standalone relay explicitly, so its
+    // readiness probe may report the Standalone service ready.
+    router.select_standalone_service();
     if let Some(access) = &access {
         router.set_access(access.clone());
     }

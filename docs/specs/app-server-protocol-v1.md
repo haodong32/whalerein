@@ -2060,22 +2060,25 @@ The advertised capability list (the required core group plus the optional
 methods this product serves) is:
 
 ```text
-session.list, session.create, session.history, session.state,
+session.list, session.state, session.wait_state, session.history,
 session.watch, session.unwatch,
 session.watch_activity, session.unwatch_activity,
-session.wait_state, session.message_reply,
-session.send, session.cancel,
+session.create, session.send, session.cancel, session.message_reply,
 model.list, model.read, model.select,
 approval.list, approval.subscribe, approval.unsubscribe, approval.decide,
+question.list, question.list_stamp, question.answer,
+question.answer_admission, question.cancel,
+commands.list,
+attachment.open, attachment.pull, attachment.close,
 rpc.bulk
 ```
 
-`session.fork`, `queue.*`, `question.*`, `attachment.*`, `session.wait` and
-`session.cancel_wait` are omitted because the OpenCode v2 plugin context exposes
-no fork, queue, attachment-pull or blocking-wait surface. `features` reports
-`live_text`, `live_reasoning`, `tool_activity` and `conversation_notices` as
-`true` and `attachments` as `false`; `questions.changed` is emitted when
-approval state changes.
+`session.fork`, `queue.read`, `queue.update`, `question.content`,
+`question.abort_answer`, `session.wait` and `session.cancel_wait` are omitted
+because the OpenCode v2 plugin context exposes no fork, queue or blocking-wait
+surface. `features` reports `live_text`, `live_reasoning`, `tool_activity`,
+`conversation_notices` and `attachments` as `true`; `questions.changed` is
+emitted when approval or question state changes.
 
 Product behavior the body reserves:
 

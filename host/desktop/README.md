@@ -23,6 +23,9 @@ the run:
   and the single-instance lock never touch an installed Hub.
 - `WHALEREIN_HUB_METRICS_ADDR` defaults to `127.0.0.1:9464`, which serves the
   read-only `/healthz`, `/readyz`, `/debug/state` and `/metrics` routes.
+  `/readyz` answers `503 not_ready` until the selected service has a composed,
+  ready relay: a fresh or signed-out Cloud Hub and a Standalone profile whose
+  transport failed to compose are not ready. The JSON check shape is unchanged.
 
 Existing values are respected. Logs append to
 `$WHALEREIN_HUB_STATE_DIR/host/logs/hub.jsonl.<date>`:
@@ -207,12 +210,29 @@ or diagnostic export. The enrollment code itself is single-use and never
 persisted; if the WebSocket step fails, mint a new code after fixing the proxy
 or certificate.
 
-Display names are clamped to the wire budget: a Standalone owner name may be up
-to 120 characters locally, but the enrollment request and the HostReady
-directory summary send at most 64 bytes, and the directory summary is truncated
-to 64 bytes. A Cloud Hub clamps its OS machine name to 64 bytes at the source,
-so Cloud enrollment, the Host directory and Hub settings agree. See
+Display names are bounded to the wire budget. The Settings UI enforces the
+canonical 64-byte UTF-8 limit (`DISPLAY_NAME_MAX_BYTES`; rejecting empty,
+control-character and over-64-byte input), and the backend
+whitespace-normalizes, clamps on a UTF-8 character boundary to the 64-byte
+`ENROLL_DISPLAY_NAME_LIMIT`, and strips any whitespace left at that boundary. The same canonical value is persisted in
+`service.json`, shown in the Hub windows, sent in the enrollment request and
+reported on `HostReady`; `HostReady`/Access apply the same trim, so local
+settings and the peer directory agree (legacy over-budget profiles are clamped
+on load and the next save persists the canonical value). A Cloud Hub clamps its
+OS machine name to 64 bytes at the source, so Cloud enrollment, the Host
+directory and Hub settings agree. See
 [Hub current limits](../../docs/architecture/hub.md#current-limits).
+
+When a self-signed HTTPS deployment supplies a CA bundle, the bundle is stored
+in the private state directory as a generation file
+`standalone-ca-<hex>.pem`; `service.json`'s absolute `caPemPath` references it
+(profiles from older builds may still reference the legacy fixed
+`standalone-ca.pem`). Back up or restore the whole Host state directory (or
+resolve the `caPemPath` named in `service.json`), not just a fixed CA filename:
+the random generation name is referenced only from `service.json`. An older
+Hub binary reads `caPemPath` generically and still loads a generation-backed
+profile; only a rebind performed by that older binary reintroduces its old
+ordering behavior.
 
 A `service.json` from an older build (a `host:port` relay, possibly fed by
 `WHALEREIN_HUB_ACCESS`) is shown as a re-enrollment hint. No environment variable

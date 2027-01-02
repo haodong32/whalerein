@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"sync"
 	"time"
 
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
@@ -117,7 +118,25 @@ type Server struct {
 	deps            Dependencies
 	public          http.Handler
 	controlRequests chan struct{}
+	// controlMu guards controlBySource, the bounded per-source accounting for
+	// the global controlRequests pool. Entries exist only while their source
+	// holds at least one slot, so the map never grows beyond the pool size.
+	controlMu       sync.Mutex
+	controlBySource map[string]int
 }
+
+const (
+	// controlSlots is the node-wide ceiling on concurrent public control
+	// requests admitted before their body, signature or portable authorization
+	// is checked.
+	controlSlots = 32
+	// controlSlotsPerSource is the share of that pool one resolved client
+	// address may hold at once. The rest stays available to other sources, so
+	// a single caller parking incomplete bodies cannot deny pairing,
+	// enrollment, recovery, authority or fence traffic from elsewhere. The
+	// shared pool still bounds distributed abuse.
+	controlSlotsPerSource = 8
+)
 
 // New constructs the HTTP server.
 func New(deps Dependencies) (*Server, error) {
@@ -149,7 +168,11 @@ func New(deps Dependencies) (*Server, error) {
 		}
 		deps.ClientAddress = resolver
 	}
-	s := &Server{deps: deps, controlRequests: make(chan struct{}, 32)}
+	s := &Server{
+		deps:            deps,
+		controlRequests: make(chan struct{}, controlSlots),
+		controlBySource: make(map[string]int),
+	}
 	notFound := func(w http.ResponseWriter, r *http.Request) { s.writeError(w, r, errRouteNotFound) }
 	methodError := func(w http.ResponseWriter, r *http.Request) { s.writeError(w, r, errMethod) }
 	s.public = s.instrument(newRouterWithFallbacks(s.publicRoutes(), notFound, methodError))
@@ -208,17 +231,75 @@ func (s *Server) publicRoutes() []routeSpec {
 }
 
 // limitControl bounds concurrent work performed before a control request's
-// signature or portable authorization can be checked.
+// signature or portable authorization can be checked. Both the node-wide pool
+// and the resolved source's share are acquired before the handler runs and are
+// released together on return, including a panic or an abandoned body read.
 func (s *Server) limitControl(handler func(http.ResponseWriter, *http.Request, map[string]string)) func(http.ResponseWriter, *http.Request, map[string]string) {
 	return func(w http.ResponseWriter, r *http.Request, params map[string]string) {
-		select {
-		case s.controlRequests <- struct{}{}:
-			defer func() { <-s.controlRequests }()
-			handler(w, r, params)
-		default:
+		source := s.controlSourceKey(r)
+		if !s.acquireControlSlot(source) {
+			// A rejected caller may still be sending an incomplete body.
+			// net/http otherwise drains up to 256 KiB of that body before it
+			// flushes the response, which would delay the shed 429 and pin the
+			// connection. HTTP/2 has no such drain and forbids this header.
+			if r.ProtoMajor < 2 {
+				w.Header().Set("Connection", "close")
+			}
 			s.writeError(w, r, errControlBusy)
+			return
 		}
+		defer s.releaseControlSlot(source)
+		handler(w, r, params)
 	}
+}
+
+// controlSourceKey returns the per-source admission key. It uses the identity
+// the request pipeline already resolved with the trusted-proxy rules, and
+// falls back to the same resolver when a handler wrapper is exercised without
+// the observer. An unavailable identity maps to one shared fail-closed bucket,
+// matching the standalone enrollment limiter, rather than an unlimited budget.
+func (s *Server) controlSourceKey(r *http.Request) string {
+	var client clientaddr.Identity
+	if meta := requestMetaFrom(r.Context()); meta != nil {
+		client = meta.client
+	} else {
+		client = s.deps.ClientAddress.Resolve(r.RemoteAddr, r.Header)
+	}
+	if client.Address.IsValid() {
+		return client.Address.Unmap().String()
+	}
+	return ""
+}
+
+// acquireControlSlot reserves one global control slot and one unit of the
+// source's budget. It never waits: either both are held or neither is.
+func (s *Server) acquireControlSlot(source string) bool {
+	s.controlMu.Lock()
+	defer s.controlMu.Unlock()
+	if s.controlBySource[source] >= controlSlotsPerSource {
+		return false
+	}
+	select {
+	case s.controlRequests <- struct{}{}:
+		s.controlBySource[source]++
+		return true
+	default:
+		return false
+	}
+}
+
+// releaseControlSlot returns one unit of the source's budget and the matching
+// global slot. It removes the source entry once its count reaches zero, so the
+// accounting map stays bounded by the held slots and needs no expiry sweep.
+func (s *Server) releaseControlSlot(source string) {
+	s.controlMu.Lock()
+	defer s.controlMu.Unlock()
+	if held := s.controlBySource[source]; held <= 1 {
+		delete(s.controlBySource, source)
+	} else {
+		s.controlBySource[source] = held - 1
+	}
+	<-s.controlRequests
 }
 
 func newRouterWithFallbacks(routes []routeSpec, notFound, methodError func(http.ResponseWriter, *http.Request)) *router {

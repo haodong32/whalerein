@@ -71,3 +71,47 @@ test('handles implicit turn start on delta, fresh reconcile block, ignore invali
   live.clear()
   assert.equal(live.isRunning('s2'), false)
 })
+
+
+test('end synthesizes a non-empty stable attempt when the turn never produced an assistant attempt', () => {
+  const live = createLive()
+
+  // Immediate stop / early failure: execution started, then ended before any
+  // assistant delta or step assigned an attempt id.
+  assert.equal(live.start('s1').started, true)
+  const ended = live.end('s1', { committed: false })
+  assert.equal(ended.ended, true)
+  assert.equal(ended.frames.length, 2)
+  const endedFrame = ended.frames[0]
+  assert.equal(endedFrame.method, 'live.ended')
+  assert.equal(endedFrame.params.session_id, 's1')
+  assert.equal(endedFrame.params.committed, false)
+  assert.equal(
+    typeof endedFrame.params.attempt,
+    'string',
+    'live.ended must always name a non-empty attempt',
+  )
+  assert.ok(endedFrame.params.attempt.length > 0)
+  assert.deepEqual(ended.frames[1], {
+    method: 'run_phase',
+    params: { session_id: 's1', running: false },
+  })
+  // Nothing is left replayable after a clean end.
+  assert.deepEqual(live.replay('s1'), [])
+
+  // A second early-ended turn gets its own stable attempt id, distinct from
+  // the previous turn's synthesized id.
+  assert.equal(live.start('s1').started, true)
+  const second = live.end('s1', { committed: false })
+  assert.equal(typeof second.frames[0].params.attempt, 'string')
+  assert.ok(second.frames[0].params.attempt.length > 0)
+  assert.notEqual(second.frames[0].params.attempt, endedFrame.params.attempt)
+
+  // Normal attempt flow is unchanged: the assistant attempt id is reported.
+  assert.equal(live.start('s1').started, true)
+  const delta = live.delta('s1', { messageID: 'm1', blockID: 'text:0', kind: 'text', text: 'hi' })
+  assert.equal(delta.frames[1].params.attempt, 'm1')
+  const normal = live.end('s1', { committed: true })
+  assert.equal(normal.frames[0].params.attempt, 'm1')
+  assert.equal(normal.frames[0].params.committed, true)
+})

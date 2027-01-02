@@ -498,6 +498,37 @@ final class SessionsListSnapshots: XCTestCase {
         )
     }
 
+    func test_projectsDirectorySheet_largeFont() async throws {
+        let bridge = try await SessionBucketFixtures.scenarioBridge()
+        let workspaces = manyWorkspacesList()
+        SessionBucketFixtures.applySessionList(
+            bridge,
+            displayState: .content,
+            rows: SessionBucketFixtures.contentRows,
+            workspaces: workspaces,
+            agents: SessionBucketFixtures.contentAgents,
+            archivedCount: 1
+        )
+        let sheet = SessionProjectsSheetView(
+            workspaces: workspaces,
+            selectedCwd: "/work/alpha",
+            pinnedCwds: ["/Volumes/dev/workspace/whalerein"],
+            canCreate: true,
+            onSelectCwd: { _ in },
+            onTogglePin: { _ in },
+            onCreateInWorkspace: { _ in }
+        )
+        assertSnapshotSheet(
+            background: screen(bridge),
+            sheet: sheet,
+            detent: .large,
+            bucket: .sessions,
+            component: "session-projects-sheet",
+            state: "content",
+            variant: .largeFont
+        )
+    }
+
     func test_sessionContentNeedsConfirmation() async throws {
         let bridge = try await SessionBucketFixtures.scenarioBridge()
         SessionBucketFixtures.applySessionList(

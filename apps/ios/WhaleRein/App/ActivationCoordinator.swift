@@ -165,6 +165,10 @@ final class ActivationCoordinator {
         guard let pairingBridge = runtime.standaloneFlowSession?.bridge ?? runtime.bridge else { return }
         guard let outcome = pairingBridge.shell?.pairing.outcome else {
             runtime.handledPairingOutcomeSignature = nil
+            // Core publishes the confirmed prompt without a terminal outcome.
+            // Let the flow observe that projection change so a still-presented
+            // manual-link drawer clears when the fingerprint page appears.
+            _ = runtime.standaloneFlowSession?.model.applyPairingProjection()
             return
         }
         if let session = runtime.standaloneFlowSession,

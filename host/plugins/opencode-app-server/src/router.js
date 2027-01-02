@@ -81,25 +81,43 @@ export function createWorkspaceRouter() {
     throw rpcError(ERROR.NOT_FOUND, 'not_found')
   }
 
-  async function sessionList() {
+  /**
+   * Aggregate workspace inventories.
+   *
+   * The returned `complete` flag is true only when every registered workspace
+   * produced a complete native inventory. A failed or page-truncated workspace
+   * still lets healthy workspaces contribute observed rows, but the union is
+   * marked incomplete so callers never treat it as authoritative membership.
+   */
+  async function sessionListInventory() {
     const entries = [...workspaces.values()]
-    if (entries.length === 0) return []
+    if (entries.length === 0) return { items: [], complete: true }
     const results = await Promise.allSettled(
-      entries.map(async entry => ({
-        directory: entry.directory,
-        sessions: await entry.client.sessionList(),
-      })),
+      entries.map(async entry => {
+        const inventory = typeof entry.client.sessionListInventory === 'function'
+          ? await entry.client.sessionListInventory()
+          : { items: await entry.client.sessionList(), complete: true }
+        const sessions = Array.isArray(inventory?.items) ? inventory.items : []
+        return {
+          directory: entry.directory,
+          sessions,
+          complete: inventory?.complete !== false,
+        }
+      }),
     )
     const seen = new Map()
     let succeeded = 0
+    let complete = true
     let firstError = null
     for (const result of results) {
       if (result.status !== 'fulfilled') {
         firstError ??= result.reason
+        complete = false
         continue
       }
       succeeded += 1
-      const { directory, sessions } = result.value
+      const { directory, sessions, complete: workspaceComplete } = result.value
+      if (!workspaceComplete) complete = false
       for (const session of Array.isArray(sessions) ? sessions : []) {
         if (!session || typeof session.id !== 'string' || session.id.length === 0) continue
         if (seen.has(session.id)) continue
@@ -114,7 +132,11 @@ export function createWorkspaceRouter() {
       }
     }
     if (succeeded === 0 && firstError) throw firstError
-    return [...seen.values()]
+    return { items: [...seen.values()], complete }
+  }
+
+  async function sessionList() {
+    return (await sessionListInventory()).items
   }
 
   async function sessionCreate(body, { cwd } = {}) {
@@ -130,6 +152,7 @@ export function createWorkspaceRouter() {
     },
     hasDirectory: dir => workspaces.has(dir),
     sessionList,
+    sessionListInventory,
     sessionGet: async sessionId => (await workspaceForSession(sessionId)).client.sessionGet(sessionId),
     sessionContext: async sessionId => (await workspaceForSession(sessionId)).client.sessionContext(sessionId),
     sessionCreate,

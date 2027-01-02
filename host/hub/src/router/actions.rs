@@ -151,6 +151,8 @@ impl Hub {
             grant_revocations: tokio::sync::watch::channel(()).0,
             inventory_refresh: Mutex::new(BTreeMap::new()),
             transport_startup_cleanup_done: AtomicBool::new(false),
+            #[cfg(feature = "test-support")]
+            owner_catalog_reads: std::sync::atomic::AtomicUsize::new(0),
         }))
     }
 
@@ -300,7 +302,17 @@ impl Hub {
             match adapter.discover().await {
                 Ok(candidates) => {
                     for candidate in candidates {
+                        // Live candidates always reach discovery, even when
+                        // their install state is `Unsupported`: a running
+                        // source can be denied attachment for a repairable
+                        // reason (DSH legacy plugin `Conflict`, post-repair
+                        // `Restart`, stale running plugin version, missing
+                        // ready capability) and Settings needs the row to show
+                        // that health and its Repair/Restart action. Only
+                        // absent/unavailable non-live candidates stay hidden
+                        // for adapters that do not keep setup rows.
                         if !keep_unavailable
+                            && !candidate.live
                             && matches!(
                                 candidate.install,
                                 crate::adapter::InstallState::NotInstalled
@@ -710,6 +722,9 @@ impl Hub {
     /// rights.
     pub fn owner_catalog(&self) -> HubResult<Vec<CatalogInstance>> {
         self.ensure_open()?;
+        #[cfg(feature = "test-support")]
+        self.owner_catalog_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let binding = self.authority.require()?;
         let mut rows = self.registry.rows(&binding.authority)?;
         rows.sort_by(|left, right| {
@@ -720,6 +735,13 @@ impl Hub {
         rows.into_iter()
             .map(|row| self.project_agent(&binding.authority, row))
             .collect()
+    }
+
+    /// Test-only: number of `owner_catalog` projections performed so far.
+    #[cfg(feature = "test-support")]
+    pub fn owner_catalog_reads(&self) -> usize {
+        self.owner_catalog_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn owner_agent_incarnation(

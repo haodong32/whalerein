@@ -171,11 +171,16 @@ export function createLive() {
   function end(sessionId, { attempt, committed, committedSeq } = {}) {
     const value = state(sessionId)
     if (!value.running) return { frames: [], ended: false }
-    const attemptId = value.attempt?.messageID ?? (typeof attempt === 'string' ? attempt : undefined)
+    // `live.ended` is the single authoritative turn outcome and the adapter
+    // requires a non-empty attempt. A turn can end before any assistant
+    // attempt was streamed (immediate Stop, early failure), so synthesize a
+    // stable per-turn id like DSH does instead of omitting the field.
+    const attemptId =
+      value.attempt?.messageID
+      ?? (typeof attempt === 'string' && attempt.length > 0 ? attempt : `turn:${value.turn}`)
     value.running = false
     value.attempt = null
-    const ended = { session_id: sessionId, committed: committed === true }
-    if (attemptId !== undefined) ended.attempt = attemptId
+    const ended = { session_id: sessionId, attempt: attemptId, committed: committed === true }
     if (Number.isSafeInteger(committedSeq)) ended.committed_seq = committedSeq
     return {
       frames: [

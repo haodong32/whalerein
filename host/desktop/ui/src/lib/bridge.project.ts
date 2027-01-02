@@ -625,6 +625,9 @@ function rows<T>(value: unknown, project: (row: Record<string, unknown>) => T | 
 export function projectOwnerSnapshot(raw: unknown): OwnerSnapshot {
   const value = (raw ?? {}) as Record<string, unknown>;
   return {
+    // The native owner snapshot carries the runtime projection built in the
+    // same read, so Settings does not need a second runtime_snapshot command.
+    runtime: projectRuntimeSnapshot(value.runtime),
     clients: rows(value.clients, (row) => {
       const deviceId = wireId(row.device_id, HOST_OR_DEVICE_ID_LIMIT);
       if (!deviceId) return null;

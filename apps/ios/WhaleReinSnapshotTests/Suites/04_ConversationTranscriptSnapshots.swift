@@ -816,6 +816,16 @@ final class ConversationBucketScreenSnapshots: XCTestCase {
             "text": "Older transcript window still aligning.",
             "at": ConversationFixtures.fixedUnixMs + 4_000,
         ])
+        // Pre-parse the committed assistant bodies so the mounted transcript
+        // paints them from the committed-document cache on the first frame.
+        // Without this, a loaded simulator can capture the screen after the
+        // pending page lands but before the detached markdown parses finish,
+        // leaving blank assistant bodies.
+        for message in messages
+        where message["role"] as? String == "assistant" && message["tool"] == nil {
+            guard let text = message["text"] as? String else { continue }
+            _ = StreamMarkdownEngine.parse(text, options: defaultMarkdownParseOptions())
+        }
         let bridge = try ConversationFixtures.makeBridge(
             messages: messages,
             cachedHistory: true,
@@ -826,10 +836,33 @@ final class ConversationBucketScreenSnapshots: XCTestCase {
             sessionId: ConversationFixtures.sessionId,
             title: ConversationFixtures.sessionTitle
         )
-        let syncing = await ConversationFixtures.waitUntil {
-            bridge.conversation?.connectionPresentation == .syncing
+        // Syncing becomes true as soon as availability is Live and the history is
+        // still aligning — before the pending cached page installs its
+        // continuation. Capture only after both the Syncing state and the
+        // "Load Earlier Messages" affordance are projected, so a loaded simulator
+        // cannot race the local-cache frame (has_more == false, no button) against
+        // the pending-online page (has_more == true, button visible).
+        let awaitingContinuation = await ConversationFixtures.waitUntil {
+            guard let conversation = bridge.conversation else { return false }
+            return conversation.connectionPresentation == .syncing
+                && conversation.history.hasMore
+                && conversation.history.canLoadOlder
         }
-        XCTAssertTrue(syncing, "a live page with an incomplete history window is syncing")
+        let snapshotState = bridge.conversation
+        XCTAssertTrue(
+            awaitingContinuation,
+            "the syncing snapshot must wait for a syncing page whose cached transcript has the pending online continuation installed (hasMore && canLoadOlder); got connection=\(String(describing: snapshotState?.connectionPresentation)), hasMore=\(String(describing: snapshotState?.history.hasMore)), canLoadOlder=\(String(describing: snapshotState?.history.canLoadOlder)), loading=\(String(describing: snapshotState?.history.loading)), cached=\(String(describing: snapshotState?.history.cached))"
+        )
+        XCTAssertTrue(
+            snapshotState?.history.cached == true,
+            "the syncing frame must show the cached transcript while the authoritative online page is still pending"
+        )
+        XCTAssertTrue(
+            snapshotState?.history.hasMore == true
+                && snapshotState?.history.canLoadOlder == true
+                && snapshotState?.history.loading == false,
+            "the Load Earlier Messages header requires a settled continuation (hasMore, canLoadOlder, not loading) before capture"
+        )
         assertSnapshotView(
             screen(bridge),
             bucket: .conversation,

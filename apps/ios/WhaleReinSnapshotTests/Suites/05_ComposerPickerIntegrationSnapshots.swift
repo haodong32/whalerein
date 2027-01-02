@@ -137,7 +137,7 @@ private struct SessionCreateRemoteBrowserSnapshotHost: View {
                 selectedPaths: $selectedPaths,
                 onSelectAnchor: { _ in },
                 onNavigatePath: { _ in },
-                onCreateFolder: presentation.canCreateFolder ? { _ in } : nil,
+                onCreateFolder: presentation.canCreateFolder ? { _ in nil } : nil,
                 onConfirm: {},
                 onCancel: nil
             )

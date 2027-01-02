@@ -619,6 +619,15 @@ type EventAdmission interface {
 	Check(hostID, deviceID string) (allowed bool, known bool)
 }
 
+// EventAuthorizer is implemented by grant authorities that can resolve a
+// decision authoritatively. Authorize performs no database work on a warm cache
+// hit and one bounded load on a miss, so a cold or expired cache entry cannot
+// misclassify a live grant's control event as unknown. A load error fails
+// closed.
+type EventAuthorizer interface {
+	Authorize(ctx context.Context, hostID, deviceID string) (allowed bool, err error)
+}
+
 // EventPublisher publishes validated control events to the device channel.
 type EventPublisher interface {
 	PublishDeviceEvent(ctx context.Context, hostID, deviceID string, payload []byte) error
@@ -675,6 +684,9 @@ func (h *EventRouter) Handle(ctx context.Context, hostID string, payload []byte)
 	if hostID == "" {
 		return errors.New("events: host id is required")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var envelope whalereinv1.EventEnvelope
 	if err := proto.Unmarshal(payload, &envelope); err != nil {
 		return fmt.Errorf("events: decode envelope: %w", err)
@@ -686,7 +698,21 @@ func (h *EventRouter) Handle(ctx context.Context, hostID string, payload []byte)
 	if deviceID == "" {
 		return errors.New("events: device id is required")
 	}
-	active, known := h.admission.Check(hostID, deviceID)
+	var active, known bool
+	if authorizer, ok := h.admission.(EventAuthorizer); ok {
+		// A warm cache hit stays local; a cold or expired entry performs one
+		// bounded authoritative load before the event is refused.
+		allowed, err := authorizer.Authorize(ctx, hostID, deviceID)
+		if err != nil {
+			h.metrics.EventDropped()
+			h.logger.Warn("event admission load failed",
+				"host", h.masker.Host(hostID), "device", h.masker.Device(deviceID), "error", err.Error())
+			return fmt.Errorf("events: admission: %w", err)
+		}
+		active, known = allowed, true
+	} else {
+		active, known = h.admission.Check(hostID, deviceID)
+	}
 	if !active {
 		h.metrics.EventDropped()
 		if !known {

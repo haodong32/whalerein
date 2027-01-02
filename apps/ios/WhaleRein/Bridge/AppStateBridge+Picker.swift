@@ -154,6 +154,7 @@ extension AppStateBridge {
         workspacePath: String? = nil,
         initialSelectedPaths: [String] = []
     ) {
+        remoteBrowserApplyArmed = true
         dispatchIgnoringFailure(.remoteBrowser(action: .open(
             hostId: hostId,
             mode: Self.core(mode),
@@ -235,11 +236,36 @@ extension AppStateBridge {
         dispatchIgnoringFailure(.remoteBrowser(action: .clearSelection))
     }
 
-    func createRemoteFolder(named name: String) {
-        dispatchIgnoringFailure(.remoteBrowser(action: .createFolder(name: name)))
+    /// Creates a folder in the browser's current directory.
+    ///
+    /// Returns `nil` when Core accepted the mutation, or the localized failure
+    /// copy when validation or the Host refused it. The caller keeps the New
+    /// Folder row open with the draft intact so the user can retry or edit;
+    /// Core owns the listing refresh after success.
+    @discardableResult
+    func createRemoteFolder(named name: String) async -> String? {
+        do {
+            try await dispatch(.remoteBrowser(action: .createFolder(name: name)))
+            return nil
+        } catch {
+            return Self.localizedBrowserActionError(error)
+        }
+    }
+
+    /// Maps a refused picker-browser mutation through Core's typed error code to
+    /// the same localized vocabulary the browser uses for read failures. Raw
+    /// wire tokens never reach the user.
+    static func localizedBrowserActionError(_ error: Error) -> String {
+        let code = (error as? FfiError)?.code ?? error.coreErrorCode
+        return code.errorKey.string
     }
 
     func applyRemoteBrowserSelection() async {
+        // At-most-once for the opened browser: Core's first apply closes the
+        // page, so a duplicate dispatch (double tap) would replace the
+        // just-applied draft references with an empty selection.
+        guard remoteBrowserApplyArmed else { return }
+        remoteBrowserApplyArmed = false
         await dispatchBestEffort(.remoteBrowser(action: .applySelection))
         if let projected = conversation?.draft, draftText != projected {
             pendingDraftCursorUTF16 = conversation?.draftCursorUtf16.map(Int.init)
@@ -248,6 +274,7 @@ extension AppStateBridge {
     }
 
     func closeRemoteBrowser() {
+        remoteBrowserApplyArmed = false
         dispatchIgnoringFailure(.remoteBrowser(action: .close))
     }
 
@@ -379,7 +406,7 @@ extension AppStateBridge {
         case "unauthorized": return ErrorCode.unauthorized.errorKey.string
         case "revoked": return ErrorCode.revoked.errorKey.string
         case "not_found": return ErrorCode.notFound.errorKey.string
-        case "unsupported": return ErrorCode.unsupported.errorKey.string
+        case "unsupported", "unsupported_capability": return ErrorCode.unsupported.errorKey.string
         case "timeout": return ErrorCode.timeout.errorKey.string
         case "invalid_input": return ErrorCode.invalidInput.errorKey.string
         case "conflict": return ErrorCode.conflict.errorKey.string

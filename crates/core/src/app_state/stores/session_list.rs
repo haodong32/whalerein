@@ -62,6 +62,17 @@ pub(crate) struct SessionListStore {
     /// Remembered create-sheet `(agent_id, cwd)` for this Host, read from the
     /// instance cache. Empty strings mean "not chosen".
     create_preference: Option<(String, String)>,
+    /// Monotone count of rows written locally (`insert_created`/`upsert_row`)
+    /// without an authoritative page.
+    local_row_epoch: u64,
+    /// `local_row_epoch` captured when the current full load began.
+    load_local_row_epoch: u64,
+    /// Rows locally inserted/replaced since the current full load began, newest
+    /// summary per session. A page requested before these writes is stale for
+    /// them and must overlay them instead of dropping the rows. Each entry also
+    /// tracks whether its workspace contribution still needs folding into the
+    /// next accepted page catalog.
+    local_rows_since_load: Vec<LocalRowWrite>,
     /// Connection badge for this Host. It depends on the shell store's Host
     /// connection state, so it is refreshed by
     /// [`crate::app_state::stores::AppState::reconcile_session_list_connection`]
@@ -432,6 +443,11 @@ impl SessionListStore {
         let token = self.load.begin();
         self.more.invalidate();
         self.loading_more = false;
+        // A page started now is requested after every local row already
+        // inserted; only mutations landing while it is in flight are stale
+        // with respect to its response.
+        self.load_local_row_epoch = self.local_row_epoch;
+        self.local_rows_since_load.clear();
         // A reload always starts at page 1; the previous cursor cannot be
         // resumed once a newer page-one request is in flight.
         self.cursor = None;
@@ -527,6 +543,20 @@ impl SessionListStore {
                 SessionRow::from_summary(host_id, summary, seen_at)
             })
             .collect();
+        if self.load_local_row_epoch != self.local_row_epoch {
+            // A cached read started before a local insert is stale for that
+            // row; keep the freshly created/forked row visible over the cache.
+            for write in &self.local_rows_since_load {
+                let local = &write.row;
+                if let Some(existing) = rows.iter_mut().find(|current| {
+                    current.host_id == local.host_id && current.session_id == local.session_id
+                }) {
+                    *existing = local.clone();
+                } else {
+                    rows.push(local.clone());
+                }
+            }
+        }
         decorate_rows(
             &mut rows,
             &self.agents,
@@ -605,6 +635,39 @@ impl SessionListStore {
                 SessionRow::from_summary(host_id, summary, seen_at)
             })
             .collect();
+        // Rows created/forked locally while this page was in flight are newer
+        // than the Host snapshot that produced it. Overlay them over the page
+        // so a stale response cannot make a confirmed create/fork disappear.
+        let stale_locals: Vec<LocalRowWrite> =
+            if self.load_local_row_epoch != self.local_row_epoch && self.host_id == host_id {
+                self.local_rows_since_load.clone()
+            } else {
+                Vec::new()
+            };
+        // A page's workspace catalog already counts every local row whose
+        // contribution it reflects: rows it lists itself, rows settled by an
+        // earlier accepted page, and (for a load-more response, which
+        // summarises the whole filtered inventory) every row confirmed before
+        // the append began. Only writes with a still-pending contribution are
+        // folded, so a later append catalog never adds the same row twice.
+        let foldable_locals: Vec<SessionRow> = stale_locals
+            .iter()
+            .filter(|local| local.pending_fold)
+            .map(|local| local.row.clone())
+            .collect();
+        let incoming_local_keys: HashMap<String, (String, String)> = if foldable_locals.is_empty() {
+            HashMap::new()
+        } else {
+            incoming
+                .iter()
+                .filter_map(|row| local_workspace_key(row).map(|key| (row.session_id.clone(), key)))
+                .collect()
+        };
+        let incoming_session_ids: std::collections::HashSet<String> = if stale_locals.is_empty() {
+            std::collections::HashSet::new()
+        } else {
+            incoming.iter().map(|row| row.session_id.clone()).collect()
+        };
         if append {
             for row in incoming {
                 if let Some(existing) = self.rows.iter_mut().find(|current| {
@@ -617,6 +680,16 @@ impl SessionListStore {
             }
         } else {
             self.rows = incoming;
+        }
+        for write in &stale_locals {
+            let local = &write.row;
+            if let Some(existing) = self.rows.iter_mut().find(|current| {
+                current.host_id == local.host_id && current.session_id == local.session_id
+            }) {
+                *existing = local.clone();
+            } else {
+                self.rows.push(local.clone());
+            }
         }
         decorate_rows(
             &mut self.rows,
@@ -652,6 +725,21 @@ impl SessionListStore {
             } else {
                 self.filtered_host_workspaces()
             };
+        }
+        if !foldable_locals.is_empty() {
+            self.fold_local_rows_into_workspaces(&foldable_locals, &incoming_local_keys);
+        }
+        if !stale_locals.is_empty() {
+            // Rows listed by the accepted page are confirmed in the Host's
+            // snapshot and catalog; later pages include them, so they need no
+            // further overlay or fold. Retained rows stay only as a fresher
+            // overlay for stale pages, and the catalog just installed (plus any
+            // fold above) now accounts for their contribution.
+            self.local_rows_since_load
+                .retain(|local| !incoming_session_ids.contains(&local.row.session_id));
+            for local in &mut self.local_rows_since_load {
+                local.pending_fold = false;
+            }
         }
         self.archived_count = list.archived_count;
         self.cursor = list.next_cursor.clone();
@@ -700,6 +788,9 @@ impl SessionListStore {
         self.loading_more = false;
         self.archived_count = 0;
         self.create_preference = None;
+        self.local_row_epoch = 0;
+        self.load_local_row_epoch = 0;
+        self.local_rows_since_load.clear();
         self.connection_presentation = SessionConnectionPresentation::default();
         self.bump();
     }
@@ -872,6 +963,77 @@ impl SessionListStore {
         }
     }
 
+    /// Reconcile the Host Agent catalog after the page it accompanies has
+    /// already been committed.
+    ///
+    /// The read is fenced by the exact page operation that issued it: a late
+    /// reply is ignored once a newer page, filter reload, Host switch or
+    /// identity reset superseded that operation, so background reconciliation
+    /// can never roll a newer list back. Rows already committed for the
+    /// accepted page are re-decorated in place with the reconciled Agent
+    /// names/origins, and the page's cursor fields survive an Agent-filter
+    /// reset exactly as they did when the catalog arrived together with
+    /// [`Self::apply_page`].
+    pub(crate) fn apply_agents_after_page(
+        &mut self,
+        host_id: &str,
+        token: OpToken,
+        append: bool,
+        agents: &[SessionListAgentSummary],
+    ) -> bool {
+        if self.host_id != host_id || agents.is_empty() {
+            return false;
+        }
+        let fence_current = if append {
+            self.more.accepts(token)
+        } else {
+            self.load.accepts(token)
+        };
+        if !fence_current {
+            return false;
+        }
+        let catalog_changed = self.agents != agents;
+        self.agents = agents.to_vec();
+        // `apply_page` used to reconcile the Agent filter before it assigned
+        // the page's cursor fields. Preserve the just-committed page fields
+        // when a newly-disabled filtered Agent is cleared here.
+        let page_cursor = self.cursor.clone();
+        let page_has_more = self.has_more;
+        let page_complete = self.complete;
+        let page_loading_more = self.loading_more;
+        let filter_changed = self.reconcile_agent_filter();
+        if filter_changed {
+            self.cursor = page_cursor;
+            self.has_more = page_has_more;
+            self.complete = page_complete;
+            self.loading_more = page_loading_more;
+        }
+        let before: Vec<(Option<String>, Option<String>)> = self
+            .rows
+            .iter()
+            .map(|row| (row.agent_name.clone(), row.agent_origin.clone()))
+            .collect();
+        decorate_rows(
+            &mut self.rows,
+            &self.agents,
+            &self.host_fingerprint,
+            &self.host_label,
+        );
+        let rows_changed =
+            self.rows.iter().zip(&before).any(|(row, (name, origin))| {
+                row.agent_name != *name || row.agent_origin != *origin
+            });
+        if rows_changed {
+            let window = self.rows.clone();
+            self.remember_rows(&window);
+        }
+        if catalog_changed || filter_changed || rows_changed {
+            self.bump();
+            return true;
+        }
+        false
+    }
+
     /// Record an authoritative empty state when the Hub is reachable but has no
     /// enabled Agents (`list_sessions` returned `InstanceUnavailable` with no
     /// Agent filter and `list_sources` reported zero enabled Agents).
@@ -924,6 +1086,13 @@ impl SessionListStore {
         }
         let token = self.more.begin();
         self.loading_more = true;
+        // A load-more response's workspace catalog summarises the whole
+        // filtered inventory, so it already counts every local row confirmed
+        // before this append began. Only writes that land while the append is
+        // in flight can be missing from that catalog and need folding.
+        for local in &mut self.local_rows_since_load {
+            local.pending_fold = false;
+        }
         self.bump();
         Some(token)
     }
@@ -1066,6 +1235,17 @@ impl SessionListStore {
                 row.agent_origin = existing.agent_origin.clone();
             }
         }
+        let previous = self
+            .inventory
+            .get(&summary.session_id)
+            .cloned()
+            .or_else(|| {
+                self.rows
+                    .iter()
+                    .find(|current| current.session_id == summary.session_id)
+                    .cloned()
+            });
+        let local_row = row.clone();
         if let Some(existing) = self
             .rows
             .iter_mut()
@@ -1080,6 +1260,7 @@ impl SessionListStore {
         if self.display_state != SessionListDisplayState::Content {
             self.display_state = SessionListDisplayState::Content;
         }
+        self.note_local_row(previous.as_ref(), &local_row);
         self.bump();
     }
 
@@ -1108,6 +1289,17 @@ impl SessionListStore {
             &self.host_fingerprint,
             &self.host_label,
         );
+        let previous = self
+            .inventory
+            .get(&summary.session_id)
+            .cloned()
+            .or_else(|| {
+                self.rows
+                    .iter()
+                    .find(|current| current.session_id == summary.session_id)
+                    .cloned()
+            });
+        let local_row = row.clone();
         if let Some(existing) = self
             .rows
             .iter_mut()
@@ -1119,8 +1311,166 @@ impl SessionListStore {
         }
         let window = self.rows.clone();
         self.remember_rows(&window);
+        self.note_local_row(previous.as_ref(), &local_row);
         self.data_generation += 1;
         self.bump();
+    }
+
+    /// Record one locally written row and fold its contribution into the local
+    /// workspace summaries immediately.
+    fn note_local_row(&mut self, previous: Option<&SessionRow>, row: &SessionRow) {
+        self.local_row_epoch = self.local_row_epoch.wrapping_add(1);
+        let previous_key = previous.and_then(local_workspace_key);
+        let next_key = local_workspace_key(row);
+        if let Some(existing) = self.local_rows_since_load.iter_mut().find(|local| {
+            local.row.host_id == row.host_id && local.row.session_id == row.session_id
+        }) {
+            // An in-place update keeps a new row's pending fold, while moving
+            // out of its counted workspace always needs a fresh delta.
+            existing.pending_fold |= previous_key != next_key;
+            existing.row = row.clone();
+        } else {
+            // A newly inserted row, or one moved out of the workspace an
+            // accepted catalog counted it in, still needs folding. Replacing a
+            // Host-known row in place is already counted by that catalog.
+            self.local_rows_since_load.push(LocalRowWrite {
+                row: row.clone(),
+                pending_fold: previous.is_none() || previous_key != next_key,
+            });
+        }
+        if previous_key == next_key {
+            return;
+        }
+        if let Some((instance_id, cwd)) = previous_key {
+            let active = previous.is_some_and(local_row_is_active);
+            self.adjust_local_workspace(
+                &instance_id,
+                &cwd,
+                -1,
+                if active { -1 } else { 0 },
+                previous.map_or(0, |row| row.updated_at_unix_ms),
+                false,
+            );
+        }
+        if let Some((instance_id, cwd)) = next_key {
+            self.adjust_local_workspace(
+                &instance_id,
+                &cwd,
+                1,
+                if local_row_is_active(row) { 1 } else { 0 },
+                row.updated_at_unix_ms,
+                true,
+            );
+        }
+    }
+
+    /// Apply one workspace count delta to the authoritative Host catalog when
+    /// loaded, otherwise to the locally projected summaries.
+    fn adjust_local_workspace(
+        &mut self,
+        instance_id: &str,
+        cwd: &str,
+        session_delta: i32,
+        active_delta: i32,
+        latest_updated_at_unix_ms: i64,
+        add_if_missing: bool,
+    ) {
+        if !self.host_workspaces.is_empty() {
+            adjust_workspace_catalog(
+                &mut self.host_workspaces,
+                instance_id,
+                cwd,
+                session_delta,
+                active_delta,
+                latest_updated_at_unix_ms,
+                add_if_missing,
+            );
+            self.workspaces = self.filtered_host_workspaces();
+        } else {
+            adjust_workspace_catalog(
+                &mut self.workspaces,
+                instance_id,
+                cwd,
+                session_delta,
+                active_delta,
+                latest_updated_at_unix_ms,
+                add_if_missing,
+            );
+        }
+    }
+
+    /// Fold locally inserted rows into the workspace catalog of a page that
+    /// was requested before those rows existed.
+    ///
+    /// `incoming_keys` maps the page's own session ids to their workspace key,
+    /// so a row already present in the page adds only its count delta (or just
+    /// refreshes recency when the workspace is unchanged).
+    fn fold_local_rows_into_workspaces(
+        &mut self,
+        local_rows: &[SessionRow],
+        incoming_keys: &HashMap<String, (String, String)>,
+    ) {
+        let mut adjustments: Vec<LocalWorkspaceAdjustment> = Vec::new();
+        for row in local_rows {
+            let Some(next_key) = local_workspace_key(row) else {
+                continue;
+            };
+            match incoming_keys.get(&row.session_id) {
+                Some(previous_key) if previous_key == &next_key => {
+                    adjustments.push((next_key, 0, 0, row.updated_at_unix_ms, false));
+                }
+                Some(previous_key) => {
+                    adjustments.push((previous_key.clone(), -1, 0, i64::MIN, false));
+                    adjustments.push((
+                        next_key,
+                        1,
+                        if local_row_is_active(row) { 1 } else { 0 },
+                        row.updated_at_unix_ms,
+                        true,
+                    ));
+                }
+                None => {
+                    adjustments.push((
+                        next_key,
+                        1,
+                        if local_row_is_active(row) { 1 } else { 0 },
+                        row.updated_at_unix_ms,
+                        true,
+                    ));
+                }
+            }
+        }
+        if adjustments.is_empty() {
+            return;
+        }
+        let catalog_mode = !self.host_workspaces.is_empty();
+        for ((instance_id, cwd), session_delta, active_delta, latest, add_if_missing) in adjustments
+        {
+            if catalog_mode {
+                adjust_workspace_catalog(
+                    &mut self.host_workspaces,
+                    &instance_id,
+                    &cwd,
+                    session_delta,
+                    active_delta,
+                    latest,
+                    add_if_missing,
+                );
+            } else {
+                adjust_workspace_catalog(
+                    &mut self.workspaces,
+                    &instance_id,
+                    &cwd,
+                    session_delta,
+                    active_delta,
+                    latest,
+                    add_if_missing,
+                );
+            }
+        }
+        if catalog_mode {
+            self.workspaces = self.filtered_host_workspaces();
+        }
     }
 
     fn absorb_seen(&mut self, persisted_seen: &HashMap<String, i64>) {
@@ -1228,6 +1578,77 @@ impl SessionListStore {
         } else {
             self.workspaces = self.filtered_host_workspaces();
         }
+    }
+}
+
+/// The `(instance_id, cwd)` workspace bucket a row contributes to, if any.
+fn local_workspace_key(row: &SessionRow) -> Option<(String, String)> {
+    let cwd = row.cwd.trim();
+    (!cwd.is_empty()).then(|| (row.instance_id.clone(), cwd.to_owned()))
+}
+
+/// One workspace delta folded from a preserved local row:
+/// `((instance_id, cwd), session_delta, active_delta, latest, add_if_missing)`.
+type LocalWorkspaceAdjustment = ((String, String), i32, i32, i64, bool);
+
+/// One locally written row kept for stale-page overlay, plus whether its
+/// workspace contribution still needs folding into an accepted page catalog.
+#[derive(Clone)]
+struct LocalRowWrite {
+    row: SessionRow,
+    pending_fold: bool,
+}
+
+/// Whether a row counts toward its workspace's active (pinned) total.
+fn local_row_is_active(row: &SessionRow) -> bool {
+    matches!(
+        row.status,
+        SessionStatus::NeedsConfirmation | SessionStatus::Running
+    )
+}
+
+/// Apply one signed count delta to a workspace summary catalog.
+///
+/// Existing entries are adjusted saturating at zero and their recency
+/// watermark only moves forward. A positive delta for an unknown workspace adds
+/// a locally projected summary (when `add_if_missing`), keeping the same stable
+/// order as `merge_new_host_workspaces`.
+fn adjust_workspace_catalog(
+    catalog: &mut Vec<WorkspaceSummaryView>,
+    instance_id: &str,
+    cwd: &str,
+    session_delta: i32,
+    active_delta: i32,
+    latest_updated_at_unix_ms: i64,
+    add_if_missing: bool,
+) {
+    if let Some(existing) = catalog
+        .iter_mut()
+        .find(|workspace| workspace.cwd == cwd && workspace.instance_id == instance_id)
+    {
+        existing.session_count = (existing.session_count as i32 + session_delta).max(0) as u32;
+        existing.active_count = (existing.active_count as i32 + active_delta).max(0) as u32;
+        if latest_updated_at_unix_ms > existing.latest_updated_at_unix_ms {
+            existing.latest_updated_at_unix_ms = latest_updated_at_unix_ms;
+        }
+        return;
+    }
+    if add_if_missing && session_delta > 0 {
+        catalog.push(WorkspaceSummaryView {
+            cwd: cwd.to_owned(),
+            name: crate::app_state::policy::display_name(cwd),
+            instance_id: instance_id.to_owned(),
+            session_count: session_delta as u32,
+            active_count: active_delta.max(0) as u32,
+            latest_updated_at_unix_ms,
+        });
+        catalog.sort_by(|left, right| {
+            right
+                .latest_updated_at_unix_ms
+                .cmp(&left.latest_updated_at_unix_ms)
+                .then_with(|| left.instance_id.cmp(&right.instance_id))
+                .then_with(|| left.cwd.cmp(&right.cwd))
+        });
     }
 }
 
@@ -3192,6 +3613,516 @@ mod tests {
             store.perf_failed_sends_visits(),
             0,
             "unchanged failed-id set and list revision keep failed-send projection cached"
+        );
+    }
+
+    // a stale in-flight page must not drop a locally inserted row.
+
+    fn sorted_row_ids(store: &SessionListStore) -> Vec<String> {
+        let mut ids: Vec<String> = store
+            .snapshot()
+            .rows
+            .into_iter()
+            .map(|row| row.session_id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    #[test]
+    fn bp134_stale_page_keeps_locally_created_row_and_workspace_summary() {
+        let mut store = SessionListStore::default();
+        let initial_token = store.begin_load("host");
+        let mut initial = list(vec![summary("old", "/work/old", 10, false)], "remote", true);
+        initial.workspaces = vec![workspace("/work/old", "agent")];
+        store.apply_page(initial_token, "host", &initial, &HashMap::new(), &[], false);
+
+        let token = store.begin_load("host");
+        let created = summary("created", "/work/new", 99, false);
+        store.insert_created("host", &created, None);
+        // The created row updates the local workspace summary immediately.
+        let local = store.snapshot();
+        assert_eq!(sorted_row_ids(&store), ["created", "old"]);
+        let eager = local
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.cwd == "/work/new")
+            .expect("the created row's workspace is projected before the page returns");
+        assert_eq!(eager.session_count, 1);
+
+        // The page started before the create returns without the new row.
+        let mut stale = list(vec![summary("old", "/work/old", 10, false)], "remote", true);
+        stale.workspaces = vec![workspace("/work/old", "agent")];
+        store.apply_page(token, "host", &stale, &HashMap::new(), &[], false);
+        assert_eq!(
+            sorted_row_ids(&store),
+            ["created", "old"],
+            "a stale non-append page must not drop a locally created row"
+        );
+        let snapshot = store.snapshot();
+        let created_workspace = snapshot
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.cwd == "/work/new")
+            .expect("the stale page's workspace catalog must include the created row's workspace");
+        assert_eq!(created_workspace.session_count, 1);
+        let old_workspace = snapshot
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.cwd == "/work/old")
+            .expect("the page's existing workspace remains");
+        assert_eq!(old_workspace.session_count, 1);
+
+        // A fresh page that started after the local insert is authoritative and
+        // replaces the optimistic row normally.
+        let fresh_token = store.begin_load("host");
+        let mut fresh = list(vec![summary("old", "/work/old", 10, false)], "remote", true);
+        fresh.workspaces = vec![workspace("/work/old", "agent")];
+        store.apply_page(fresh_token, "host", &fresh, &HashMap::new(), &[], false);
+        assert_eq!(
+            sorted_row_ids(&store),
+            ["old"],
+            "a page started after the mutation remains the authoritative replacement"
+        );
+    }
+
+    #[test]
+    fn bp134_stale_page_keeps_locally_forked_row_and_workspace_count() {
+        let mut store = SessionListStore::default();
+        let initial_token = store.begin_load("host");
+        let mut initial = list(
+            vec![summary("parent", "/work/shared", 10, false)],
+            "remote",
+            true,
+        );
+        let mut shared = workspace("/work/shared", "agent");
+        shared.session_count = 1;
+        initial.workspaces = vec![shared];
+        store.apply_page(initial_token, "host", &initial, &HashMap::new(), &[], false);
+
+        let token = store.begin_load("host");
+        let child = summary("child", "/work/shared", 99, false);
+        store.upsert_row("host", &child, &[]);
+        let eager = store
+            .snapshot()
+            .workspaces
+            .into_iter()
+            .find(|workspace| workspace.cwd == "/work/shared")
+            .expect("shared workspace");
+        assert_eq!(
+            eager.session_count, 2,
+            "the locally forked row increments its workspace count immediately"
+        );
+
+        let mut stale = list(
+            vec![summary("parent", "/work/shared", 10, false)],
+            "remote",
+            true,
+        );
+        let mut stale_shared = workspace("/work/shared", "agent");
+        stale_shared.session_count = 1;
+        stale.workspaces = vec![stale_shared];
+        store.apply_page(token, "host", &stale, &HashMap::new(), &[], false);
+        assert_eq!(
+            sorted_row_ids(&store),
+            ["child", "parent"],
+            "a stale page must not drop the locally inserted fork row"
+        );
+        let snapshot = store.snapshot();
+        let shared = snapshot
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.cwd == "/work/shared")
+            .expect("shared workspace");
+        assert_eq!(
+            shared.session_count, 2,
+            "the stale page's count must include the preserved local row"
+        );
+    }
+
+    #[test]
+    fn bp134_append_page_keeps_local_row_workspace_and_merges_rows() {
+        let mut store = SessionListStore::default();
+        let initial_token = store.begin_load("host");
+        let mut initial = list(vec![summary("a", "/work/a", 10, false)], "remote", false);
+        initial.next_cursor = Some("next".to_owned());
+        initial.workspaces = vec![workspace("/work/a", "agent")];
+        store.apply_page(initial_token, "host", &initial, &HashMap::new(), &[], false);
+
+        let more = store.begin_load_more("host").expect("load more");
+        // A fork child at a new workspace is inserted while the append page is
+        // still in flight.
+        store.upsert_row("host", &summary("child", "/work/child", 99, false), &[]);
+        let mut append = list(vec![summary("b", "/work/a", 20, false)], "remote", true);
+        let mut a_workspace = workspace("/work/a", "agent");
+        a_workspace.session_count = 2;
+        append.workspaces = vec![a_workspace];
+        store.apply_page(more, "host", &append, &HashMap::new(), &[], true);
+
+        assert_eq!(sorted_row_ids(&store), ["a", "b", "child"]);
+        let snapshot = store.snapshot();
+        let workspace_a = snapshot
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.cwd == "/work/a")
+            .expect("a workspace");
+        assert_eq!(workspace_a.session_count, 2);
+        let workspace_child = snapshot
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.cwd == "/work/child")
+            .expect("the append page's workspace catalog must include the local row");
+        assert_eq!(workspace_child.session_count, 1);
+        assert!(snapshot.complete);
+        assert!(!snapshot.loading_more);
+    }
+
+    // a later page must not fold a locally inserted row again when the
+    // accepted page's whole-inventory workspace catalog already counts it.
+
+    fn workspace_counts(
+        cwd: &str,
+        instance_id: &str,
+        session_count: u32,
+        active_count: u32,
+        latest_updated_at_unix_ms: i64,
+    ) -> crate::api::WorkspaceSummary {
+        crate::api::WorkspaceSummary {
+            cwd: cwd.into(),
+            name: cwd.rsplit('/').next().unwrap_or(cwd).to_owned(),
+            instance_id: instance_id.into(),
+            session_count,
+            active_count,
+            latest_updated_at_unix_ms,
+        }
+    }
+
+    fn workspace_totals(store: &SessionListStore) -> Vec<(String, u32, u32)> {
+        let mut totals: Vec<(String, u32, u32)> = store
+            .snapshot()
+            .workspaces
+            .into_iter()
+            .map(|workspace| {
+                (
+                    workspace.cwd,
+                    workspace.session_count,
+                    workspace.active_count,
+                )
+            })
+            .collect();
+        totals.sort();
+        totals
+    }
+
+    #[test]
+    fn bp158_append_after_full_page_with_local_row_keeps_workspace_counts() {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host");
+        // The user creates an active session while the full page is in flight;
+        // the confirmed receipt is applied locally before the page lands.
+        let mut created = summary("created", "/work/shared", 99, false);
+        created.running = true;
+        store.insert_created("host", &created, None);
+
+        // The Host's full-page snapshot happened after the create, so its rows
+        // and whole-inventory workspace catalog already count the local row.
+        let mut full = list(
+            vec![
+                created.clone(),
+                summary("old-1", "/work/shared", 10, false),
+                summary("old-2", "/work/old", 5, false),
+            ],
+            "remote",
+            false,
+        );
+        full.next_cursor = Some("cursor-1".to_owned());
+        full.workspaces = vec![
+            workspace_counts("/work/shared", "agent", 2, 1, 99),
+            workspace_counts("/work/old", "agent", 1, 0, 5),
+        ];
+        store.apply_page(token, "host", &full, &HashMap::new(), &[], false);
+        assert_eq!(sorted_row_ids(&store), ["created", "old-1", "old-2"]);
+        assert_eq!(
+            workspace_totals(&store),
+            vec![
+                ("/work/old".to_owned(), 1, 0),
+                ("/work/shared".to_owned(), 2, 1),
+            ],
+            "the accepted full page already counts the locally inserted row"
+        );
+
+        // Load More uses the still-valid cursor. The append rows are older and
+        // omit the newest local row, but the append response's full inventory
+        // catalog still counts it.
+        let more = store.begin_load_more("host").expect("load more");
+        let mut append = list(
+            vec![summary("older-3", "/work/old", 1, false)],
+            "remote",
+            true,
+        );
+        append.workspaces = vec![
+            workspace_counts("/work/shared", "agent", 2, 1, 99),
+            workspace_counts("/work/old", "agent", 2, 0, 5),
+        ];
+        store.apply_page(more, "host", &append, &HashMap::new(), &[], true);
+
+        assert_eq!(
+            sorted_row_ids(&store),
+            ["created", "old-1", "old-2", "older-3"]
+        );
+        assert_eq!(
+            workspace_totals(&store),
+            vec![
+                ("/work/old".to_owned(), 2, 0),
+                ("/work/shared".to_owned(), 2, 1),
+            ],
+            "Load More must not fold a local row that the append catalog already counts"
+        );
+    }
+
+    #[test]
+    fn bp158_append_after_full_page_with_multiple_local_rows_keeps_counts() {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host");
+        let mut created_active = summary("created-active", "/work/shared", 99, false);
+        created_active.running = true;
+        store.insert_created("host", &created_active, None);
+        store.upsert_row(
+            "host",
+            &summary("fork-idle", "/work/shared", 98, false),
+            &[],
+        );
+        store.insert_created(
+            "host",
+            &summary("created-new", "/work/new", 97, false),
+            None,
+        );
+        // Both local write paths fold their contribution once immediately.
+        assert_eq!(
+            workspace_totals(&store),
+            vec![
+                ("/work/new".to_owned(), 1, 0),
+                ("/work/shared".to_owned(), 2, 1),
+            ]
+        );
+
+        let mut full = list(
+            vec![
+                created_active.clone(),
+                summary("fork-idle", "/work/shared", 98, false),
+                summary("created-new", "/work/new", 97, false),
+                summary("old-shared", "/work/shared", 10, false),
+                summary("old-other", "/work/old", 5, false),
+            ],
+            "remote",
+            false,
+        );
+        full.next_cursor = Some("cursor-2".to_owned());
+        full.workspaces = vec![
+            workspace_counts("/work/shared", "agent", 3, 1, 99),
+            workspace_counts("/work/new", "agent", 1, 0, 97),
+            workspace_counts("/work/old", "agent", 1, 0, 5),
+        ];
+        store.apply_page(token, "host", &full, &HashMap::new(), &[], false);
+        assert_eq!(
+            sorted_row_ids(&store),
+            [
+                "created-active",
+                "created-new",
+                "fork-idle",
+                "old-other",
+                "old-shared",
+            ]
+        );
+        assert_eq!(
+            workspace_totals(&store),
+            vec![
+                ("/work/new".to_owned(), 1, 0),
+                ("/work/old".to_owned(), 1, 0),
+                ("/work/shared".to_owned(), 3, 1),
+            ],
+            "the full page already counts every locally inserted row"
+        );
+
+        let more = store.begin_load_more("host").expect("load more");
+        let mut append = list(
+            vec![
+                summary("older-shared", "/work/shared", 4, false),
+                summary("older-other", "/work/old", 3, false),
+            ],
+            "remote",
+            true,
+        );
+        append.workspaces = vec![
+            workspace_counts("/work/shared", "agent", 4, 1, 99),
+            workspace_counts("/work/new", "agent", 1, 0, 97),
+            workspace_counts("/work/old", "agent", 2, 0, 5),
+        ];
+        store.apply_page(more, "host", &append, &HashMap::new(), &[], true);
+
+        assert_eq!(
+            sorted_row_ids(&store),
+            [
+                "created-active",
+                "created-new",
+                "fork-idle",
+                "old-other",
+                "old-shared",
+                "older-other",
+                "older-shared",
+            ]
+        );
+        assert_eq!(
+            workspace_totals(&store),
+            vec![
+                ("/work/new".to_owned(), 1, 0),
+                ("/work/old".to_owned(), 2, 0),
+                ("/work/shared".to_owned(), 4, 1),
+            ],
+            "Load More must not add the locally inserted rows a second time"
+        );
+    }
+
+    #[test]
+    fn bp158_filtered_append_after_full_page_with_local_row_keeps_counts() {
+        let agents = [agent("agent-a", "A", true), agent("agent-b", "B", true)];
+        let mut store = SessionListStore::default();
+        // Warm the Host-level catalog with both Agents' workspaces.
+        let initial = store.begin_load("host-1");
+        let mut a1 = summary("a1", "/work/a", 20, false);
+        a1.instance_id = "agent-a".into();
+        let mut b1 = summary("b1", "/work/b", 10, false);
+        b1.instance_id = "agent-b".into();
+        let mut warm = list(vec![a1.clone(), b1], "remote", true);
+        warm.workspaces = vec![
+            workspace_counts("/work/a", "agent-a", 1, 0, 20),
+            workspace_counts("/work/b", "agent-b", 1, 0, 10),
+        ];
+        store.apply_page(initial, "host-1", &warm, &HashMap::new(), &agents, false);
+        assert!(store.set_agent_filter(Some("agent-a")));
+
+        // A filtered full page starts, then a running agent-a session is
+        // created while it is in flight; the filtered snapshot already
+        // includes it and its workspace catalog counts it.
+        let token = store.begin_load("host-1");
+        let mut created = summary("created", "/work/a", 99, false);
+        created.instance_id = "agent-a".into();
+        created.running = true;
+        store.insert_created("host-1", &created, None);
+        let mut full = list(vec![created.clone(), a1], "remote", false);
+        full.next_cursor = Some("cursor-filtered".to_owned());
+        full.workspaces = vec![workspace_counts("/work/a", "agent-a", 2, 1, 99)];
+        store.apply_page(token, "host-1", &full, &HashMap::new(), &agents, false);
+        assert_eq!(
+            workspace_totals(&store),
+            vec![("/work/a".to_owned(), 2, 1)],
+            "the filtered full page already counts the local agent-a row"
+        );
+
+        let more = store.begin_load_more("host-1").expect("load more");
+        let mut a2 = summary("a2", "/work/a", 5, false);
+        a2.instance_id = "agent-a".into();
+        let mut append = list(vec![a2], "remote", true);
+        append.workspaces = vec![workspace_counts("/work/a", "agent-a", 3, 1, 99)];
+        store.apply_page(more, "host-1", &append, &HashMap::new(), &agents, true);
+
+        assert_eq!(sorted_row_ids(&store), ["a1", "a2", "created"]);
+        assert_eq!(
+            workspace_totals(&store),
+            vec![("/work/a".to_owned(), 3, 1)],
+            "a filtered append merges the full filtered catalog and must not re-fold the local row"
+        );
+
+        // Clearing the Agent filter reprojects the Host-level catalog; the
+        // other Agent's workspace and the filtered counts must both survive.
+        assert!(store.set_agent_filter(None));
+        assert_eq!(
+            workspace_totals(&store),
+            vec![("/work/a".to_owned(), 3, 1), ("/work/b".to_owned(), 1, 0),],
+            "the merged Host catalog keeps both Agents' workspaces after the filtered append"
+        );
+    }
+
+    #[test]
+    fn bp158_query_scoped_append_after_full_page_with_local_row_keeps_counts() {
+        let mut store = SessionListStore::default();
+        assert!(store.set_query("report"));
+        let token = store.begin_load("host");
+        let mut created = summary("created", "/work/shared", 99, false);
+        created.title = "report created".into();
+        created.running = true;
+        store.insert_created("host", &created, None);
+        let mut hit1 = summary("hit-1", "/work/shared", 10, false);
+        hit1.title = "report older".into();
+
+        // The query full-page snapshot includes the matching local row and
+        // reports query-hit workspace totals that already count it.
+        let mut full = list(vec![created.clone(), hit1], "remote", false);
+        full.next_cursor = Some("cursor-query".to_owned());
+        full.workspaces = vec![workspace_counts("/work/shared", "agent", 2, 1, 99)];
+        store.apply_page(token, "host", &full, &HashMap::new(), &[], false);
+        assert_eq!(
+            workspace_totals(&store),
+            vec![("/work/shared".to_owned(), 2, 1)],
+            "the query full page already counts the matching local row"
+        );
+
+        let more = store.begin_load_more("host").expect("load more");
+        let mut hit2 = summary("hit-2", "/work/shared", 5, false);
+        hit2.title = "report oldest".into();
+        let mut append = list(vec![hit2], "remote", true);
+        append.workspaces = vec![workspace_counts("/work/shared", "agent", 3, 1, 99)];
+        store.apply_page(more, "host", &append, &HashMap::new(), &[], true);
+
+        assert_eq!(sorted_row_ids(&store), ["created", "hit-1", "hit-2"]);
+        assert_eq!(
+            workspace_totals(&store),
+            vec![("/work/shared".to_owned(), 3, 1)],
+            "a query-scoped append must not re-fold a pre-append local row"
+        );
+    }
+
+    #[test]
+    fn bp158_stale_full_page_then_current_append_catalog_does_not_recount_local_row() {
+        let mut store = SessionListStore::default();
+        let token = store.begin_load("host");
+        let mut created = summary("created", "/work/shared", 99, false);
+        created.running = true;
+        store.insert_created("host", &created, None);
+
+        // The full-page snapshot predates the create: it omits the local row
+        // and its catalog, so the local row is folded once over the stale page.
+        let mut stale = list(
+            vec![summary("old", "/work/shared", 10, false)],
+            "remote",
+            false,
+        );
+        stale.next_cursor = Some("cursor-stale".to_owned());
+        stale.workspaces = vec![workspace_counts("/work/shared", "agent", 1, 0, 10)];
+        store.apply_page(token, "host", &stale, &HashMap::new(), &[], false);
+        assert_eq!(sorted_row_ids(&store), ["created", "old"]);
+        assert_eq!(
+            workspace_totals(&store),
+            vec![("/work/shared".to_owned(), 2, 1)],
+            "the stale page keeps the local row and adds its workspace contribution once"
+        );
+
+        // The next accepted append catalog describes current inventory and
+        // already counts the pre-append local row, while its older page rows
+        // still omit it.
+        let more = store.begin_load_more("host").expect("load more");
+        let mut append = list(
+            vec![summary("older", "/work/shared", 5, false)],
+            "remote",
+            true,
+        );
+        append.workspaces = vec![workspace_counts("/work/shared", "agent", 3, 1, 99)];
+        store.apply_page(more, "host", &append, &HashMap::new(), &[], true);
+        assert_eq!(sorted_row_ids(&store), ["created", "old", "older"]);
+        assert_eq!(
+            workspace_totals(&store),
+            vec![("/work/shared".to_owned(), 3, 1)],
+            "an append catalog that already counts the pre-append local row must not add it again"
         );
     }
 }

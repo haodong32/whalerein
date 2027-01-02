@@ -16,6 +16,12 @@ fn last_session_path(data_dir: &std::path::Path) -> std::path::PathBuf {
     data_dir.join(STATE_DIRECTORY).join(LAST_SESSION)
 }
 
+/// Maximum number of relay attachment objects sealed and published at once for
+/// one multi-file send. Bounded so transient plaintext + ciphertext memory and
+/// relay connections stay capped, while independent reserve/upload/finish
+/// round trips overlap instead of summing serially.
+const RELAY_UPLOAD_CONCURRENCY: usize = 3;
+
 impl Core {
     pub fn default_host(&self) -> CoreResult<Option<String>> {
         let path = self.data_dir().join(DEFAULT_HOST);
@@ -465,7 +471,11 @@ impl Core {
             .instance
             .as_ref()
             .is_some_and(|instance| instance.cloud.is_some());
-        let mut uploaded_files = Vec::new();
+        if relay {
+            return self
+                .prepare_relay_attachment_parts(key, images, attachments)
+                .await;
+        }
         let mut inline_files = Vec::new();
         let mut inline_total = 0u64;
         let mut file_count = 0usize;
@@ -490,33 +500,94 @@ impl Core {
                     "a file attachment exceeds the 15 MiB relay object bound",
                 ));
             }
-            if relay {
-                let object = self
-                    .publish_attachment_object(&key.host_id, &local.id, &data)
-                    .await?;
-                uploaded_files.push(whalerein_proto::UploadedFileRef {
-                    object: Some(object),
-                    media_type: local.media_type.clone(),
-                    name: local.name.clone(),
-                });
-            } else {
-                if data.len() as u64 > crate::api::MAX_INLINE_ATTACHMENT_BYTES {
-                    return Err(CoreError::Unsupported);
-                }
-                inline_total = inline_total.saturating_add(data.len() as u64);
-                if inline_total > crate::api::MAX_INLINE_ATTACHMENT_TOTAL_BYTES {
-                    return Err(CoreError::payload_too_large(
-                        "inline attachments exceed the 4 MiB budget",
-                    ));
-                }
-                inline_files.push(whalerein_proto::FileInput {
+            if data.len() as u64 > crate::api::MAX_INLINE_ATTACHMENT_BYTES {
+                return Err(CoreError::Unsupported);
+            }
+            inline_total = inline_total.saturating_add(data.len() as u64);
+            if inline_total > crate::api::MAX_INLINE_ATTACHMENT_TOTAL_BYTES {
+                return Err(CoreError::payload_too_large(
+                    "inline attachments exceed the 4 MiB budget",
+                ));
+            }
+            inline_files.push(whalerein_proto::FileInput {
+                media_type: local.media_type.clone(),
+                name: local.name.clone(),
+                data,
+            });
+        }
+        Ok((Vec::new(), inline_files))
+    }
+
+    /// Publish every non-image staged file as one Access relay object.
+    ///
+    /// The attachment set is validated in its original order before any relay
+    /// request: a missing or oversized part rejects the send without leaving
+    /// earlier objects reserved. Uploads then run with bounded concurrency and
+    /// results are collected in input order, so `uploaded_files` (and the
+    /// order-sensitive send intent digest and Host staging order) is unchanged.
+    async fn prepare_relay_attachment_parts(
+        &self,
+        key: &SessionKey,
+        images: &mut Vec<MessageImage>,
+        attachments: &OutgoingMessageAttachments,
+    ) -> CoreResult<(
+        Vec<whalerein_proto::UploadedFileRef>,
+        Vec<whalerein_proto::FileInput>,
+    )> {
+        use futures_util::StreamExt as _;
+        let mut relay_files: Vec<crate::api::OutgoingAttachment> = Vec::new();
+        let mut file_count = 0usize;
+        for local in &attachments.local {
+            if local.image || crate::api::is_image_media_type(&local.media_type) {
+                let data = std::fs::read(&local.staging_path).map_err(|_| {
+                    CoreError::InvalidInput("attachment staging file is missing".into())
+                })?;
+                images.push(MessageImage {
                     media_type: local.media_type.clone(),
                     name: local.name.clone(),
                     data,
                 });
+                continue;
             }
+            file_count += 1;
+            if file_count > crate::api::MAX_ATTACHMENT_FILES {
+                return Err(CoreError::InvalidInput("too many file attachments".into()));
+            }
+            let metadata = std::fs::metadata(&local.staging_path).map_err(|_| {
+                CoreError::InvalidInput("attachment staging file is missing".into())
+            })?;
+            if metadata.len() as u64 > crate::api::MAX_RELAY_ATTACHMENT_BYTES {
+                return Err(CoreError::payload_too_large(
+                    "a file attachment exceeds the 15 MiB relay object bound",
+                ));
+            }
+            relay_files.push(local.clone());
         }
-        Ok((uploaded_files, inline_files))
+        let mut uploaded_files = Vec::with_capacity(relay_files.len());
+        let uploads = futures_util::stream::iter(relay_files.into_iter().map(|local| async move {
+            let data = std::fs::read(&local.staging_path).map_err(|_| {
+                CoreError::InvalidInput("attachment staging file is missing".into())
+            })?;
+            if data.len() as u64 > crate::api::MAX_RELAY_ATTACHMENT_BYTES {
+                return Err(CoreError::payload_too_large(
+                    "a file attachment exceeds the 15 MiB relay object bound",
+                ));
+            }
+            let object = self
+                .publish_attachment_object(&key.host_id, &local.id, &data)
+                .await?;
+            Ok(whalerein_proto::UploadedFileRef {
+                object: Some(object),
+                media_type: local.media_type.clone(),
+                name: local.name.clone(),
+            })
+        }))
+        .buffered(RELAY_UPLOAD_CONCURRENCY);
+        tokio::pin!(uploads);
+        while let Some(result) = uploads.next().await {
+            uploaded_files.push(result?);
+        }
+        Ok((uploaded_files, Vec::new()))
     }
 
     /// Resolve the Host channel an attachment reservation is scoped to.
@@ -1018,6 +1089,23 @@ pub(crate) struct StatusReport {
     pub probed_hosts: Option<Vec<HostInfo>>,
 }
 
+/// Outcome of the authoritative `/api/v1/client/me` account check in one
+/// status read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemoteAccountCheck {
+    /// This read carried no account authority (local-only or cache-first).
+    Skipped,
+    /// Cloud confirmed the retained session is active and persisted its
+    /// current expiry.
+    Active,
+    /// Cloud explicitly rejected the session (`401`); the local row was
+    /// discarded by the account client.
+    Rejected,
+    /// The check could not be completed (transport/timeout/unexpected). The
+    /// retained row is kept for a later authoritative attempt.
+    Unconfirmed,
+}
+
 impl Core {
     /// Authoritative client status.
     ///
@@ -1053,28 +1141,58 @@ impl Core {
     /// a revoked session discards the probed directory.
     pub(crate) async fn status_report(&self, options: StatusOptions) -> CoreResult<StatusReport> {
         let client = self.client_config();
+        let cloud_service = matches!(client.service, ClientService::WhaleReinCloud);
+        // Classify the locally retained Cloud session without network I/O.
+        // A proof-bearing row whose cached `expires` passed is `Stale`, not
+        // absent: Cloud may already have slid the server-side expiry through a
+        // native call that does not return it, so authoritative reads must try
+        // one `/client/me` before projecting signed-out (ADR 0002).
+        let local_session = if cloud_service {
+            match self.instance.as_ref() {
+                Some(instance) => crate::account::native::AccountClient::local_session_state(
+                    instance,
+                    &self.options.secrets,
+                )?,
+                None => crate::account::native::LocalSessionState::Absent,
+            }
+        } else {
+            crate::account::native::LocalSessionState::Absent
+        };
+        let locally_valid = local_session.is_valid();
+        let stale_retained = local_session.is_stale();
         // Whether there is a locally retained Cloud account whose remote
         // admission can still be checked. Standalone profiles never read it.
-        let retained_cloud_account = matches!(client.service, ClientService::WhaleReinCloud)
-            && self.account_status()?.is_some();
+        let retained_cloud_account = cloud_service && !local_session.is_absent();
+        let verify_remote = options.verify_remote_account && retained_cloud_account;
         // The two remote reads are independent, so decide the probe gate from
-        // local state and start both together. A `/client/me` 401 discovered by
-        // the verification discards the probed directory below, so the
-        // observable result matches the sequential read exactly: signed-out and
-        // revoked profiles report no directory. Starting them sequentially made
-        // one foreground status read pay two RTTs (~250ms each on staging).
-        let locally_signed_out =
-            matches!(client.service, ClientService::WhaleReinCloud) && !retained_cloud_account;
+        // local state and start both together for a locally valid session. A
+        // `/client/me` 401 discovered by the verification discards the probed
+        // directory below, so the observable result matches the sequential
+        // read exactly: signed-out and revoked profiles report no directory.
+        // Starting them sequentially made one foreground status read pay two
+        // RTTs (~250ms each on staging).
+        //
+        // A stale cached expiry is the exception: only `/me` can establish
+        // admission and refresh the local expiry the regional probe relies on,
+        // so that recovery read runs first and the probe follows only when
+        // Cloud confirms the session. Cache-first/local-only reads carry no
+        // account authority, so they keep their cached projection and stay
+        // network-free for the account and directory.
+        let account_can_probe = if cloud_service {
+            locally_valid || (stale_retained && verify_remote)
+        } else {
+            true
+        };
         // Local admission evidence is read once for the probe gate and re-read
         // for the projection below, so a revocation landing during the remote
         // reads is still reported.
         let local_revocation = self.local_revocation_state()?;
         let probe_requested = options.probe_hosts
-            && !locally_signed_out
+            && account_can_probe
             && !matches!(local_revocation, Some("revoked" | "revocation_pending"))
             && self.is_paired();
-        let verify = async {
-            if !(options.verify_remote_account && retained_cloud_account) {
+        let verify_account = async {
+            if !verify_remote {
                 // Verified trap: this `/client/me` call is the only Cloud
                 // App-session revocation detector in `status()`. A caller that
                 // skips it must not read the locally retained session as proof
@@ -1084,13 +1202,17 @@ impl Core {
                 // session (`account/native.rs:1612-1637`) and which the
                 // controller's Bootstrap performs. This path deliberately adds
                 // no replacement detector of its own.
-                return false;
+                return RemoteAccountCheck::Skipped;
             }
             let remote = tokio::time::timeout(Duration::from_secs(5), async {
                 self.account_client(false).await?.status().await
             })
             .await;
-            matches!(remote, Ok(Err(CoreError::AuthenticationRequired)))
+            match remote {
+                Ok(Ok(_)) => RemoteAccountCheck::Active,
+                Ok(Err(CoreError::AuthenticationRequired)) => RemoteAccountCheck::Rejected,
+                _ => RemoteAccountCheck::Unconfirmed,
+            }
         };
         let probe = async {
             if !probe_requested {
@@ -1100,12 +1222,34 @@ impl Core {
                 .await
                 .ok()
         };
-        let (signed_out, probe_result) = tokio::join!(verify, probe);
+        let (check, probe_result) = if stale_retained && verify_remote {
+            let check = verify_account.await;
+            let probe_result = if matches!(check, RemoteAccountCheck::Active) {
+                probe.await
+            } else {
+                None
+            };
+            (check, probe_result)
+        } else {
+            let (check, probe_result) = tokio::join!(verify_account, probe);
+            (check, probe_result)
+        };
+        // A stale cached expiry is only trusted after Cloud confirms it.
+        // Locally valid sessions keep their historical behavior: only an
+        // explicit 401 signs them out, while a transient verification failure
+        // leaves the cached admission visible.
+        let signed_out = if stale_retained {
+            !matches!(check, RemoteAccountCheck::Active)
+        } else {
+            matches!(check, RemoteAccountCheck::Rejected)
+        };
         let account_state = if matches!(client.service, ClientService::Standalone) {
             AccountState::NotApplicable
         } else if retained_cloud_account {
             if signed_out {
-                self.runtime.disconnect_cloud_session();
+                if locally_valid || matches!(check, RemoteAccountCheck::Rejected) {
+                    self.runtime.disconnect_cloud_session();
+                }
                 AccountState::SignedOut
             } else {
                 AccountState::SignedIn
@@ -1356,6 +1500,13 @@ mod tests {
     struct AccountCalls {
         /// `GET /api/v1/client/me` requests.
         me: AtomicUsize,
+        /// Exact expiry returned by the fixture's `/client/me` handler; zero
+        /// keeps the default `now + 3600`.
+        me_expires_at: std::sync::atomic::AtomicU64,
+        /// When set, `/client/me` answers 401 like a server-ended session.
+        reject_me: std::sync::atomic::AtomicBool,
+        /// `POST /api/v1/client/session/permission` permit issuances.
+        permission: AtomicUsize,
         /// `POST /api/v1/client/sessions/{id}/revoke` retries.
         sign_out_retries: AtomicUsize,
         /// Optional deterministic overlap proof for the concurrent status read.
@@ -1432,13 +1583,25 @@ mod tests {
                         std::thread::sleep(std::time::Duration::from_millis(2));
                     }
                 }
+                if me_counter.reject_me.load(Ordering::SeqCst) {
+                    return MockResponse::json(
+                        401,
+                        &json!({"code": "unauthenticated", "error": "unauthenticated"}),
+                    );
+                }
                 let origin = format!("https://{}", request.headers["host"]);
+                let configured_expires = me_counter.me_expires_at.load(Ordering::SeqCst);
+                let expires_at = if configured_expires == 0 {
+                    unix_now() + 3600
+                } else {
+                    configured_expires
+                };
                 return MockResponse::json(
                     200,
                     &json!({
                         "state": "active",
                         "sessionId": "fixture-session-1",
-                        "expiresAt": unix_now() + 3600,
+                        "expiresAt": expires_at,
                         "account": {
                             "id": "account",
                             "email": "",
@@ -1446,6 +1609,32 @@ mod tests {
                             "subject": "fixture-subject",
                         },
                         "workspace": {"id": "fixture-workspace"},
+                    }),
+                );
+            }
+            if request.path == "/api/v1/client/session/permission/challenge" {
+                return MockResponse::json(
+                    200,
+                    &json!({
+                        "challengeId": "fixture-challenge",
+                        "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                        "expiresAt": unix_now() + 60,
+                    }),
+                );
+            }
+            if request.path == "/api/v1/client/session/permission" {
+                let revision = me_counter.permission.fetch_add(1, Ordering::SeqCst) + 1;
+                return MockResponse::json(
+                    200,
+                    &json!({
+                        "region": "fixture-region",
+                        // A permit names a non-loopback HTTPS Cloud/Access
+                        // origin; the loopback FakeAccess URL is only for the
+                        // seeded cached-permit tests.
+                        "accessOrigin": "https://access.fixture.test",
+                        "expiresAt": unix_now() + 300,
+                        "revision": revision,
+                        "permit": format!("fixture-permit-{revision}"),
                     }),
                 );
             }
@@ -1622,6 +1811,51 @@ mod tests {
         core.config_store().save(&config).unwrap();
         *core.config.write().unwrap() = Some(config);
         (directory, core, calls, access, account)
+    }
+
+    /// Move only the fixture session's cached expiry into the past, leaving
+    /// its proof key and regional permits intact. This models a client that
+    /// slept past its last observed `expires` while Cloud slid the server-side
+    /// expiry without this client seeing the response. With the observed
+    /// instant at T0 + 25h, the returned stale value is T0 + 24h.
+    fn expire_fixture_session_locally(core: &Core) -> u64 {
+        let raw = core
+            .options
+            .secrets
+            .load("cloud-app-session")
+            .unwrap()
+            .expect("fixture session secret");
+        let mut state: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let stale = unix_now().saturating_sub(3600);
+        state["active"]["expires"] = serde_json::json!(stale);
+        core.options
+            .secrets
+            .save("cloud-app-session", &serde_json::to_vec(&state).unwrap())
+            .unwrap();
+        stale
+    }
+
+    /// The exact persisted `expires` of the fixture's active session.
+    fn fixture_session_expires(core: &Core) -> Option<u64> {
+        let raw = core
+            .options
+            .secrets
+            .load("cloud-app-session")
+            .unwrap()
+            .expect("fixture session secret");
+        let state: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        state["active"]["expires"].as_u64()
+    }
+
+    fn fixture_session_is_retained(core: &Core) -> bool {
+        let raw = core
+            .options
+            .secrets
+            .load("cloud-app-session")
+            .unwrap()
+            .expect("fixture session secret");
+        let state: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        state["active"].is_object()
     }
 
     #[test]
@@ -2574,6 +2808,245 @@ mod tests {
         );
     }
 
+    // a cached local `expires` that passed is a hint, not proof that
+    // Cloud ended the session. Cloud may have slid it server-side through a
+    // native call that does not return the new expiry (ADR 0002). The
+    // authoritative status read must therefore attempt `/client/me` for the
+    // retained row and project the extended session as signed in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_local_session_authoritative_status_recovers_after_cloud_slide() {
+        let (_directory, core, calls, access, _account) =
+            cloud_shell_fixture(AccountSeed::SignedIn).await;
+        // T0 = now - 25h: local expiry is T0 + 24h (stale now) while Cloud
+        // slid the session to T0 + 37h (now + 12h).
+        let extended = unix_now() + 12 * 3600;
+        calls.me_expires_at.store(extended, Ordering::SeqCst);
+        expire_fixture_session_locally(&core);
+
+        let report = core.status_report(StatusOptions::default()).await.unwrap();
+        assert!(
+            matches!(report.status.account_state, AccountState::SignedIn),
+            "a retained session with a slid server expiry must project signed in"
+        );
+        assert_eq!(
+            calls.me.load(Ordering::SeqCst),
+            1,
+            "the authoritative status read attempts exactly one /client/me"
+        );
+        assert_eq!(
+            access.host.lock().unwrap().hosts_queries,
+            1,
+            "the recovered session still probes the directory once"
+        );
+        assert!(report.probed_hosts.is_some());
+        assert!(matches!(report.status.device_access, DeviceAccess::Ready));
+        assert_eq!(
+            fixture_session_expires(&core),
+            Some(extended),
+            "the extended server expiry is persisted locally"
+        );
+        assert_eq!(
+            core.current_cloud_session_id().unwrap().as_deref(),
+            Some("fixture-session-1")
+        );
+        assert!(core.account_status().unwrap().is_some());
+    }
+
+    // the cache-first and local-only reads carry no authority to
+    // verify a session, so a stale cached expiry must stay network-free: no
+    // `/client/me`, no directory probe, and no `/session/permission`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_local_session_local_only_and_cache_first_reads_stay_network_free() {
+        let (_directory, core, calls, access, _account) =
+            cloud_shell_fixture(AccountSeed::SignedIn).await;
+        let stale = expire_fixture_session_locally(&core);
+
+        let local = core
+            .status_report(StatusOptions {
+                verify_remote_account: false,
+                probe_hosts: false,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            local.status.account_state,
+            AccountState::SignedOut
+        ));
+        assert!(local.probed_hosts.is_none());
+        assert_eq!(calls.me.load(Ordering::SeqCst), 0);
+        assert_eq!(access.host.lock().unwrap().hosts_queries, 0);
+        assert_eq!(calls.permission.load(Ordering::SeqCst), 0);
+
+        let cache_first = core
+            .status_report(StatusOptions {
+                verify_remote_account: false,
+                probe_hosts: true,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            cache_first.status.account_state,
+            AccountState::SignedOut
+        ));
+        assert!(cache_first.probed_hosts.is_none());
+        assert_eq!(calls.me.load(Ordering::SeqCst), 0);
+        assert_eq!(access.host.lock().unwrap().hosts_queries, 0);
+        assert_eq!(calls.permission.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            fixture_session_expires(&core),
+            Some(stale),
+            "a non-authoritative read never rewrites the cached expiry"
+        );
+    }
+
+    // the transport path resolves a regional permit through the same
+    // retained session. With a stale cached expiry it must try one
+    // authoritative `/me` recovery before failing closed, then renew the
+    // expired regional permit under the recovered session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_local_session_cloud_transport_recovers_after_cloud_slide() {
+        let (_directory, core, calls, access, _account) =
+            cloud_shell_fixture(AccountSeed::SignedIn).await;
+        let extended = unix_now() + 12 * 3600;
+        calls.me_expires_at.store(extended, Ordering::SeqCst);
+        expire_fixture_session_locally(&core);
+        // The permit cached before the sleep is long expired as well, so
+        // recovery must revalidate `/me` and renew the permit once.
+        let access_origin = access.url().as_str().trim_end_matches('/').to_owned();
+        let raw = core
+            .options
+            .secrets
+            .load("cloud-app-session")
+            .unwrap()
+            .unwrap();
+        let mut state: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let permit = &mut state["active"]["regional"]["permissions"][access_origin.as_str()];
+        assert!(
+            permit.is_object(),
+            "fixture must seed a cached regional permit"
+        );
+        permit["expiresAt"] = serde_json::json!(unix_now().saturating_sub(600));
+        permit["renewAfter"] = serde_json::json!(unix_now().saturating_sub(600));
+        core.options
+            .secrets
+            .save("cloud-app-session", &serde_json::to_vec(&state).unwrap())
+            .unwrap();
+
+        let region = core
+            .cloud_transport()
+            .await
+            .expect("a stale local expiry must not fail transport closed")
+            .expect("Cloud profile owns a regional session");
+        assert_eq!(region.id, "fixture-session-1");
+        assert_eq!(
+            region.permission().expect("renewed permit").permit.as_str(),
+            "fixture-permit-1"
+        );
+        assert_eq!(
+            calls.me.load(Ordering::SeqCst),
+            1,
+            "transport attempts exactly one authoritative /me recovery"
+        );
+        assert_eq!(
+            calls.permission.load(Ordering::SeqCst),
+            1,
+            "the expired regional permit is renewed once under the recovered session"
+        );
+        assert_eq!(fixture_session_expires(&core), Some(extended));
+    }
+
+    // trusting server authority must not keep a genuinely ended
+    // session signed in. A `/client/me` 401 from the stale row still signs
+    // out, discards the retained session, and skips the directory probe.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_local_session_authoritative_status_signs_out_when_cloud_rejects() {
+        let (_directory, core, calls, access, _account) =
+            cloud_shell_fixture(AccountSeed::SignedIn).await;
+        calls.reject_me.store(true, Ordering::SeqCst);
+        expire_fixture_session_locally(&core);
+
+        let report = core.status_report(StatusOptions::default()).await.unwrap();
+        assert!(matches!(
+            report.status.account_state,
+            AccountState::SignedOut
+        ));
+        assert_eq!(
+            calls.me.load(Ordering::SeqCst),
+            1,
+            "the stale row is verified once before signing out"
+        );
+        assert_eq!(
+            access.host.lock().unwrap().hosts_queries,
+            0,
+            "a server-rejected session never probes the directory"
+        );
+        assert!(report.probed_hosts.is_none());
+        assert!(
+            !fixture_session_is_retained(&core),
+            "a 401 discards the retained local session"
+        );
+        assert!(core.account_status().unwrap().is_none());
+        assert!(core.current_cloud_session_id().unwrap().is_none());
+    }
+
+    // the push outbox projection first syncs the pending registration
+    // leg. A pending journal must not be stranded just because the cached
+    // session expiry passed before Cloud slid it; the retry recovers `/me`
+    // once and then settles the registration with the extended credential.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_local_session_retry_push_registration_recovers_after_cloud_slide() {
+        let (_directory, core, calls, _access, _account) =
+            cloud_shell_fixture(AccountSeed::SignedInWithPendingPush).await;
+        let extended = unix_now() + 12 * 3600;
+        calls.me_expires_at.store(extended, Ordering::SeqCst);
+        expire_fixture_session_locally(&core);
+
+        let status = core.retry_push_registration().await.unwrap();
+        assert!(
+            status.registration_ready,
+            "the recovered session confirms the pending alert registration"
+        );
+        assert!(!status.sync_pending);
+        assert!(status.registration.is_some());
+        assert_eq!(calls.me.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture_session_expires(&core), Some(extended));
+    }
+
+    // a fresh push registration arriving after the cached expiry
+    // passed must not be treated as signed-out. It verifies the retained
+    // session once, persists the desired registration, and syncs it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_local_session_set_push_registration_recovers_after_cloud_slide() {
+        use crate::api::{PushEnvironment, PushPlatform, PushPreferences, PushRegistrationInput};
+
+        let (_directory, core, calls, _access, _account) =
+            cloud_shell_fixture(AccountSeed::SignedIn).await;
+        let extended = unix_now() + 12 * 3600;
+        calls.me_expires_at.store(extended, Ordering::SeqCst);
+        expire_fixture_session_locally(&core);
+
+        let status = core
+            .set_push_registration(PushRegistrationInput {
+                platform: PushPlatform::Ios,
+                bundle_id: "com.whalerein.ios".to_owned(),
+                environment: PushEnvironment::Sandbox,
+                device_token: Some("0011aabb0011aabb0011aabb0011aabb".to_owned()),
+                push_to_start_token: None,
+                preferences: PushPreferences::default(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            status.registration.is_some(),
+            "the desired registration is persisted after `/me` recovery"
+        );
+        assert!(status.registration_ready);
+        assert!(!status.sync_pending);
+        assert!(status.last_error_code.is_none());
+        assert_eq!(calls.me.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture_session_expires(&core), Some(extended));
+    }
+
     // The probed directory is settled and cached once, so the projection can
     // read it back with no second `/v1/hosts` request.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2837,5 +3310,491 @@ mod tests {
         let channel = core.ensure_channel("host-1", false).await.unwrap();
         assert_eq!(channel.channel_id(), channel_id);
         drop(access);
+    }
+
+    // -----------------------------------------------------------------------
+    // relay uploads for a multi-file send overlap with a bounded fan-out
+    // -----------------------------------------------------------------------
+
+    #[derive(Clone)]
+    struct Bp040RelaySlot {
+        purpose: i32,
+        ciphertext: Option<Vec<u8>>,
+    }
+
+    #[derive(Clone)]
+    struct Bp040RelayState {
+        release: Arc<tokio::sync::watch::Sender<bool>>,
+        objects: Arc<std::sync::Mutex<std::collections::HashMap<String, Bp040RelaySlot>>>,
+        next_object: Arc<AtomicUsize>,
+        reserves: Arc<AtomicUsize>,
+        reserves_done: Arc<AtomicUsize>,
+        puts: Arc<AtomicUsize>,
+        finishes: Arc<AtomicUsize>,
+        in_flight: Arc<AtomicUsize>,
+        peak: Arc<AtomicUsize>,
+        gate_reserves: bool,
+        fail_put: Option<usize>,
+    }
+
+    impl Bp040RelayState {
+        fn new(gate_reserves: bool, fail_put: Option<usize>) -> Self {
+            let (release, _) = tokio::sync::watch::channel(false);
+            Self {
+                release: Arc::new(release),
+                objects: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                next_object: Arc::new(AtomicUsize::new(0)),
+                reserves: Arc::new(AtomicUsize::new(0)),
+                reserves_done: Arc::new(AtomicUsize::new(0)),
+                puts: Arc::new(AtomicUsize::new(0)),
+                finishes: Arc::new(AtomicUsize::new(0)),
+                in_flight: Arc::new(AtomicUsize::new(0)),
+                peak: Arc::new(AtomicUsize::new(0)),
+                gate_reserves,
+                fail_put,
+            }
+        }
+    }
+
+    async fn bp040_handle_relay(state: Bp040RelayState, request: MockRequest) -> MockResponse {
+        use whalerein_proto::{
+            ErrorCode, ErrorResponse, RelayObject, RelayObjectFinishRequest,
+            RelayObjectReservation, RelayObjectReserveRequest,
+        };
+        let path = request
+            .path
+            .split('?')
+            .next()
+            .unwrap_or(&request.path)
+            .to_owned();
+        if request.method == "POST" && path == "/v1/relay/objects" {
+            let reserve: RelayObjectReserveRequest =
+                serde_json::from_slice(&request.body).expect("reserve request");
+            let index = state.next_object.fetch_add(1, Ordering::SeqCst) + 1;
+            let object_id = format!("{index:032x}");
+            state.objects.lock().unwrap().insert(
+                object_id.clone(),
+                Bp040RelaySlot {
+                    purpose: reserve.purpose,
+                    ciphertext: None,
+                },
+            );
+            let now = state.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            state.peak.fetch_max(now, Ordering::SeqCst);
+            state.reserves.fetch_add(1, Ordering::SeqCst);
+            if state.gate_reserves {
+                let mut receiver = state.release.subscribe();
+                let _ = receiver.wait_for(|released| *released).await;
+            }
+            state.reserves_done.fetch_add(1, Ordering::SeqCst);
+            return MockResponse::json(
+                200,
+                &RelayObjectReservation {
+                    object_id: object_id.clone(),
+                    owner_node_id: "node-1".into(),
+                    upload_path: format!("/v1/relay/objects/{object_id}"),
+                    max_bytes: reserve.ciphertext_bytes.max(1),
+                    expires_at_unix_ms: 9,
+                    upload_timeout_ms: 5_000,
+                    ..Default::default()
+                },
+            );
+        }
+        if request.method == "PUT" && path.starts_with("/v1/relay/objects/") {
+            let put = state.puts.fetch_add(1, Ordering::SeqCst) + 1;
+            if state.fail_put == Some(put) {
+                state.in_flight.fetch_sub(1, Ordering::SeqCst);
+                return MockResponse::json(
+                    500,
+                    &ErrorResponse {
+                        code: ErrorCode::Unavailable as i32,
+                        message: "synthetic relay upload failure".into(),
+                        ..Default::default()
+                    },
+                );
+            }
+            let object_id = path.trim_start_matches("/v1/relay/objects/").to_owned();
+            if let Some(slot) = state.objects.lock().unwrap().get_mut(&object_id) {
+                slot.ciphertext = Some(request.body);
+            }
+            return MockResponse::empty(204);
+        }
+        if request.method == "DELETE" && path.starts_with("/v1/relay/objects/") {
+            let object_id = path.trim_start_matches("/v1/relay/objects/").to_owned();
+            state.objects.lock().unwrap().remove(&object_id);
+            return MockResponse::empty(204);
+        }
+        if request.method == "POST"
+            && path.starts_with("/v1/relay/objects/")
+            && path.ends_with("/finish")
+        {
+            let object_id = path
+                .trim_start_matches("/v1/relay/objects/")
+                .trim_end_matches("/finish")
+                .to_owned();
+            let finish: RelayObjectFinishRequest =
+                serde_json::from_slice(&request.body).expect("finish request");
+            let response = {
+                let objects = state.objects.lock().unwrap();
+                let Some(slot) = objects.get(&object_id) else {
+                    return MockResponse::empty(404);
+                };
+                let Some(bytes) = slot.ciphertext.as_ref() else {
+                    return MockResponse::empty(409);
+                };
+                if bytes.len() as u64 != finish.ciphertext_bytes
+                    || crate::util::sha256(bytes).as_slice() != finish.sha256.as_slice()
+                {
+                    return MockResponse::json(
+                        409,
+                        &ErrorResponse {
+                            code: ErrorCode::PayloadDigestMismatch as i32,
+                            message: "uploaded ciphertext does not match reservation".into(),
+                            ..Default::default()
+                        },
+                    );
+                }
+                RelayObject {
+                    object_id: object_id.clone(),
+                    owner_node_id: "node-1".into(),
+                    purpose: slot.purpose,
+                    ciphertext_bytes: finish.ciphertext_bytes,
+                    sha256: finish.sha256.clone(),
+                    expires_at_unix_ms: 9,
+                }
+            };
+            state.finishes.fetch_add(1, Ordering::SeqCst);
+            state.in_flight.fetch_sub(1, Ordering::SeqCst);
+            return MockResponse::json(200, &response);
+        }
+        MockResponse::empty(404)
+    }
+
+    async fn bp040_start_relay(state: Bp040RelayState) -> MockServer {
+        MockServer::start_async(Arc::new(move |request: MockRequest| {
+            let state = state.clone();
+            Box::pin(async move { bp040_handle_relay(state, request).await })
+        }))
+        .await
+    }
+
+    /// Open a Cloud-mode Core whose cached Host channel lets the relay publish
+    /// path run against the loopback upload fake without any account call.
+    async fn bp040_relay_core(access_url: &url::Url) -> (tempfile::TempDir, Core) {
+        use serde_json::json;
+        let directory = tempfile::tempdir().unwrap();
+        let container = directory.path().join("container");
+        std::fs::create_dir(&container).unwrap();
+        let path = container.join("cloud.toml");
+        Core::write_config(
+            &path,
+            &ClientConfig::new(ClientService::WhaleReinCloud, "instance"),
+        )
+        .unwrap();
+        let backend = Arc::new(MemorySecretStore::new());
+        let instance = Arc::new(Instance::open(&path).unwrap());
+        let secrets = Arc::new(InstanceSecrets {
+            backend,
+            instance: Arc::clone(&instance),
+        });
+        let core = Core::from_parts(
+            CoreOptions {
+                data_dir: instance.runtime_dir(),
+                secrets: secrets.clone(),
+            },
+            None,
+            Some(Arc::clone(&instance)),
+            Arc::default(),
+            None,
+        );
+        core.ensure_instance_state().unwrap();
+        let device_id = core.device_identity().unwrap().device_id.clone();
+        let access_origin = access_url.as_str().trim_end_matches('/').to_owned();
+        let now = unix_now();
+        let mut permissions = serde_json::Map::new();
+        permissions.insert(
+            access_origin.clone(),
+            json!({
+                "region": "fixture-region",
+                "revision": 1,
+                "accessOrigin": access_origin,
+                "expiresAt": now + 3600,
+                "permit": "fixture-permit",
+                "renewAfter": now + 3600,
+            }),
+        );
+        let app_state = json!({
+            "active": {
+                "id": "fixture-cloud-session",
+                "credential": "fixture-credential",
+                "revocation": "fixture-revocation",
+                "expires": now + 3600,
+                "verified": {
+                    "account": {
+                        "id": "account",
+                        "email": "",
+                        "issuer": "https://issuer.fixture.test",
+                        "subject": "fixture-subject",
+                    },
+                    "workspace": {"id": "fixture-workspace"},
+                },
+                "regional": {
+                    "id": "fixture-cloud-session",
+                    "device_id": device_id,
+                    "permissions": permissions,
+                },
+                "proof_key": "fixture-proof-key",
+            },
+            "attempt": null,
+            "logouts": [],
+        });
+        secrets
+            .save(
+                "cloud-app-session",
+                &serde_json::to_vec(&app_state).unwrap(),
+            )
+            .unwrap();
+        let config = PersistedConfig::new(
+            access_url.to_string(),
+            None,
+            "host-1".into(),
+            device_id.clone(),
+        );
+        core.config_store().save(&config).unwrap();
+        *core.config.write().unwrap() = Some(config);
+        // Bind the managed session before installing the fixture channel:
+        // `cloud_transport` clears host channels when the bound session first
+        // changes, and this fixture has no account/WS round trip to rebuild one.
+        core.runtime.bind_cloud_session("fixture-cloud-session");
+        core.runtime.set_channel(
+            "host-1",
+            crate::security::SecureChannel::from_split(
+                ([1u8; 32], [2u8; 32]),
+                "fixture-channel",
+                "host-1",
+                device_id,
+            )
+            .unwrap(),
+        );
+        assert!(
+            core.runtime.channel("host-1").is_some(),
+            "fixture channel must be installed"
+        );
+        (directory, core)
+    }
+
+    fn bp040_attachments(
+        directory: &std::path::Path,
+        files: &[(String, Vec<u8>)],
+    ) -> crate::api::OutgoingMessageAttachments {
+        let staging = directory.join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let local = files
+            .iter()
+            .enumerate()
+            .map(|(index, (name, bytes))| {
+                let path = staging.join(name);
+                std::fs::write(&path, bytes).unwrap();
+                crate::api::OutgoingAttachment {
+                    id: format!("part-{index}"),
+                    name: name.clone(),
+                    media_type: "text/plain".into(),
+                    staging_path: path.to_string_lossy().into_owned(),
+                    size_bytes: bytes.len() as u64,
+                    image: false,
+                }
+            })
+            .collect();
+        crate::api::OutgoingMessageAttachments {
+            local,
+            remote_refs: Vec::new(),
+        }
+    }
+
+    /// Five staged files in relay mode must overlap their reserve/PUT/finish
+    /// chains with a bounded fan-out of three, while `uploaded_files` keeps the
+    /// attachment order and each object envelope decrypts to its source bytes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bp040_relay_uploads_overlap_bounded_and_preserve_order() {
+        let state = Bp040RelayState::new(true, None);
+        let server = bp040_start_relay(state.clone()).await;
+        let (directory, core) = bp040_relay_core(&server.url()).await;
+        let plains: Vec<(String, Vec<u8>)> = (0..5)
+            .map(|index| {
+                (
+                    format!("upload-{index}.txt"),
+                    format!("relay upload payload {index} ")
+                        .repeat(40 + index)
+                        .into_bytes(),
+                )
+            })
+            .collect();
+        let attachments = bp040_attachments(directory.path(), &plains);
+        let key = SessionKey::new("host-1", "session-1").unwrap();
+        let mut images = Vec::new();
+        let upload = core.prepare_attachment_parts(&key, &mut images, &attachments);
+        let monitor = async {
+            // Hold every accepted reservation until either the bounded fan-out
+            // is reached or a serial uploader provably stopped after one.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            while state.reserves.load(Ordering::SeqCst) < 3
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let gated = state.reserves.load(Ordering::SeqCst);
+            // Let any already-started reservation settle before releasing so an
+            // unbounded fan-out would be visible in `settled`.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let settled = state.reserves.load(Ordering::SeqCst);
+            state.release.send_replace(true);
+            (gated, settled)
+        };
+        let (result, (gated, settled)) = tokio::join!(upload, monitor);
+        let (uploaded, inline) = result.expect("relay attachments upload");
+        assert!(inline.is_empty());
+        assert!(images.is_empty());
+        assert_eq!(
+            gated, 3,
+            "while the relay reservations are held, a bounded concurrent uploader \
+             has three publishes in flight; a serial uploader has only one"
+        );
+        assert_eq!(
+            settled, 3,
+            "the upload fan-out must not exceed the three-publish bound while \
+             the first reservations are held"
+        );
+        assert_eq!(
+            state.reserves.load(Ordering::SeqCst),
+            5,
+            "every staged file is reserved exactly once"
+        );
+        assert_eq!(state.finishes.load(Ordering::SeqCst), 5);
+        assert_eq!(
+            state.peak.load(Ordering::SeqCst),
+            3,
+            "peak concurrent publishes stay bounded to three"
+        );
+        assert_eq!(uploaded.len(), 5);
+        let mut object_ids = std::collections::HashSet::new();
+        for (index, (uploaded_file, (name, plain))) in uploaded.iter().zip(&plains).enumerate() {
+            assert_eq!(
+                uploaded_file.name, *name,
+                "uploaded_files order: index {index}"
+            );
+            assert_eq!(uploaded_file.media_type, "text/plain");
+            let object = uploaded_file.object.as_ref().expect("attachment object");
+            let reference = object.object.as_ref().expect("payload reference");
+            assert_eq!(
+                object.plaintext_sha256.as_slice(),
+                crate::util::sha256(plain).as_slice(),
+                "plaintext digest for {name}"
+            );
+            assert_eq!(object.plaintext_bytes, plain.len() as u64);
+            assert_eq!(object.key.len(), 32);
+            assert_eq!(object.nonce.len(), 12);
+            assert_eq!(
+                reference.purpose,
+                whalerein_proto::PayloadPurpose::AttachmentPart as i32
+            );
+            assert!(object_ids.insert(reference.object_id.clone()));
+            let stored = state
+                .objects
+                .lock()
+                .unwrap()
+                .get(&reference.object_id)
+                .cloned()
+                .expect("published object stored by relay");
+            let ciphertext = stored.ciphertext.expect("ciphertext uploaded");
+            assert_eq!(ciphertext.len() as u64, reference.ciphertext_bytes);
+            assert_eq!(
+                crate::util::sha256(&ciphertext).as_slice(),
+                reference.sha256.as_slice()
+            );
+            let key_bytes: [u8; 32] = object.key.as_slice().try_into().unwrap();
+            let decrypted = whalerein_crypto::open_local(
+                &key_bytes,
+                crate::api::UPLOAD_OBJECT_AAD,
+                &object.nonce,
+                &ciphertext,
+            )
+            .expect("relay object decrypts with its one-time key");
+            assert_eq!(
+                decrypted, *plain,
+                "uploaded_files[{index}] must correspond to attachments.local[{index}]"
+            );
+        }
+    }
+
+    /// A malformed attachment set must fail before any relay reservation is
+    /// issued, instead of uploading the earlier files and only then discovering
+    /// the missing staged part.
+    #[tokio::test]
+    async fn bp040_invalid_attachment_set_fails_before_any_relay_upload() {
+        let state = Bp040RelayState::new(false, None);
+        let server = bp040_start_relay(state.clone()).await;
+        let (directory, core) = bp040_relay_core(&server.url()).await;
+        let mut attachments =
+            bp040_attachments(directory.path(), &[("first.txt".into(), b"first".to_vec())]);
+        attachments.local.push(crate::api::OutgoingAttachment {
+            id: "part-missing".into(),
+            name: "missing.txt".into(),
+            media_type: "text/plain".into(),
+            staging_path: directory
+                .path()
+                .join("staging/does-not-exist.txt")
+                .to_string_lossy()
+                .into_owned(),
+            size_bytes: 8,
+            image: false,
+        });
+        let key = SessionKey::new("host-1", "session-1").unwrap();
+        let mut images = Vec::new();
+        let error = core
+            .prepare_attachment_parts(&key, &mut images, &attachments)
+            .await
+            .expect_err("a missing staged file must reject the attachment set");
+        assert!(
+            matches!(error, CoreError::InvalidInput(ref message) if message.contains("missing")),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            state.reserves.load(Ordering::SeqCst),
+            0,
+            "validation must run before any relay reservation"
+        );
+        assert_eq!(state.puts.load(Ordering::SeqCst), 0);
+    }
+
+    /// If one concurrent part upload fails, the whole publish step returns an
+    /// error and the failed object is never finished; no partial attachment
+    /// list is returned to the send path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bp040_relay_upload_failure_fails_closed() {
+        let state = Bp040RelayState::new(false, Some(2));
+        let server = bp040_start_relay(state.clone()).await;
+        let (directory, core) = bp040_relay_core(&server.url()).await;
+        let plains: Vec<(String, Vec<u8>)> = (0..3)
+            .map(|index| {
+                (
+                    format!("fail-{index}.txt"),
+                    format!("failing payload {index}").repeat(32).into_bytes(),
+                )
+            })
+            .collect();
+        let attachments = bp040_attachments(directory.path(), &plains);
+        let key = SessionKey::new("host-1", "session-1").unwrap();
+        let mut images = Vec::new();
+        let result = core
+            .prepare_attachment_parts(&key, &mut images, &attachments)
+            .await;
+        assert!(
+            result.is_err(),
+            "a failed relay upload must reject the attachment set"
+        );
+        assert!(
+            state.finishes.load(Ordering::SeqCst) < 3,
+            "the failed object must not be finished"
+        );
     }
 }

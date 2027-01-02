@@ -385,7 +385,11 @@ export function createSessions({
 
   async function list(params = {}) {
     const limit = optionalInteger(params, 'limit', { min: 1, max: MAX_HISTORY_LIMIT }) ?? DEFAULT_HISTORY_LIMIT
-    const sessions = await client.sessionList()
+    const listing = typeof client.sessionListInventory === 'function'
+      ? await client.sessionListInventory()
+      : { items: await client.sessionList(), complete: true }
+    const sessions = Array.isArray(listing?.items) ? listing.items : []
+    const complete = listing?.complete !== false
     const items = []
     const fallbackDirectory = stringOf(client.directory)
     for (const session of Array.isArray(sessions) ? sessions : []) {
@@ -414,7 +418,7 @@ export function createSessions({
     return {
       items: page,
       ...(nextOffset < items.length ? { next_cursor: `oclist:${inventory}:${nextOffset}` } : {}),
-      complete: true,
+      complete,
     }
   }
 
@@ -574,21 +578,24 @@ export function createSessions({
     return { session_id: sessionId, disposition: 'created' }
   }
 
+  async function assertExpectedTurn(sessionId, expectedTurn) {
+    if (expectedTurn === undefined) return
+    if (typeof expectedTurn !== 'string' || expectedTurn.length === 0) {
+      throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
+    }
+    const session = await client.sessionGet(sessionId)
+    const running = live.isRunning(sessionId) || isSessionRunning(session)
+    const current = running ? await currentTurnId(sessionId) : undefined
+    if (!running || current !== expectedTurn) throw rpcError(ERROR.GUARD_MISMATCH, 'guard_mismatch')
+  }
+
   async function send(params = {}) {
     const sessionId = sessionIdOf(params)
     const { text, files } = await buildPromptInput(params)
     const mode = params.mode ?? 'queue'
     if (mode !== 'queue' && mode !== 'steer') throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
     const requestedId = requestIdOf(params.client_request_id) ?? requestIdOf(params.request_id)
-    if (params.expected_turn !== undefined) {
-      if (typeof params.expected_turn !== 'string' || params.expected_turn.length === 0) {
-        throw rpcError(ERROR.INVALID_PARAMS, 'invalid params')
-      }
-      const session = await client.sessionGet(sessionId)
-      const running = live.isRunning(sessionId) || isSessionRunning(session)
-      const current = running ? await currentTurnId(sessionId) : undefined
-      if (!running || current !== params.expected_turn) throw rpcError(ERROR.GUARD_MISMATCH, 'guard_mismatch')
-    }
+    await assertExpectedTurn(sessionId, params.expected_turn)
     const body = {
       text,
       ...(files.length > 0 ? { files } : {}),
@@ -649,6 +656,7 @@ export function createSessions({
 
   async function cancel(params = {}) {
     const sessionId = sessionIdOf(params)
+    await assertExpectedTurn(sessionId, params.expected_turn)
     await client.sessionInterrupt(sessionId)
     return { outcome: 'accepted' }
   }
@@ -890,6 +898,51 @@ export function createSessions({
     questions?.closeSession?.(sessionId)
   }
 
+  /**
+   * Tell every open watch that the shared native event stream was interrupted
+   * and re-established, so clients resynchronize committed history and live
+   * previews instead of assuming the frames they missed never happened.
+   */
+  function notifyEventStreamGap(reason = 'native_watch_unavailable') {
+    let notified = 0
+    for (const [sessionId, entries] of bySession) {
+      const book = books.get(sessionId)
+      const latest = Number.isSafeInteger(book?.head) ? book.head : undefined
+      for (const entry of entries) {
+        if (entry.closed) continue
+        entry.client.notify('session.gap', {
+          watch_id: entry.id,
+          session_id: sessionId,
+          reason,
+          ...(latest === undefined ? {} : { latest_seq: latest }),
+        })
+        notified += 1
+      }
+    }
+    return notified
+  }
+
+  /**
+   * Reconcile bridge state after the native event stream recovered from an
+   * unexpected gap: notify open watches, then re-hydrate approvals and
+   * questions for sessions the plugin is observing so events missed while the
+   * stream was down (native resolutions, new asks/forms) are caught up.
+   */
+  async function reconcileAfterEventStreamGap(reason = 'native_watch_unavailable') {
+    const sessionIds = new Set()
+    for (const [sessionId, entries] of bySession) {
+      if ([...entries].some(entry => !entry.closed)) sessionIds.add(sessionId)
+    }
+    for (const sessionId of approvals?.pendingSessions?.() ?? []) sessionIds.add(sessionId)
+    for (const sessionId of questions?.openSessionIds?.() ?? []) sessionIds.add(sessionId)
+    const notified = notifyEventStreamGap(reason)
+    await Promise.allSettled([...sessionIds].map(async sessionId => {
+      await approvals?.hydrate?.(sessionId)
+      await questions?.hydrate?.(sessionId)
+    }))
+    return notified
+  }
+
   function close() {
     watches.closeAll()
     activity.close()
@@ -913,5 +966,14 @@ export function createSessions({
     'commands.list': listCommands,
   }
 
-  return { methods, handleEvent, broadcastActivity, notifyQuestionsChanged, close, forget }
+  return {
+    methods,
+    handleEvent,
+    broadcastActivity,
+    notifyQuestionsChanged,
+    notifyEventStreamGap,
+    reconcileAfterEventStreamGap,
+    close,
+    forget,
+  }
 }

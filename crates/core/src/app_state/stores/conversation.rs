@@ -115,11 +115,14 @@ struct Send {
     /// outcome and any deferred stop, so an event must not dispatch it early.
     receipt_pending: bool,
     state: SendState,
-    /// A hydrated `Uncertain` submission whose outcome this client can never
-    /// learn. It stays `Queued` so a recovered receipt can still settle it, but
+    /// A submission whose outcome this client cannot know from the command
+    /// lane: a hydrated `Uncertain` outbox row, a nonterminal runtime send
+    /// failure (`Timeout`/`UnknownResult`), or an `Uncertain` send receipt. It
+    /// stays `Queued` so a recovered or late receipt can still settle it, but
     /// it must not own the deferred-stop gate or arm a new deferred stop: no
-    /// receipt is coming to release it, so it would latch the gate closed for
-    /// the whole conversation.
+    /// receipt is coming to release it unless the Host proves the send, so it
+    /// would latch the gate closed for the whole conversation. An accepted
+    /// proof still makes an already-armed pre-timeout stop claimable.
     outcome_unknown: bool,
     /// This submission alone projects a running turn until the Host answers.
     optimistic: bool,
@@ -291,6 +294,16 @@ pub(crate) struct ConversationStore {
     /// rollback is only safe while no read has landed since it was applied: a
     /// read is newer truth, while another projection is not.
     queue_read_epoch: u64,
+    /// Monotone identity of locally projected queue mutations.
+    queue_mutation_seq: u64,
+    /// Pre-mutation queue items captured when the first still-pending mutation
+    /// began. Every pending operation is folded over this base in dispatch
+    /// order to produce the displayed items, so overlapping rollbacks commute.
+    queue_mutation_base: Option<Vec<QueueItemView>>,
+    /// Locally projected queue mutations that are still in flight (or were
+    /// accepted and await an authoritative read). A refusal removes only its
+    /// own operation and recomputes the projection from the base.
+    queue_pending_mutations: Vec<QueuePendingMutation>,
     approvals: Vec<ApprovalInfo>,
     approvals_loaded: bool,
     questions: QuestionView,
@@ -332,6 +345,16 @@ pub(crate) struct ConversationStore {
     /// when this is true; an empty timeline before any baseline is unknown, not
     /// proof that older same-text history is new.
     baseline_established: bool,
+    /// Whether the committed window is known to cover the session's complete
+    /// history: no older page is left unloaded and no memory-budget trim has
+    /// dropped the head. Set only when an authoritative complete online history
+    /// view installs the window (or older paging reaches the oldest online
+    /// page). A cached transcript is a device-local subset and a bounded latest
+    /// page is a window, so neither proves coverage. `baseline_user_messages`
+    /// reports an incomplete baseline while this is false, keeping an outbox
+    /// submission from treating an older look-alike outside the visible window
+    /// as proof that its own send committed.
+    baseline_covers_history: bool,
     /// True while a foreground resume reattaches an open conversation over an
     /// already-connected Host transport (short background trip). Projects
     /// `Syncing` instead of `Reconnecting` while `WatchReady` is in flight.
@@ -404,6 +427,9 @@ impl Default for ConversationStore {
             queue_error: None,
             queue_fence: OpFence::default(),
             queue_read_epoch: 0,
+            queue_mutation_seq: 0,
+            queue_mutation_base: None,
+            queue_pending_mutations: Vec::new(),
             approvals: Vec::new(),
             approvals_loaded: false,
             questions: QuestionView::loading(),
@@ -422,6 +448,7 @@ impl Default for ConversationStore {
             history_availability: HistoryAvailability::Available,
             history_aligned: false,
             baseline_established: false,
+            baseline_covers_history: false,
             reconnecting_with_live_transport: false,
             watch: WatchView::default(),
             wait: WaitView::default(),
@@ -441,34 +468,53 @@ impl Default for ConversationStore {
 }
 
 /// State captured when a queue mutation is projected locally, so a refused
-/// Host mutation can undo exactly its own delta.
+/// Host mutation can withdraw exactly its own pending operation.
 #[derive(Debug)]
 pub(crate) struct QueueMutationRollback {
     read_epoch: u64,
-    undo: Option<QueueMutationUndo>,
+    /// Identity of the pending operation; `None` when the mutation had no
+    /// visible optimistic effect (for example a Promote of the first row).
+    mutation_id: Option<u64>,
 }
 
-/// The inverse of one locally projected queue mutation.
-#[derive(Debug)]
-enum QueueMutationUndo {
-    /// Put the removed item back where it sat in the captured order.
-    Removed(QueueItemView, Vec<String>),
-    /// Restore the item's previous text.
-    Edited { item_id: String, text: String },
-    /// Move the promoted item back to its place in the captured order.
-    Promoted { item_id: String, order: Vec<String> },
+/// One locally projected queue mutation that has not settled yet.
+#[derive(Debug, Clone)]
+struct QueuePendingMutation {
+    id: u64,
+    item_id: String,
+    action: PendingQueueAction,
+    text: String,
 }
 
-/// The position an item captured in `order` should return to, given the rows
-/// currently present. Inserting before the first still-present successor keeps
-/// two overlapping refusals order-independent: whichever rollback runs first,
-/// the later one finds the earlier row and slots back in front of it.
-fn restored_position(queue: &[QueueItemView], order: &[String], index: usize) -> usize {
-    order
-        .iter()
-        .skip(index + 1)
-        .find_map(|id| queue.iter().position(|item| &item.item_id == id))
-        .unwrap_or(queue.len())
+/// Fold one mutation into a queue item list. This is the same projection the
+/// optimistic update applies; replaying pending operations in dispatch order
+/// over the pre-mutation base yields a commutative rollback for any mix of
+/// Remove/Edit/Promote.
+fn apply_queue_mutation(items: &mut Vec<QueueItemView>, mutation: &QueuePendingMutation) {
+    match mutation.action {
+        PendingQueueAction::Remove => {
+            items.retain(|item| item.item_id != mutation.item_id);
+        }
+        PendingQueueAction::Edit => {
+            if let Some(item) = items
+                .iter_mut()
+                .find(|item| item.item_id == mutation.item_id)
+            {
+                item.text = mutation.text.clone();
+            }
+        }
+        PendingQueueAction::Promote => {
+            if let Some(index) = items
+                .iter()
+                .position(|item| item.item_id == mutation.item_id)
+            {
+                if index > 0 {
+                    let item = items.remove(index);
+                    items.insert(0, item);
+                }
+            }
+        }
+    }
 }
 
 impl ConversationStore {
@@ -535,6 +581,9 @@ impl ConversationStore {
     /// the conversation installs a fresh window and continuation.
     fn cap_window(&mut self) {
         self.history.window_capped = true;
+        // Older history is now known to be unloaded, so the visible window no
+        // longer covers complete history.
+        self.baseline_covers_history = false;
         self.history.loading = false;
         self.history.error = None;
         self.bump();
@@ -568,6 +617,9 @@ impl ConversationStore {
         // replaced.
         if dropped > 0 || bytes > WINDOW_MAX_TEXT_BYTES {
             self.history.window_capped = true;
+            // The head was dropped or cannot advance past a single oversized
+            // row: the window no longer covers complete history.
+            self.baseline_covers_history = false;
         }
     }
 
@@ -733,6 +785,7 @@ impl ConversationStore {
             self.sends[index].state = SendState::Settled;
         }
         self.sends[index].optimistic = false;
+        self.sends[index].outcome_unknown = false;
         if !terminal {
             self.claim_turn(index);
         }
@@ -820,8 +873,15 @@ impl ConversationStore {
             composer.can_interrupt = false;
         }
         let mut history = self.history.clone();
-        history.can_load_older =
-            is_live && history.has_more && !history.loading && !history.window_capped;
+        // The request slot, not `history.loading`, owns single-flight: a
+        // transient HistoryUnavailable/mark_unavailable may clear the spinner
+        // while the read is still on the wire, and the affordance must stay
+        // hidden until that read resolves so a second tap cannot drop its page.
+        history.can_load_older = is_live
+            && history.has_more
+            && !history.loading
+            && !history.window_capped
+            && self.older_history_request.is_none();
         let delivery = projection.delivery_selection(
             running,
             self.selected_delivery,
@@ -1089,6 +1149,7 @@ impl ConversationStore {
         }
         self.sends[index].receipt_pending = false;
         self.sends[index].optimistic = false;
+        self.sends[index].outcome_unknown = false;
         self.claim_turn(index);
         self.bump();
         true
@@ -1157,6 +1218,7 @@ impl ConversationStore {
         self.sends[index].state = SendState::Settled;
         self.sends[index].optimistic = false;
         self.sends[index].receipt_pending = false;
+        self.sends[index].outcome_unknown = false;
         if !awaiting_proof {
             return false;
         }
@@ -1216,6 +1278,8 @@ impl ConversationStore {
         self.queue_error = None;
         self.queue_fence.invalidate();
         self.queue_read_epoch = self.queue_read_epoch.wrapping_add(1);
+        self.queue_pending_mutations.clear();
+        self.queue_mutation_base = None;
         self.approvals.clear();
         self.approvals_loaded = false;
         self.questions = QuestionView::loading();
@@ -1231,6 +1295,7 @@ impl ConversationStore {
         self.history_availability = HistoryAvailability::Available;
         self.history_aligned = false;
         self.baseline_established = false;
+        self.baseline_covers_history = false;
         self.timeline_revision = self.timeline_revision.wrapping_add(1);
         self.hydrated_attachment_key = None;
         self.display_reconcile_key = None;
@@ -1386,7 +1451,14 @@ impl ConversationStore {
     }
 
     pub(crate) fn clear_draft(&mut self) {
+        // Clearing the composer also closes any completion popup overlaid on
+        // it; a popup left open for cleared text would describe a draft that
+        // no longer exists.
+        let dismissed = self.completion.take().is_some();
         self.set_draft(None);
+        if dismissed {
+            self.bump();
+        }
     }
 
     // -----------------------------------------------------------------
@@ -1469,6 +1541,63 @@ impl ConversationStore {
             return false;
         }
         self.bump();
+        true
+    }
+
+    /// Whether the open completion popup still belongs to the in-flight probe
+    /// for `expected_draft` with `(trigger, query)`.
+    ///
+    /// A capability/search answer only describes the popup that requested it.
+    /// If the draft moved on (commit, clear, restore, mention insertion) or the
+    /// popup was dismissed, the late answer is stale and must not rewrite the
+    /// composer or reopen the popup.
+    pub(crate) fn completion_probe_matches(
+        &self,
+        expected_draft: &str,
+        trigger: AppCompletionTrigger,
+        query: &str,
+    ) -> bool {
+        let expected = (!expected_draft.is_empty()).then_some(expected_draft);
+        self.draft.as_deref() == expected
+            && self.completion.as_ref().is_some_and(|completion| {
+                completion.trigger == trigger && completion.query == query
+            })
+    }
+
+    /// Refresh the still-open `@` popup from a late capability answer.
+    ///
+    /// Unlike [`Self::update_composer`] this never writes the draft and never
+    /// creates a popup: it only updates the browse capability and the popup's
+    /// status/items when the exact probed draft and popup are still current.
+    /// Returns true when the probed popup is still open (so the caller may
+    /// continue with a workspace search); false when the answer is stale.
+    pub(crate) fn refresh_completion_probe(
+        &mut self,
+        expected_draft: &str,
+        trigger: AppCompletionTrigger,
+        query: &str,
+        can_browse_host: bool,
+        items: Vec<AppCompletionItem>,
+        status: AppCompletionStatus,
+    ) -> bool {
+        if !self.completion_probe_matches(expected_draft, trigger, query) {
+            return false;
+        }
+        let mut changed = false;
+        if self.completion_can_browse_host != can_browse_host {
+            self.completion_can_browse_host = can_browse_host;
+            changed = true;
+        }
+        if let Some(completion) = self.completion.as_mut() {
+            if completion.items != items || completion.status != status {
+                completion.items = items;
+                completion.status = status;
+                changed = true;
+            }
+        }
+        if changed {
+            self.bump();
+        }
         true
     }
 
@@ -2121,6 +2250,10 @@ impl ConversationStore {
         // Keep the last authoritative approvals-known marker across reconnect;
         // an unloaded baseline State must not erase the retained prompt.
         self.history_aligned = false;
+        // A pending older-page read belongs to the previous generation; the
+        // controller fences its late response by generation, so release the
+        // slot/loading now instead of latching single-flight forever.
+        self.invalidate_older_history();
         self.reconnecting_with_live_transport = transport_connected;
         self.paused = false;
         self.availability = ConversationAvailability::Reconnecting;
@@ -2687,6 +2820,12 @@ impl ConversationStore {
             if self.status == LoadStatus::Failed {
                 self.status = LoadStatus::Ready;
             }
+            if self.older_history_request.is_some() {
+                // An older-page read that began before the unavailable blip is
+                // still pending; restore its loading projection so the spinner
+                // and single-flight agree once the live lane is back.
+                self.history.loading = true;
+            }
             return true;
         }
         false
@@ -2721,6 +2860,8 @@ impl ConversationStore {
             .map(|message| item_from_message(message, None))
             .collect();
         let mut preserved_prefix = false;
+        let mut tail_merged = false;
+        let previous_covers_history = self.baseline_covers_history;
         let accepted = match snapshot.continuity {
             HistoryContinuity::Replacement => {
                 let empty = if matches!(snapshot.page.source, HistorySource::Online)
@@ -2756,6 +2897,7 @@ impl ConversationStore {
                     // merged window, which the Host read rejects as
                     // non-progressing instead of loading the next older page.
                     preserved_prefix = !snapshot.page.complete && merged_oldest != page_oldest;
+                    tail_merged = true;
                     true
                 } else {
                     replace_history(&mut self.timeline, incoming, empty);
@@ -2775,6 +2917,22 @@ impl ConversationStore {
             return;
         }
         self.baseline_established = true;
+        // Track authoritative coverage of the whole history, not merely the
+        // size of the visible user window. Only an online view that reaches the
+        // oldest history row can prove no older look-alike exists outside the
+        // window: a cached page is a device-local subset and a bounded page
+        // leaves older history unloaded. A tail merge keeps whatever older
+        // prefix was already loaded, so it covers complete history only when
+        // the previous window did or the incoming page itself is complete.
+        let online_complete =
+            matches!(snapshot.page.source, HistorySource::Online) && snapshot.page.complete;
+        self.baseline_covers_history = match snapshot.continuity {
+            HistoryContinuity::Replacement if tail_merged => {
+                previous_covers_history || online_complete
+            }
+            HistoryContinuity::Replacement => online_complete,
+            HistoryContinuity::Continuous => previous_covers_history || online_complete,
+        };
         // Any accepted history snapshot replaces/repairs the committed window;
         // an older-page response requested against the previous window is now
         // stale and must not be spliced onto this one.
@@ -2832,6 +2990,9 @@ impl ConversationStore {
             return;
         }
         self.queue_read_epoch = self.queue_read_epoch.wrapping_add(1);
+        // An authoritative read supersedes every local mutation projection.
+        self.queue_pending_mutations.clear();
+        self.queue_mutation_base = None;
         if queue.available {
             if queue.running {
                 self.turn.host_running = true;
@@ -2878,98 +3039,91 @@ impl ConversationStore {
         // makes the rollback unnecessary.
         self.queue_fence.begin();
         let read_epoch = self.queue_read_epoch;
-        let mut undo = None;
-        if let Some(queue) = self.queue.as_mut() {
-            let order: Vec<String> = queue
+        // Record only operations that change the currently projected queue;
+        // the pre-mutation base is captured before the first pending operation
+        // so any later refusal can recompute from base + remaining pending.
+        let visible_effect = self.queue.as_ref().is_some_and(|queue| match action {
+            PendingQueueAction::Remove | PendingQueueAction::Edit => {
+                queue.items.iter().any(|item| item.item_id == item_id)
+            }
+            PendingQueueAction::Promote => queue
                 .items
                 .iter()
-                .map(|item| item.item_id.clone())
-                .collect();
-            match action {
-                PendingQueueAction::Remove => {
-                    if let Some(index) = queue.items.iter().position(|item| item.item_id == item_id)
-                    {
-                        let item = queue.items.remove(index);
-                        undo = Some(QueueMutationUndo::Removed(item, order));
-                    }
-                }
-                PendingQueueAction::Edit => {
-                    if let Some(item) = queue.items.iter_mut().find(|item| item.item_id == item_id)
-                    {
-                        let previous = std::mem::replace(&mut item.text, text.to_owned());
-                        undo = Some(QueueMutationUndo::Edited {
-                            item_id: item_id.to_owned(),
-                            text: previous,
-                        });
-                    }
-                }
-                PendingQueueAction::Promote => {
-                    if let Some(index) = queue.items.iter().position(|item| item.item_id == item_id)
-                    {
-                        if index > 0 {
-                            let item = queue.items.remove(index);
-                            queue.items.insert(0, item);
-                            undo = Some(QueueMutationUndo::Promoted {
-                                item_id: item_id.to_owned(),
-                                order,
-                            });
-                        }
-                    }
-                }
+                .position(|item| item.item_id == item_id)
+                .is_some_and(|index| index > 0),
+        });
+        let mutation_id = if visible_effect {
+            self.queue_mutation_seq = self.queue_mutation_seq.wrapping_add(1);
+            let id = self.queue_mutation_seq;
+            if self.queue_pending_mutations.is_empty() {
+                self.queue_mutation_base = self.queue.as_ref().map(|queue| queue.items.clone());
             }
-        }
+            self.queue_pending_mutations.push(QueuePendingMutation {
+                id,
+                item_id: item_id.to_owned(),
+                action,
+                text: text.to_owned(),
+            });
+            self.project_pending_queue_mutations();
+            Some(id)
+        } else {
+            None
+        };
         self.bump();
-        QueueMutationRollback { read_epoch, undo }
+        QueueMutationRollback {
+            read_epoch,
+            mutation_id,
+        }
     }
 
-    /// Undo one local queue projection after the Host refused the mutation.
+    /// Recompute the displayed queue items from the pre-mutation base plus the
+    /// still-pending operations in dispatch order.
+    fn project_pending_queue_mutations(&mut self) {
+        let Some(base) = self.queue_mutation_base.clone() else {
+            return;
+        };
+        let mut items = base;
+        for mutation in &self.queue_pending_mutations {
+            apply_queue_mutation(&mut items, mutation);
+        }
+        if let Some(queue) = self.queue.as_mut() {
+            queue.items = items;
+        }
+    }
+
+    /// Withdraw one refused local queue projection and recompute the remaining
+    /// pending operations over the base snapshot.
     ///
-    /// The inverse is applied rather than a whole previous snapshot restored, so
-    /// two overlapping mutations cannot resurrect each other's row when their
-    /// refusals arrive out of order. A newer authoritative read is newer truth
-    /// and supersedes the whole rollback; another local projection does not.
+    /// Folding pending operations from the base in dispatch order (rather than
+    /// applying per-action inverse deltas) makes overlapping refusals commute
+    /// for Promote and mixed Edit/Remove actions whichever response settles
+    /// first. A newer authoritative read is newer truth and supersedes every
+    /// rollback; another local projection does not.
     pub(crate) fn rollback_queue_mutation(&mut self, rollback: QueueMutationRollback) -> bool {
         if self.queue_read_epoch != rollback.read_epoch {
             return false;
         }
-        let Some(undo) = rollback.undo else {
+        let Some(mutation_id) = rollback.mutation_id else {
             return false;
         };
-        let Some(queue) = self.queue.as_mut() else {
+        let Some(index) = self
+            .queue_pending_mutations
+            .iter()
+            .position(|mutation| mutation.id == mutation_id)
+        else {
             return false;
         };
-        match undo {
-            QueueMutationUndo::Removed(item, order) => {
-                if !queue
-                    .items
-                    .iter()
-                    .any(|queued| queued.item_id == item.item_id)
-                {
-                    let index = order
-                        .iter()
-                        .position(|id| id == &item.item_id)
-                        .unwrap_or(order.len());
-                    let at = restored_position(&queue.items, &order, index);
-                    queue.items.insert(at, item);
-                }
+        self.queue_pending_mutations.remove(index);
+        if self.queue_pending_mutations.is_empty() {
+            // The last pending operation was refused: restore the exact
+            // pre-mutation observation.
+            if let (Some(base), Some(queue)) =
+                (self.queue_mutation_base.take(), self.queue.as_mut())
+            {
+                queue.items = base;
             }
-            QueueMutationUndo::Edited { item_id, text } => {
-                if let Some(item) = queue.items.iter_mut().find(|item| item.item_id == item_id) {
-                    item.text = text;
-                }
-            }
-            QueueMutationUndo::Promoted { item_id, order } => {
-                if let Some(position) = queue.items.iter().position(|item| item.item_id == item_id)
-                {
-                    let item = queue.items.remove(position);
-                    let index = order
-                        .iter()
-                        .position(|id| id == &item.item_id)
-                        .unwrap_or(order.len());
-                    let at = restored_position(&queue.items, &order, index);
-                    queue.items.insert(at, item);
-                }
-            }
+        } else {
+            self.project_pending_queue_mutations();
         }
         self.bump();
         true
@@ -3000,8 +3154,14 @@ impl ConversationStore {
     /// Whether an older-page read already owns the window. A second read would
     /// overwrite its request slot: the first reply would clear the spinner and
     /// the surviving page would be dropped without an error.
+    ///
+    /// The request slot is the single source of truth. `history.loading` is
+    /// only a projection that availability/history-error transitions may clear
+    /// while the read is still on the wire; the slot stays owned until the
+    /// response resolves it or an authoritative window replacement invalidates
+    /// it.
     pub(crate) fn older_history_in_flight(&self) -> bool {
-        self.history.loading && self.older_history_request.is_some()
+        self.older_history_request.is_some()
     }
 
     pub(crate) fn begin_older_history(&mut self) -> u64 {
@@ -3031,16 +3191,22 @@ impl ConversationStore {
     /// the window or its continuation.
     pub(crate) fn apply_older_page(&mut self, token: u64, page: &HistoryPage) -> bool {
         let Some((active_token, expected_continuation, expected_projection)) =
-            self.older_history_request.take()
+            self.older_history_request.as_ref().cloned()
         else {
             return false;
         };
+        if active_token != token {
+            // A stale response from an invalidated request must not touch the
+            // slot, the loading state or the window of the newer request that
+            // now owns single-flight.
+            return false;
+        }
+        self.older_history_request = None;
         let projection_matches = self
             .history_projection
             .as_deref()
             .is_none_or(|projection| projection == page.projection);
-        if active_token != token
-            || self.history_continuation != expected_continuation
+        if self.history_continuation != expected_continuation
             || self.history_projection != expected_projection
             || !projection_matches
         {
@@ -3063,6 +3229,15 @@ impl ConversationStore {
             .map(|continuation| continuation.to_string());
         self.history.has_more = self.history_continuation.is_some();
         self.history.complete = page.complete;
+        // An older page extends the loaded window toward the oldest history
+        // row. Once a complete online older page lands on a window that is not
+        // cached or budget-capped, the whole history is visible and the
+        // baseline becomes authoritative again.
+        self.baseline_covers_history = self.baseline_covers_history
+            || (!self.history.cached
+                && !self.history.window_capped
+                && matches!(page.source, HistorySource::Online)
+                && page.complete);
         self.history.loading = false;
         self.history.error = None;
         self.bump();
@@ -3070,13 +3245,15 @@ impl ConversationStore {
     }
 
     pub(crate) fn fail_older_history(&mut self, token: u64, error: AppError) -> bool {
-        let Some((active_token, _, _)) = self.older_history_request.take() else {
+        let Some((active_token, _, _)) = self.older_history_request.as_ref() else {
             return false;
         };
-        if active_token != token {
-            self.history.loading = false;
+        if *active_token != token {
+            // A stale failure must not clear the newer request's slot/loading
+            // or surface its error over the window that request owns.
             return false;
         }
+        self.older_history_request = None;
         self.history.loading = false;
         self.history.error = Some(error);
         self.bump();
@@ -3114,6 +3291,10 @@ impl ConversationStore {
         self.older_history_request = None;
         self.history_availability = HistoryAvailability::Available;
         self.baseline_established = true;
+        // A cached transcript is only what this device holds. It carries no
+        // proof that the Host has no older messages, so the baseline it
+        // installs is never authoritative until a complete online view lands.
+        self.baseline_covers_history = false;
         self.status = LoadStatus::Ready;
         self.error = None;
         // The window and the cache marker always change together, so publish
@@ -3260,6 +3441,7 @@ impl ConversationStore {
             self.sends[index].optimistic = false;
             self.sends[index].receipt_pending = false;
             self.sends[index].interrupt_after_send = false;
+            self.sends[index].outcome_unknown = false;
             let attachments = std::mem::take(&mut self.sends[index].attachments);
             if restore_to_draft {
                 self.restore_draft_attachments_with_state(
@@ -3729,6 +3911,14 @@ impl ConversationStore {
             self.sends[index].state,
             SendState::Failed | SendState::Rejected
         );
+        if status == AppCommandStatus::Uncertain {
+            // The command lane could not say whether the Host applied this
+            // send. No receipt is still pending, so the row must be marked
+            // outcome-unknown like a hydrated `Uncertain` row; otherwise it
+            // looks like an in-flight queued send and owns the deferred-stop
+            // gate for the rest of the conversation.
+            self.sends[index].outcome_unknown = true;
+        }
         if terminal && !failed {
             self.sends[index].state = match status {
                 AppCommandStatus::Accepted => SendState::Accepted,
@@ -3736,6 +3926,7 @@ impl ConversationStore {
                 _ => SendState::Rejected,
             };
             self.sends[index].optimistic = false;
+            self.sends[index].outcome_unknown = false;
             if self.sends[index].state == SendState::Rejected {
                 self.sends[index].interrupt_after_send = false;
             }
@@ -4017,6 +4208,14 @@ impl ConversationStore {
             self.sends[index].state = SendState::Failed;
             self.sends[index].optimistic = false;
             self.sends[index].interrupt_after_send = false;
+            self.sends[index].outcome_unknown = false;
+        } else {
+            // The command lane failed without proving whether the Host applied
+            // the send (`Timeout`/`UnknownResult`). No receipt is pending, so
+            // this row must not own the deferred-stop gate as if one were still
+            // coming; a Stop now dispatches immediately, while an already-armed
+            // pre-timeout stop stays claimable once accepted proof lands.
+            self.sends[index].outcome_unknown = true;
         }
         let newest = self.is_newest_submission(client_id);
         if let Some(item) = self
@@ -4205,6 +4404,13 @@ impl ConversationStore {
     /// baseline, bounded to the newest window. `None` while no baseline has
     /// installed yet, so a submission cannot mistake unknown older history for
     /// proof of its own commit.
+    ///
+    /// The boolean reports whether that snapshot covers the *complete*
+    /// session history: it requires both that every visible committed user
+    /// message fits the window and that the window was installed from an
+    /// authoritative complete online history view (`baseline_covers_history`).
+    /// A bounded first page or a cached subset is therefore reported as
+    /// windowed, because an older same-text message may still be unloaded.
     pub(crate) fn baseline_user_messages(&self) -> Option<(Vec<String>, bool)> {
         if !self.baseline_established {
             return None;
@@ -4217,7 +4423,8 @@ impl ConversationStore {
             .map(|item| item.item_id.clone())
             .collect();
         let start = ids.len().saturating_sub(BASELINE_USER_WINDOW);
-        Some((ids[start..].to_vec(), start == 0))
+        let complete = start == 0 && self.baseline_covers_history;
+        Some((ids[start..].to_vec(), complete))
     }
 
     /// Whether a live committed echo already settled this submission while its
@@ -4304,6 +4511,7 @@ impl ConversationStore {
             ) {
                 self.sends[index].state = SendState::Settled;
                 self.sends[index].receipt_pending = false;
+                self.sends[index].outcome_unknown = false;
                 changed = true;
             }
             if self.sends[index].optimistic {
@@ -4491,6 +4699,8 @@ impl ConversationStore {
         self.queue_error = None;
         self.queue_fence.invalidate();
         self.queue_read_epoch = self.queue_read_epoch.wrapping_add(1);
+        self.queue_pending_mutations.clear();
+        self.queue_mutation_base = None;
         self.approvals.clear();
         self.approvals_loaded = false;
         self.questions = QuestionView::loading();
@@ -4506,6 +4716,7 @@ impl ConversationStore {
         self.history_availability = HistoryAvailability::Available;
         self.history_aligned = false;
         self.baseline_established = false;
+        self.baseline_covers_history = false;
         self.timeline_revision = self.timeline_revision.wrapping_add(1);
         self.hydrated_attachment_key = None;
         self.display_reconcile_key = None;

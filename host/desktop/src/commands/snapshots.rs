@@ -16,10 +16,23 @@ pub fn owner_snapshot(
 
 impl AppState {
     pub(crate) fn owner_view(&self) -> Result<whalerein_hub::OwnerSnapshot, CommandError> {
+        // The runtime snapshot and the owner labels both need the owner
+        // catalog; project it once for this read and share it.
+        let catalog = self.hub().ok().and_then(|hub| hub.owner_catalog().ok());
+        self.owner_view_with_catalog(catalog.as_deref())
+    }
+
+    /// Local owner view reusing an owner catalog already projected for this
+    /// read. `None` projects the catalog through the runtime/owner consumers as
+    /// before (used by the Tauri `owner_snapshot` command).
+    pub(crate) fn owner_view_with_catalog(
+        &self,
+        catalog: Option<&[CatalogInstance]>,
+    ) -> Result<whalerein_hub::OwnerSnapshot, CommandError> {
         let runtime = self.runtime()?;
-        let snapshot = runtime.snapshot();
+        let snapshot = runtime.snapshot_with_catalog(catalog);
         Ok(match runtime.router() {
-            Ok(router) => router.owner_snapshot(snapshot),
+            Ok(router) => router.owner_snapshot_with_catalog(snapshot, catalog),
             Err(_) => whalerein_hub::OwnerSnapshot {
                 runtime: snapshot,
                 ..Default::default()

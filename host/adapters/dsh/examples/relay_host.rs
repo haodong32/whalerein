@@ -663,6 +663,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &host_id,
         identity.clone(),
     ));
+    // The embedded harness composes a Standalone relay explicitly, so its
+    // readiness probe may report the Standalone service ready.
+    router.select_standalone_service();
     #[cfg(all(feature = "fixture-hooks", target_os = "linux"))]
     if optional("WHALEREIN_BENCH_MODE").as_deref() == Some("trace") {
         let key = hex::decode(required("WHALEREIN_BENCH_CAPTURE_KEY")?)

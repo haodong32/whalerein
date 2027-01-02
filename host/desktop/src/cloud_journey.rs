@@ -66,7 +66,15 @@ async fn hub_local_cloud_device_journey() {
     let _cleanup = KeychainCleanup(&client);
     let hub = Hub::open(HubConfig::new(data_dir.join("host"))).unwrap();
     let identity = Arc::new(load_host_identity(&data_dir).unwrap());
-    let runtime = Runtime::start_async(hub, identity, None, &installation, None).await;
+    let runtime = Runtime::start_async(
+        hub,
+        identity,
+        None,
+        &installation,
+        None,
+        crate::runtime::ServiceSelection::default(),
+    )
+    .await;
     let state = AppState::new();
     state.set_runtime(Arc::clone(&runtime));
 

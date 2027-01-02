@@ -149,6 +149,21 @@ describe content and tool outcomes, not the turn outcome. See
 [DSH turn outcomes](architecture/dsh-plugin.md#turn-outcomes) for the
 parallel DSH mapping.
 
+`error` notifications use the current `ErrorNotification` shape: the native
+text is nested under `error.message` and `willRetry` marks a transient error
+the native turn retries itself. The legacy top-level `message` spelling is
+still accepted as a fallback. A retryable error (`willRetry: true`) is not
+committed as a notice — the turn retries and `turn/completed` stays
+authoritative, so a later success leaves no permanent failed row. A terminal
+error on a known thread becomes the failed `Omission` notice carrying the
+native message sanitized to one line and bounded to 512 bytes; an error with
+no thread id remains a scoped `Gap`.
+
+`thread/name/updated` accepts the current `threadName` field and the legacy
+`name` spelling, so a live rename updates the cached title and publishes
+`SessionUpserted` on both accepted releases. `threadName: null` is valid and
+leaves the current cached title unchanged.
+
 ## Item mapping
 
 `protocol::NativeItem` tags items by their native `type`. Every `ThreadItem`
@@ -159,7 +174,7 @@ each one gets:
 | --- | --- |
 | `userMessage` | `USER` message with joined text inputs; image/skill/mention inputs are not projected |
 | `agentMessage` | `ASSISTANT` text message; `item/completed` sets `origin_attempt` to the emitting turn id |
-| `commandExecution` | `TOOL` `ToolActivity` scoped by item id; `command` is summarized, `aggregatedOutput` becomes the result text, and `status` maps `completed`→succeeded, `failed`→failed, `inProgress`/`declined`/unknown→unknown |
+| `commandExecution` | `TOOL` `ToolActivity` scoped by item id; `command` is summarized, `aggregatedOutput` (or `command` when no output was captured) becomes the result text and the row fallback **bounded to 8 KiB** with a trailing `…` when truncated, matching the other tool-result projections so one live `HistoryBatch` stays far below the relay frame bound; `status` maps `completed`→succeeded, `failed`→failed, `inProgress`/`declined`/unknown→unknown |
 | `fileChange` | `TOOL` `ToolActivity` (`name="fileChange"`) scoped by item id; summary shows the first changed path (plus `(+N)` when multiple), result lists bounded changed paths and kinds without dumping raw diffs, and `status` follows `commandExecution` |
 | `mcpToolCall` | `TOOL` `ToolActivity` (`name="mcp:<server>/<tool>"`) scoped by item id; summary uses the allowlisted argument summarizer, result carries bounded error or text output, and `status` maps `completed`→succeeded, `failed`→failed, `inProgress`/unknown→unknown |
 | `webSearch` | `TOOL` `ToolActivity` (`name="webSearch"`) scoped by item id; `query` is summarized, `item/started` emits preparation, and `item/completed`/history map to succeeded |
@@ -253,6 +268,13 @@ fabricating entries.
   skips `inProgress` turns. Cursor tokens: `codex-item:<item id>` for a
   committed item, `codex-before:<item id>` for an exclusive upper bound, and
   `codex-empty` for an empty baseline.
+- `read_history_budgeted` honors the caller's `max_bytes`: a backward page
+  keeps the newest rows within `floor(max_bytes * 4 / 5)` (4 KiB floor;
+  `max_bytes = 0` is unbounded), stops before the next older row, and returns
+  a `codex-before:<id>` continuation so every trimmed row stays reachable.
+  The newest row is always retained so a single heavy message still lets the
+  client progress. Forward/repair reads are unbudgeted, and `read_history_at`
+  keeps the historical unbudgeted behavior.
 - A thread removed after inventory (`invalid thread id`, `no rollout found`,
   `not found`, …) maps to a definite `NotFound`, not an uncertain protocol
   failure. A thread that exists but has no persisted rollout yet ("not

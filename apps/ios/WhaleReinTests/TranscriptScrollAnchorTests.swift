@@ -1849,6 +1849,161 @@ struct TranscriptCoordinatorAnchoringTests {
         #expect(host.distanceFromBottom <= 1)
     }
 
+    @Test("a downward fling that decelerates short of the tail keeps the reader's position when deceleration ends")
+    func interruptedDecelerationEndDoesNotSnapToBottom() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let host = FakeTranscriptScrollHost()
+        let (coordinator, collectionView) = makeCoordinator(bridge: bridge, host: host)
+        defer { withExtendedLifetime(collectionView) {} }
+        host.viewportHeight = 844
+        host.contentHeight = 3_000
+        update(coordinator, bridge)
+        await drainMainQueue()
+        #expect(coordinator.anchor.state == .pinnedToBottom)
+        #expect(host.distanceFromBottom <= 1)
+
+        let startingBottom = host.bottomOffsetY
+        host.isUserInteracting = true
+        host.isDraggingOverride = false
+        host.isDecelerating = true
+        host.contentOffsetY = startingBottom - 900
+        var target = CGPoint(x: 0, y: startingBottom)
+        coordinator.scrollViewWillEndDragging(
+            collectionView,
+            withVelocity: CGPoint(x: 0, y: 2.5),
+            targetContentOffset: &target
+        )
+        #expect(coordinator.anchor.state == .pinnedToBottom)
+
+        // Stream growth lands mid-deceleration: convergence is deferred, not run.
+        host.contentOffsetY = startingBottom - 700
+        coordinator.scrollViewDidScroll(collectionView)
+        host.contentHeight = 3_400
+        coordinator.handleLayoutGeometryChanged()
+        await drainMainQueue()
+        let arrestedOffset = host.contentOffsetY
+        #expect(abs(arrestedOffset - (startingBottom - 700)) < 0.001)
+        #expect(host.distanceFromBottom > 1_000)
+
+        // Deceleration ends (system interruption or a natural stop) 1,100pt
+        // above the tail. The reader owns the position; nothing may converge.
+        host.isUserInteracting = false
+        host.isDraggingOverride = nil
+        host.isDecelerating = false
+        coordinator.scrollViewDidEndDecelerating(collectionView)
+        await drainMainQueue()
+        #expect(coordinator.anchor.state == .readingHistory)
+        #expect(!coordinator.anchor.isNearBottom)
+        #expect(host.contentOffsetY == arrestedOffset)
+        #expect(host.distanceFromBottom > 1_000)
+
+        // A later streaming growth must not drag the reader down either.
+        host.contentHeight = 3_800
+        coordinator.handleLayoutGeometryChanged()
+        await drainMainQueue()
+        #expect(coordinator.anchor.state == .readingHistory)
+        #expect(host.contentOffsetY == arrestedOffset)
+    }
+
+    @Test("a touch that arrests a downward fling during streaming hands the position to the reader")
+    func touchArrestDuringFlingDoesNotSnapOnStreamingGrowth() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let host = FakeTranscriptScrollHost()
+        let (coordinator, collectionView) = makeCoordinator(bridge: bridge, host: host)
+        defer { withExtendedLifetime(collectionView) {} }
+        host.viewportHeight = 844
+        host.contentHeight = 3_000
+        update(coordinator, bridge)
+        await drainMainQueue()
+        #expect(coordinator.anchor.state == .pinnedToBottom)
+
+        let startingBottom = host.bottomOffsetY
+        host.isUserInteracting = true
+        host.isDraggingOverride = false
+        host.isDecelerating = true
+        host.contentOffsetY = startingBottom - 900
+        var target = CGPoint(x: 0, y: startingBottom)
+        coordinator.scrollViewWillEndDragging(
+            collectionView,
+            withVelocity: CGPoint(x: 0, y: 2.5),
+            targetContentOffset: &target
+        )
+        #expect(coordinator.anchor.state == .pinnedToBottom)
+
+        // Content arrives while the fling is decelerating: the pending
+        // convergence must wait for the interaction to end.
+        host.contentOffsetY = startingBottom - 700
+        coordinator.scrollViewDidScroll(collectionView)
+        host.contentHeight = 3_400
+        coordinator.handleLayoutGeometryChanged()
+        await drainMainQueue()
+        #expect(coordinator.anchor.state == .pinnedToBottom)
+
+        // The reader's finger lands and stops the momentum 700pt above the old
+        // tail. No scroll sample arrives while the finger holds; the lift is a
+        // non-decelerating drag end. The pending convergence must not snap.
+        host.isDraggingOverride = true
+        host.isDecelerating = false
+        let arrestedOffset = host.contentOffsetY
+        coordinator.scrollViewWillBeginDragging(collectionView)
+        #expect(coordinator.anchor.state == .readingHistory)
+        #expect(!coordinator.anchor.isNearBottom)
+        host.isUserInteracting = false
+        host.isDraggingOverride = nil
+        coordinator.scrollViewDidEndDragging(collectionView, willDecelerate: false)
+        await drainMainQueue()
+        #expect(coordinator.anchor.state == .readingHistory)
+        #expect(host.contentOffsetY == arrestedOffset)
+        #expect(host.distanceFromBottom > 1_000)
+
+        // The next streaming growth still leaves the reader where they stopped.
+        host.contentHeight = 3_800
+        coordinator.handleLayoutGeometryChanged()
+        await drainMainQueue()
+        #expect(coordinator.anchor.state == .readingHistory)
+        #expect(host.contentOffsetY == arrestedOffset)
+        #expect(!coordinator.anchor.isNearBottom)
+    }
+
+    @Test("a drag projected toward the tail that ends without deceleration settles to reading history")
+    func nonDeceleratingDragEndSettlesInterruptedFling() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let host = FakeTranscriptScrollHost()
+        let (coordinator, collectionView) = makeCoordinator(bridge: bridge, host: host)
+        defer { withExtendedLifetime(collectionView) {} }
+        host.viewportHeight = 844
+        host.contentHeight = 3_000
+        update(coordinator, bridge)
+        await drainMainQueue()
+        #expect(coordinator.anchor.state == .pinnedToBottom)
+
+        let startingBottom = host.bottomOffsetY
+        // UIKit projected a tail target for this drag, but the lift reports no
+        // deceleration, so the viewport stays where the gesture left it.
+        host.isUserInteracting = true
+        host.isDraggingOverride = true
+        host.contentOffsetY = startingBottom - 700
+        var target = CGPoint(x: 0, y: startingBottom)
+        coordinator.scrollViewWillEndDragging(
+            collectionView,
+            withVelocity: CGPoint(x: 0, y: 2.5),
+            targetContentOffset: &target
+        )
+        #expect(coordinator.anchor.state == .pinnedToBottom)
+
+        host.contentHeight = 3_400
+        coordinator.handleLayoutGeometryChanged()
+        await drainMainQueue()
+
+        host.isUserInteracting = false
+        host.isDraggingOverride = nil
+        coordinator.scrollViewDidEndDragging(collectionView, willDecelerate: false)
+        await drainMainQueue()
+        #expect(coordinator.anchor.state == .readingHistory)
+        #expect(!coordinator.anchor.isNearBottom)
+        #expect(host.distanceFromBottom > 1_000)
+    }
+
     @Test("gentle upward drag stopping within pinThreshold stays in readingHistory, while downward fling stays pinned during deceleration")
     func dragEndAndDecelerationIntent() {
         var anchor = TranscriptScrollAnchor()
@@ -1919,6 +2074,151 @@ struct TranscriptCoordinatorAnchoringTests {
         _ = anchor.handle(.contentAppended, metrics: host.metrics)
         #expect(anchor.state == .readingHistory)
         #expect(anchor.hasUnreadBelow)
+    }
+
+    @Test("a touch that arrests a downward fling above the pin threshold hands the position to the reader")
+    func touchArrestDuringDownwardDecelerationHandsPositionToReader() {
+        var anchor = TranscriptScrollAnchor()
+        let host = FakeTranscriptScrollHost()
+        host.viewportHeight = 600
+        host.contentHeight = 3_000
+        apply(anchor.handle(.rowsReady, metrics: host.metrics), to: host)
+        #expect(anchor.state == .pinnedToBottom)
+
+        // Fling toward the live tail from 900pt above it; deceleration is in
+        // flight with the anchor pinned so intermediate frames do not release.
+        host.isUserInteracting = true
+        host.isDraggingOverride = false
+        host.isDecelerating = true
+        host.contentOffsetY = host.bottomOffsetY - 900
+        _ = anchor.handle(
+            .willEndDragging(velocityY: 2.5, targetOffsetY: host.bottomOffsetY),
+            metrics: host.metrics
+        )
+        #expect(anchor.state == .pinnedToBottom)
+
+        // The reader's finger lands to arrest the momentum 700pt above the
+        // bottom. `willBeginDragging` is the only sample that arrives before
+        // the lift, so it must hand the position to the reader right away.
+        host.contentOffsetY = host.bottomOffsetY - 700
+        host.isDraggingOverride = true
+        host.isDecelerating = false
+        let arrest = anchor.handle(.willBeginDragging, metrics: host.metrics)
+        #expect(arrest == .none)
+        #expect(anchor.state == .readingHistory, "arresting the fling must not keep the bottom pin")
+        #expect(!anchor.isNearBottom, "the jump-to-bottom control must stay available")
+
+        // Streaming content arrives after the lift: the reader stays put and
+        // only the unread marker rises.
+        host.isUserInteracting = false
+        host.isDraggingOverride = nil
+        host.contentHeight = 3_400
+        let appended = anchor.handle(.contentAppended, metrics: host.metrics)
+        #expect(appended == .none)
+        #expect(anchor.state == .readingHistory)
+        #expect(anchor.hasUnreadBelow)
+        #expect(anchor.distanceFromBottom > TranscriptScrollAnchor.pinThreshold)
+    }
+
+    @Test("a downward fling that reaches the pin threshold still converges to the bottom")
+    func downwardFlingReachingPinThresholdStillConverges() {
+        var anchor = TranscriptScrollAnchor()
+        let host = FakeTranscriptScrollHost()
+        host.viewportHeight = 600
+        host.contentHeight = 3_000
+        apply(anchor.handle(.rowsReady, metrics: host.metrics), to: host)
+        #expect(anchor.state == .pinnedToBottom)
+
+        host.isUserInteracting = true
+        host.isDraggingOverride = false
+        host.isDecelerating = true
+        host.contentOffsetY = host.bottomOffsetY - 900
+        _ = anchor.handle(
+            .willEndDragging(velocityY: 2.5, targetOffsetY: host.bottomOffsetY),
+            metrics: host.metrics
+        )
+        #expect(anchor.state == .pinnedToBottom)
+
+        // Momentum carries the viewport to within the pin threshold of the tail.
+        host.contentOffsetY = host.bottomOffsetY - 20
+        _ = anchor.handle(.didScroll, metrics: host.metrics)
+        #expect(anchor.state == .pinnedToBottom)
+
+        // Deceleration ends a few points short of the exact bottom; that is a
+        // legitimate near-bottom stop, so it converges instead of reading.
+        host.isUserInteracting = false
+        host.isDraggingOverride = nil
+        host.isDecelerating = false
+        host.contentOffsetY = host.bottomOffsetY - 12
+        let settled = anchor.handle(.didScroll, metrics: host.metrics)
+        #expect(settled == .scheduleConverge)
+        #expect(anchor.state == .pinnedToBottom)
+        #expect(anchor.isNearBottom)
+    }
+
+    @Test("the end of deceleration hands an interrupted downward fling to the reader")
+    func interactionEndedSettlesInterruptedFling() {
+        var anchor = TranscriptScrollAnchor()
+        let host = FakeTranscriptScrollHost()
+        host.viewportHeight = 600
+        host.contentHeight = 3_000
+        apply(anchor.handle(.rowsReady, metrics: host.metrics), to: host)
+        #expect(anchor.state == .pinnedToBottom)
+
+        host.isUserInteracting = true
+        host.isDraggingOverride = false
+        host.isDecelerating = true
+        host.contentOffsetY = host.bottomOffsetY - 900
+        _ = anchor.handle(
+            .willEndDragging(velocityY: 2.5, targetOffsetY: host.bottomOffsetY),
+            metrics: host.metrics
+        )
+        host.contentOffsetY = host.bottomOffsetY - 700
+        _ = anchor.handle(.didScroll, metrics: host.metrics)
+        #expect(anchor.state == .pinnedToBottom)
+
+        host.isUserInteracting = false
+        host.isDecelerating = false
+        let request = anchor.handle(.interactionEnded, metrics: host.metrics)
+        #expect(request == .none)
+        #expect(anchor.state == .readingHistory)
+        #expect(!anchor.isNearBottom)
+
+        // A later streaming append must not drag the reader down.
+        host.contentHeight = 3_400
+        #expect(anchor.handle(.contentAppended, metrics: host.metrics) == .none)
+        #expect(anchor.state == .readingHistory)
+        #expect(anchor.hasUnreadBelow)
+    }
+
+    @Test("the end of a near-bottom deceleration still converges while pinned")
+    func interactionEndedWithinPinThresholdStillConverges() {
+        var anchor = TranscriptScrollAnchor()
+        let host = FakeTranscriptScrollHost()
+        host.viewportHeight = 600
+        host.contentHeight = 3_000
+        apply(anchor.handle(.rowsReady, metrics: host.metrics), to: host)
+        #expect(anchor.state == .pinnedToBottom)
+
+        host.isUserInteracting = true
+        host.isDraggingOverride = false
+        host.isDecelerating = true
+        host.contentOffsetY = host.bottomOffsetY - 900
+        _ = anchor.handle(
+            .willEndDragging(velocityY: 2.5, targetOffsetY: host.bottomOffsetY),
+            metrics: host.metrics
+        )
+        host.contentOffsetY = host.bottomOffsetY - 20
+        _ = anchor.handle(.didScroll, metrics: host.metrics)
+        #expect(anchor.state == .pinnedToBottom)
+
+        host.isUserInteracting = false
+        host.isDecelerating = false
+        host.contentOffsetY = host.bottomOffsetY - 12
+        let request = anchor.handle(.interactionEnded, metrics: host.metrics)
+        #expect(request == .scheduleConverge)
+        #expect(anchor.state == .pinnedToBottom)
+        #expect(anchor.isNearBottom)
     }
 
     @Test("a jump started during a fling is not mistaken for an interrupted fling")

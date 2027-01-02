@@ -270,6 +270,11 @@ pub(crate) enum QuestionResolveAction {
         result: Value,
         receipt: String,
         batch_id: String,
+        /// Every question in the settled batch. The caller publishes one
+        /// `QuestionResolved` per member after the native write is confirmed,
+        /// mirroring cancellation: native `serverRequest/resolved` arrives only
+        /// after the batch left the pending set and cannot announce it.
+        member_ids: Vec<String>,
     },
 }
 
@@ -613,12 +618,16 @@ impl QuestionRegistry {
             })
             .await;
         match settled {
-            Ok(Some(batch)) => Ok(QuestionResolveAction::Write {
-                json_id: batch.json_id,
-                result: build_answers_payload(&batch.answers),
-                receipt: format!("question:{id}"),
-                batch_id,
-            }),
+            Ok(Some(batch)) => {
+                let member_ids = batch.member_ids();
+                Ok(QuestionResolveAction::Write {
+                    json_id: batch.json_id,
+                    result: build_answers_payload(&batch.answers),
+                    receipt: format!("question:{id}"),
+                    batch_id,
+                    member_ids,
+                })
+            }
             Ok(None) => {
                 self.bump_revision();
                 Ok(QuestionResolveAction::Deferred {
@@ -702,6 +711,7 @@ impl QuestionRegistry {
         match settled {
             Ok(Some(entry)) => {
                 self.bump_revision();
+                let member_ids = entry.member_ids();
                 Ok(QuestionResolveAction::Write {
                     json_id: entry.json_id,
                     result: build_answers_payload(
@@ -711,6 +721,7 @@ impl QuestionRegistry {
                     ),
                     receipt: format!("question:{batch_id}"),
                     batch_id,
+                    member_ids,
                 })
             }
             Ok(None) => unreachable!("batch settlement always settles or refuses"),

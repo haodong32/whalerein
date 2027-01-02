@@ -347,7 +347,12 @@ func (s *Store) ReleaseRequest(ctx context.Context, scope ReleaseScope) (Release
 		           WHERE s.session_id = ?3 AND NOT s.revoked
 		             AND s.expires_at > (unixepoch()*1000)
 		             AND (r.device_session_authority IS NULL OR s.authority_revision = r.device_session_authority)
-		             AND (?5 = '' OR s.authority_revision = ?5)))),
+		             AND (?5 = '' OR s.authority_revision = ?5)
+		             AND NOT EXISTS (
+		                 SELECT 1 FROM devices dv
+		                 WHERE dv.device_id = s.device_id AND dv.revocation_generation > 0
+		                   AND NOT EXISTS (SELECT 1 FROM grant_authority ag
+		                                   WHERE ag.host_id = r.host_id AND ag.device_id = s.device_id AND ag.active))))),
 		       (r.grant_generation IS NOT NULL AND r.revocation_generation IS NOT NULL
 		           AND r.device_revocation_generation IS NOT NULL AND r.result_limit_bytes IS NOT NULL),
 		       (COALESCE(g.active, false) OR (g.host_id IS NULL AND COALESCE(r.device_session_id, '') <> '' AND EXISTS (
@@ -357,7 +362,8 @@ func (s *Store) ReleaseRequest(ctx context.Context, scope ReleaseScope) (Release
 		             AND e.state = 'enrollment_ready' AND e.disabled_at IS NULL
 		             AND NOT s.revoked AND s.expires_at > (unixepoch()*1000)
 		             AND NOT EXISTS (SELECT 1 FROM external_device_revocations rv
-		                 WHERE rv.host_id = e.host_id AND rv.device_id = r.device_id AND (rv.generation = 0 OR rv.generation = e.generation))))),
+		                 WHERE rv.host_id = e.host_id AND rv.device_id = r.device_id AND (rv.generation = 0 OR rv.generation = e.generation))
+		             AND `+sessionDeviceRevocationFenceSQL+`))),
 		       (COALESCE(r.grant_generation = g.grant_generation
 		           AND r.revocation_generation = g.revocation_generation
 		           AND r.device_revocation_generation = d.revocation_generation
@@ -365,6 +371,10 @@ func (s *Store) ReleaseRequest(ctx context.Context, scope ReleaseScope) (Release
 		                OR (COALESCE(r.enrollment_generation, 0) = 0 AND g.enrollment_generation IN (0, 1))), false)
 		           OR (g.host_id IS NULL AND COALESCE(r.device_session_id, '') <> ''
 		               AND `+sessionFallbackRequestStampSQL+`
+		               AND NOT EXISTS (SELECT 1 FROM devices dv
+		                   WHERE dv.device_id = r.device_id AND dv.revocation_generation > 0
+		                     AND NOT EXISTS (SELECT 1 FROM grant_authority ag
+		                                     WHERE ag.host_id = r.host_id AND ag.device_id = r.device_id AND ag.active))
 		               AND EXISTS (
 		                   SELECT 1 FROM external_enrollments e
 		                   WHERE e.host_id = r.host_id

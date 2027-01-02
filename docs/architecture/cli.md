@@ -307,6 +307,13 @@ shell reminders and remains live-safe (an unknown id is a no-op). Use a
 scenario for scripted multi-step state, or a command's `--session`/`--host`
 targeting where provided.
 
+`app select-model PROVIDER MODEL --session SESSION_ID` targets an explicit
+session and works on a fresh live one-shot controller: the CLI loads that
+session's model catalog before selecting, so the choice is validated against
+the target session's catalog. If the catalog cannot be read (for example an
+unknown session id), the command reports that read's typed error (such as
+`not_found`, exit 3) instead of `stale_catalog`.
+
 `--json` prints the stable envelope
 `{"schema":"whalerein/app-state/v1","snapshot":<StoreSnapshot>}`; the `snapshot`
 value is exactly the document the mobile projection exposes (store-tagged

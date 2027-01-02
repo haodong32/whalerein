@@ -115,14 +115,22 @@ pub(super) fn compose(
         None
     };
     let router = HostRouter::new(Arc::clone(hub), &endpoint.host_id, identity.clone());
+    // This is a composed relay for the explicitly selected Standalone service,
+    // so readiness may report the Standalone service ready once it serves.
+    router.select_standalone_service();
     // Desktop owns Standalone pairing admission via the Pairing window from
     // startup (never the retired manual approval queue). Installing a no-op
     // hook enables active-window-only admission immediately; `begin_pairing`
     // replaces it with the epoch-fenced hook whenever the window mints an invite.
     router.set_pairing_completion_hook(Some(Arc::new(|_| {})));
     // Access reports the Host directory from `HostReady`; the persisted profile is
-    // the only source of that name for a self-hosted deployment.
-    router.set_host_directory(&profile.display_name, service::os_family());
+    // the only source of that name for a self-hosted deployment. Clamp to the
+    // directory wire budget (clamped and boundary-trimmed) so even a profile
+    // written by an older build cannot report a longer name than peers accept.
+    router.set_host_directory(
+        service::enroll_display_name(&profile.display_name),
+        service::os_family(),
+    );
     router.set_diagnostics(Arc::clone(diagnostics));
     router.set_hub_metrics(Arc::clone(metrics));
     // Pairing invitation minting and generation-fenced revocation sync both run

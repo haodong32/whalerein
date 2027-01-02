@@ -116,6 +116,122 @@ struct OpenAttachment {
     expires_at_unix_ms: u64,
 }
 
+/// Bound on the best-effort `attachment.close` sent to return a plugin handle
+/// whose post-open validation failed.
+const ATTACHMENT_CLEANUP_TIMEOUT: Duration = Duration::from_millis(500);
+/// Delay between cleanup retries while the local request table is saturated.
+const ATTACHMENT_CLEANUP_RETRY: Duration = Duration::from_millis(20);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttachmentCleanup {
+    /// The close was answered, refused definitely, or the transport closed
+    /// (which releases every plugin-side handle for the connection).
+    Done,
+    /// Local saturation or the deadline prevented delivery; a later attempt
+    /// may still release the handle.
+    Retry,
+}
+
+/// Sends `attachment.close` until `deadline`, retrying only local request-table
+/// saturation. The close is idempotent on the plugin side.
+async fn close_attachment_until(
+    rpc: &Transport,
+    params: &Value,
+    deadline: tokio::time::Instant,
+) -> AttachmentCleanup {
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return AttachmentCleanup::Retry;
+        }
+        match tokio::time::timeout(remaining, rpc.request("attachment.close", params.clone())).await
+        {
+            Ok(Ok(_)) | Ok(Err(RpcFailure::Closed | RpcFailure::Blocked)) => {
+                return AttachmentCleanup::Done;
+            }
+            Ok(Err(RpcFailure::Busy)) => {
+                // The handler that failed validation is unwinding while the
+                // table may still be full; retry briefly before its deadline.
+                if remaining <= ATTACHMENT_CLEANUP_RETRY {
+                    return AttachmentCleanup::Retry;
+                }
+                tokio::time::sleep(ATTACHMENT_CLEANUP_RETRY).await;
+            }
+            Ok(Err(_)) => return AttachmentCleanup::Done,
+            Err(_) => return AttachmentCleanup::Retry,
+        }
+    }
+}
+
+/// Owns one plugin-side attachment handle between `attachment.open` and its
+/// successful handoff into the connection's handle table. An early return,
+/// validation failure, or cancelled caller drops an armed guard, which sends
+/// `attachment.close` so a rejected open does not consume one of the plugin's
+/// four connection-scoped handles until its TTL expires.
+struct PendingAttachment {
+    rpc: Arc<Transport>,
+    handle: String,
+    armed: bool,
+}
+
+impl PendingAttachment {
+    fn new(rpc: Arc<Transport>, reply: &Value) -> Self {
+        let handle = reply
+            .get("handle")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let armed = !handle.is_empty();
+        Self { rpc, handle, armed }
+    }
+
+    fn close_params(&self) -> Value {
+        json!({"handle": self.handle, "cancel": true})
+    }
+
+    /// Best-effort close of a handle that will not be handed to the caller.
+    /// The explicit await keeps the common validation-error path ordered; if
+    /// the caller is cancelled during it, or the bounded close times out, the
+    /// still-armed guard schedules another bounded attempt from `Drop`.
+    async fn release(mut self) {
+        if self.handle.is_empty() {
+            self.armed = false;
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + ATTACHMENT_CLEANUP_TIMEOUT;
+        let outcome = close_attachment_until(&self.rpc, &self.close_params(), deadline).await;
+        // A completed close (ok or a definite peer error) needs no retry. On
+        // timeout or sustained local saturation the plugin may still hold the
+        // read, so keep the guard armed for its drop fallback.
+        if outcome == AttachmentCleanup::Done {
+            self.armed = false;
+        }
+    }
+
+    /// Hands the handle to the caller's table; no close may be sent after this.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingAttachment {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let rpc = Arc::clone(&self.rpc);
+        let params = self.close_params();
+        let deadline = tokio::time::Instant::now() + ATTACHMENT_CLEANUP_TIMEOUT;
+        runtime.spawn(async move {
+            let _ = close_attachment_until(&rpc, &params, deadline).await;
+        });
+    }
+}
+
 #[derive(Deserialize)]
 struct AttachmentChunk {
     offset: u64,
@@ -554,7 +670,16 @@ impl AgentConnection for AppServerConnection {
     }
 
     async fn probe_live(&self) -> bool {
-        !self.rpc.is_closed() && self.rpc.ping(&self.identity.incarnation).await
+        // `ping` closes the transport only on proven death. Saturation
+        // (`Busy`, peer `-32013`, or a probe queued behind outstanding calls)
+        // is inconclusive and leaves the connection open. Registry
+        // reconciliation drops an instance whose probe returns false, so a
+        // healthy busy connection must stay attached and be retried on the
+        // next pass; only a closed or definitely failed peer reports false.
+        if self.rpc.is_closed() {
+            return false;
+        }
+        self.rpc.ping(&self.identity.incarnation).await || !self.rpc.is_closed()
     }
 
     async fn list_sessions(&self, cursor: Option<String>) -> Result<SessionPage, AdapterError> {
@@ -1472,37 +1597,62 @@ impl AgentConnection for AppServerConnection {
         if let Some(name) = &reference.name {
             native["name"] = json!(name);
         }
-        let opened: OpenAttachment = self
-            .call(
+        if !self.hello.supports("attachment.open") {
+            return Err(AdapterError::Unsupported);
+        }
+        let raw = self
+            .request(
                 "attachment.open",
                 json!({
                     "session_id": session.0, "attachment_ref": native,
                 }),
             )
-            .await?;
-        let mut attachments = self
-            .attachments
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .await
+            .map_err(AdapterError::from)?;
+        // The plugin allocates a handle as soon as `attachment.open` succeeds.
+        // From here on every non-success path must close it again.
+        let mut pending = PendingAttachment::new(Arc::clone(&self.rpc), &raw);
+        let opened: OpenAttachment = match serde_json::from_value(raw) {
+            Ok(opened) => opened,
+            Err(_) => {
+                // Required metadata is missing or malformed, but the reply may
+                // still name the handle the plugin already opened.
+                pending.release().await;
+                return Err(AdapterError::Protocol(
+                    "invalid App Server attachment.open result".into(),
+                ));
+            }
+        };
         let now = now_ms();
-        attachments.retain(|_, entry| entry.deadline > now);
-        if opened.handle.is_empty()
-            || opened.max_chunk_bytes == 0
-            || opened.expires_at_unix_ms <= now
-            || attachments.len() >= 64
-        {
+        let invalid = {
+            let mut attachments = self
+                .attachments
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            attachments.retain(|_, entry| entry.deadline > now);
+            let invalid = opened.handle.is_empty()
+                || opened.max_chunk_bytes == 0
+                || opened.expires_at_unix_ms <= now
+                || attachments.len() >= 64;
+            if !invalid {
+                attachments.insert(
+                    opened.handle.clone(),
+                    Attachment {
+                        size: opened.size,
+                        deadline: opened.expires_at_unix_ms,
+                        max_chunk: opened.max_chunk_bytes.min(4 * 1024 * 1024),
+                    },
+                );
+            }
+            invalid
+        };
+        if invalid {
+            pending.release().await;
             return Err(AdapterError::Protocol(
                 "App Server returned an invalid attachment handle".into(),
             ));
         }
-        attachments.insert(
-            opened.handle.clone(),
-            Attachment {
-                size: opened.size,
-                deadline: opened.expires_at_unix_ms,
-                max_chunk: opened.max_chunk_bytes.min(4 * 1024 * 1024),
-            },
-        );
+        pending.disarm();
         Ok(SourceAttachment {
             native_handle: opened.handle,
             media_type: opened.media_type,
@@ -2734,5 +2884,182 @@ mod tests {
         assert!(summary.verified_target && summary.running && summary.archived);
         assert_eq!(summary.queued_prompts, 3);
         assert!(summary.needs_confirmation);
+    }
+
+    fn probe_test_connection(rpc: Arc<Transport>) -> AppServerConnection {
+        use whalerein_hub::StoreKind;
+
+        let spec = crate::tests::test_spec();
+        let hello = Initialize {
+            protocol_version: crate::protocol::PROTOCOL_VERSION,
+            server_version: "test".into(),
+            product: spec.product.into(),
+            display_name: spec.display_name.into(),
+            projection: spec.projection.into(),
+            profile: "work".into(),
+            profile_id: "profile".into(),
+            profile_dir: "/tmp/profile".into(),
+            home_dir: "/tmp/home".into(),
+            incarnation_id: "incarnation-1".into(),
+            capabilities: Vec::new(),
+            features: crate::protocol::Features {
+                live_text: false,
+                live_reasoning: false,
+                tool_activity: false,
+                conversation_notices: false,
+                attachments: false,
+            },
+            product_version: None,
+        };
+        let identity = InstanceIdentity {
+            product_key: spec.product.into(),
+            registration: "registration".into(),
+            incarnation: "incarnation-1".into(),
+            label: "Test".into(),
+            store: StoreKind::Isolated,
+        };
+        AppServerConnection::new(
+            spec,
+            identity,
+            CapabilitySet::new(),
+            Instance {
+                endpoint: String::new(),
+                hello,
+                rpc: Arc::clone(&rpc),
+            },
+        )
+    }
+
+    /// Registry reconciliation calls `probe_live`; at the request-table cap the
+    /// probe is inconclusive and must not close a healthy saturated
+    /// connection or fail its in-flight work. A closed peer still reports
+    /// dead.
+    #[tokio::test]
+    async fn probe_live_keeps_saturated_connection_open_and_reports_closed_peer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let (client, peer) = tokio::io::duplex(64 * 1024);
+        let rpc = Arc::new(Transport::start(client));
+        let connection = probe_test_connection(Arc::clone(&rpc));
+        let seen = Arc::new(AtomicUsize::new(0));
+        let peer_seen = Arc::clone(&seen);
+        let peer_task = tokio::spawn(async move {
+            let (reader, _writer) = tokio::io::split(peer);
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(_line)) = lines.next_line().await {
+                peer_seen.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let mut holds = Vec::new();
+        for index in 0..crate::transport::MAX_REQUESTS {
+            let rpc = Arc::clone(&rpc);
+            holds.push(tokio::spawn(async move {
+                rpc.request_with_timeout("hold", json!({"index": index}), Duration::from_secs(30))
+                    .await
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while seen.load(Ordering::SeqCst) < crate::transport::MAX_REQUESTS {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("peer must read every held request");
+
+        assert!(
+            connection.probe_live().await,
+            "a saturated but healthy connection must stay live for registry reconciliation"
+        );
+        assert!(
+            !connection.is_closed(),
+            "probe_live must not close a saturated healthy connection"
+        );
+        assert!(
+            holds.iter().all(|hold| !hold.is_finished()),
+            "in-flight requests must not be failed by a saturated probe_live"
+        );
+
+        // The peer goes away: pending work fails closed and probe_live reports dead.
+        peer_task.abort();
+        let _ = peer_task.await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !connection.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("peer disconnect must close the transport");
+        for hold in holds {
+            let _ = hold.await;
+        }
+        assert!(!connection.probe_live().await);
+        assert!(connection.is_closed());
+    }
+
+    /// A health probe queued behind one in-flight request can miss its own
+    /// short bound on a slow peer. `probe_live` must classify that as
+    /// inconclusive and return before Hub's 2 s live-probe deadline, keeping
+    /// the connection and its pending request alive.
+    #[tokio::test(start_paused = true)]
+    async fn probe_live_treats_queued_timeout_as_inconclusive_before_registry_deadline() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let (client, peer) = tokio::io::duplex(64 * 1024);
+        let rpc = Arc::new(Transport::start(client));
+        let connection = Arc::new(probe_test_connection(Arc::clone(&rpc)));
+        let seen = Arc::new(AtomicUsize::new(0));
+        let peer_seen = Arc::clone(&seen);
+        let peer_task = tokio::spawn(async move {
+            let (reader, _writer) = tokio::io::split(peer);
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(_line)) = lines.next_line().await {
+                peer_seen.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let hold = tokio::spawn({
+            let rpc = Arc::clone(&rpc);
+            async move {
+                rpc.request_with_timeout("hold", json!({}), Duration::from_secs(30))
+                    .await
+            }
+        });
+        while seen.load(Ordering::SeqCst) < 1 {
+            tokio::task::yield_now().await;
+        }
+        let probe = tokio::spawn({
+            let connection = Arc::clone(&connection);
+            async move { connection.probe_live().await }
+        });
+        while seen.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+        // The peer is slow to answer the queued probe: let the health probe's
+        // own bound elapse, still well inside Hub's 2 s live-probe deadline.
+        tokio::time::advance(crate::transport::HEALTH_PROBE_TIMEOUT + Duration::from_millis(1))
+            .await;
+        for _ in 0..20_000 {
+            if probe.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            probe.is_finished(),
+            "probe_live must resolve within its bound"
+        );
+        assert!(
+            probe.await.unwrap(),
+            "a queued probe timing out behind in-flight work must report live, not dead"
+        );
+        assert!(!connection.is_closed());
+        assert!(!hold.is_finished(), "the pending request must stay alive");
+
+        peer_task.abort();
+        let _ = peer_task.await;
+        let _ = hold.await;
+        assert!(!connection.probe_live().await);
+        assert!(connection.is_closed());
     }
 }

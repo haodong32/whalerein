@@ -631,6 +631,99 @@ struct StandalonePairingFlowTests {
         #expect(model.flowErrorKey == nil)
     }
 
+    @Test("a valid manual-link submission closes the link drawer when the fingerprint prompt arrives")
+    func validManualLinkDismissesDrawerForPrompt() async throws {
+        let model = try makeFlowModel()
+        model.showDrawer(.link)
+        model.updateInvitation(Self.invitation)
+        #expect(model.drawer == .link, "precondition: the manual-link sheet is open before submission")
+
+        await model.submit()
+        #expect(await waitForPrompt(model), "the valid link must reach the confirmation prompt")
+        // The runtime reconciles every pairing projection change; mirror that
+        // push so the bare model sees the prompt the way the container does.
+        _ = model.applyPairingProjection()
+
+        #expect(
+            model.drawer == nil,
+            "the link drawer must not stay over the fingerprint confirmation"
+        )
+        #expect(
+            model.prompt != nil,
+            "the prompt itself must stay visible after the sheet clears"
+        )
+    }
+
+    @Test("a malformed manual link keeps the validation error visible instead of a link drawer over it")
+    func malformedManualLinkShowsErrorWithoutLinkDrawer() async throws {
+        let model = try makeFlowModel()
+        let bridge = try #require(model.bridgeForTesting)
+        model.showDrawer(.link)
+        model.updateInvitation(Self.malformedInvitation)
+        #expect(model.drawer == .link, "precondition: the manual-link sheet is open before submission")
+
+        await model.submit()
+        #expect(await waitForOutcome(bridge), "Core must publish the typed parse failure")
+        _ = model.applyPairingProjection()
+
+        #expect(model.flowErrorKey != nil, "the malformed link must keep its validation copy")
+        #expect(
+            model.drawer == nil,
+            "the validation notice must not be hidden behind the link drawer"
+        )
+    }
+
+    @Test("a server-mismatch conflict closes the link drawer so the mismatch notice is visible")
+    func manualLinkServerMismatchDismissesLinkDrawer() async throws {
+        let model = try makeFlowModel()
+        #if DEBUG
+        model.preflightOverride = { _ in
+            InvitationPreflight(
+                accessOrigin: "https://studio-mac.access.whalerein.test/",
+                hostId: "studio-mac",
+                isInsecureHttp: false,
+                isLocalNetwork: false,
+                conflictsWithBoundOrigin: "https://other.access.whalerein.test/"
+            )
+        }
+        #endif
+        model.showDrawer(.link)
+        model.updateInvitation(Self.invitation)
+        #expect(model.drawer == .link, "precondition: the manual-link sheet is open before submission")
+
+        await model.submit()
+
+        #expect(model.flowErrorKey == .standalonePairingServerMismatchTitle)
+        #expect(model.serverMismatchOrigin == "https://other.access.whalerein.test/")
+        #expect(
+            model.drawer == nil,
+            "the bound-origin mismatch must not be hidden behind the link drawer"
+        )
+    }
+
+    @Test("the manual-link drawer cannot reopen over the prompt and Continue stays unavailable")
+    func manualLinkCannotReopenOverPrompt() async throws {
+        let model = try makeFlowModel()
+        model.showDrawer(.link)
+        model.updateInvitation(Self.invitation)
+        await model.submit()
+        #expect(await waitForPrompt(model))
+        _ = model.applyPairingProjection()
+
+        model.showDrawer(.link)
+
+        #expect(model.prompt != nil)
+        #expect(
+            model.drawer == nil,
+            "the fingerprint page owns the flow; a dead link drawer must not reopen over it"
+        )
+        #expect(
+            !model.canSubmitInvitation,
+            "Continue must not re-enable while the confirmation page is showing"
+        )
+        await model.cancelConfirmation()
+    }
+
     @Test("a CA file that cannot be read surfaces the configuration error copy")
     func unreadableCAFileSurfacesError() throws {
         let model = try makeFlowModel()

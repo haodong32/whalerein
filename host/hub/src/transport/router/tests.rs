@@ -3222,6 +3222,10 @@ async fn embedded_probe_tracks_relay_readiness_and_releases_its_router() {
         ServiceMode::Standalone,
     )
     .unwrap();
+    // Binding the placeholder authority alone is not a composed Standalone
+    // selection; only the explicit selection makes it ready.
+    assert!(!probe.standalone_ready());
+    router.select_standalone_service();
     assert!(probe.standalone_ready());
     hub.close();
     assert!(!probe.store_writable());
@@ -3231,6 +3235,31 @@ async fn embedded_probe_tracks_relay_readiness_and_releases_its_router() {
     assert!(!probe.standalone_ready());
     assert!(!probe.cloud_ready());
     assert!(probe.snapshot().channels.is_empty());
+}
+
+#[tokio::test]
+async fn embedded_probe_does_not_count_a_placeholder_standalone_authority_as_ready() {
+    use crate::observe::health::HealthProbe;
+
+    // The fixture router was composed for a Cloud-selected Hub. Merely binding
+    // the installation-id placeholder as a Standalone authority afterwards is
+    // local-state bookkeeping, not a composed Standalone relay: the embedded
+    // readiness probe must keep reporting not ready.
+    let (hub, router, _) = fixture().await;
+    let router = Arc::new(router);
+    hub.set_authority(
+        crate::AuthorityId::standalone("fixture-placeholder").unwrap(),
+        ServiceMode::Standalone,
+    )
+    .unwrap();
+    let probe = super::RouterHealthProbe {
+        router: Arc::downgrade(&router),
+    };
+    assert!(!probe.cloud_ready());
+    assert!(
+        !probe.standalone_ready(),
+        "a placeholder Standalone authority on a Cloud-composed router is not a ready Standalone service"
+    );
 }
 
 #[tokio::test]
@@ -9915,6 +9944,499 @@ fn fit_history_page_measures_full_page_and_respects_page_budget() {
         "fit_history_page must not append a false truncation marker when batch fits"
     );
     assert_eq!(blocks.len(), 2);
+}
+
+fn fit_text_change(
+    id: &str,
+    role: whalerein_proto::MessageRole,
+    text: &str,
+) -> whalerein_proto::MessageUpsert {
+    whalerein_proto::MessageUpsert {
+        message: Some(whalerein_proto::ConversationMessage {
+            message_id: id.into(),
+            role: role as i32,
+            blocks: vec![whalerein_proto::ContentBlock {
+                block_id: format!("text-{id}"),
+                content: Some(whalerein_proto::content_block::Content::Text(
+                    whalerein_proto::TextContent { text: text.into() },
+                )),
+            }],
+            ..Default::default()
+        }),
+        origin: None,
+    }
+}
+
+fn fit_tool_change(id: &str, output: &str) -> whalerein_proto::MessageUpsert {
+    whalerein_proto::MessageUpsert {
+        message: Some(whalerein_proto::ConversationMessage {
+            message_id: id.into(),
+            role: whalerein_proto::MessageRole::Tool as i32,
+            blocks: vec![whalerein_proto::ContentBlock {
+                block_id: id.into(),
+                content: Some(whalerein_proto::content_block::Content::ToolActivity(
+                    whalerein_proto::ToolActivity {
+                        call_id: id.into(),
+                        stages: vec![
+                            whalerein_proto::ToolStage::Execution as i32,
+                            whalerein_proto::ToolStage::Settlement as i32,
+                        ],
+                        name: "commandExecution".into(),
+                        summary: Some("cat build.log".into()),
+                        result: vec![whalerein_proto::ToolResultPart {
+                            content: Some(whalerein_proto::tool_result_part::Content::Text(
+                                whalerein_proto::TextContent {
+                                    text: output.into(),
+                                },
+                            )),
+                        }],
+                        outcome: whalerein_proto::ToolOutcome::Succeeded as i32,
+                        ..Default::default()
+                    },
+                )),
+            }],
+            ..Default::default()
+        }),
+        origin: None,
+    }
+}
+
+fn fit_page(changes: Vec<whalerein_proto::MessageUpsert>) -> whalerein_proto::HistoryPage {
+    whalerein_proto::HistoryPage {
+        batch: Some(whalerein_proto::HistoryBatch {
+            from_cursor: "older".into(),
+            to_cursor: "head".into(),
+            batch_id: "batch".into(),
+            projection_id: "view".into(),
+            changes,
+        }),
+        cut_cursor: "head".into(),
+        continuation: "older".into(),
+        projection_id: "view".into(),
+        ..Default::default()
+    }
+}
+
+fn fit_message<'a>(
+    page: &'a whalerein_proto::HistoryPage,
+    id: &str,
+) -> &'a whalerein_proto::ConversationMessage {
+    page.batch
+        .as_ref()
+        .expect("batch")
+        .changes
+        .iter()
+        .filter_map(|change| change.message.as_ref())
+        .find(|message| message.message_id == id)
+        .unwrap_or_else(|| panic!("message {id} missing"))
+}
+
+fn fit_texts(message: &whalerein_proto::ConversationMessage) -> Vec<String> {
+    message
+        .blocks
+        .iter()
+        .filter_map(|block| match block.content.as_ref()? {
+            whalerein_proto::content_block::Content::Text(text) => Some(text.text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn fit_tool_outputs(message: &whalerein_proto::ConversationMessage) -> Vec<String> {
+    message
+        .blocks
+        .iter()
+        .filter_map(|block| match block.content.as_ref()? {
+            whalerein_proto::content_block::Content::ToolActivity(activity) => Some(
+                activity
+                    .result
+                    .iter()
+                    .filter_map(|part| match part.content.as_ref()? {
+                        whalerein_proto::tool_result_part::Content::Text(text) => {
+                            Some(text.text.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
+const FIT_MARKER: &str = "Content truncated to the history page budget";
+
+/// An ordinary page is `[prompt, 500 KiB command output, assistant answer]`
+/// (plus newer follow-ups). The byte fallback belongs to the Hub for adapters
+/// that hand back an over-budget page, and it must trim the heavy/old content
+/// first: blanking the newest answer loses exactly the content the user opened
+/// the conversation to read.
+#[test]
+fn fit_history_page_trims_old_heavy_tool_output_before_recent_answers() {
+    const MAX_BYTES: usize = 384 * 1024;
+    let heavy_output = format!("OLD-OUTPUT{}OLD-OUTPUT-TAIL", "x".repeat(500 * 1024));
+    let mut page = fit_page(vec![
+        fit_text_change("m-prompt", whalerein_proto::MessageRole::User, "the prompt"),
+        fit_tool_change("m-tool", &heavy_output),
+        fit_text_change(
+            "m-finding",
+            whalerein_proto::MessageRole::Assistant,
+            "first finding",
+        ),
+        fit_text_change(
+            "m-followup",
+            whalerein_proto::MessageRole::User,
+            "follow-up",
+        ),
+        fit_text_change(
+            "m-answer",
+            whalerein_proto::MessageRole::Assistant,
+            "final answer",
+        ),
+    ]);
+    let too_large = super::fit_history_page(&mut page, MAX_BYTES);
+    let batch = page.batch.as_ref().unwrap();
+    assert!(
+        !too_large,
+        "trimming the old heavy tool row must let the page fit the budget"
+    );
+    assert!(
+        batch.encoded_len() <= MAX_BYTES,
+        "the fitted page must respect max_bytes, got {} > {MAX_BYTES}",
+        batch.encoded_len()
+    );
+    assert_eq!(
+        batch.changes.len(),
+        5,
+        "rows stay in place as marked placeholders so cursors and continuation stay valid"
+    );
+    for (id, text) in [
+        ("m-prompt", "the prompt"),
+        ("m-finding", "first finding"),
+        ("m-followup", "follow-up"),
+        ("m-answer", "final answer"),
+    ] {
+        let message = fit_message(&page, id);
+        assert_eq!(
+            fit_texts(message),
+            vec![text.to_string()],
+            "{id} must be preserved verbatim; only older heavy content may be trimmed"
+        );
+        assert!(
+            message
+                .blocks
+                .iter()
+                .all(|block| block.block_id != "truncated"),
+            "{id} must not be replaced by a truncation marker"
+        );
+    }
+    let tool = fit_message(&page, "m-tool");
+    assert_eq!(
+        fit_texts(tool),
+        vec![FIT_MARKER.to_string()],
+        "the heavy tool row must be replaced by an explicit truncation marker"
+    );
+    assert!(
+        tool.blocks
+            .iter()
+            .all(|block| block.block_id == "truncated"),
+        "the trimmed row keeps only the truncation marker block"
+    );
+}
+
+/// Trimming must be proportional: small normal histories stay untouched, a
+/// page with two heavy rows trims only the older one needed to fit, and a
+/// newest message that is itself over budget is marked rather than silently
+/// left empty.
+#[test]
+fn fit_history_page_marks_trimmed_content_and_never_blanks_a_row() {
+    const MAX_BYTES: usize = 384 * 1024;
+
+    // A normal small history is returned unchanged without a false marker.
+    let mut small = fit_page(vec![
+        fit_text_change("m-1", whalerein_proto::MessageRole::User, "hi"),
+        fit_text_change("m-2", whalerein_proto::MessageRole::Assistant, "hello"),
+        fit_tool_change("m-3", "ok"),
+        fit_text_change("m-4", whalerein_proto::MessageRole::Assistant, "done"),
+    ]);
+    let before = small.batch.as_ref().unwrap().encoded_len();
+    assert!(!super::fit_history_page(&mut small, MAX_BYTES));
+    assert_eq!(small.batch.as_ref().unwrap().encoded_len(), before);
+    for id in ["m-1", "m-2", "m-3", "m-4"] {
+        assert!(
+            fit_message(&small, id)
+                .blocks
+                .iter()
+                .all(|block| block.block_id != "truncated"),
+            "small normal history row {id} must not be trimmed"
+        );
+    }
+
+    // Only the oldest heavy row is trimmed when that is enough to fit.
+    let older = format!("OLDER{}", "x".repeat(300 * 1024));
+    let newer = format!("NEWER{}", "y".repeat(300 * 1024));
+    let mut pair = fit_page(vec![
+        fit_tool_change("m-older", &older),
+        fit_tool_change("m-newer", &newer),
+        fit_text_change(
+            "m-answer",
+            whalerein_proto::MessageRole::Assistant,
+            "final answer",
+        ),
+    ]);
+    assert!(!super::fit_history_page(&mut pair, MAX_BYTES));
+    assert!(pair.batch.as_ref().unwrap().encoded_len() <= MAX_BYTES);
+    assert_eq!(
+        fit_texts(fit_message(&pair, "m-older")),
+        vec![FIT_MARKER.to_string()],
+        "the oldest heavy row is trimmed first"
+    );
+    let kept = fit_tool_outputs(fit_message(&pair, "m-newer"));
+    assert_eq!(kept.len(), 1);
+    assert!(
+        kept[0].starts_with("NEWER"),
+        "the newer heavy row stays intact when trimming the older one is enough"
+    );
+    assert_eq!(
+        fit_texts(fit_message(&pair, "m-answer")),
+        vec!["final answer".to_string()]
+    );
+
+    // A newest message that alone exceeds the budget can only be trimmed, but
+    // it is replaced by an explicit marker and older small rows stay intact.
+    let huge_answer = format!("ANSWER-HEAD{}ANSWER-TAIL", "a".repeat(500 * 1024));
+    let mut newest_heavy = fit_page(vec![
+        fit_text_change("m-prompt", whalerein_proto::MessageRole::User, "the prompt"),
+        fit_text_change(
+            "m-answer",
+            whalerein_proto::MessageRole::Assistant,
+            &huge_answer,
+        ),
+    ]);
+    assert!(!super::fit_history_page(&mut newest_heavy, MAX_BYTES));
+    assert!(newest_heavy.batch.as_ref().unwrap().encoded_len() <= MAX_BYTES);
+    assert_eq!(
+        fit_texts(fit_message(&newest_heavy, "m-prompt")),
+        vec!["the prompt".to_string()],
+        "trimming an oversized newest row must not also trim an older small row"
+    );
+    let answer = fit_message(&newest_heavy, "m-answer");
+    assert_eq!(
+        fit_texts(answer),
+        vec![FIT_MARKER.to_string()],
+        "an oversized newest row must be marked, never left silently blank"
+    );
+    assert!(answer
+        .blocks
+        .iter()
+        .all(|block| block.block_id == "truncated"));
+}
+
+/// a small older prompt must stay intact when a newer heavy
+/// row alone can absorb the overage. The floor applies to the chosen trim set,
+/// not just to the "no single variant fits" branch.
+#[test]
+fn fit_history_page_spares_a_small_old_prompt_when_a_newer_heavy_row_absorbs_the_cut() {
+    const MAX_BYTES: usize = 384 * 1024;
+    let prompt = format!("PROMPT{}PROMPT-END", "p".repeat(2 * 1024));
+    let heavy_output = format!("TOOL-OUTPUT{}TOOL-TAIL", "x".repeat(400 * 1024));
+    let mut page = fit_page(vec![
+        fit_text_change("m-prompt", whalerein_proto::MessageRole::User, &prompt),
+        fit_tool_change("m-tool", &heavy_output),
+        fit_text_change(
+            "m-answer",
+            whalerein_proto::MessageRole::Assistant,
+            "final answer",
+        ),
+    ]);
+    let too_large = super::fit_history_page(&mut page, MAX_BYTES);
+    let batch = page.batch.as_ref().unwrap();
+    assert!(
+        !too_large,
+        "trimming the 400 KiB tool row alone must fit the page"
+    );
+    assert!(
+        batch.encoded_len() <= MAX_BYTES,
+        "the fitted page must respect max_bytes, got {} > {MAX_BYTES}",
+        batch.encoded_len()
+    );
+    assert_eq!(batch.changes.len(), 3, "rows are never dropped");
+    let prompt_row = fit_message(&page, "m-prompt");
+    assert_eq!(
+        fit_texts(prompt_row),
+        vec![prompt],
+        "the small older prompt must stay verbatim when the newer heavy row can absorb the cut"
+    );
+    assert!(
+        prompt_row
+            .blocks
+            .iter()
+            .all(|block| block.block_id != "truncated"),
+        "the small older prompt must not be turned into a truncation marker"
+    );
+    let tool_row = fit_message(&page, "m-tool");
+    assert_eq!(
+        fit_texts(tool_row),
+        vec![FIT_MARKER.to_string()],
+        "the heavy tool row absorbs the cut as an explicit marker"
+    );
+    assert_eq!(
+        fit_texts(fit_message(&page, "m-answer")),
+        vec!["final answer".to_string()],
+        "the newest answer stays intact"
+    );
+}
+
+/// rows that each save less than the floor can still fit a
+/// page collectively. The fallback must trim the oldest rows as a group before
+/// reporting PayloadTooLarge, never dropping rows or blanking the newest answer.
+#[test]
+fn fit_history_page_trims_multiple_sub_floor_rows_collectively_before_failing() {
+    const MAX_BYTES: usize = 32 * 1024;
+    const ROWS: usize = 36;
+    let minimum_saving = (MAX_BYTES / 32).clamp(2, 1024);
+    let text_for = |index: usize| {
+        let tag = format!("ROW-{index:02}-");
+        format!("{tag}{}", "z".repeat(1000 - tag.len()))
+    };
+    let mut changes: Vec<_> = (0..ROWS)
+        .map(|index| {
+            fit_text_change(
+                &format!("m-{index:02}"),
+                whalerein_proto::MessageRole::User,
+                &text_for(index),
+            )
+        })
+        .collect();
+    changes.push(fit_text_change(
+        "m-answer",
+        whalerein_proto::MessageRole::Assistant,
+        "final answer after thirty-six small rows",
+    ));
+    let mut page = fit_page(changes);
+    let original_len = page.batch.as_ref().unwrap().encoded_len();
+    assert!(original_len > MAX_BYTES);
+    // Each individual row's marker-only saving is below the floor: the old
+    // algorithm refused every one and failed the page.
+    let mut probe = page.clone();
+    let first = &mut probe.batch.as_mut().unwrap().changes[0]
+        .message
+        .as_mut()
+        .unwrap()
+        .blocks;
+    first.clear();
+    first.push(whalerein_proto::ContentBlock {
+        block_id: "truncated".into(),
+        content: Some(whalerein_proto::content_block::Content::Text(
+            whalerein_proto::TextContent {
+                text: FIT_MARKER.into(),
+            },
+        )),
+    });
+    let saving = original_len - probe.batch.as_ref().unwrap().encoded_len();
+    assert!(
+        saving < minimum_saving,
+        "test setup: one row must save {saving} < floor {minimum_saving} for the collective-fallback case"
+    );
+    assert!(
+        saving.saturating_mul(ROWS) >= original_len - MAX_BYTES,
+        "test setup: the rows collectively have enough reduction to fit"
+    );
+
+    let too_large = super::fit_history_page(&mut page, MAX_BYTES);
+    let batch = page.batch.as_ref().unwrap();
+    assert!(
+        !too_large,
+        "several sub-floor trims together must fit the page instead of returning PayloadTooLarge"
+    );
+    assert!(
+        batch.encoded_len() <= MAX_BYTES,
+        "the fitted page must respect max_bytes, got {} > {MAX_BYTES}",
+        batch.encoded_len()
+    );
+    assert_eq!(batch.changes.len(), ROWS + 1, "rows are never dropped");
+    let trimmed: Vec<usize> = (0..ROWS)
+        .filter(|&index| {
+            let row = fit_message(&page, &format!("m-{index:02}"));
+            row.blocks.iter().any(|block| block.block_id == "truncated")
+        })
+        .collect();
+    assert!(
+        trimmed.len() >= 2,
+        "the collective fallback must trim multiple sub-floor rows, got {trimmed:?}"
+    );
+    let prefix: Vec<usize> = (0..trimmed.len()).collect();
+    assert_eq!(
+        trimmed, prefix,
+        "only the oldest rows are trimmed; newer small rows stay intact"
+    );
+    for index in 0..ROWS {
+        let row = fit_message(&page, &format!("m-{index:02}"));
+        if index < trimmed.len() {
+            assert_eq!(
+                fit_texts(row),
+                vec![FIT_MARKER.to_string()],
+                "trimmed row {index} carries only the explicit truncation marker"
+            );
+            assert!(
+                row.blocks.iter().all(|block| block.block_id == "truncated"),
+                "trimmed row {index} must not keep partial blocks"
+            );
+        } else {
+            assert_eq!(
+                fit_texts(row),
+                vec![text_for(index)],
+                "row {index} is newer than the trimmed prefix and must stay intact"
+            );
+        }
+    }
+    assert_eq!(
+        fit_texts(fit_message(&page, "m-answer")),
+        vec!["final answer after thirty-six small rows".to_string()],
+        "the newest answer must never be blanked or trimmed when older rows suffice"
+    );
+}
+
+/// when even the most aggressive marker-only trims cannot
+/// fit, the function reports true (PayloadTooLarge) but still keeps every row
+/// and never leaves a message with zero blocks.
+#[test]
+fn fit_history_page_reports_an_impossible_budget_without_dropping_or_blanking_rows() {
+    let mut page = fit_page(vec![
+        fit_text_change("m-prompt", whalerein_proto::MessageRole::User, "the prompt"),
+        fit_tool_change("m-tool", &"x".repeat(8 * 1024)),
+        fit_text_change(
+            "m-answer",
+            whalerein_proto::MessageRole::Assistant,
+            "final answer",
+        ),
+    ]);
+    let too_large = super::fit_history_page(&mut page, 64);
+    assert!(
+        too_large,
+        "a budget below the marker-only page size must report PayloadTooLarge"
+    );
+    let batch = page.batch.as_ref().unwrap();
+    assert_eq!(
+        batch.changes.len(),
+        3,
+        "an impossible budget still never drops rows"
+    );
+    for change in &batch.changes {
+        let message = change.message.as_ref().expect("rows keep their messages");
+        assert!(
+            !message.blocks.is_empty(),
+            "no row may be silently blanked, including the newest answer"
+        );
+    }
+    let answer = fit_message(&page, "m-answer");
+    assert!(
+        fit_texts(answer) == vec![FIT_MARKER.to_string()]
+            || fit_texts(answer) == vec!["final answer".to_string()],
+        "the newest answer is either kept or explicitly marked, never blank: {:?}",
+        fit_texts(answer)
+    );
 }
 
 #[tokio::test]

@@ -17,13 +17,19 @@ struct RemoteFileBrowserView: View {
     var isRefreshing: Bool = false
     var loadMoreErrorKey: L10nKey? = nil
     var allowEmptyConfirm: Bool = false
+    /// True from the first confirm tap until the sheet is dismissed, so a
+    /// second activation cannot dispatch another ApplySelection against the
+    /// browser the first one closed.
+    var isApplying: Bool = false
     @Binding var searchText: String
     @Binding var filter: RemoteBrowserFilter
     @Binding var selectedPaths: Set<String>
     let onSelectAnchor: (RemoteBrowserAnchor) -> Void
     let onNavigatePath: (String) -> Void
     var onApplyOfflinePath: ((String) -> Void)? = nil
-    let onCreateFolder: ((String) -> Void)?
+    /// Reportable folder-create action: `nil` on success, localized failure
+    /// copy when Core or the Host refused it.
+    let onCreateFolder: ((String) async -> String?)?
     var onRefresh: (() async -> Void)? = nil
     var onLoadMore: (() -> Void)? = nil
     let onConfirm: () -> Void
@@ -31,8 +37,7 @@ struct RemoteFileBrowserView: View {
 
     @State private var showsManualPath = false
     @State private var manualPathDraft = ""
-    @State private var showsNewFolder = false
-    @State private var newFolderDraft = ""
+    @State private var folderCreation = RemoteFolderCreationModel()
     @State private var showHiddenFiles = false
     @FocusState private var focusedField: RemoteBrowserFocusField?
 
@@ -49,6 +54,11 @@ struct RemoteFileBrowserView: View {
         case .offline, .failed: return true
         default: return false
         }
+    }
+
+    /// Clears folder-create feedback stamped for another directory/anchor.
+    private var navigationKey: String {
+        "\(selectedAnchor)\u{1F}\(breadcrumbs.last?.fullPath ?? "")"
     }
 
     private var displayedEntries: [RemoteBrowserEntry] {
@@ -99,8 +109,7 @@ struct RemoteFileBrowserView: View {
                 selectedPaths: $selectedPaths,
                 showsManualPath: $showsManualPath,
                 manualPathDraft: $manualPathDraft,
-                showsNewFolder: $showsNewFolder,
-                newFolderDraft: $newFolderDraft,
+                folderCreation: folderCreation,
                 focusedField: $focusedField,
                 onSelectAnchor: onSelectAnchor,
                 onNavigatePath: onNavigatePath,
@@ -133,9 +142,12 @@ struct RemoteFileBrowserView: View {
                     onConfirm()
                 }
                 .fontWeight(.semibold)
-                .disabled(!canConfirm)
+                .disabled(!canConfirm || isApplying)
                 .accessibilityIdentifier("remoteBrowser.confirm")
             }
+        }
+        .onChange(of: navigationKey) { _, _ in
+            folderCreation.navigationDidChange()
         }
     }
 

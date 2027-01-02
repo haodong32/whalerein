@@ -47,9 +47,9 @@ pub use lock::StateLock;
 pub use registry::{RegisteredInstance, Registry};
 pub use router::{
     Catalog, CatalogInstance, CatalogSelection, DiscoveredSource, Hub, HubConfig, InventoryRefresh,
-    OperationPayload, OperationReceipt, OperationTarget, OwnerAgentIncarnation, ReceiptState,
-    RoutedApproval, RoutedEvent, RoutedOperation, RoutedQuestion, ServiceStatus, SessionList,
-    VisibleSession, WatchHandle,
+    JournalLookup, OperationPayload, OperationReceipt, OperationTarget, OwnerAgentIncarnation,
+    ReceiptState, RoutedApproval, RoutedEvent, RoutedOperation, RoutedQuestion, ServiceStatus,
+    SessionList, VisibleSession, WatchHandle,
 };
 pub use store::{Availability, JournalState, Store, StoreError};
 #[cfg(any(test, feature = "test-support"))]

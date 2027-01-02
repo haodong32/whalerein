@@ -7,7 +7,30 @@ import { test } from 'node:test'
 import plugin from '../src/index.js'
 import { PLUGIN_ID } from '../src/constants.js'
 import { createAppServer } from '../src/server.js'
-import { createFakeOpenCode, createFixture } from './fake-opencode.js'
+import { createFakeOpenCode, createFixture, createTransportClient } from './fake-opencode.js'
+
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+async function waitFor(predicate, label, timeoutMs = 750) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    if (await predicate()) return
+    if (Date.now() >= deadline) assert.fail(`timed out waiting for ${label}`)
+    await delay(5)
+  }
+}
+
+function pagedSessionRow(directory, index) {
+  return {
+    id: `ses_p${index}`,
+    projectID: 'proj_fake',
+    title: `Page ${index}`,
+    cost: 0,
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    time: { created: 1, updated: 1000 - index },
+    location: { directory },
+  }
+}
 
 function connectRpc(socketPath) {
   return new Promise((resolve, reject) => {
@@ -181,5 +204,286 @@ test('replaces stale singleton host when plugin module generation changes on hot
   } finally {
     await dispose()
     await rm(runDir, { recursive: true, force: true })
+  }
+})
+
+test('session.list reports an incomplete inventory when one workspace fails and keeps healthy rows', async () => {
+  const fixture = await createFixture()
+  const ws2Dir = join(fixture.root, 'project-2')
+  await mkdir(ws2Dir, { recursive: true })
+  const dirB = await realpath(ws2Dir)
+  const workspaceA = createFakeOpenCode({
+    directory: fixture.directory,
+    configDir: fixture.configDir,
+    sessions: [{ id: 'ses_a', title: 'Alpha', time: { created: 1, updated: 5 }, location: { directory: fixture.directory } }],
+  })
+  const workspaceB = createFakeOpenCode({
+    directory: dirB,
+    configDir: fixture.configDir,
+    sessions: [{ id: 'ses_b', title: 'Beta', time: { created: 1, updated: 4 }, location: { directory: dirB } }],
+  })
+  workspaceB.state.errors['session.list'] = Object.assign(new Error('native workspace temporarily unavailable'), { status: 503 })
+  const server = await createAppServer({
+    ctx: workspaceA.ctx,
+    options: { transport: false, subscribeEvents: false, env: { XDG_CONFIG_HOME: join(fixture.root, 'config') } },
+  })
+  const detachB = await server.addWorkspace(workspaceB.ctx)
+  try {
+    const partial = await server.methods['session.list']({})
+    assert.equal(partial.complete, false, 'a failed workspace must not be reported as a complete inventory')
+    assert.deepEqual(partial.items.map(item => item.session_id), ['ses_a'], 'the healthy workspace still contributes rows')
+
+    delete workspaceB.state.errors['session.list']
+    const refreshed = await server.methods['session.list']({})
+    assert.equal(refreshed.complete, true)
+    assert.deepEqual(refreshed.items.map(item => item.session_id).sort(), ['ses_a', 'ses_b'])
+  } finally {
+    detachB()
+    await server.close()
+  }
+})
+
+test('session.list follows more than twenty native pages to a complete inventory', async () => {
+  const fixture = await createFixture()
+  const fake = createFakeOpenCode({ directory: fixture.directory, configDir: fixture.configDir })
+  let calls = 0
+  fake.ctx.session.list = async ({ cursor } = {}) => {
+    calls += 1
+    const index = cursor === undefined ? 0 : Number(cursor)
+    return {
+      data: [pagedSessionRow(fixture.directory, index)],
+      cursor: { next: index === 20 ? null : String(index + 1) },
+    }
+  }
+  const server = await createAppServer({
+    ctx: fake.ctx,
+    options: { transport: false, subscribeEvents: false, env: { XDG_CONFIG_HOME: join(fixture.root, 'config') } },
+  })
+  try {
+    const listed = await server.methods['session.list']({ limit: 500 })
+    assert.equal(listed.items.length, 21)
+    assert.ok(listed.items.some(item => item.session_id === 'ses_p20'), 'the session on the 21st native page is reported')
+    assert.equal(listed.complete, true)
+    assert.equal(calls, 21)
+  } finally {
+    await server.close()
+  }
+})
+
+test('session.list marks an unbounded native cursor chain incomplete at the pagination safety cap', async () => {
+  const fixture = await createFixture()
+  const fake = createFakeOpenCode({ directory: fixture.directory, configDir: fixture.configDir })
+  let calls = 0
+  fake.ctx.session.list = async ({ cursor } = {}) => {
+    calls += 1
+    const index = cursor === undefined ? 0 : Number(cursor)
+    return {
+      data: [pagedSessionRow(fixture.directory, index)],
+      cursor: { next: String(index + 1) },
+    }
+  }
+  const server = await createAppServer({
+    ctx: fake.ctx,
+    options: { transport: false, subscribeEvents: false, env: { XDG_CONFIG_HOME: join(fixture.root, 'config') } },
+  })
+  try {
+    const listed = await server.methods['session.list']({ limit: 500 })
+    assert.equal(listed.complete, false, 'an inventory truncated by the pagination cap must not claim completeness')
+    assert.ok(listed.items.length > 20, `pagination should continue past the old 20-page cap (got ${listed.items.length})`)
+    assert.ok(calls > 20, 'native pages beyond the old cap were read')
+  } finally {
+    await server.close()
+  }
+})
+
+test('event pump resubscribes after a transient subscribe failure and delivers later events', async () => {
+  const fixture = await createFixture()
+  const fake = createFakeOpenCode({
+    directory: fixture.directory,
+    configDir: fixture.configDir,
+    sessions: [{ id: 'ses_1', title: 'One', time: { created: 1, updated: 2 }, location: { directory: fixture.directory } }],
+  })
+  const originalSubscribe = fake.ctx.event.subscribe
+  let subscribeCalls = 0
+  fake.ctx.event.subscribe = async () => {
+    subscribeCalls += 1
+    if (subscribeCalls === 1) throw new Error('event stream temporarily unavailable')
+    return originalSubscribe.call(fake.ctx.event)
+  }
+  const server = await createAppServer({
+    ctx: fake.ctx,
+    options: {
+      transport: false,
+      subscribeEvents: true,
+      pumpRetryDelayMs: 5,
+      pumpMaxRetryDelayMs: 20,
+      env: { XDG_CONFIG_HOME: join(fixture.root, 'config') },
+    },
+  })
+  const client = createTransportClient()
+  try {
+    const watched = await server.methods['session.watch']({ session_id: 'ses_1' }, client)
+    await waitFor(() => subscribeCalls >= 2, 'event pump to resubscribe after a transient subscribe failure')
+    fake.pushEvent({
+      id: 'ev_pump_recovered',
+      type: 'session.execution.started',
+      location: { directory: fixture.directory },
+      data: { sessionID: 'ses_1' },
+    })
+    await waitFor(
+      () => client.notifications.some(entry => entry.method === 'run_phase' && entry.params.running === true),
+      'run_phase after the event pump resubscribed',
+    )
+    const gaps = client.notifications.filter(
+      entry => entry.method === 'session.gap' && entry.params.watch_id === watched.watch_id,
+    )
+    assert.ok(gaps.length >= 1, 'an open watch is told to resynchronize after the stream was re-established')
+    assert.ok(['native_watch_unavailable', 'native_watch_closed'].includes(gaps[0].params.reason))
+  } finally {
+    await server.close()
+  }
+})
+
+test('event pump recovers from a mid-stream iterator error, emits a gap, and reconciles approvals', async () => {
+  const fixture = await createFixture()
+  const fake = createFakeOpenCode({
+    directory: fixture.directory,
+    configDir: fixture.configDir,
+    sessions: [{ id: 'ses_1', title: 'One', time: { created: 1, updated: 2 }, location: { directory: fixture.directory } }],
+  })
+  fake.state.permissions.set('ses_1', [{
+    id: 'per_1',
+    sessionID: 'ses_1',
+    action: 'bash',
+    resources: ['echo hi'],
+    source: { type: 'tool', messageID: 'msg_a1', id: 'call_1' },
+  }])
+  const originalSubscribe = fake.ctx.event.subscribe
+  let subscribeCalls = 0
+  let failFirst
+  let markEntered
+  const firstEntered = new Promise(resolve => { markEntered = resolve })
+  const firstBroken = new Promise((_, reject) => { failFirst = reject })
+  fake.ctx.event.subscribe = async () => {
+    subscribeCalls += 1
+    if (subscribeCalls === 1) {
+      return {
+        [Symbol.asyncIterator]() {
+          return {
+            next() {
+              markEntered()
+              return firstBroken
+            },
+            return() {
+              return Promise.resolve({ value: undefined, done: true })
+            },
+          }
+        },
+      }
+    }
+    return originalSubscribe.call(fake.ctx.event)
+  }
+  const server = await createAppServer({
+    ctx: fake.ctx,
+    options: {
+      transport: false,
+      subscribeEvents: true,
+      pumpRetryDelayMs: 5,
+      pumpMaxRetryDelayMs: 20,
+      env: { XDG_CONFIG_HOME: join(fixture.root, 'config') },
+    },
+  })
+  const client = createTransportClient()
+  try {
+    const watched = await server.methods['session.watch']({ session_id: 'ses_1' }, client)
+    await firstEntered
+    assert.equal(server.methods['approval.list']({ session_id: 'ses_1' }).items.length, 1)
+    assert.deepEqual((await server.methods['session.wait_state']({ session_id: 'ses_1' })).state.pending_input, ['approval'])
+
+    // Native resolves the permission while the pump's stream is broken, and no
+    // permission.replied event is ever delivered.
+    fake.state.permissions.set('ses_1', [])
+    failFirst(new Error('event stream interrupted'))
+
+    await waitFor(() => subscribeCalls >= 2, 'event pump to resubscribe after an iterator error')
+    await waitFor(
+      () => client.notifications.some(entry => entry.method === 'session.gap' && entry.params.watch_id === watched.watch_id),
+      'session.gap for the open watch after reconnecting',
+    )
+    await waitFor(
+      () => server.methods['approval.list']({ session_id: 'ses_1' }).items.length === 0,
+      'stale approval to retire after reconnect hydration',
+    )
+    assert.deepEqual((await server.methods['session.wait_state']({ session_id: 'ses_1' })).state.pending_input, [])
+
+    fake.pushEvent({
+      id: 'ev_after_midstream_error',
+      type: 'session.execution.started',
+      location: { directory: fixture.directory },
+      data: { sessionID: 'ses_1' },
+    })
+    await waitFor(
+      () => client.notifications.some(entry => entry.method === 'run_phase' && entry.params.running === true),
+      'run_phase after mid-stream recovery',
+    )
+  } finally {
+    await server.close()
+  }
+})
+
+test('event pump does not resubscribe after workspace detach or server close', async () => {
+  const fixture = await createFixture()
+  const fake = createFakeOpenCode({ directory: fixture.directory, configDir: fixture.configDir })
+  const originalSubscribe = fake.ctx.event.subscribe
+  let calls = 0
+  fake.ctx.event.subscribe = async () => {
+    calls += 1
+    return originalSubscribe.call(fake.ctx.event)
+  }
+  const server = await createAppServer({
+    ctx: fake.ctx,
+    options: {
+      transport: false,
+      subscribeEvents: true,
+      pumpRetryDelayMs: 5,
+      pumpMaxRetryDelayMs: 20,
+      env: { XDG_CONFIG_HOME: join(fixture.root, 'config') },
+    },
+  })
+  try {
+    await waitFor(() => calls >= 1, 'initial event subscription')
+    server.initialDetach()
+    await delay(60)
+    assert.equal(calls, 1, 'detaching a workspace stops its pump without resubscribing')
+  } finally {
+    await server.close()
+  }
+
+  const failingFixture = await createFixture()
+  const failingFake = createFakeOpenCode({ directory: failingFixture.directory, configDir: failingFixture.configDir })
+  let failedCalls = 0
+  failingFake.ctx.event.subscribe = async () => {
+    failedCalls += 1
+    throw new Error('event stream down')
+  }
+  const failingServer = await createAppServer({
+    ctx: failingFake.ctx,
+    options: {
+      transport: false,
+      subscribeEvents: true,
+      pumpRetryDelayMs: 60,
+      pumpMaxRetryDelayMs: 60,
+      env: { XDG_CONFIG_HOME: join(failingFixture.root, 'config') },
+    },
+  })
+  try {
+    await waitFor(() => failedCalls >= 2, 'event pump to retry a failing subscription')
+    await delay(10)
+    await failingServer.close()
+    const afterClose = failedCalls
+    await delay(120)
+    assert.equal(failedCalls, afterClose, 'closing while the pump is backing off cancels the pending retry')
+  } finally {
+    await failingServer.close()
   }
 })

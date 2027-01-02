@@ -756,7 +756,10 @@ pub(crate) struct ThreadStatusChangedParams {
 pub(crate) struct ThreadNameUpdatedParams {
     #[serde(default)]
     pub thread_id: String,
-    #[serde(default)]
+    /// `codex-cli 0.180` emits `threadName`; `name` is the legacy 0.130-era
+    /// spelling kept as an alias so live renames from either release update
+    /// the cached title.
+    #[serde(default, alias = "threadName")]
     pub name: Option<String>,
 }
 
@@ -800,8 +803,35 @@ pub(crate) struct AgentMessageDeltaParams {
 pub(crate) struct ErrorNotificationParams {
     #[serde(default)]
     pub thread_id: Option<String>,
+    /// Legacy top-level message spelling; current servers nest it under
+    /// `error.message` and emit no top-level `message`.
     #[serde(default)]
     pub message: Option<String>,
+    /// Current `ErrorNotification` fields: `willRetry: true` marks a transient
+    /// error the native turn retries itself. Absent on legacy payloads, which
+    /// therefore keep the terminal-error behavior.
+    #[serde(default)]
+    pub will_retry: bool,
+    #[serde(default)]
+    pub error: Option<ErrorNotificationError>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ErrorNotificationError {
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+impl ErrorNotificationParams {
+    /// Native error text: the current nested `error.message`, falling back to
+    /// the legacy top-level `message`.
+    pub(crate) fn detail(&self) -> Option<&str> {
+        self.error
+            .as_ref()
+            .and_then(|error| error.message.as_deref())
+            .or(self.message.as_deref())
+    }
 }
 
 /// Parse a JSON-RPC-like frame. The pinned schema has no `jsonrpc` member; a
@@ -1371,5 +1401,35 @@ mod tests {
         let unknown: NativeItem =
             serde_json::from_value(json!({"type": "someFutureItem", "id": "x"})).unwrap();
         assert!(matches!(unknown, NativeItem::Other));
+    }
+
+    /// `codex-cli 0.180` emits `threadName` on `thread/name/updated`; the
+    /// pinned 0.130-era payload used `name`. Both spellings must decode.
+    #[test]
+    fn thread_name_updated_accepts_current_thread_name_and_legacy_name() {
+        let current: ThreadNameUpdatedParams = serde_json::from_value(json!({
+            "threadId": "thr-1",
+            "threadName": "Renamed thread",
+        }))
+        .unwrap();
+        assert_eq!(current.thread_id, "thr-1");
+        assert_eq!(current.name.as_deref(), Some("Renamed thread"));
+
+        let legacy: ThreadNameUpdatedParams = serde_json::from_value(json!({
+            "threadId": "thr-1",
+            "name": "Legacy renamed thread",
+        }))
+        .unwrap();
+        assert_eq!(legacy.thread_id, "thr-1");
+        assert_eq!(legacy.name.as_deref(), Some("Legacy renamed thread"));
+
+        // `threadName` is nullable in the current schema; null means no
+        // presentable name, not a parse failure.
+        let cleared: ThreadNameUpdatedParams = serde_json::from_value(json!({
+            "threadId": "thr-1",
+            "threadName": null,
+        }))
+        .unwrap();
+        assert!(cleared.name.is_none());
     }
 }

@@ -246,6 +246,8 @@ export interface OwnerPairingRequest {
 }
 
 export interface OwnerSnapshot {
+  /** The canonical runtime projection built for this same owner read. */
+  runtime: RuntimeSnapshot;
   clients: OwnerClient[];
   pairedDevices: OwnerPairedDevice[];
   pairingRequests: OwnerPairingRequest[];

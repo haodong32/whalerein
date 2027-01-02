@@ -2,7 +2,8 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::Serialize;
@@ -31,6 +32,11 @@ pub struct AppServerConfig {
     pub bundle_cache: Option<PathBuf>,
     pub bundle_dir: PathBuf,
     pub product_bin: String,
+    /// Wall-clock deadline for one product plugin-manager command (`add` or
+    /// `remove`). A running command that exceeds it is terminated with its
+    /// whole process group and reported as a failed install instead of
+    /// leaving the Settings action stuck in `Working…`.
+    pub command_timeout: Duration,
 }
 
 impl AppServerConfig {
@@ -41,6 +47,7 @@ impl AppServerConfig {
             bundle_cache: None,
             bundle_dir: bundle_dir.into(),
             product_bin: spec.executable.into(),
+            command_timeout: DEFAULT_COMMAND_TIMEOUT,
         }
     }
 
@@ -53,7 +60,20 @@ impl AppServerConfig {
         self.product_bin = bin.into();
         self
     }
+
+    /// Override the plugin-manager command deadline. Production keeps the
+    /// generous default; tests use a short deadline to prove bounded failure.
+    pub fn with_command_timeout(mut self, timeout: Duration) -> Self {
+        self.command_timeout = timeout;
+        self
+    }
 }
+
+/// Default deadline for one plugin-manager command. Package managers can
+/// legitimately spend tens of seconds resolving or fetching, so the default is
+/// generous; it only needs to be finite so a wedged child cannot hang the
+/// Settings action and the installation lock forever.
+pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -79,11 +99,48 @@ pub struct AppServerHealth {
     pub repairable: bool,
 }
 
+/// A discovered candidate's identity for matching the immediately following
+/// list enrichment against the pass that just handshook the live sockets.
+#[derive(Clone, PartialEq, Eq)]
+struct CandidateIdentity {
+    agent_key: String,
+    registration_key: String,
+    endpoint_fingerprint: String,
+    endpoint_descriptor: String,
+    locator: Option<String>,
+}
+
+impl CandidateIdentity {
+    fn of(candidate: &AgentCandidate) -> Self {
+        Self {
+            agent_key: candidate.agent_key.clone(),
+            registration_key: candidate.registration_key.clone(),
+            endpoint_fingerprint: candidate.endpoint.fingerprint.clone(),
+            endpoint_descriptor: candidate.endpoint.descriptor.clone(),
+            locator: candidate.locator.clone(),
+        }
+    }
+}
+
+/// One completed discovery pass, kept just long enough for the list
+/// enrichment that follows it in the same `source_views` read.
+struct DiscoveredActive {
+    candidates: Vec<CandidateIdentity>,
+    active: Vec<Instance>,
+    at: Instant,
+}
+
+/// How long a discovery pass may feed list enrichment. `source_views` calls
+/// `discover()` and then `app_server_healths()` immediately; a later health
+/// read must probe freshly, and the cached pass is single-use.
+const DISCOVERY_REUSE_WINDOW: Duration = Duration::from_secs(1);
+
 pub struct AppServerAdapter {
     config: AppServerConfig,
     home: PathBuf,
     runtime: Option<PathBuf>,
     install_lock: tokio::sync::Mutex<()>,
+    discovered_active: Mutex<Option<DiscoveredActive>>,
 }
 
 impl AppServerAdapter {
@@ -107,6 +164,7 @@ impl AppServerAdapter {
             home,
             runtime,
             install_lock: tokio::sync::Mutex::new(()),
+            discovered_active: Mutex::new(None),
         })
     }
 
@@ -157,7 +215,10 @@ impl AppServerAdapter {
             self.config.bundle_dir.clone(),
             self.config.bundle_cache.clone(),
             self.config.product_bin.clone(),
-            Arc::new(ProcessRunner::new(self.config.spec)),
+            Arc::new(ProcessRunner::new(
+                self.config.spec,
+                self.config.command_timeout,
+            )),
         )
     }
 
@@ -244,16 +305,29 @@ impl AppServerAdapter {
                     }
                 }
             };
-            let current: Vec<_> = active
+            let legacy_present = previous_plugin_installed(spec, &profile_path);
+            let bundled = (spec.bundle_version)();
+            // Removing the legacy package from disk cannot unload a hook from
+            // an existing process, and installing an update/repair replaces
+            // the plugin files while a live process may still run the old
+            // version. Fence every incarnation that must not serve after this
+            // install before touching the profile. Current-version processes
+            // are left unfenced so a healthy or current live profile is not
+            // marked for restart by a no-op install.
+            let fenced: Vec<&str> = active
                 .iter()
                 .filter(|instance| instance.hello.profile_dir == profile_path)
+                .filter(|instance| legacy_present || !live_current(instance, bundled))
                 .map(|instance| instance.hello.incarnation_id.as_str())
                 .collect();
-            // Removing the legacy package from disk cannot unload a hook from
-            // an existing process. Fence the exact incarnations before removal.
-            if !current.is_empty()
-                && previous_plugin_installed(self.config.spec, &profile_path)
-                && self.require_restart(&profile_path, &current).is_err()
+            // The marker is mandatory for legacy removal (the running hook
+            // cannot be proven unloaded otherwise). For a stale running version
+            // the attachment deny above is already a version-based fence, so a
+            // missing bundle cache does not block the repair.
+            let marker_expected = legacy_present || self.restart_marker(&profile_path).is_some();
+            if !fenced.is_empty()
+                && marker_expected
+                && self.require_restart(&profile_path, &fenced).is_err()
             {
                 return InstallOutcome::Failed {
                     detail: format!(
@@ -330,13 +404,57 @@ impl AppServerAdapter {
         &self,
         candidates: &[&AgentCandidate],
     ) -> Option<Vec<Option<AppServerHealth>>> {
-        let active = self.active().await.ok()?;
+        // `source_views` has just probed every live socket in `discover()`;
+        // reuse that single-use pass for the list enrichment instead of
+        // connecting and handshaking each socket a second time. A health read
+        // with different candidates, or after the reuse window, probes freshly.
+        let active = match self.take_recent_discovery(candidates) {
+            Some(active) => active,
+            None => self.active().await.ok()?,
+        };
         Some(
             candidates
                 .iter()
                 .map(|candidate| self.health_from_active(candidate, &active))
                 .collect(),
         )
+    }
+
+    /// Remember the live instances probed by `discover()` so the list
+    /// enrichment that immediately follows can reuse them.
+    fn remember_discovery(&self, candidates: &[AgentCandidate], active: Vec<Instance>) {
+        *self
+            .discovered_active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(DiscoveredActive {
+            candidates: candidates.iter().map(CandidateIdentity::of).collect(),
+            active,
+            at: Instant::now(),
+        });
+    }
+
+    /// Take the discovery pass for this exact candidate set when it is fresh
+    /// and unconsumed. The pass is consumed so later health reads re-probe.
+    fn take_recent_discovery(&self, candidates: &[&AgentCandidate]) -> Option<Vec<Instance>> {
+        if candidates.is_empty() {
+            return None;
+        }
+        let mut guard = self
+            .discovered_active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let reusable = guard.as_ref().is_some_and(|discovered| {
+            discovered.at.elapsed() <= DISCOVERY_REUSE_WINDOW
+                && candidates.iter().all(|candidate| {
+                    let identity = CandidateIdentity::of(candidate);
+                    discovered.candidates.contains(&identity)
+                })
+        });
+        if reusable {
+            guard.take().map(|discovered| discovered.active)
+        } else {
+            None
+        }
     }
 
     fn health_from_active(
@@ -358,7 +476,12 @@ impl AppServerAdapter {
         let spec = self.config.spec;
         let display = spec.display_name;
         let profile = Path::new(candidate.locator.as_deref()?);
+        let bundled = (spec.bundle_version)();
         let installed = installed_app_server(spec, profile);
+        // The installed package is current only when its manifest names this
+        // bundled package version (protocol compatibility is part of the same
+        // check). Mirrors `current` in `file_health_from_active`.
+        let current = installed.as_ref().is_some_and(|item| item.compatible);
         let matching: Vec<_> = active
             .iter()
             .filter(|instance| {
@@ -388,17 +511,34 @@ impl AppServerAdapter {
         } else if running
             .is_some_and(|instance| self.restart_required(profile, &instance.hello.incarnation_id))
         {
-            (AppServerState::Restart, None, false)
-        } else if running.is_some_and(|instance| instance.hello.supports(spec.ready_capability)) {
-            (AppServerState::Ready, None, false)
-        } else if running.is_some() {
-            (
-                AppServerState::Unhealthy,
-                Some(format!(
-                    "The {display} App Server does not expose session inventory."
-                )),
-                false,
-            )
+            // The live process is fenced after an install/repair; tell the
+            // owner to restart it instead of leaving only the generic state.
+            (AppServerState::Restart, restart_detail(display), false)
+        } else if let Some(instance) = running {
+            // A live process is ready only when it can serve inventory and it
+            // actually runs the bundled plugin version. The plugin reports its
+            // package version as `server_version`; an old running incarnation
+            // must be updated (stale install) or restarted (current install,
+            // old process), exactly like the single-file health path.
+            if !instance.hello.supports(spec.ready_capability) {
+                (
+                    AppServerState::Unhealthy,
+                    Some(format!(
+                        "The {display} App Server does not expose session inventory."
+                    )),
+                    false,
+                )
+            } else if !current {
+                (
+                    AppServerState::Update,
+                    update_detail(display, bundled),
+                    true,
+                )
+            } else if !live_current(instance, bundled) {
+                (AppServerState::Restart, restart_detail(display), false)
+            } else {
+                (AppServerState::Ready, None, false)
+            }
         } else if let Some(installed) = &installed {
             if installed.version.is_none() {
                 (
@@ -418,7 +558,7 @@ impl AppServerAdapter {
         };
         Some(AppServerHealth {
             state,
-            bundled_version: (spec.bundle_version)(),
+            bundled_version: bundled,
             installed_version: installed.and_then(|item| item.version),
             running_version: running.map(|instance| instance.hello.server_version.clone()),
             detail,
@@ -614,9 +754,13 @@ impl AppServerAdapter {
     fn runtime_candidate(&self, instance: &Instance) -> AgentCandidate {
         let spec = self.config.spec;
         let hello = &instance.hello;
+        // A live process that predates the bundled plugin (or a current
+        // install, for single-file products) is fenced: it must be updated or
+        // restarted before Hub attaches it, even though it still answers.
         let denied = previous_plugin_installed(spec, &hello.profile_dir)
             || self.restart_required(&hello.profile_dir, &hello.incarnation_id)
-            || !hello.supports(spec.ready_capability);
+            || !hello.supports(spec.ready_capability)
+            || !live_current(instance, (spec.bundle_version)());
         // File-copy products install once per installation, so their candidate
         // locator is the product home rather than the served profile directory.
         let locator = match spec.install {
@@ -723,6 +867,7 @@ impl AgentAdapter for AppServerAdapter {
                 .cmp(&right.label)
                 .then(left.endpoint.fingerprint.cmp(&right.endpoint.fingerprint))
         });
+        self.remember_discovery(&candidates, active);
         Ok(candidates)
     }
 

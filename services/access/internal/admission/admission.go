@@ -199,7 +199,17 @@ func (s *Service) Authorize(ctx context.Context, hostID, deviceID string) (bool,
 		}
 		return false, fmt.Errorf("admission: load grant: %w", err)
 	}
-	if !grant.Active || s.denied(key) {
+	if !grant.Active {
+		// Absent or inactive authority is a cache miss, never a sticky denial:
+		// a later session admission or renewal must be able to authorize
+		// without waiting for TTL expiry or an explicit reconcile. Remove only
+		// this inactive observation so a concurrent Allow/Reconcile active
+		// entry is preserved.
+		s.invalidateInactive(key)
+		s.countDenied()
+		return false, nil
+	}
+	if s.denied(key) {
 		s.countDenied()
 		return false, nil
 	}
@@ -226,7 +236,15 @@ func (s *Service) Check(hostID, deviceID string) (allowed bool, known bool) {
 		s.startBackgroundLoad(key)
 		return false, false
 	}
-	allowed = grant.Active && !s.denied(key)
+	if !grant.Active {
+		// An inactive observation is not a known persistent denial. Treat it
+		// as a cache miss so a later live session is re-evaluated from the
+		// authoritative store instead of remaining denied until TTL.
+		s.invalidateInactive(key)
+		s.startBackgroundLoad(key)
+		return false, false
+	}
+	allowed = !s.denied(key)
 	if allowed {
 		if s.metrics != nil {
 			s.metrics.AdmissionHits.Inc()
@@ -245,8 +263,23 @@ func (s *Service) startBackgroundLoad(key Key) {
 	}
 	go func() {
 		defer func() { <-s.loadSemaphore }()
-		_, _ = s.cache.Get(context.Background(), key, otter.LoaderFunc[Key, Grant](s.loader))
+		grant, err := s.cache.Get(context.Background(), key, otter.LoaderFunc[Key, Grant](s.loader))
+		if err == nil && !grant.Active {
+			s.invalidateInactive(key)
+		}
 	}()
+}
+
+// invalidateInactive removes one inactive cached observation without touching
+// an active entry another goroutine may have installed concurrently through
+// Allow or Reconcile.
+func (s *Service) invalidateInactive(key Key) {
+	s.cache.Compute(key, func(old Grant, found bool) (Grant, otter.ComputeOp) {
+		if found && !old.Active {
+			return Grant{}, otter.InvalidateOp
+		}
+		return old, otter.CancelOp
+	})
 }
 
 func (s *Service) countDenied() {
@@ -361,6 +394,26 @@ func (s *Service) ReconcileHost(ctx context.Context, hostID string) error {
 		}
 		delete(s.denies, key)
 		s.cache.Set(key, grant)
+	}
+	// Cached keys of this Host that the authoritative snapshot no longer
+	// returns are stale observations (for example a session-only pair whose
+	// managed session expired or was revoked). Evict them so the next decision
+	// performs an authoritative load. Do not install a persistent denial from
+	// one snapshot: a legitimate session admission/renewal or a concurrent
+	// pairing Allow does not call ReconcileHost, so a sticky absence denial
+	// would over-deny unrevoked devices. Persistent denials remain owned by
+	// Deny/revocation, inactive grant rows and device fences.
+	var absent []Key
+	for key := range s.cache.Keys() {
+		if key.HostID != hostID {
+			continue
+		}
+		if _, present := hostGrants[key]; !present {
+			absent = append(absent, key)
+		}
+	}
+	for _, key := range absent {
+		s.cache.Invalidate(key)
 	}
 	s.mu.Unlock()
 

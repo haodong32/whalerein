@@ -388,3 +388,299 @@ struct CloudDirectoryProjectedPresenceTests {
         #expect(opened == ["host-authorized-stale"], "explicit authorized open is the retry path")
     }
 }
+
+/// Cloud directory reads are fenced per call. Core drops a superseded read's
+/// commit and still projects the newest outcome; the shell must mirror that so
+/// an older success cannot clear a newer failure banner, stop the newest
+/// spinner, or land a second time.
+@Suite("Cloud directory read fence")
+@MainActor
+struct CloudDirectoryReadFenceTests {
+    private func makeCloud(
+        hosts: [CloudDirectoryHostEntry]
+    ) async -> (cloud: CloudSignInModel, fake: ScriptedCloud) {
+        let fake = ScriptedCloud()
+        fake.account = CloudTestFixtures.account
+        fake.landingOverride = .showPicker
+        fake.hosts = hosts
+        let cloud = CloudTestFixtures.model(fake)
+        await cloud.restore()
+        return (cloud, fake)
+    }
+
+    @Test("a stale success after a newer failure keeps the error banner and stale state")
+    func staleSuccessAfterNewerFailureKeepsError() async throws {
+        let host = CloudTestFixtures.host(id: "host-a", access: "ready")
+        let (cloud, fake) = await makeCloud(hosts: [host])
+        #expect(cloud.directory.errorKey == nil)
+        #expect(cloud.directory.isFresh)
+        fake.hostsGateEnabled = true
+
+        let older = Task { await cloud.directory.loadDirectory() }
+        await fake.waitForHostsRequest(2)
+        let newer = Task { await cloud.directory.loadDirectory() }
+        await fake.waitForHostsRequest(3)
+        #expect(cloud.directory.isRefreshing)
+
+        // Newer read B fails first: Core records the directory failure and
+        // clears freshness while keeping the retained rows visible.
+        fake.releaseHosts(1, with: .failure(ShellError(.timeout)))
+        await newer.value
+        let failureKey = try #require(cloud.directory.errorKey)
+        #expect(
+            cloud.errorCode == .timeout,
+            "the newer failure is recorded as the local dispatch error"
+        )
+        #expect(!cloud.directory.isFresh)
+        #expect(cloud.directory.state.hosts.map(\.hostId) == ["host-a"])
+        #expect(!cloud.directory.isRefreshing)
+        #expect(
+            CloudHostSwitcherPresentation(cloud: cloud, pairedHostIds: []).feedback?.errorCode
+                == .timeout
+        )
+
+        // Older read A now completes successfully; Core drops the stale data
+        // and keeps the failure/freshness projection.
+        fake.releaseHosts(0, with: .success([host]))
+        await older.value
+
+        #expect(
+            cloud.directory.errorKey == failureKey,
+            "a stale success must not clear the newer failure banner"
+        )
+        // the local dispatch error is owned by the newer failure. Core
+        // keeps its scoped failure for the retained rows either way, so only
+        // this local value proves the shell's success fence (not Core's
+        // fallback) kept the banner truthful.
+        #expect(
+            cloud.errorCode == .timeout,
+            "a stale success must not clear the local dispatch error owned by the newer failure"
+        )
+        #expect(
+            !cloud.directory.isFresh,
+            "retained rows stay stale until the newest read succeeds"
+        )
+        #expect(cloud.directory.state.hosts.map(\.hostId) == ["host-a"])
+        #expect(!cloud.directory.isRefreshing)
+        #expect(
+            CloudHostSwitcherPresentation(cloud: cloud, pairedHostIds: []).feedback?.errorCode
+                == .timeout
+        )
+    }
+
+    @Test("an older completion cannot stop the newest refresh spinner")
+    func olderCompletionKeepsNewestRefreshing() async throws {
+        let host = CloudTestFixtures.host(id: "host-a", access: "ready")
+        let (cloud, fake) = await makeCloud(hosts: [host])
+        fake.hostsGateEnabled = true
+
+        let older = Task { await cloud.directory.loadDirectory() }
+        await fake.waitForHostsRequest(2)
+        let newer = Task { await cloud.directory.loadDirectory() }
+        await fake.waitForHostsRequest(3)
+        #expect(cloud.directory.isRefreshing)
+
+        // The older read returns first while the newest read is still in flight.
+        fake.releaseHosts(0, with: .success([host]))
+        await older.value
+        #expect(
+            cloud.directory.isRefreshing,
+            "the refresh spinner belongs to the newest read until it finishes"
+        )
+        #expect(cloud.directory.errorKey == nil)
+        #expect(cloud.directory.isFresh)
+
+        fake.releaseHosts(0, with: .success([host]))
+        await newer.value
+        #expect(!cloud.directory.isRefreshing)
+        #expect(cloud.directory.isFresh)
+        #expect(cloud.directory.errorKey == nil)
+    }
+
+    @Test("a stale success does not land again after the newer read landed")
+    func staleSuccessDoesNotLandAgain() async throws {
+        let host = CloudTestFixtures.host(id: "host-a", access: "ready", online: true)
+        let fake = ScriptedCloud()
+        fake.account = CloudTestFixtures.account
+        fake.hosts = [host]
+        fake.landingOverride = .openAuthorized(hostId: "host-a")
+        fake.hostsGateEnabled = true
+        let cloud = CloudTestFixtures.model(fake)
+        var opened: [String] = []
+        cloud.onOpenHost = { opened.append($0) }
+
+        let older = Task { await cloud.directory.loadDirectory(allowAutoRoute: true) }
+        await fake.waitForHostsRequest(1)
+        let newer = Task { await cloud.directory.loadDirectory(allowAutoRoute: true) }
+        await fake.waitForHostsRequest(2)
+
+        fake.releaseHosts(1, with: .success([host]))
+        await newer.value
+        #expect(opened == ["host-a"])
+        #expect(cloud.autoOpenedHostId == "host-a")
+        #expect(!cloud.directory.isRefreshing)
+
+        fake.releaseHosts(0, with: .success([host]))
+        await older.value
+
+        #expect(
+            opened == ["host-a"],
+            "a superseded read must not land the same computer a second time"
+        )
+        #expect(!cloud.directory.isRefreshing)
+    }
+
+    @Test("a stale failure after a newer success neither raises an error nor lands again")
+    func staleFailureAfterNewerSuccessIsIgnored() async throws {
+        let host = CloudTestFixtures.host(id: "host-a", access: "ready", online: true)
+        let fake = ScriptedCloud()
+        fake.account = CloudTestFixtures.account
+        fake.hosts = [host]
+        fake.landingOverride = .openAuthorized(hostId: "host-a")
+        fake.hostsGateEnabled = true
+        let cloud = CloudTestFixtures.model(fake)
+        var opened: [String] = []
+        cloud.onOpenHost = { opened.append($0) }
+
+        let older = Task { await cloud.directory.loadDirectory(allowAutoRoute: true) }
+        await fake.waitForHostsRequest(1)
+        let newer = Task { await cloud.directory.loadDirectory(allowAutoRoute: true) }
+        await fake.waitForHostsRequest(2)
+
+        // The newer read succeeds and lands once; Core keeps its projection
+        // when the older read later reports a failure.
+        fake.releaseHosts(1, with: .success([host]))
+        await newer.value
+        #expect(opened == ["host-a"])
+        #expect(cloud.directory.errorKey == nil)
+        #expect(cloud.directory.isFresh)
+
+        fake.releaseHosts(0, with: .failure(ShellError(.timeout)))
+        await older.value
+
+        #expect(cloud.directory.errorKey == nil, "a stale failure must not raise an error")
+        #expect(cloud.directory.isFresh)
+        #expect(
+            opened == ["host-a"],
+            "a stale failure must not trigger another landing"
+        )
+        #expect(!cloud.directory.isRefreshing)
+        #expect(
+            CloudHostSwitcherPresentation(cloud: cloud, pairedHostIds: []).feedback == nil
+        )
+    }
+
+    @Test("a stale thrown failure after a newer success reaches the catch fence without raising a local error")
+    func staleThrownFailureAfterNewerSuccessIsIgnoredByCatchFence() async throws {
+        let host = CloudTestFixtures.host(id: "host-a", access: "ready", online: true)
+        let fake = ScriptedCloud()
+        fake.account = CloudTestFixtures.account
+        fake.hosts = [host]
+        fake.landingOverride = .openAuthorized(hostId: "host-a")
+        fake.hostsGateEnabled = true
+        // superseded failures throw straight to the shell without Core
+        // mutating its projection, so only the model's catch fence ignores them.
+        fake.hostsThrowsStaleFailures = true
+        let cloud = CloudTestFixtures.model(fake)
+        var opened: [String] = []
+        cloud.onOpenHost = { opened.append($0) }
+
+        let older = Task { await cloud.directory.loadDirectory(allowAutoRoute: true) }
+        await fake.waitForHostsRequest(1)
+        let newer = Task { await cloud.directory.loadDirectory(allowAutoRoute: true) }
+        await fake.waitForHostsRequest(2)
+
+        // The newer read succeeds and lands once.
+        fake.releaseHosts(1, with: .success([host]))
+        await newer.value
+        #expect(opened == ["host-a"])
+        #expect(cloud.errorCode == nil)
+        #expect(cloud.directory.errorKey == nil)
+        #expect(cloud.directory.isFresh)
+        #expect(!cloud.directory.isRefreshing)
+
+        // The older read now throws a stale timeout into the shell's catch.
+        fake.releaseHosts(0, with: .failure(ShellError(.timeout)))
+        await older.value
+
+        #expect(
+            cloud.errorCode == nil,
+            "a stale thrown failure must not become the local dispatch error after a newer success"
+        )
+        #expect(cloud.directory.errorKey == nil)
+        #expect(cloud.directory.isFresh)
+        #expect(
+            opened == ["host-a"],
+            "a stale thrown failure must not trigger another landing"
+        )
+        #expect(!cloud.directory.isRefreshing)
+        #expect(
+            CloudHostSwitcherPresentation(cloud: cloud, pairedHostIds: []).feedback == nil
+        )
+    }
+
+    @Test("a stale thrown failure while the newest read is pending keeps the spinner and local error clear")
+    func staleThrownFailureWhileNewerPendingIsIgnoredByCatchFence() async throws {
+        let host = CloudTestFixtures.host(id: "host-a", access: "ready")
+        let fake = ScriptedCloud()
+        fake.account = CloudTestFixtures.account
+        fake.hosts = [host]
+        fake.landingOverride = .showPicker
+        fake.directoryFresh = true
+        fake.hostsGateEnabled = true
+        fake.hostsThrowsStaleFailures = true
+        let cloud = CloudTestFixtures.model(fake)
+        #expect(cloud.directory.isFresh)
+
+        let older = Task { await cloud.directory.loadDirectory() }
+        await fake.waitForHostsRequest(1)
+        let newer = Task { await cloud.directory.loadDirectory() }
+        await fake.waitForHostsRequest(2)
+        #expect(cloud.directory.isRefreshing)
+
+        // The older read throws while the newest read is still gated: the
+        // shell's catch fence must not stop the newer spinner or raise an error.
+        fake.releaseHosts(0, with: .failure(ShellError(.timeout)))
+        await older.value
+        #expect(
+            cloud.directory.isRefreshing,
+            "a stale thrown failure must not stop the newest read's spinner"
+        )
+        #expect(
+            cloud.errorCode == nil,
+            "a stale thrown failure must not raise a local error over the pending newest read"
+        )
+        #expect(cloud.directory.errorKey == nil)
+        #expect(cloud.directory.isFresh)
+
+        // The newest read succeeds; the stale throw left no residue.
+        fake.releaseHosts(0, with: .success([host]))
+        await newer.value
+        #expect(!cloud.directory.isRefreshing)
+        #expect(cloud.directory.isFresh)
+        #expect(cloud.errorCode == nil)
+        #expect(cloud.directory.errorKey == nil)
+    }
+
+    @Test("Core's retained directory failure explains stale rows without a local dispatch error")
+    func retainedRowsShowCoreDirectoryFailure() async throws {
+        let host = CloudTestFixtures.host(id: "host-a", access: "ready")
+        let fake = ScriptedCloud()
+        fake.account = CloudTestFixtures.account
+        fake.hosts = [host]
+        fake.directoryFresh = true
+        fake.landingOverride = .showPicker
+        fake.recordDirectoryFailure(ShellError(.timeout))
+        let cloud = CloudTestFixtures.model(fake)
+
+        #expect(!cloud.directory.isFresh)
+        #expect(cloud.directory.state.hosts.map(\.hostId) == ["host-a"])
+        #expect(cloud.errorCode == nil, "no local dispatch error is present")
+        #expect(
+            cloud.directory.errorKey == ErrorCode.timeout.errorKey,
+            "retained rows whose actions are disabled must still explain Core's failure"
+        )
+        let presentation = CloudHostSwitcherPresentation(cloud: cloud, pairedHostIds: [])
+        #expect(presentation.feedback?.errorCode == .timeout)
+    }
+}

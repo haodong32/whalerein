@@ -191,6 +191,14 @@ never to `session create --session-id`.
   a stale or unavailable read never reports `idle` and a task that already
   finished does not hang unless its question facet cannot be read. `--timeout` still wins
   and reports `timeout`. `--once` and `--until-idle` cannot be combined.
+  When authorized-Host discovery alone consumes a `--timeout` window,
+  `session watch` still ends cleanly with zero events (`data.stop_reason:
+  "timeout"` with `--until-idle`); only `--once` reports the `timeout` error.
+  `session wait --timeout` likewise reports the timeout observation
+  (`data.reason: "timeout"`, exit 7 only with `--fail-on-timeout`) even when
+  discovery consumed the window. `data.state_observed` is always emitted: `true`
+  when Host wait state was read, and `false` (with an inactive placeholder
+  `data.state`) when discovery consumed the window.
 - `session list --cwd PATH` shows only one exact working directory. A trailing
   `/` or `\` is ignored, path whitespace is preserved, and the filter runs
   before `--limit`, so the limit counts matching sessions.
@@ -260,7 +268,10 @@ never to `session create --session-id`.
 - Human tool results are capped at 8 KiB with a hidden-byte note; `--full`
   shows the complete text. JSON always carries complete values.
 - `operation list` displays retained operations. `operation recover <id>`
-  checks the original operation using its recorded target. Recover uncertain
+  checks the original operation using its recorded target. A recovered
+  lifecycle receipt keeps its terminal disposition: `UNKNOWN` exits 7 with
+  `unknown`, `FAILED` keeps its lifecycle error and exit, and only
+  `READY`/`READY_WITH_WARNING` exit 0. Recover uncertain
   sends before submitting another message. An interrupt during recovery reports
   `unknown` (exit 7); inspect `operation list` and retry `operation recover <id>`,
   because recovery may already have completed the original operation or

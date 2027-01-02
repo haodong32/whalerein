@@ -53,10 +53,22 @@ struct TrayState {
 impl TrayState {
     async fn read<R: tauri::Runtime>(app: &AppHandle<R>) -> Self {
         let state = app.state::<AppState>();
+        // One owner catalog projection feeds this whole tick: the keep-awake
+        // contract, the runtime/owner snapshot and the source/control rows.
+        let catalog = state.hub().ok().and_then(|hub| hub.owner_catalog().ok());
+        let catalog = catalog.as_deref();
+        state.sync_sleep_guard_with_catalog(catalog.unwrap_or(&[]));
         let settings = state.service_settings();
         let login = state.sign_in_status();
-        let owner = state.owner_view().ok();
-        let sources = commands::source_views(state.inner()).await.ok();
+        let owner = state.owner_view_with_catalog(catalog).ok();
+        // On a catalog failure fall back to the regular command so its error
+        // handling stays identical to a direct `list_sources` read.
+        let sources = match catalog {
+            Some(catalog) => commands::source_views_with_catalog(state.inner(), catalog)
+                .await
+                .ok(),
+            None => commands::source_views(state.inner()).await.ok(),
+        };
         if let Some(sources) = sources.as_ref() {
             // Reuse this discovery pass for OS notifications instead of running
             // a duplicate `source_views` query on every `hub-state-changed`.
@@ -761,9 +773,9 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
     tauri::async_runtime::spawn(async move {
         let mut previous = None;
         loop {
-            // Recompute the keep-awake contract before projecting the state, so
-            // this tick's acquire/release is reflected in the tooltip and menu.
-            app.state::<AppState>().sync_sleep_guard();
+            // `TrayState::read` recomputes the keep-awake contract from the same
+            // owner-catalog projection before projecting the state, so this
+            // tick's acquire/release is reflected in the tooltip and menu.
             let next = TrayState::read(&app).await;
             if previous.as_ref() != Some(&next) {
                 previous = Some(next.clone());
@@ -1282,18 +1294,31 @@ mod harness_tests {
             crate::service::Mode::Cloud,
             Some(crate::auth::test_account("owner@example.test")),
         );
-        let _runtime = crate::test_support::start_runtime(&app).await;
+        let runtime = crate::test_support::start_runtime(&app).await;
+        assert_eq!(
+            runtime.snapshot().cloud.state,
+            whalerein_hub::runtime::CloudState::Connecting,
+            "a signed-in Cloud launch must not project Disabled while its session is validated"
+        );
         let read = TrayState::read(&app.handle()).await;
         assert!(read.signed_in);
         assert_eq!(read.email.as_deref(), Some("owner@example.test"));
-        assert_eq!(read.cloud_status, "disabled");
+        assert_eq!(read.cloud_status, "connecting");
         assert!(!read.standalone);
-        // A Cloud-selected Hub still on the placeholder authority has no relay
-        // composed; the windows report that canonical state as "Relay offline"
-        // (HUBUI-1), so the tray tooltip must not claim a connection is in
-        // progress.
-        assert!(read.tooltip().contains("Relay offline"));
-        assert!(!read.tooltip().contains("Connecting"));
+        // A signed-in Cloud Hub whose relay is still validating/enrolling is
+        // connecting, not offline: the tray must not show the macOS alert mark
+        // or tell the owner the relay is offline before a failure is real.
+        assert_eq!(
+            read.status_title(),
+            None,
+            "a signed-in Cloud Hub validating its session must not show the alert mark"
+        );
+        assert!(read.tooltip().contains("Connecting"), "{}", read.tooltip());
+        assert!(
+            !read.tooltip().contains("Relay offline"),
+            "{}",
+            read.tooltip()
+        );
         assert!(
             read.allow_sharing(),
             "a signed-in Cloud Hub can change sharing"
@@ -2044,6 +2069,7 @@ mod read_tests {
             Some(credential("ws://127.0.0.1:1")),
             INSTALLATION,
             None,
+            crate::runtime::ServiceSelection::cloud(false),
         )
         .await;
         app.state().set_runtime(runtime);
@@ -2060,5 +2086,72 @@ mod read_tests {
         assert!(view.devices[0].paired);
         assert!(!view.devices[0].connected);
         assert_eq!(view.live_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn tray_read_projects_the_owner_catalog_once_per_tick() {
+        use std::sync::Arc;
+        use whalerein_hub::synthetic::{SyntheticAdapter, SyntheticInstanceSpec};
+        let (app, runtime) = crate::test_support::enrolled_standalone_app().await;
+        let state = app.state();
+        state
+            .hub()
+            .unwrap()
+            .register_adapter(Arc::new(SyntheticAdapter::new(vec![
+                SyntheticInstanceSpec::new(
+                    "synthetic-catalog",
+                    "Synthetic · catalog",
+                    "synthetic-catalog-fingerprint",
+                    whalerein_hub::StoreKind::Isolated,
+                ),
+            ])))
+            .unwrap();
+        commands::source_views(state.inner()).await.unwrap();
+        state
+            .toggle_owner_agent("synthetic-catalog", true)
+            .await
+            .unwrap();
+
+        let hub = runtime.hub();
+        let before = hub.owner_catalog_reads();
+        let read = TrayState::read(&app.handle()).await;
+        let projections = hub.owner_catalog_reads() - before;
+
+        // One projection feeds the keep-awake contract, the canonical runtime
+        // snapshot, the owner labels and the source rows.
+        assert_eq!(
+            projections, 1,
+            "one tray read must project the owner catalog once, not once per consumer"
+        );
+        assert_eq!(
+            read.sources.len(),
+            1,
+            "source rows still come from discovery"
+        );
+        assert!(read.sources[0].label.contains("Synthetic · catalog"));
+        assert_eq!(
+            read.sources[0].agent_id.as_deref(),
+            Some(read.sources[0].id.as_str()),
+            "a registered source keeps its public Agent id"
+        );
+        assert!(read.sources[0].remote_enabled);
+        assert!(read.tooltip().contains("1 shared"), "{}", read.tooltip());
+        assert!(!read.sleep_guard_active, "keep-awake is off by default");
+    }
+
+    #[tokio::test]
+    async fn owner_view_shares_one_catalog_between_runtime_and_device_labels() {
+        let (app, runtime) = crate::test_support::enrolled_standalone_app().await;
+        let hub = runtime.hub();
+        let before = hub.owner_catalog_reads();
+        let owner = app.state().owner_view().expect("owner view");
+        assert_eq!(
+            hub.owner_catalog_reads() - before,
+            1,
+            "the Settings owner snapshot must not project the catalog once for sources and again for device labels"
+        );
+        assert_eq!(owner.runtime.schema_version, 2);
+        assert!(owner.paired_devices.is_empty());
+        assert!(owner.clients.is_empty());
     }
 }

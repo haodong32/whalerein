@@ -5,10 +5,16 @@
   let {
     owner,
     allowRevoke,
+    loadError = '',
     onChange
   }: {
     owner: OwnerSnapshot;
     allowRevoke: boolean;
+    /**
+     * Current Agent/source read failure from Settings. Non-empty means the
+     * local service is in an observed outage; a later empty value is recovery.
+     */
+    loadError?: string;
     onChange: () => Promise<void>;
   } = $props();
   let busy = $state(false);
@@ -30,6 +36,23 @@
       error = '';
     }
     lastOwnerSignature = current;
+  });
+
+  // An action error may be the stale connectivity result of a local-service
+  // outage. Clear it only after Settings observed that outage and a later
+  // refresh succeeded again; a rejection while reads stay healthy is kept
+  // across identical polls until the device state changes.
+  let outageSeen = false;
+  let previousLoadError = '';
+  $effect(() => {
+    const current = loadError;
+    if (current) {
+      outageSeen = true;
+    } else if (outageSeen && previousLoadError) {
+      error = '';
+      outageSeen = false;
+    }
+    previousLoadError = current;
   });
 
   const devices = $derived([

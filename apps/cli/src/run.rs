@@ -18,7 +18,7 @@ use whalerein_core::api::{
     DiagnosticContext, DiagnosticExportMode, DiagnosticExportTarget, DownloadRequest,
     ObservationInterests, OnlineStatus, PairingDecision, PairingPrompt, PendingQueueAction,
     QuestionFreshness, SecretStore, SessionEventPayload, SessionInventoryRequest, SessionKey,
-    SessionList, SessionListRequest, SessionModel, WaitReason,
+    SessionList, SessionListRequest, SessionModel, WaitObservation, WaitReason, WaitState,
 };
 use whalerein_core::conversation::{ApprovalState, RunPhase, ViewUpdate};
 use whalerein_core::history::{HistoryPageRequest, MessageReference};
@@ -27,18 +27,20 @@ use whalerein_core::{Core, CoreError};
 use crate::cli::{AppCommand, Cli, Command, ModelAction, QueueCommand};
 use crate::diagnostics::CliDiagnosticSink;
 use crate::output::{
-    approval_data, command_data, core_error_outcome, download_data, filter_sessions_by_state,
-    history_message_data, history_page_data, host_connection_data, hosts_data, is_tail_output,
-    lifecycle_error_code, lifecycle_exit_code, manifest_data, render_agent, render_agents,
-    render_approval, render_approvals, render_command, render_download, render_history_message,
-    render_history_page, render_host_status, render_hosts, render_lifecycle_outcome,
-    render_manifest, render_models, render_pair, render_pairing_history, render_questions,
-    render_queue, render_session_model, render_sessions, render_snapshot, retain_visible_sessions,
-    sanitize_field, sessions_data, snapshot_data, tail_event_json, CliError, CliOutcome,
-    DownloadProgressRenderer, TailRenderer,
+    approval_data, command_data, core_error_outcome, core_error_outcome_for, download_data,
+    filter_sessions_by_state, history_message_data, history_page_data, host_connection_data,
+    hosts_data, is_tail_output, lifecycle_error_code, lifecycle_exit_code, manifest_data,
+    render_agent, render_agents, render_approval, render_approvals, render_command,
+    render_download, render_history_message, render_history_page, render_host_status, render_hosts,
+    render_lifecycle_outcome, render_manifest, render_models, render_pair, render_pairing_history,
+    render_questions, render_queue, render_session_model, render_sessions, render_snapshot,
+    retain_visible_sessions, sanitize_field, sessions_data, snapshot_data, tail_event_json,
+    CliError, CliOutcome, DownloadProgressRenderer, TailRenderer,
 };
 use crate::session_target::{self, PageMatch, SessionInputError};
-use crate::signal::{read_stdin_bounded, StdinReadError};
+use crate::signal::{
+    read_stdin_bounded, read_stdin_bounded_interruptible, signal_pending, StdinReadError,
+};
 
 mod send;
 use send::{render_send, uncertain_send};
@@ -456,6 +458,135 @@ fn remaining_budget(deadline: Option<tokio::time::Instant>) -> Result<Option<Dur
     }
 }
 
+/// Timeout observation for a `wait` that never got a Host wait slice (for
+/// example because authorized-Host discovery already consumed the window).
+///
+/// The deadline stays charged to resolution, so the Host state was not read.
+/// The placeholder state keeps the documented observation shape; the
+/// additive `state_observed: false` marker tells scripts not to trust it as a
+/// live snapshot. `reason: "timeout"` and the `--fail-on-timeout` exit policy
+/// are identical to a Host-side timeout observation.
+fn timed_out_observation(session_id: &str) -> WaitObservation {
+    WaitObservation {
+        session_id: session_id.to_owned(),
+        reason: WaitReason::Timeout,
+        state: WaitState {
+            active: false,
+            running: false,
+            queue_available: false,
+            pending_input: Vec::new(),
+        },
+    }
+}
+
+/// Project one wait observation into its CLI outcome, applying the
+/// `--fail-on-timeout` policy shared by resolved and discovery-exhausted paths.
+fn wait_outcome(
+    command: &Command,
+    observation: WaitObservation,
+    state_observed: bool,
+) -> CliOutcome {
+    let fail_on_timeout = matches!(
+        command,
+        Command::Wait {
+            fail_on_timeout: true,
+            ..
+        }
+    );
+    let mut data = serde_json::to_value(&observation).unwrap_or_else(|_| json!({}));
+    data["state_observed"] = json!(state_observed);
+    let mut outcome = CliOutcome::success(
+        command,
+        data,
+        format!(
+            "Session {}: {:?}\n",
+            crate::output::sanitize_field(&observation.session_id),
+            observation.reason
+        ),
+    );
+    if fail_on_timeout && observation.reason == WaitReason::Timeout {
+        // A timeout observation that is configured to fail is an error
+        // envelope with data, matching `tail` instead of a bare non-zero exit
+        // with `error: null`.
+        outcome.exit = 7;
+        outcome.error = Some(crate::output::CliError::new(
+            "timeout",
+            "wait deadline expired before the session settled",
+        ));
+    }
+    outcome
+}
+
+/// Clean stop for a watch whose deadline was exhausted before a Host
+/// observation could start. Mirrors `tail`: a streaming watch ends with zero
+/// events (and `stop_reason: "timeout"` for `--until-idle`), while `--once`
+/// still reports the timeout error it promised.
+fn tail_timeout_outcome(command: &Command, session_id: &str, json_output: bool) -> CliOutcome {
+    let Command::Tail {
+        once, until_idle, ..
+    } = command
+    else {
+        unreachable!("tail_timeout_outcome called for a non-watch command");
+    };
+    if *once {
+        return core_error_outcome(command, CoreError::Timeout);
+    }
+    let mut data = json!({ "session_id": session_id, "events": 0 });
+    if *until_idle {
+        data["stop_reason"] = json!("timeout");
+        if !json_output {
+            let _ = crate::stream::to_stderr(
+                format!("Session {}: timeout\n", sanitize_field(session_id)).as_bytes(),
+            );
+        }
+    }
+    CliOutcome::success(command, data, String::new())
+}
+
+/// Best-effort session id for an observation whose resolution never finished.
+///
+/// `-` resolves through `WHALEREIN_SESSION` like the normal selector; other
+/// raw selectors (`@latest`, prefixes) are echoed because no Host key exists.
+fn requested_session_id(command: &Command) -> String {
+    let raw = match command {
+        Command::Wait { session, .. } | Command::Tail { session, .. } => session.as_str(),
+        _ => return String::new(),
+    };
+    let environment = std::env::var(session_target::SESSION_ENV).ok();
+    session_target::resolve_input(raw, environment.as_deref()).unwrap_or_else(|_| raw.to_owned())
+}
+
+/// Convert a resolution deadline expiry for `wait`/`watch` into the timeout
+/// outcome the resolved-Host path would have produced.
+fn observation_timeout_outcome(
+    command: &Command,
+    error: &SessionResolveError,
+    json_output: bool,
+    deadline: Option<tokio::time::Instant>,
+) -> Option<CliOutcome> {
+    if !matches!(error, SessionResolveError::Core(CoreError::Timeout)) {
+        return None;
+    }
+    if !matches!(command, Command::Wait { .. } | Command::Tail { .. }) {
+        return None;
+    }
+    // Only an exhausted observation deadline becomes a timeout outcome; a
+    // Host timeout that happened while budget remained stays an error.
+    if remaining_budget(deadline).is_ok() {
+        return None;
+    }
+    let session_id = requested_session_id(command);
+    match command {
+        Command::Wait { .. } => Some(wait_outcome(
+            command,
+            timed_out_observation(&session_id),
+            false,
+        )),
+        Command::Tail { .. } => Some(tail_timeout_outcome(command, &session_id, json_output)),
+        _ => None,
+    }
+}
+
 struct Execution {
     host: Option<String>,
     json: bool,
@@ -849,7 +980,13 @@ where
         );
         match resolved {
             Ok(key) => Some(key),
-            Err(error) => return error.into_outcome(&command),
+            Err(error) => {
+                if let Some(outcome) = observation_timeout_outcome(&command, &error, json, deadline)
+                {
+                    return outcome;
+                }
+                return error.into_outcome(&command);
+            }
         }
     } else {
         None
@@ -896,10 +1033,11 @@ where
                 cancellation.cancel();
                 match tokio::time::timeout(Duration::from_secs(5), &mut work).await {
                     Ok(result) => result,
-                    Err(_) => Ok(finish_core_result(
+                    Err(_) => Ok(finish_core_result_for(
                         &core,
                         &command,
                         None,
+                        key,
                         Err(CoreError::Cancelled),
                     )),
                 }
@@ -988,7 +1126,7 @@ where
         result => result,
     };
     let resolved = connect_progress.resolved();
-    let mut outcome = finish_core_result(&core, &command, resolved.as_deref(), result);
+    let mut outcome = finish_core_result_for(&core, &command, resolved.as_deref(), key, result);
     if let Some(key) = key {
         outcome.set_session_target(&command, key);
     }
@@ -1058,10 +1196,22 @@ fn pending_commands(core: &Core) -> Vec<whalerein_core::api::PendingCommand> {
     core.pending_commands().unwrap_or_default()
 }
 
+/// Test-only wrapper for callers that have no resolved session target.
+#[cfg(test)]
 fn finish_core_result(
     core: &Core,
     command: &Command,
     resolved_host: Option<&str>,
+    result: Result<CliOutcome, CoreError>,
+) -> CliOutcome {
+    finish_core_result_for(core, command, resolved_host, None, result)
+}
+
+fn finish_core_result_for(
+    core: &Core,
+    command: &Command,
+    resolved_host: Option<&str>,
+    target: Option<&SessionKey>,
     result: Result<CliOutcome, CoreError>,
 ) -> CliOutcome {
     match result {
@@ -1081,7 +1231,7 @@ fn finish_core_result(
                     return uncertain_pairing(core, command, &id, &host);
                 }
             }
-            let mut outcome = core_error_outcome(command, error);
+            let mut outcome = core_error_outcome_for(command, error, target);
             if let Some(error) = outcome.error.as_mut() {
                 error.diagnostic_id = Some(core.diagnostic_id().to_owned());
                 if !matches!(command, Command::AccountStatus | Command::Hosts) {
@@ -1694,11 +1844,30 @@ async fn dispatch(
                 }
                 Err(CoreError::NotFound(_)) => {
                     let handle = core.recover_pending_command(request).await?;
-                    Ok(CliOutcome::success(
-                        command,
-                        command_data(&handle),
-                        render_command(&handle),
-                    ))
+                    // Recovery can surface a lifecycle receipt whose terminal
+                    // disposition is UNKNOWN or FAILED (for example a fork
+                    // whose native outcome is uncertain). Project it through
+                    // the same lifecycle contract as `session fork`/`create`
+                    // so an uncertain or failed operation never looks like
+                    // exit-0 success. READY/READY_WITH_WARNING stay success
+                    // and keep the historical receipt rendering.
+                    if handle.lifecycle_receipt.is_some() && lifecycle_exit_code(&handle) != 0 {
+                        let human = render_lifecycle_outcome(&handle)
+                            .unwrap_or_else(|| render_command(&handle));
+                        Ok(CliOutcome::lifecycle(
+                            command,
+                            &handle,
+                            lifecycle_error_code(&handle),
+                            human,
+                            lifecycle_exit_code(&handle),
+                        ))
+                    } else {
+                        Ok(CliOutcome::success(
+                            command,
+                            command_data(&handle),
+                            render_command(&handle),
+                        ))
+                    }
                 }
                 Err(CoreError::UnknownResult | CoreError::Timeout | CoreError::Unavailable(_)) => {
                     Ok(uncertain_send(core, command, request, None))
@@ -1712,7 +1881,12 @@ async fn dispatch(
             let key = resolved_key(key)?;
             // Resolution already ran inside the same budget, so tail gets only
             // what is left of the original deadline.
-            let timeout = remaining_budget(deadline)?;
+            let timeout = match remaining_budget(deadline) {
+                Ok(timeout) => timeout,
+                // Discovery consumed the whole window: keep watch's clean
+                // timeout stop instead of turning it into a hard error.
+                Err(_) => return Ok(tail_timeout_outcome(command, &key.session_id, cli.json)),
+            };
             tail(
                 core,
                 command,
@@ -1727,41 +1901,26 @@ async fn dispatch(
             )
             .await
         }
-        Command::Wait {
-            fail_on_timeout, ..
-        } => {
+        Command::Wait { .. } => {
             let key = resolved_key(key)?;
-            let timeout_ms = remaining_budget(deadline)?
+            let remaining = match remaining_budget(deadline) {
+                Ok(remaining) => remaining,
+                Err(_) => Some(Duration::ZERO),
+            };
+            let timeout_ms = remaining
                 .map(|remaining| remaining.as_millis() as u64)
                 .unwrap_or(DEFAULT_WAIT_TIMEOUT.as_millis() as u64);
             if timeout_ms == 0 {
-                return Err(CoreError::Timeout);
+                // No slice time left after resolution: a timeout observation
+                // still honours `--fail-on-timeout` like a Host-side timeout.
+                return Ok(wait_outcome(
+                    command,
+                    timed_out_observation(&key.session_id),
+                    false,
+                ));
             }
-            match core.wait_session(key, timeout_ms).await {
-                Ok(observation) => {
-                    let mut outcome = CliOutcome::success(
-                        command,
-                        serde_json::to_value(&observation).unwrap_or_else(|_| json!({})),
-                        format!(
-                            "Session {}: {:?}\n",
-                            crate::output::sanitize_field(&observation.session_id),
-                            observation.reason
-                        ),
-                    );
-                    if *fail_on_timeout && observation.reason == WaitReason::Timeout {
-                        // A timeout observation that is configured to fail is
-                        // an error envelope with data, matching `tail` instead
-                        // of a bare non-zero exit with `error: null`.
-                        outcome.exit = 7;
-                        outcome.error = Some(crate::output::CliError::new(
-                            "timeout",
-                            "wait deadline expired before the session settled",
-                        ));
-                    }
-                    Ok(outcome)
-                }
-                Err(error) => Err(error),
-            }
+            let observation = core.wait_session(key, timeout_ms).await?;
+            Ok(wait_outcome(command, observation, true))
         }
         Command::Sync { .. } => {
             let target = resolved_key(key)?;
@@ -2519,8 +2678,22 @@ where
         ));
     }
     let answers = if let Some(path) = input {
-        let answers =
-            read_question_answers(path).map_err(|error| CoreError::InvalidInput(error.message))?;
+        let answers = match read_question_answers_interruptible(path, signal.as_mut()).await {
+            Ok(answers) => answers,
+            // A signal observed while the answer input was still being read is
+            // a local cancellation: nothing has been submitted to the Host.
+            Err(AnswerReadFailure::Interrupted) => {
+                return Ok(CliOutcome::local_failure(
+                    command,
+                    "cancelled",
+                    "Question answer cancelled before submission.",
+                    2,
+                ));
+            }
+            Err(AnswerReadFailure::Invalid(error)) => {
+                return Err(CoreError::InvalidInput(error.message));
+            }
+        };
         if expected.is_none() {
             if !cli.yes {
                 for question in &current.questions {
@@ -2545,6 +2718,16 @@ where
         }
         answers
     };
+    // A signal that arrived after the input read/confirmation finished but
+    // before dispatch must still be treated as pre-submission cancellation.
+    if signal_pending(signal.as_mut()).await {
+        return Ok(CliOutcome::local_failure(
+            command,
+            "cancelled",
+            "Question answer cancelled before submission.",
+            2,
+        ));
+    }
     let actual_id = command_id.clone().unwrap_or_else(Core::new_command_id);
     let answer = core.answer_question_with_id(key, &current, answers, Some(&actual_id));
     let (outcome, interrupted) = if current.phase == "QUESTION_OPEN" {
@@ -3538,13 +3721,27 @@ fn parse_question_choice(
     })
 }
 
-fn read_question_answers(
-    path: &std::path::Path,
+fn decode_question_answers(
+    text: &str,
 ) -> Result<Vec<whalerein_core::api::QuestionAnswer>, CliError> {
     #[derive(serde::Deserialize)]
     struct Input {
         answers: Vec<whalerein_core::api::QuestionAnswer>,
     }
+    if text.len() > 1024 * 1024 {
+        return Err(CliError::new(
+            "invalid_argument",
+            "answer input exceeds 1 MiB",
+        ));
+    }
+    serde_json::from_str::<Input>(text)
+        .map(|input| input.answers)
+        .map_err(|_| CliError::new("invalid_argument", "invalid structured answer input"))
+}
+
+fn read_question_answers(
+    path: &std::path::Path,
+) -> Result<Vec<whalerein_core::api::QuestionAnswer>, CliError> {
     let mut text = String::new();
     let result = if path == std::path::Path::new("-") {
         std::io::stdin()
@@ -3555,15 +3752,53 @@ fn read_question_answers(
             .and_then(|file| file.take(1024 * 1024 + 1).read_to_string(&mut text))
     };
     result.map_err(|_| CliError::new("invalid_argument", "could not read answer input"))?;
-    if text.len() > 1024 * 1024 {
-        return Err(CliError::new(
-            "invalid_argument",
-            "answer input exceeds 1 MiB",
-        ));
+    decode_question_answers(&text)
+}
+
+enum AnswerReadFailure {
+    Interrupted,
+    Invalid(CliError),
+}
+
+/// Structured answer input that can be interrupted while it is being read.
+///
+/// `--input -` is read through the bounded interruptible stdin helper so a
+/// signal cancels before submission instead of waiting for EOF. Regular files
+/// keep the existing bounded synchronous read; non-regular inputs (FIFOs or
+/// devices) also retain the historical blocking open/read.
+async fn read_question_answers_interruptible<S>(
+    path: &std::path::Path,
+    signal: std::pin::Pin<&mut S>,
+) -> Result<Vec<whalerein_core::api::QuestionAnswer>, AnswerReadFailure>
+where
+    S: std::future::Future<Output = ()>,
+{
+    if path != std::path::Path::new("-") {
+        return read_question_answers(path).map_err(AnswerReadFailure::Invalid);
     }
-    serde_json::from_str::<Input>(&text)
-        .map(|input| input.answers)
-        .map_err(|_| CliError::new("invalid_argument", "invalid structured answer input"))
+    let bytes = match read_stdin_bounded_interruptible(1024 * 1024, signal).await {
+        Ok(bytes) => bytes,
+        Err(StdinReadError::Interrupted) => return Err(AnswerReadFailure::Interrupted),
+        Err(StdinReadError::TooLarge) => {
+            return Err(AnswerReadFailure::Invalid(CliError::new(
+                "invalid_argument",
+                "answer input exceeds 1 MiB",
+            )))
+        }
+        Err(StdinReadError::Io) => {
+            return Err(AnswerReadFailure::Invalid(CliError::new(
+                "invalid_argument",
+                "could not read answer input",
+            )))
+        }
+    };
+    let text = std::str::from_utf8(&bytes).map_err(|_| {
+        AnswerReadFailure::Invalid(CliError::new(
+            "invalid_argument",
+            "could not read answer input",
+        ))
+    })?;
+    decode_question_answers(text).map_err(AnswerReadFailure::Invalid)
 }
 
 /// Local `unknown` outcome that stays forensically traceable.
@@ -3695,3 +3930,6 @@ mod session_target_cli_tests;
 
 #[cfg(test)]
 mod label_tests;
+
+#[cfg(test)]
+mod recovery_and_timeout_tests;

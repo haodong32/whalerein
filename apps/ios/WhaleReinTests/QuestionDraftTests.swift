@@ -82,4 +82,48 @@ final class QuestionDraftTests: XCTestCase {
             PendingInputSlotView.questionItemID(batch: same)
         )
     }
+
+    func testMultiQuestionBatchRequiresEveryQuestionAnswered() {
+        let multi = AppQuestionBatchView(
+            batchId: "batch-multi",
+            phase: "QUESTION_OPEN",
+            answerable: true,
+            canCancel: true,
+            contentUnavailable: false,
+            questions: [
+                AppQuestionItemView(
+                    id: "q1",
+                    question: "Choose a target?",
+                    detail: nil,
+                    header: "Target",
+                    options: [AppQuestionOptionView(label: "Prod", description: nil)],
+                    multiSelect: false
+                ),
+                AppQuestionItemView(
+                    id: "q2",
+                    question: "Confirm rollout?",
+                    detail: nil,
+                    header: "Confirm",
+                    options: [AppQuestionOptionView(label: "Yes", description: nil)],
+                    multiSelect: false
+                ),
+            ],
+            guardToken: "guard-multi"
+        )
+        var draft = QuestionDraft(guardToken: multi.guardToken)
+        XCTAssertFalse(draft.isComplete(for: multi))
+
+        // Answering only the first question is incomplete for OpenCode/DSH.
+        draft.toggle("Prod", for: multi.questions[0])
+        XCTAssertTrue(draft.hasAnswer)
+        XCTAssertFalse(draft.isComplete(for: multi))
+
+        // Whitespace-only custom answer on the second question stays incomplete.
+        draft.setCustom("   ", for: "q2")
+        XCTAssertFalse(draft.isComplete(for: multi))
+
+        // Answering the second question completes the batch.
+        draft.setCustom("Proceed", for: "q2")
+        XCTAssertTrue(draft.isComplete(for: multi))
+    }
 }

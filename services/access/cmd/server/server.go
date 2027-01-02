@@ -222,6 +222,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	if err != nil {
 		return err
 	}
+	warmAdmission(ctx, admissionService, logger)
 	var blockEnforcer *blocks.Enforcer
 	var blockHandler *blocks.BlockHandler
 	var controlClient *control.Client
@@ -885,6 +886,28 @@ func wsClientIP(resolver *clientaddr.Resolver) func(*http.Request) string {
 		}
 		return ""
 	}
+}
+
+// admissionWarmTimeout bounds the startup grant warm so an unavailable store
+// cannot hold startup indefinitely. Cache misses still resolve authoritatively
+// on demand, and database readiness keeps the node unready.
+const admissionWarmTimeout = 10 * time.Second
+
+// warmAdmission loads durable grant state, including live session-only fallback
+// rows, into the bounded admission cache before external traffic is admitted. A
+// failed warm is logged and left to on-demand authoritative loads; it does not
+// fail startup.
+func warmAdmission(ctx context.Context, service *admission.Service, logger *slog.Logger) {
+	if service == nil || logger == nil {
+		return
+	}
+	warmCtx, cancel := context.WithTimeout(ctx, admissionWarmTimeout)
+	defer cancel()
+	if err := service.Warm(warmCtx); err != nil {
+		logger.Warn("admission warm failed; grants will load on demand", "error", err.Error())
+		return
+	}
+	logger.Info("admission cache warmed", "grants", service.Counts())
 }
 
 // mountWebSocket routes the one transport path on the public handler and leaves

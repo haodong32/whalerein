@@ -18,6 +18,32 @@ type DeviceSession struct {
 	ExpiresAt                                                              time.Time
 }
 
+// sessionDeviceRevocationFenceSQL fences every session-only fallback path for
+// a Device that was globally revoked on this node (devices.revocation_generation
+// advanced). It is used where a local grant row would otherwise be the only
+// authority: AdmissionGrantFor/ListAdmissionGrants/ListHostGrants session
+// fallback, payload session authority and request stamp fallback. A repaired
+// Device is authorized through its new active grant row, never by reviving
+// fallback for sibling Hosts. The alias s must name device_sessions.
+const sessionDeviceRevocationFenceSQL = `NOT EXISTS (
+	SELECT 1 FROM devices dv
+	WHERE dv.device_id = s.device_id AND dv.revocation_generation > 0)`
+
+// sessionDeviceRepairFenceSQL fences a managed session whose Device was
+// globally revoked unless an active local grant re-admits the Device. It is
+// used only for whole-session validity (ActiveDeviceSession and the queued-work
+// lock), where a confirmed repair pairing on any Host yields a valid global
+// session; per-Host authority (deviceSessionHostScope, requests.go) uses a
+// host-scoped lift so a repair on one Host never reopens a sibling Host. A
+// revoked old session stays dead because session revocation is checked
+// separately, and a session-only Device with no local grant stays fenced. The
+// alias s must name device_sessions.
+const sessionDeviceRepairFenceSQL = `NOT EXISTS (
+	SELECT 1 FROM devices dv
+	WHERE dv.device_id = s.device_id AND dv.revocation_generation > 0
+	  AND NOT EXISTS (SELECT 1 FROM grant_authority ag
+	                  WHERE ag.device_id = s.device_id AND ag.active))`
+
 // DeviceSessionPairing is the durable state of one pairing bound to the
 // current Device session. GrantID is populated only for a ready outcome whose
 // Host-owned grant is still active; a terminal or pending outcome never
@@ -78,8 +104,9 @@ func (s *Store) DeviceSessionByCredential(ctx context.Context, digest []byte, no
 // ActiveDeviceSession checks the installed permission for live use.
 func (s *Store) ActiveDeviceSession(ctx context.Context, id string, now time.Time) (DeviceSession, error) {
 	return scanDeviceSession(s.db.QueryRow(ctx, `
-		SELECT session_id,workspace_id,region_id,device_id,key_fingerprint,authority_revision,revision,expires_at,proof_public_key
-		FROM device_sessions WHERE session_id=?1 AND NOT revoked AND expires_at>?2`, id, now))
+		SELECT s.session_id,s.workspace_id,s.region_id,s.device_id,s.key_fingerprint,s.authority_revision,s.revision,s.expires_at,s.proof_public_key
+		FROM device_sessions s WHERE s.session_id=?1 AND NOT s.revoked AND s.expires_at>?2
+		  AND `+sessionDeviceRepairFenceSQL, id, now))
 }
 
 func scanDeviceSession(row interface{ Scan(...any) error }) (DeviceSession, error) {
@@ -100,6 +127,10 @@ const deviceSessionHostScope = ` FROM external_enrollments e
 			WHERE r.host_id=e.host_id AND r.device_id=?1 AND (r.generation=0 OR r.generation=e.generation))
 		AND NOT EXISTS (SELECT 1 FROM grant_authority g
 			WHERE g.host_id=e.host_id AND g.device_id=?1 AND NOT g.active)
+		AND NOT EXISTS (SELECT 1 FROM devices dv
+			WHERE dv.device_id=?1 AND dv.revocation_generation>0
+			  AND NOT EXISTS (SELECT 1 FROM grant_authority ag
+			                  WHERE ag.host_id=e.host_id AND ag.device_id=?1 AND ag.active))
 		AND NOT EXISTS (SELECT 1 FROM devices d
 			WHERE d.device_id=?1 AND d.public_key_fingerprint<>'' AND d.public_key_fingerprint<>?2)`
 
@@ -180,9 +211,10 @@ func (s *Store) DeviceSessionPairingStatus(ctx context.Context, permission Devic
 // revocation. The timestamp is evaluated after PostgreSQL obtains the lock.
 func lockActiveDeviceSession(ctx context.Context, tx pgx.Tx, id, deviceID, workspaceID, authority string) error {
 	var active bool
-	err := tx.QueryRow(ctx, `SELECT NOT revoked AND expires_at>(unixepoch()*1000)
-		FROM device_sessions WHERE session_id=?1 AND device_id=?2 AND (?3='' OR workspace_id=?3)
-		AND (?4='' OR authority_revision=?4) /* FOR SHARE */`, id, deviceID, workspaceID, authority).Scan(&active)
+	err := tx.QueryRow(ctx, `SELECT NOT s.revoked AND s.expires_at>(unixepoch()*1000)
+		AND `+sessionDeviceRepairFenceSQL+`
+		FROM device_sessions s WHERE s.session_id=?1 AND s.device_id=?2 AND (?3='' OR s.workspace_id=?3)
+		AND (?4='' OR s.authority_revision=?4) /* FOR SHARE */`, id, deviceID, workspaceID, authority).Scan(&active)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !active) {
 		return ErrDeviceSessionEnded
 	}

@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import { expect } from '@playwright/test';
 import { createSnapshotHarness } from './harness.mjs';
@@ -29,6 +30,84 @@ async function openEnrollModal(page) {
   const dialog = page.getByRole('dialog');
   await expect(dialog.getByRole('heading', { name: 'Connect a self-hosted server' })).toBeVisible();
   return dialog;
+}
+
+async function boxOf(locator) {
+  return locator.evaluate((element) => {
+    const rect = element.getBoundingClientRect();
+    return {
+      left: rect.left,
+      top: rect.top,
+      right: rect.right,
+      bottom: rect.bottom,
+      width: rect.width,
+      height: rect.height
+    };
+  });
+}
+
+function assertBoxInside(inner, outer, label) {
+  const slack = 0.5;
+  assert.ok(
+    inner.left >= outer.left - slack &&
+      inner.right <= outer.right + slack &&
+      inner.top >= outer.top - slack &&
+      inner.bottom <= outer.bottom + slack,
+    `${label} is not fully inside its bounds: ${JSON.stringify(inner)} vs ${JSON.stringify(outer)}`
+  );
+}
+
+async function viewportBox(page) {
+  return page.evaluate(() => ({
+    left: 0,
+    top: 0,
+    right: window.innerWidth,
+    bottom: window.innerHeight,
+    width: window.innerWidth,
+    height: window.innerHeight
+  }));
+}
+
+// Every enrollment baseline that shows the dialog must keep its title, Close
+// control and primary actions fully inside the dialog and the viewport.
+async function assertEnrollDialogChrome(page, dialog, labels) {
+  const viewport = await viewportBox(page);
+  const dialogBox = await boxOf(dialog);
+  assertBoxInside(dialogBox, viewport, 'enrollment dialog');
+  for (const [label, locator] of [
+    ['dialog title', dialog.getByRole('heading', { name: 'Connect a self-hosted server' })],
+    ['dialog Close', dialog.getByRole('button', { name: 'Close' })]
+  ]) {
+    const box = await boxOf(locator);
+    assertBoxInside(box, dialogBox, `${label} inside dialog`);
+    assertBoxInside(box, viewport, `${label} in viewport`);
+  }
+  for (const label of labels) {
+    const action = dialog.getByRole('button', { name: label, exact: true });
+    await expect(action).toBeVisible();
+    const box = await boxOf(action);
+    assertBoxInside(box, dialogBox, `${label} inside dialog`);
+    assertBoxInside(box, viewport, `${label} in viewport`);
+  }
+  return { dialogBox, viewport };
+}
+
+async function assertFailedEnrollStepVisible(page, dialog, stepId) {
+  const failed = dialog.locator(`.enroll-step[data-step="${stepId}"]`);
+  await expect(failed).toHaveAttribute('data-status', 'failed');
+  const { dialogBox, viewport } = await assertEnrollDialogChrome(page, dialog, [
+    'Connect and verify',
+    'Cancel'
+  ]);
+  const failedBox = await boxOf(failed);
+  assertBoxInside(failedBox, dialogBox, `failed ${stepId} step inside dialog`);
+  assertBoxInside(failedBox, viewport, `failed ${stepId} step in viewport`);
+  for (const part of ['.enroll-step-message', '.enroll-step-hint']) {
+    const line = failed.locator(part);
+    assertBoxInside(await boxOf(line), dialogBox, `failed ${stepId} ${part} inside dialog`);
+    assertBoxInside(await boxOf(line), viewport, `failed ${stepId} ${part} in viewport`);
+  }
+  return failed;
 }
 
 describe('hub-01-settings', () => {
@@ -553,6 +632,21 @@ describe('hub-01-settings', () => {
         await expect(row).toBeVisible();
         await row.click({ button: 'right' });
         await expect(page.getByRole('menuitem', { name: 'Copy Agent ID' })).toBeVisible();
+        // The floating menu and both items must stay fully inside the window,
+        // not bleed past its right edge where the radius and border are cut.
+        const menu = page.locator('.wr-menu');
+        await expect(menu).toBeVisible();
+        const viewport = await viewportBox(page);
+        const menuBox = await boxOf(menu);
+        assertBoxInside(menuBox, viewport, 'context menu');
+        const items = page.getByRole('menuitem');
+        const count = await items.count();
+        assert.ok(count >= 2, 'both agent context menu items should render');
+        for (let index = 0; index < count; index += 1) {
+          const itemBox = await boxOf(items.nth(index));
+          assertBoxInside(itemBox, menuBox, `context menu item ${index} inside menu`);
+          assertBoxInside(itemBox, viewport, `context menu item ${index} in viewport`);
+        }
         await harness.assertSnapshot({
           page,
           bucket: 'hub-01-settings',
@@ -773,6 +867,12 @@ describe('hub-02-pairing', () => {
       { route: '/pairing', width: 420, height: 480, scenario: 'standalone-unset' },
       async (page) => {
         await expect(page.getByText("Standalone pairing couldn't start")).toBeVisible();
+        // Unbound start failure: the backend sentence is the only remediation
+        // copy, and the primary action opens the settings surface that can
+        // bind a server instead of retrying an attempt that cannot succeed.
+        await expect(page.getByRole('button', { name: 'Open Advanced settings' })).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Try again', exact: true })).toHaveCount(0);
+        await expect(page.getByText(/Connect this Hub to a self-hosted server/)).toHaveCount(0);
         await harness.assertSnapshot({
           page,
           bucket: 'hub-02-pairing',
@@ -1042,6 +1142,19 @@ describe('hub-04-enroll-modal', () => {
         const dialog = await openEnrollModal(page);
         await dialog.getByLabel('Host enrollment code').fill(HTTP_ENROLL_CODE);
         await expect(dialog.getByText('Unencrypted HTTP connection')).toBeVisible();
+        await assertEnrollDialogChrome(page, dialog, ['Connect anyway', 'Cancel']);
+        const overflow = await dialog.evaluate((node) => ({
+          dialog: node.scrollHeight - node.clientHeight,
+          scrollers: [node, ...node.querySelectorAll('*')].filter((element) => {
+            const style = getComputedStyle(element);
+            return (
+              (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
+              element.scrollHeight > element.clientHeight + 1
+            );
+          }).length
+        }));
+        assert.ok(overflow.dialog <= 1, `insecure-http dialog overflows by ${overflow.dialog}px`);
+        assert.equal(overflow.scrollers, 0, 'insecure-http warning must fit without scrolling');
         await harness.assertSnapshot({
           page,
           bucket: 'hub-04-enroll-modal',
@@ -1093,6 +1206,8 @@ describe('hub-04-enroll-modal', () => {
         await expect(dialog.getByText('Server recognized:')).toBeVisible();
         await dialog.getByRole('button', { name: 'Connect and verify' }).click();
         await expect(dialog.getByText('Connection check')).toBeVisible();
+        await expect(dialog.locator('.enroll-steps h3')).toBeFocused();
+        await assertFailedEnrollStepVisible(page, dialog, 'transport');
         await harness.assertSnapshot({
           page,
           bucket: 'hub-04-enroll-modal',
@@ -1118,6 +1233,8 @@ describe('hub-04-enroll-modal', () => {
         await expect(dialog.getByText('Server recognized:')).toBeVisible();
         await dialog.getByRole('button', { name: 'Connect and verify' }).click();
         await expect(dialog.getByText('Connection check')).toBeVisible();
+        await expect(dialog.locator('.enroll-steps h3')).toBeFocused();
+        await assertFailedEnrollStepVisible(page, dialog, 'ws');
         await harness.assertSnapshot({
           page,
           bucket: 'hub-04-enroll-modal',
@@ -1145,6 +1262,16 @@ describe('hub-04-enroll-modal', () => {
         await dialog.getByLabel('CA certificate PEM').fill('not-a-valid-pem');
         await dialog.getByRole('button', { name: 'Connect and verify' }).click();
         await expect(dialog.getByText(/must be PEM text/i)).toBeVisible();
+        await expect(dialog.getByLabel('CA certificate PEM')).toBeFocused();
+        const caError = dialog.getByText(
+          'The CA certificate must be PEM text that contains a certificate.'
+        );
+        const { dialogBox, viewport } = await assertEnrollDialogChrome(page, dialog, [
+          'Connect and verify',
+          'Cancel'
+        ]);
+        assertBoxInside(await boxOf(caError), dialogBox, 'CA validation error inside dialog');
+        assertBoxInside(await boxOf(caError), viewport, 'CA validation error in viewport');
         await harness.assertSnapshot({
           page,
           bucket: 'hub-04-enroll-modal',
@@ -1170,6 +1297,14 @@ describe('hub-04-enroll-modal', () => {
         await expect(dialog.getByText('Server recognized:')).toBeVisible();
         await dialog.getByRole('button', { name: 'Connect and verify' }).click();
         await expect(dialog.getByText(/did not accept the enrollment request/i)).toBeVisible();
+        await expect(dialog.locator('.enroll-error-notice')).toBeFocused();
+        const { dialogBox, viewport } = await assertEnrollDialogChrome(page, dialog, [
+          'Connect and verify',
+          'Cancel'
+        ]);
+        const alert = dialog.getByRole('alert');
+        assertBoxInside(await boxOf(alert), dialogBox, 'request error alert inside dialog');
+        assertBoxInside(await boxOf(alert), viewport, 'request error alert in viewport');
         await harness.assertSnapshot({
           page,
           bucket: 'hub-04-enroll-modal',

@@ -93,6 +93,10 @@ enum TranscriptAnchorEvent: Equatable {
     case willBeginDragging
     case didScroll
     case willEndDragging(velocityY: CGFloat, targetOffsetY: CGFloat)
+    /// UIKit reported the end of a drag or deceleration. No final
+    /// non-interacting `didScroll` is guaranteed, so this is where an
+    /// interrupted downward fling is settled.
+    case interactionEnded
 }
 
 /// What the coordinator must do to the scroll view for one anchor event.
@@ -290,11 +294,49 @@ struct TranscriptScrollAnchor: Equatable {
             return metrics.distanceFromBottom > Self.reconcileThreshold ? .convergeImmediately : .none
 
         case .willBeginDragging:
+            // A finger landing on a transcript that is decelerating toward the
+            // tail arrests that momentum. When the reader is still above the
+            // pin threshold, the fling never reached the bottom: hand the
+            // position to the reader now. Otherwise the cleared deceleration
+            // latch would let the next append or geometry change slide the
+            // viewport the rest of the way down and hide the jump control.
+            let arrestedDownwardFling = deceleratingToBottom
+                && state == .pinnedToBottom
+                && metrics.distanceFromBottom > Self.pinThreshold
             deceleratingToBottom = false
+            if arrestedDownwardFling {
+                state = .readingHistory
+                refreshReports(metrics)
+                return .none
+            }
             // A gesture outranks an in-flight programmatic scroll. The anchor
             // stays in `jumpingToBottom` until the next scroll sample decides
             // between pinned and reading, so the drag is never fought.
             return state == .jumpingToBottom ? .cancelProgrammaticScroll : .none
+
+        case .interactionEnded:
+            // `scrollViewDidEndDecelerating` and
+            // `scrollViewDidEndDragging(willDecelerate: false)` can be the only
+            // callbacks after momentum stops short of the tail. Settle the
+            // interrupted fling before any deferred convergence runs.
+            guard !metrics.isUserInteracting else {
+                refreshReports(metrics)
+                return .none
+            }
+            if settleInterruptedFling(metrics) { return .none }
+            deceleratingToBottom = false
+            guard state == .pinnedToBottom else {
+                refreshReports(metrics)
+                return .none
+            }
+            // A fling that did reach the pin threshold keeps the bottom pin and
+            // converges the remaining few points instead of stranding.
+            isNearBottom = true
+            if metrics.distanceFromBottom > Self.convergedThreshold {
+                return .scheduleConverge
+            }
+            hasUnreadBelow = false
+            return .none
 
         case .didScroll:
             if metrics.isUserInteracting {

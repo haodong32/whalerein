@@ -46,7 +46,7 @@ struct QuestionCardView: View {
             && !batch.contentUnavailable
             && !isSubmitting
             && isLive
-            && hasAnswer
+            && draft.isComplete(for: batch)
     }
 
     private var previewTitle: String {

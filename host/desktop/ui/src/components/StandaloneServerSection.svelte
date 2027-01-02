@@ -17,6 +17,7 @@
     settings,
     owner,
     busy,
+    loadError = '',
     onPair,
     onEnroll,
     onOwnerChange
@@ -24,6 +25,7 @@
     settings: ServiceSettings;
     owner: OwnerSnapshot | null;
     busy: boolean;
+    loadError?: string;
     onPair: () => Promise<void>;
     onEnroll: () => void;
     onOwnerChange: () => Promise<void>;
@@ -87,5 +89,5 @@
 </section>
 
 {#if owner && settings.standalone && !legacy}
-  <OwnerConnections {owner} allowRevoke onChange={onOwnerChange} />
+  <OwnerConnections {owner} allowRevoke {loadError} onChange={onOwnerChange} />
 {/if}

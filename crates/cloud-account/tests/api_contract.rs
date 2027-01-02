@@ -1010,3 +1010,99 @@ async fn push_404_distinguishes_registration_race_from_revocation() {
         "device_revoked is terminal and must not retry"
     );
 }
+
+/// the 404 taxonomy differs by write intent. A `PUT` registration may
+/// race pairing committing the client installation row, so
+/// `device_not_found`/`client_not_found` stays retryable. A `DELETE` against an
+/// absent installation already has its intended end state (idempotent success)
+/// for both the push-token and Live Activity routes. An existing revoked row
+/// (`device_revoked`) remains a terminal `NotFound` on every route.
+#[tokio::test]
+async fn push_404_taxonomy_delete_absent_is_success_while_put_stays_retryable() {
+    let reg = registration(&valid_device_token());
+    let binding = LiveActivityRegistration {
+        host_id: "host-1".to_owned(),
+        route_key: "c".repeat(32),
+        activity_token: valid_activity_token(),
+        started_at_unix_ms: 1_798_092_000_000,
+    };
+    let json_header = "Content-Type: application/json\r\n";
+
+    for code in ["device_not_found", "client_not_found"] {
+        let body = format!(r#"{{"code":"{code}","error":"not registered yet"}}"#).into_bytes();
+
+        // DELETE is idempotent: an absent client row already satisfies it.
+        let (origin, _) = respond_once("404 Not Found", json_header, body.clone()).await;
+        api(origin)
+            .delete_push_token("session-bearer", "device_1")
+            .await
+            .unwrap_or_else(|error| {
+                panic!("{code}: DELETE push-token against an absent device must settle: {error:?}")
+            });
+        let (origin, _) = respond_once("404 Not Found", json_header, body.clone()).await;
+        api(origin)
+            .delete_live_activity("session-bearer", "device_1")
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{code}: DELETE live-activity against an absent device must settle: {error:?}"
+                )
+            });
+
+        // PUT registration still treats an absent row as a retryable race.
+        let (origin, _) = respond_once("404 Not Found", json_header, body.clone()).await;
+        let error = api(origin)
+            .put_push_token("session-bearer", "device_1", &reg)
+            .await
+            .expect_err("device_not_found on PUT must error");
+        assert_eq!(error_kind(&error), "device_not_registered", "{code}");
+        assert!(
+            error.is_retryable(),
+            "{code} on PUT push-token is a registration race and must stay retryable"
+        );
+        let (origin, _) = respond_once("404 Not Found", json_header, body).await;
+        let error = api(origin)
+            .put_live_activity("session-bearer", "device_1", &binding)
+            .await
+            .expect_err("device_not_found on live-activity PUT must error");
+        assert_eq!(error_kind(&error), "device_not_registered", "{code}");
+        assert!(
+            error.is_retryable(),
+            "{code} on PUT live-activity is a registration race and must stay retryable"
+        );
+    }
+
+    let revoked = br#"{"code":"device_revoked","error":"revoked"}"#.to_vec();
+    for route in [
+        "put-token",
+        "put-live-activity",
+        "delete-token",
+        "delete-live-activity",
+    ] {
+        let (origin, _) = respond_once("404 Not Found", json_header, revoked.clone()).await;
+        let api = api(origin);
+        let error = match route {
+            "put-token" => api
+                .put_push_token("session-bearer", "device_1", &reg)
+                .await
+                .expect_err("device_revoked on PUT push-token must error"),
+            "put-live-activity" => api
+                .put_live_activity("session-bearer", "device_1", &binding)
+                .await
+                .expect_err("device_revoked on PUT live-activity must error"),
+            "delete-token" => api
+                .delete_push_token("session-bearer", "device_1")
+                .await
+                .expect_err("device_revoked on DELETE push-token must error"),
+            _ => api
+                .delete_live_activity("session-bearer", "device_1")
+                .await
+                .expect_err("device_revoked on DELETE live-activity must error"),
+        };
+        assert_eq!(error_kind(&error), "not_found", "{route}");
+        assert!(
+            !error.is_retryable(),
+            "{route}: device_revoked is terminal on every push route"
+        );
+    }
+}

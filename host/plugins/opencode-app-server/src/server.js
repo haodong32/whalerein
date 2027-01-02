@@ -33,6 +33,14 @@ import { createSessions } from './sessions.js'
 
 const WINDOWS_MESSAGE = 'The OpenCode app server does not support Windows'
 const MAX_SEEN_EVENTS = 1024
+const DEFAULT_PUMP_RETRY_DELAY_MS = 100
+const DEFAULT_PUMP_MAX_RETRY_DELAY_MS = 5000
+const MAX_PUMP_RETRY_DELAY_MS = 60_000
+const MAX_PUMP_RETRY_CAP_MS = 300_000
+
+function boundedDelay(value, fallback, max) {
+  return Number.isFinite(value) && value >= 0 ? Math.min(Math.floor(value), max) : fallback
+}
 
 async function canonicalDirectory(raw) {
   const dir = typeof raw === 'string' && raw.length > 0 ? raw : process.cwd()
@@ -95,6 +103,11 @@ export async function createAppServer({ ctx, options = {} } = {}) {
   let closing
   const workspacePumps = new Map()
   const seenEvents = new Set()
+  const pumpRetryDelayMs = boundedDelay(options.pumpRetryDelayMs, DEFAULT_PUMP_RETRY_DELAY_MS, MAX_PUMP_RETRY_DELAY_MS)
+  const pumpMaxRetryDelayMs = Math.max(
+    pumpRetryDelayMs,
+    boundedDelay(options.pumpMaxRetryDelayMs, DEFAULT_PUMP_MAX_RETRY_DELAY_MS, MAX_PUMP_RETRY_CAP_MS),
+  )
 
   function rememberEventId(id) {
     if (typeof id !== 'string' || id.length === 0) return true
@@ -130,27 +143,89 @@ export async function createAppServer({ ctx, options = {} } = {}) {
     }
     let stopped = false
     let iterator = null
-    void (async () => {
-      try {
-        const stream = await workspaceCtx.event.subscribe()
-        if (stopped || closed || !stream || typeof stream[Symbol.asyncIterator] !== 'function') return
-        iterator = stream[Symbol.asyncIterator]()
-        while (!stopped && !closed) {
-          const step = await iterator.next()
-          if (step.done || stopped || closed) break
-          await handleEvent(step.value, workspaceDir)
-        }
-      } catch {
-        // Stream shutdown during workspace teardown is expected.
-      }
-    })()
-    return () => {
-      stopped = true
-      const current = iterator
-      iterator = null
+    let cancelBackoff = null
+
+    function release(current) {
       if (current && typeof current.return === 'function') {
         void Promise.resolve().then(() => current.return()).catch(() => {})
       }
+    }
+
+    function backoff(delayMs) {
+      return new Promise(resolve => {
+        let settled = false
+        let timer
+        const finish = () => {
+          if (settled) return
+          settled = true
+          cancelBackoff = null
+          resolve()
+        }
+        timer = setTimeout(finish, delayMs)
+        timer.unref?.()
+        cancelBackoff = () => {
+          clearTimeout(timer)
+          finish()
+        }
+      })
+    }
+
+    // Supervised pump: resubscribe after any unexpected subscribe failure,
+    // iterator error, or early stream end while this workspace is still
+    // attached. Backoff is bounded and cancellable by stop/close; deliberate
+    // teardown never resubscribes. Replayed events are deduplicated by
+    // `rememberEventId`, and after each re-establishment open watches receive
+    // `session.gap` (plus bridge re-hydration) so missed frames between the
+    // old and new stream are reconciled instead of silently lost.
+    void (async () => {
+      let failures = 0
+      let interruptionReason = 'native_watch_unavailable'
+      while (!stopped && !closed) {
+        try {
+          const stream = await workspaceCtx.event.subscribe()
+          if (stopped || closed) {
+            if (stream && typeof stream[Symbol.asyncIterator] === 'function') {
+              release(stream[Symbol.asyncIterator]())
+            }
+            return
+          }
+          if (!stream || typeof stream[Symbol.asyncIterator] !== 'function') {
+            throw new Error('OpenCode event.subscribe did not return an async iterable')
+          }
+          iterator = stream[Symbol.asyncIterator]()
+          if (failures > 0) {
+            // The native stream was re-established after an outage.
+            void sessions.reconcileAfterEventStreamGap(interruptionReason).catch(() => {})
+          }
+          while (!stopped && !closed) {
+            const step = await iterator.next()
+            if (stopped || closed) break
+            if (step.done) {
+              interruptionReason = 'native_watch_closed'
+              break
+            }
+            failures = 0
+            await handleEvent(step.value, workspaceDir)
+          }
+        } catch {
+          interruptionReason = 'native_watch_unavailable'
+        }
+        const current = iterator
+        iterator = null
+        release(current)
+        if (stopped || closed) return
+        failures += 1
+        const delayMs = Math.min(pumpMaxRetryDelayMs, pumpRetryDelayMs * 2 ** Math.min(failures - 1, 16))
+        await backoff(Math.max(0, delayMs))
+      }
+    })()
+
+    return () => {
+      stopped = true
+      cancelBackoff?.()
+      const current = iterator
+      iterator = null
+      release(current)
     }
   }
 

@@ -5152,3 +5152,676 @@ fn answering_an_older_question_version_does_not_swallow_the_superseding_batch() 
         "the resolved marker must be scoped to the answered version"
     );
 }
+
+// -- BP-025: runtime uncertain sends must not swallow Stop / latch the gate --
+
+fn bp025_uncertain_handle(request_id: &str, command_id: &str) -> CommandHandle {
+    CommandHandle {
+        request_id: request_id.into(),
+        command_id: command_id.into(),
+        status: OnlineStatus::Unknown,
+        message_id: None,
+        delivery_id: None,
+        model_selection: None,
+        lifecycle_receipt: None,
+        question_receipt: None,
+    }
+}
+
+#[test]
+fn bp025_post_timeout_stop_dispatches_instead_of_being_swallowed() {
+    for code in ["timeout", "unknown"] {
+        let mut store = opened();
+        let client = store.begin_send("hello", 10, AppDeliveryChoice::Send);
+        assert!(store.snapshot().running);
+        store.fail_send(&client, &AppError::from_code(code));
+        assert_eq!(
+            store.command_status(),
+            AppCommandStatus::Uncertain,
+            "{code}: a nonterminal send failure stays uncertain"
+        );
+        assert_eq!(
+            store.snapshot().timeline[0].state,
+            ItemState::Uncertain,
+            "{code}: the optimistic bubble shows uncertain"
+        );
+        assert!(
+            store.request_interrupt(),
+            "{code}: a Stop after a runtime send failure must dispatch a real interrupt, \
+             not defer against an unknown-outcome send"
+        );
+        assert!(
+            store.snapshot().composer.interrupting,
+            "{code}: the dispatched stop must project as interrupting"
+        );
+        assert!(
+            !store.deferred_interrupt_ready(),
+            "{code}: a directly dispatched stop is no longer deferred"
+        );
+    }
+}
+
+#[test]
+fn bp025_runtime_uncertain_receipt_stop_dispatches_instead_of_being_swallowed() {
+    let mut store = opened();
+    let client = store.begin_send("maybe", 10, AppDeliveryChoice::Send);
+    store.apply_send_receipt(
+        &client,
+        &bp025_uncertain_handle("req-unknown", "cmd-unknown"),
+    );
+    assert_eq!(store.command_status(), AppCommandStatus::Uncertain);
+    assert_eq!(store.snapshot().timeline[0].state, ItemState::Uncertain);
+    assert!(
+        store.request_interrupt(),
+        "a Stop after an uncertain command receipt must dispatch a real interrupt, \
+         not defer against the unresolved send"
+    );
+    assert!(store.snapshot().composer.interrupting);
+}
+
+#[test]
+fn bp025_runtime_uncertain_sends_do_not_latch_the_gate_for_the_next_send() {
+    let mut store = opened();
+    let timed_out = store.begin_send("first", 10, AppDeliveryChoice::Send);
+    store.fail_send(&timed_out, &AppError::from_code("timeout"));
+    assert_eq!(store.command_status(), AppCommandStatus::Uncertain);
+    let uncertain = store.begin_send("second", 11, AppDeliveryChoice::Send);
+    store.apply_send_receipt(
+        &uncertain,
+        &bp025_uncertain_handle("req-second", "cmd-second"),
+    );
+    assert_eq!(store.command_status(), AppCommandStatus::Uncertain);
+
+    // A later in-flight send still owns its own deferred stop.
+    let next = store.begin_send("third", 12, AppDeliveryChoice::Send);
+    assert!(
+        !store.request_interrupt(),
+        "the in-flight third send must still defer the stop until its receipt"
+    );
+    assert!(
+        !store.deferred_interrupt_ready(),
+        "the deferred stop waits for accepted proof of the in-flight send"
+    );
+    store.apply_send_receipt(&next, &command_handle("cmd-next", OnlineStatus::Succeeded));
+    assert!(
+        store.deferred_interrupt_ready(),
+        "earlier runtime-uncertain sends must not latch the deferred-stop gate once the \
+         in-flight send is accepted"
+    );
+    assert!(
+        store.claim_deferred_interrupt(),
+        "the accepted proof must claim the deferred stop exactly once"
+    );
+    assert!(!store.claim_deferred_interrupt());
+    assert!(store.snapshot().composer.interrupting);
+}
+
+#[test]
+fn bp025_pre_timeout_stop_stays_claimable_once_a_timed_out_send_is_proven_accepted() {
+    let mut store = opened();
+    let client = store.begin_send("hello", 10, AppDeliveryChoice::Send);
+    assert!(
+        !store.request_interrupt(),
+        "a stop while the send RPC is still in flight is deferred"
+    );
+    store.fail_send(&client, &AppError::from_code("timeout"));
+    assert_eq!(store.command_status(), AppCommandStatus::Uncertain);
+    assert!(
+        !store.deferred_interrupt_ready(),
+        "the pre-timeout stop is not dispatched until the send is proven accepted"
+    );
+    store.apply_send_receipt(
+        &client,
+        &command_handle("cmd-accepted", OnlineStatus::Succeeded),
+    );
+    assert!(
+        store.deferred_interrupt_ready(),
+        "an accepted proof landing after the timeout must make the pre-armed stop claimable"
+    );
+    assert!(store.claim_deferred_interrupt());
+    assert!(!store.claim_deferred_interrupt());
+    assert!(store.snapshot().composer.interrupting);
+}
+
+// -- BP-026: authoritative baseline coverage for outbox newness proof -------
+
+fn bp026_complete_online_page(
+    messages: Vec<ConversationMessage>,
+    continuation: Option<&str>,
+) -> HistorySnapshot {
+    let mut page = history_page(messages, continuation);
+    page.projection = "p".into();
+    page.complete = true;
+    HistorySnapshot {
+        page,
+        continuity: HistoryContinuity::Replacement,
+    }
+}
+
+#[test]
+fn bp026_cached_history_baseline_is_never_complete() {
+    let mut store = opened();
+    store.apply_cached_history(&[
+        message("u1", "one", MessageRole::User, 10),
+        message("u2", "two", MessageRole::User, 20),
+    ]);
+    let (ids, complete) = store
+        .baseline_user_messages()
+        .expect("cached history installs a baseline");
+    assert_eq!(ids, ["u1", "u2"]);
+    assert!(
+        !complete,
+        "a device-local cache subset cannot prove that no older history exists"
+    );
+}
+
+#[test]
+fn bp026_bounded_latest_online_page_baseline_is_incomplete() {
+    let mut store = opened();
+    let page = history_page(
+        vec![
+            message("u1", "one", MessageRole::User, 10),
+            message("u2", "two", MessageRole::User, 20),
+        ],
+        Some("older-page"),
+    );
+    store.apply_history_snapshot(&HistorySnapshot {
+        page,
+        continuity: HistoryContinuity::Replacement,
+    });
+    let (ids, complete) = store
+        .baseline_user_messages()
+        .expect("online page installs a baseline");
+    assert_eq!(ids, ["u1", "u2"]);
+    assert!(
+        !complete,
+        "a bounded latest page with unloaded older history is not a complete baseline"
+    );
+}
+
+#[test]
+fn bp026_complete_online_page_baseline_is_complete() {
+    let mut store = opened();
+    store.apply_history_snapshot(&bp026_complete_online_page(
+        vec![
+            message("u1", "one", MessageRole::User, 10),
+            message("u2", "two", MessageRole::User, 20),
+        ],
+        None,
+    ));
+    let (ids, complete) = store
+        .baseline_user_messages()
+        .expect("complete online page installs a baseline");
+    assert_eq!(ids, ["u1", "u2"]);
+    assert!(
+        complete,
+        "a complete online history view with no lower-bound truncation is an authoritative baseline"
+    );
+}
+
+#[test]
+fn bp026_online_complete_snapshot_after_cached_paint_restores_complete_baseline() {
+    let mut store = opened();
+    store.apply_cached_history(&[
+        message("u1", "one", MessageRole::User, 10),
+        message("u2", "two", MessageRole::User, 20),
+    ]);
+    let (_, cached_complete) = store.baseline_user_messages().expect("cached baseline");
+    assert!(
+        !cached_complete,
+        "the cache paint alone is a partial baseline"
+    );
+    store.apply_history_snapshot(&bp026_complete_online_page(
+        vec![
+            message("u1", "one", MessageRole::User, 10),
+            message("u2", "two", MessageRole::User, 20),
+        ],
+        None,
+    ));
+    let (_, complete) = store
+        .baseline_user_messages()
+        .expect("online baseline supersedes the cache");
+    assert!(
+        complete,
+        "an authoritative complete online view must restore a complete baseline after the partial cache paint"
+    );
+}
+
+#[test]
+fn bp026_loading_older_pages_to_the_oldest_makes_the_window_complete() {
+    let mut store = opened();
+    store.apply_history_snapshot(&HistorySnapshot {
+        page: history_page(
+            vec![
+                message("u2", "two", MessageRole::User, 20),
+                message("u3", "three", MessageRole::User, 30),
+            ],
+            Some("older-page"),
+        ),
+        continuity: HistoryContinuity::Replacement,
+    });
+    let (_, partial) = store.baseline_user_messages().expect("partial baseline");
+    assert!(!partial, "the first bounded page is incomplete");
+    let token = store.begin_older_history();
+    let mut older = history_page(
+        vec![
+            message("u0", "zero", MessageRole::User, 5),
+            message("u1", "one", MessageRole::User, 10),
+        ],
+        None,
+    );
+    older.complete = true;
+    assert!(
+        store.apply_older_page(token, &older),
+        "the older page must apply to the current window"
+    );
+    let (_, complete) = store
+        .baseline_user_messages()
+        .expect("complete baseline after loading the oldest page");
+    assert!(
+        complete,
+        "once older paging reaches the oldest page, the visible window again covers complete history"
+    );
+}
+
+// -- BP-027: the older-history request slot is the single-flight authority ----
+
+fn bp027_live_state_event() -> SessionEvent {
+    conversation(ViewUpdate::State(state(false, Vec::new())))
+}
+
+fn bp027_partial_page(ids: &[(&str, i64)], continuation: &str) -> HistorySnapshot {
+    HistorySnapshot {
+        page: history_page(
+            ids.iter()
+                .map(|(id, at)| message(id, "body", MessageRole::User, *at))
+                .collect(),
+            Some(continuation),
+        ),
+        continuity: HistoryContinuity::Replacement,
+    }
+}
+
+#[test]
+fn bp027_history_unavailable_does_not_release_a_pending_older_request() {
+    let mut store = opened();
+    store.apply_history_snapshot(&bp027_partial_page(&[("m2", 20), ("m3", 30)], "older-page"));
+    assert!(store.snapshot().history.can_load_older);
+    let token = store.begin_older_history();
+    assert!(store.older_history_in_flight());
+
+    // Transport blip while the older-page read is in flight: the cached
+    // timeline is retained and the spinner is cleared.
+    store.apply_event(&event(SessionEventPayload::HistoryUnavailable {
+        code: "host_offline".into(),
+    }));
+    assert_eq!(
+        store.snapshot().availability,
+        ConversationAvailability::HostOffline
+    );
+    assert!(!store.snapshot().history.loading);
+    assert!(
+        store.older_history_in_flight(),
+        "clearing history.loading on HistoryUnavailable must not release the pending older-page slot"
+    );
+    assert!(
+        !store.snapshot().history.can_load_older,
+        "an unavailable conversation must not advertise load-older"
+    );
+
+    // Live traffic restores the conversation while the original read is still
+    // pending. The slot still owns single-flight, so no second read can start.
+    store.apply_event(&bp027_live_state_event());
+    assert_eq!(
+        store.snapshot().availability,
+        ConversationAvailability::Live
+    );
+    assert!(store.older_history_in_flight());
+    assert!(
+        !store.snapshot().history.can_load_older,
+        "while the original request owns the slot, load-older must stay unadvertised so a second read cannot drop its page"
+    );
+
+    // The original response finally lands on the unchanged window and applies.
+    let page = history_page(
+        vec![
+            message("m0", "body", MessageRole::User, 0),
+            message("m1", "body", MessageRole::User, 10),
+        ],
+        Some("oldest-page"),
+    );
+    assert!(
+        store.apply_older_page(token, &page),
+        "the original response must still be accepted for the window it was bound to"
+    );
+    assert!(!store.older_history_in_flight());
+    let ids: Vec<String> = store
+        .snapshot()
+        .timeline
+        .into_iter()
+        .map(|item| item.item_id)
+        .collect();
+    assert_eq!(ids, ["m0", "m1", "m2", "m3"]);
+    assert!(
+        store.snapshot().history.can_load_older,
+        "after the response lands, the next older page is actionable again"
+    );
+}
+
+#[test]
+fn bp027_mark_unavailable_keeps_the_pending_older_request_authoritative() {
+    let mut store = opened();
+    store.apply_history_snapshot(&bp027_partial_page(&[("m2", 20), ("m3", 30)], "older-page"));
+    let token = store.begin_older_history();
+    store.mark_unavailable(
+        ConversationAvailability::HostOffline,
+        AppError::from_code("host_offline"),
+    );
+    assert!(
+        store.older_history_in_flight(),
+        "mark_unavailable clearing history.loading must not release the pending older-page slot"
+    );
+    assert!(!store.snapshot().history.loading);
+
+    store.apply_event(&bp027_live_state_event());
+    assert_eq!(
+        store.snapshot().availability,
+        ConversationAvailability::Live
+    );
+    assert!(store.older_history_in_flight());
+    assert!(!store.snapshot().history.can_load_older);
+    let page = history_page(
+        vec![
+            message("m0", "body", MessageRole::User, 0),
+            message("m1", "body", MessageRole::User, 10),
+        ],
+        None,
+    );
+    assert!(
+        store.apply_older_page(token, &page),
+        "the pending read still resolves the unchanged window"
+    );
+    assert!(!store.older_history_in_flight());
+    assert!(!store.snapshot().history.loading);
+}
+
+#[test]
+fn bp027_stale_older_page_cannot_drop_a_newer_requests_page_or_loading() {
+    let mut store = opened();
+    store.apply_history_snapshot(&bp027_partial_page(&[("m30", 30), ("m31", 31)], "c30"));
+    let stale = store.begin_older_history();
+
+    // A replacement window invalidates the first request. The user then starts
+    // a fresh Load earlier against the new window.
+    store.apply_history_snapshot(&bp027_partial_page(&[("m60", 60), ("m61", 61)], "c60"));
+    assert!(!store.older_history_in_flight());
+    let fresh = store.begin_older_history();
+    assert!(store.older_history_in_flight());
+    assert!(store.snapshot().history.loading);
+
+    // The old response races in after the newer request began.
+    let stale_page = history_page(
+        vec![message("m10", "body", MessageRole::User, 10)],
+        Some("c10"),
+    );
+    assert!(
+        !store.apply_older_page(stale, &stale_page),
+        "a stale token no longer owns the slot and its page must be ignored"
+    );
+    assert!(
+        store.older_history_in_flight(),
+        "the stale response must not clear the newer request's slot"
+    );
+    assert!(
+        store.snapshot().history.loading,
+        "the stale response must not clear the newer request's spinner"
+    );
+    assert_eq!(
+        store.history_continuation().as_deref(),
+        Some("c60"),
+        "the stale page must not advance the newer request's window"
+    );
+
+    let fresh_page = history_page(
+        vec![message("m50", "body", MessageRole::User, 50)],
+        Some("c50"),
+    );
+    assert!(
+        store.apply_older_page(fresh, &fresh_page),
+        "the newer request still owns the window and must apply its own page"
+    );
+    let ids: Vec<String> = store
+        .snapshot()
+        .timeline
+        .into_iter()
+        .map(|item| item.item_id)
+        .collect();
+    assert_eq!(ids, ["m50", "m60", "m61"]);
+    assert!(!store.snapshot().history.loading);
+    assert!(!store.older_history_in_flight());
+    assert!(store.snapshot().history.error.is_none());
+}
+
+#[test]
+fn bp027_stale_older_failure_cannot_drop_a_newer_requests_page_or_loading() {
+    let mut store = opened();
+    store.apply_history_snapshot(&bp027_partial_page(&[("m30", 30), ("m31", 31)], "c30"));
+    let stale = store.begin_older_history();
+    store.apply_history_snapshot(&bp027_partial_page(&[("m60", 60), ("m61", 61)], "c60"));
+    let fresh = store.begin_older_history();
+
+    assert!(
+        !store.fail_older_history(stale, AppError::from_code("timeout")),
+        "a stale failure no longer owns the slot and must not report as applied"
+    );
+    assert!(
+        store.older_history_in_flight(),
+        "the stale failure must not clear the newer request's slot"
+    );
+    assert!(
+        store.snapshot().history.loading,
+        "the stale failure must not clear the newer request's spinner"
+    );
+    assert!(
+        store.snapshot().history.error.is_none(),
+        "a stale failure must not surface over the newer in-flight request"
+    );
+
+    let fresh_page = history_page(
+        vec![message("m50", "body", MessageRole::User, 50)],
+        Some("c50"),
+    );
+    assert!(
+        store.apply_older_page(fresh, &fresh_page),
+        "the newer request must still apply its own page after a stale failure"
+    );
+    let ids: Vec<String> = store
+        .snapshot()
+        .timeline
+        .into_iter()
+        .map(|item| item.item_id)
+        .collect();
+    assert_eq!(ids, ["m50", "m60", "m61"]);
+    assert!(!store.snapshot().history.loading);
+    assert!(!store.snapshot().history.error.is_some());
+}
+
+// overlapping queue rollbacks must commute for Promote and mixed
+// Edit/Remove refusals, in whichever order the Host responses settle.
+
+fn bp133_queued_texts(store: &ConversationStore) -> Vec<String> {
+    store
+        .snapshot()
+        .queue
+        .expect("queue")
+        .items
+        .iter()
+        .map(|item| item.text.clone())
+        .collect()
+}
+
+#[test]
+fn bp133_overlapping_promote_rollbacks_restore_original_order_in_fifo_and_lifo() {
+    for settle_second_first in [false, true] {
+        let mut store = queued_store(&["a", "b", "c"]);
+        let first = store.begin_queue_mutation("c", PendingQueueAction::Promote, "");
+        assert_eq!(
+            queued_ids(&store),
+            ["c", "a", "b"],
+            "promoting c projects immediately"
+        );
+        let second = store.begin_queue_mutation("b", PendingQueueAction::Promote, "");
+        assert_eq!(
+            queued_ids(&store),
+            ["b", "c", "a"],
+            "promoting b while c's promotion is pending folds on the current order"
+        );
+
+        if settle_second_first {
+            assert!(store.rollback_queue_mutation(second));
+            assert_eq!(
+                queued_ids(&store),
+                ["c", "a", "b"],
+                "only the refused b promotion is undone"
+            );
+            assert!(store.rollback_queue_mutation(first));
+        } else {
+            assert!(store.rollback_queue_mutation(first));
+            assert_eq!(
+                queued_ids(&store),
+                ["b", "a", "c"],
+                "after c's refusal is undone, b's still-pending promotion stays projected"
+            );
+            assert!(store.rollback_queue_mutation(second));
+        }
+        assert_eq!(
+            queued_ids(&store),
+            ["a", "b", "c"],
+            "settle_second_first={settle_second_first}: both refused promotions restore the original order"
+        );
+    }
+}
+
+#[test]
+fn bp133_mixed_promote_and_remove_rollbacks_restore_original_order_in_fifo_and_lifo() {
+    for settle_second_first in [false, true] {
+        // Promote("c") then Remove("b").
+        let mut store = queued_store(&["a", "b", "c"]);
+        let first = store.begin_queue_mutation("c", PendingQueueAction::Promote, "");
+        assert_eq!(queued_ids(&store), ["c", "a", "b"]);
+        let second = store.begin_queue_mutation("b", PendingQueueAction::Remove, "");
+        assert_eq!(queued_ids(&store), ["c", "a"]);
+        if settle_second_first {
+            assert!(store.rollback_queue_mutation(second));
+            assert_eq!(queued_ids(&store), ["c", "a", "b"]);
+            assert!(store.rollback_queue_mutation(first));
+        } else {
+            assert!(store.rollback_queue_mutation(first));
+            assert_eq!(
+                queued_ids(&store),
+                ["a", "c"],
+                "after c's refusal is undone, b's pending removal keeps b hidden"
+            );
+            assert!(store.rollback_queue_mutation(second));
+        }
+        assert_eq!(
+            queued_ids(&store),
+            ["a", "b", "c"],
+            "promote-then-remove settle_second_first={settle_second_first}"
+        );
+
+        // Remove("b") then Promote("c").
+        let mut store = queued_store(&["a", "b", "c"]);
+        let first = store.begin_queue_mutation("b", PendingQueueAction::Remove, "");
+        assert_eq!(queued_ids(&store), ["a", "c"]);
+        let second = store.begin_queue_mutation("c", PendingQueueAction::Promote, "");
+        assert_eq!(queued_ids(&store), ["c", "a"]);
+        if settle_second_first {
+            assert!(store.rollback_queue_mutation(second));
+            assert_eq!(queued_ids(&store), ["a", "c"]);
+            assert!(store.rollback_queue_mutation(first));
+        } else {
+            assert!(store.rollback_queue_mutation(first));
+            assert_eq!(
+                queued_ids(&store),
+                ["c", "a", "b"],
+                "after b's refusal is undone, c's pending promotion stays projected"
+            );
+            assert!(store.rollback_queue_mutation(second));
+        }
+        assert_eq!(
+            queued_ids(&store),
+            ["a", "b", "c"],
+            "remove-then-promote settle_second_first={settle_second_first}"
+        );
+    }
+}
+
+#[test]
+fn bp133_mixed_edit_and_remove_rollbacks_restore_original_text_in_fifo_and_lifo() {
+    for settle_second_first in [false, true] {
+        let mut store = queued_store(&["a", "b", "c"]);
+        let first = store.begin_queue_mutation("b", PendingQueueAction::Edit, "EDITED");
+        assert_eq!(bp133_queued_texts(&store), ["a", "EDITED", "c"]);
+        let second = store.begin_queue_mutation("b", PendingQueueAction::Remove, "");
+        assert_eq!(bp133_queued_texts(&store), ["a", "c"]);
+        if settle_second_first {
+            assert!(store.rollback_queue_mutation(second));
+            assert_eq!(
+                bp133_queued_texts(&store),
+                ["a", "EDITED", "c"],
+                "b's refused removal restores the pending edited text while the edit is still pending"
+            );
+            assert!(store.rollback_queue_mutation(first));
+        } else {
+            assert!(store.rollback_queue_mutation(first));
+            assert_eq!(
+                bp133_queued_texts(&store),
+                ["a", "c"],
+                "undoing the edit while b's removal is still pending leaves b hidden"
+            );
+            assert!(store.rollback_queue_mutation(second));
+        }
+        assert_eq!(
+            bp133_queued_texts(&store),
+            ["a", "b", "c"],
+            "settle_second_first={settle_second_first}: refused edit and removal restore the original text"
+        );
+        assert_eq!(queued_ids(&store), ["a", "b", "c"]);
+    }
+}
+
+#[test]
+fn bp133_accepted_then_refused_overlap_keeps_the_accepted_effect() {
+    // The first mutation was accepted by the Host (it stays projected until
+    // the authoritative follow-up read settles it); the second is refused.
+    let mut store = queued_store(&["a", "b", "c"]);
+    let _accepted = store.begin_queue_mutation("a", PendingQueueAction::Remove, "");
+    assert_eq!(queued_ids(&store), ["b", "c"]);
+    let refused = store.begin_queue_mutation("c", PendingQueueAction::Promote, "");
+    assert_eq!(queued_ids(&store), ["c", "b"]);
+    assert!(store.rollback_queue_mutation(refused));
+    assert_eq!(
+        queued_ids(&store),
+        ["b", "c"],
+        "undoing the refused promotion keeps the accepted removal folded in"
+    );
+    // A later authoritative read supersedes every pending projection.
+    let token = store.begin_queue();
+    store.apply_queue(
+        token,
+        &PendingQueue {
+            session_id: "session".into(),
+            available: true,
+            running: false,
+            items: vec![PendingQueueItem {
+                item_id: "c".into(),
+                placement: "QUEUE_PLACEMENT_BACK".into(),
+                delivery_id: None,
+                blocks: vec![PendingQueueBlock::Text { text: "c".into() }],
+                actions: Vec::new(),
+            }],
+        },
+    );
+    assert_eq!(queued_ids(&store), ["c"]);
+}

@@ -37,6 +37,20 @@ struct QuestionDraft: Equatable {
             }
     }
 
+    /// True when every question in the batch has either a selected option or a
+    /// non-empty custom answer, matching the App Server contract enforced by
+    /// DSH and OpenCode.
+    func isComplete(for batch: AppQuestionBatchView) -> Bool {
+        guard !batch.questions.isEmpty else { return false }
+        return batch.questions.allSatisfy { question in
+            let hasSelection = !(selections[question.id] ?? []).isEmpty
+            let hasCustom = !(customAnswers[question.id] ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .isEmpty
+            return hasSelection || hasCustom
+        }
+    }
+
     func selectedLabels(for questionId: String) -> Set<String> {
         selections[questionId] ?? []
     }

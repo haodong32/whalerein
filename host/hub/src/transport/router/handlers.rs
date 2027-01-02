@@ -93,6 +93,7 @@ impl HostRouter {
             authority_public_key: Mutex::new(None),
             session_authorities: Arc::new(Mutex::new(HashMap::new())),
             cloud_route: Mutex::new(None),
+            standalone_selected: AtomicBool::new(false),
             route_challenge: crate::util::random_hex(16),
             outbox: Arc::new(Mutex::new(None)),
             dispatcher: Arc::new(DevicePathDispatcher::new()),
@@ -142,6 +143,22 @@ impl HostRouter {
         };
         router.ensure_maintenance();
         router
+    }
+
+    /// Record that this router is the composed relay for the explicitly
+    /// selected Standalone service.
+    ///
+    /// Readiness must not infer Standalone selection from a placeholder
+    /// authority binding: a Cloud-composed router, or an authority rebound
+    /// after composition, is not a ready Standalone relay.
+    pub fn select_standalone_service(&self) {
+        self.standalone_selected.store(true, Ordering::Release);
+    }
+
+    /// Whether this router was explicitly selected and composed for
+    /// Standalone.
+    pub fn is_standalone_selected(&self) -> bool {
+        self.standalone_selected.load(Ordering::Acquire)
     }
 
     /// Attachment counters owned by this router, rendered by the unified
@@ -2201,14 +2218,22 @@ impl HostRouter {
             // `session.send` whose relay object expired or whose referenced
             // workspace file moved/changed after delivery must recover its
             // committed receipt instead of failing and causing a duplicate send.
-            match self
+            let lookup = match self
                 .hub
                 .lookup_journal_duplicate(device, &operation_id, &digest)
             {
-                Ok(Some(existing)) => {
+                Ok(lookup) => lookup,
+                Err(error) => {
+                    let mapped = hub_error(error);
+                    self.record_operation_outcome(&metric_kind, outcome_for_error_code(mapped.0));
+                    return Err(mapped);
+                }
+            };
+            match lookup {
+                crate::router::JournalLookup::Exact(existing) => {
                     duplicate_receipt = Some(existing);
                 }
-                Ok(None) => {
+                crate::router::JournalLookup::Absent => {
                     self.hub
                         .session_target_for_send(device, &send.session_id)
                         .map_err(hub_error)?;
@@ -2223,10 +2248,59 @@ impl HostRouter {
                     *remote_refs = resolved.remote_refs;
                     pre_resolution_digest = Some(digest);
                 }
-                Err(error) => {
-                    let mapped = hub_error(error);
-                    self.record_operation_outcome(&metric_kind, outcome_for_error_code(mapped.0));
-                    return Err(mapped);
+                crate::router::JournalLookup::DigestMismatch {
+                    receipt,
+                    digest: stored_digest,
+                } => {
+                    // The stored digest is not this request's pre-resolution
+                    // digest. N-1 journaled `operation_digest` over the
+                    // resolved `Deliver` payload for attachment sends. Rebuild
+                    // that deterministic payload from wire metadata (no relay
+                    // fetch, no staging write) and compare: a match recovers
+                    // the committed receipt after upgrade without re-resolving
+                    // an expired upload, and a proven different digest is a
+                    // real payload conflict reported before any side effect.
+                    match self
+                        .legacy_send_digest(&operation_id, &target, &payload, &send)
+                        .await
+                    {
+                        Some(legacy_digest) if legacy_digest == stored_digest => {
+                            duplicate_receipt = Some(receipt);
+                        }
+                        Some(_) => {
+                            let mapped =
+                                hub_error(crate::HubError::OperationConflict(operation_id.clone()));
+                            self.record_operation_outcome(
+                                &metric_kind,
+                                outcome_for_error_code(mapped.0),
+                            );
+                            return Err(mapped);
+                        }
+                        None => {
+                            // The legacy resolved payload cannot be rebuilt
+                            // exactly (for example an unresolvable remote
+                            // reference). Fall through to normal resolution
+                            // and let admission compare the actual resolved
+                            // operation digest; only when neither the new nor
+                            // the legacy digest matches is it a conflict.
+                            self.hub
+                                .session_target_for_send(device, &send.session_id)
+                                .map_err(hub_error)?;
+                            let resolved = self.resolve_send_attachments(&send).await?;
+                            let OperationPayload::Deliver {
+                                files, remote_refs, ..
+                            } = &mut payload
+                            else {
+                                return Err((
+                                    ErrorCode::Internal,
+                                    "send payload shape changed".into(),
+                                ));
+                            };
+                            *files = resolved.files;
+                            *remote_refs = resolved.remote_refs;
+                            pre_resolution_digest = Some(digest);
+                        }
+                    }
                 }
             }
         }
@@ -2450,6 +2524,44 @@ impl HostRouter {
                 ..Default::default()
             }),
         }
+    }
+
+    /// Digest an N-1 Hub would have journaled for this attachment send once its
+    /// attachments were resolved: `operation_digest` over the `Deliver` payload
+    /// with deterministic staged-file metadata and canonical remote refs.
+    ///
+    /// Rebuilt from the wire request without fetching uploads, staging bytes or
+    /// touching the relay. Returns `None` when the legacy payload cannot be
+    /// reconstructed exactly; the caller then falls back to normal resolution.
+    async fn legacy_send_digest(
+        &self,
+        operation_id: &str,
+        target: &crate::OperationTarget,
+        payload: &crate::OperationPayload,
+        send: &whalerein_proto::SendMessage,
+    ) -> Option<String> {
+        let crate::OperationPayload::Deliver {
+            text, images, mode, ..
+        } = payload
+        else {
+            return None;
+        };
+        let preview = self.preview_legacy_resolved_attachments(send).await?;
+        let operation = crate::RoutedOperation {
+            operation_id: operation_id.to_owned(),
+            protocol_version: CURRENT_PROTOCOL_VERSION,
+            target: target.clone(),
+            kind: crate::OperationKind::Send,
+            payload: crate::OperationPayload::Deliver {
+                text: text.clone(),
+                images: images.clone(),
+                files: preview.files,
+                remote_refs: preview.remote_refs,
+                mode: *mode,
+            },
+            deadline_ms: 30_000,
+        };
+        crate::router::operation_digest(&operation).ok()
     }
 }
 

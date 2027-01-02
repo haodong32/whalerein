@@ -140,6 +140,30 @@ proves the tuple is accessible, the public route returns the same bounded
 `404 not_found` response. New exchanges can be refused if the replay window
 is full, so unexpired challenges remain protected.
 
+## Public control admission
+
+Public control routes — pairing invitations and claims, Host revocation, relay
+attachment fence, Standalone enrollment, session proof, authority relay,
+enrollment and credential replacement, and enrollment proof status — admit
+concurrent work behind one node-wide pool of 32 slots, acquired before a
+request body, signature or portable authorization is checked. The pool stays
+bounded for distributed abuse, and each resolved client address may hold at
+most 8 of those slots at once, so one caller parking incomplete or slow bodies
+cannot deny control traffic from other sources.
+
+The source key is the same resolved identity used for access records and
+Standalone enrollment: a direct deployment uses the TCP peer and ignores
+`X-Whalerein-Client-IP`, while a trusted proxy uses the ingress-established
+header; a trusted peer that omits a usable header shares one fail-closed
+bucket. Per-source accounting exists only while a slot is held and is removed
+at zero, so it is bounded by the pool and needs no expiry sweep. Global or
+per-source exhaustion answers the existing `429 rate_limited` error with
+reason `admission_limit` and `Retry-After: 1`; an HTTP/1.x rejection also
+closes the connection so an unread body is not drained before the response is
+flushed. Slots are released on handler return, body error or cancellation,
+and panic. Existing per-route and Standalone per-client rate limits still
+apply.
+
 ## Client TLS trust
 
 Core exposes two mutually exclusive trust modes to its HTTPS and the WebSocket data plane
@@ -799,9 +823,19 @@ an empty precondition but requires a non-empty precondition to match the local
 enrollment operation and keys; older Access nodes ignore precondition. The full
 flow and its refusals are in `external-account-protocol.md`.
 
-Global device revocation removes all device credential hashes and commits all
-affected grants, disconnects the device,
-and sends host notices. ACK sets `replayed_at`; pending notices replay on
+Global device revocation (`DELETE /v1/devices/{device_id}`, administrator
+bearer or the device's own bearer) covers a live managed session-only device as
+well as a paired device. It answers `204` when the device has a live
+`device_sessions` row even without a local `grants` or `devices` row; repeated
+administrator deletion stays `204`, while an unknown device or a device whose
+only managed session has already expired still answers `404`. In one
+transaction it commits all affected grants, revokes every managed
+`device_sessions` row of that device, removes all device credential hashes and
+advances the durable `devices.revocation_generation` fence. For a session-only
+device this materializes a `devices` row with an empty fingerprint and
+generation 1; an existing fingerprint is preserved. Session-only ciphertext
+authority is fenced by the same device generation, so old objects become stale
+for cleanup and fetch. ACK sets `replayed_at`; pending grant notices replay on
 HostReady, followed by the final batch that opens the host handshake gate.
 Host-signed revocation removes only that host's grant and attempts the same
 incarnation-bound notice when online. It preserves credentials for other live
@@ -811,11 +845,58 @@ observed before its HTTP request, so it cannot remove a concurrently repaired pe
 A device-wide revocation holds a provisional in-memory device fence while the
 durable write commits and the device's connections close; enforcement releases
 its own duplicate fence when its close work finishes, and the caller releases
-the provisional fence when the revocation returns. The durable revocation,
-revoked credentials and per-grant denials remain in place, but no device fence
-outlives the completed revocation, so a later confirmed repair pairing for the
-same device ID is admitted without an Access restart. Repair still rotates
-credentials; old tokens are not restored.
+the provisional fence when the revocation returns. Before releasing it, Access
+installs a persistent scoped admission denial for every Host that was
+authorized for the device at revocation time (frozen grant scopes and
+session-only fallback Hosts). The provisional fence does not outlive the
+completed revocation, so a later confirmed repair pairing for the same device
+ID is admitted without an Access restart. The durable
+`devices.revocation_generation > 0` fence, revoked `device_sessions` and
+per-Host denials do remain: session-only fallback, session-only ciphertext
+authority and request fallback stay fenced, and a new Cloud-signed login
+session for a session-only device is admitted to `device_sessions` but not
+authorized (`ActiveDeviceSession`/`AuthorizeHost` deny with the existing
+`session_revoked`/`grant_revoked` vocabulary and the device's existing WS
+connections are closed) until a confirmed repair pairing writes an active grant
+for that Host. The repair lift is host-scoped: an active grant for
+`(host, device)` re-admits that Host's session, while session-only sibling
+Hosts in the same workspace stay fenced and each needs its own active grant.
+Repair still rotates credentials; old tokens are not restored, and a
+self-revoked credential retry answers `401 unauthorized`. No wire status,
+failure reason or error code is added.
+
+A session-only pair has no `grants` row, so it produces no `RevocationNotice`
+and no grant-outbox row, and its Host is not part of the enforcing Host scopes
+for a device-wide notice (declared RV-A-005 residual). Access-side HTTP,
+WebSocket and relay authorization still denies the revoked device, and Host
+policy projection (`ListHostGrants`/`ListHosts`) excludes the pair; a
+session-only Host must rely on Access denial and policy reconciliation rather
+than a `RevocationNotice`.
+
+The in-process grant admission cache stores active grants; inactive or absent
+lookups are not negatively cached. An authorization decision for a pair that
+is not already covered by a persistent denial therefore performs one bounded
+authoritative store read (`LoadTimeout`, default 250 ms; concurrent cold loads
+coalesce per key). With a healthy store the allow/deny answers and the existing
+terminal reasons are unchanged, and a renewed or newly admitted live session
+recovers immediately without waiting for the admission TTL or a second Host
+reconcile. `Reconcile`/`ReconcileHost`
+install persistent denials only for authoritative inactive grant rows or
+existing local/device fences; `ReconcileHost` evicts cached keys absent from
+its authority snapshot instead of turning one snapshot into a sticky denial.
+If the bounded read fails or times out, `AuthorizeHost` returns the existing
+retryable `503 authority_unavailable` denial for a pair that was already
+authoritatively inactive, where a previously cached inactive entry returned
+the terminal `403 grant_revoked`; Host control-event routing authorizes through
+the same check and, on such a load error, drops the event, increments
+`event_route_dropped_total`, logs `event admission load failed` and returns an
+error instead of a silent known-denied drop. The non-blocking `Check` path
+treats an inactive cached observation as unknown and starts a bounded
+background load. No new status or reason is introduced; operators should
+expect additional `grant_admission_loads_total`,
+`grant_admission_denied_total` and `grant_admission_load_errors_total` activity
+and `grant load failed` / `event admission load failed` warnings for
+stale-device traffic.
 
 Revocation notices and ACK updates are bound to each device's grant generation,
 not a shared batch timestamp. Host revocation watermarks survive re-pairing;

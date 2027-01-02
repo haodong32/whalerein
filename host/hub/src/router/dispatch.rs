@@ -49,15 +49,20 @@ impl Hub {
     /// (such as downloading uploaded relay objects or resolving workspace file
     /// references).
     ///
-    /// Returns `Ok(Some(receipt))` when the exact same request was already
-    /// journaled, `Err(OperationConflict)` when the id was used for a different
-    /// request, and `Ok(None)` when no journal row exists yet.
+    /// Returns [`JournalLookup::Absent`] when no journal row exists yet,
+    /// [`JournalLookup::Exact`] with the committed receipt when the stored
+    /// digest matches the request digest, and [`JournalLookup::DigestMismatch`]
+    /// when a row exists under a different digest. A mismatch is deliberately
+    /// not reported as a conflict here: the caller may still prove the stored
+    /// digest is the legacy N-1 `operation_digest` of this same resolved
+    /// operation (attachment sends journaled before the pre-resolution request
+    /// digest existed), and only a row matching neither digest conflicts.
     pub fn lookup_journal_duplicate(
         &self,
         device: &DeviceId,
         operation_id: &str,
         expected_digest: &str,
-    ) -> HubResult<Option<OperationReceipt>> {
+    ) -> HubResult<JournalLookup> {
         self.ensure_open()?;
         let binding = self.authority.require()?;
         let authority = binding.authority.as_str().to_string();
@@ -71,12 +76,15 @@ impl Hub {
             .store
             .journal_entry(&authority, &grant.grant_id, operation_id)?
         else {
-            return Ok(None);
+            return Ok(JournalLookup::Absent);
         };
         if existing.digest != expected_digest {
-            return Err(HubError::OperationConflict(operation_id.to_owned()));
+            return Ok(JournalLookup::DigestMismatch {
+                receipt: receipt_from_journal(&existing),
+                digest: existing.digest,
+            });
         }
-        Ok(Some(receipt_from_journal(&existing)))
+        Ok(JournalLookup::Exact(receipt_from_journal(&existing)))
     }
 
     /// Route one operation through the full admission pipeline.

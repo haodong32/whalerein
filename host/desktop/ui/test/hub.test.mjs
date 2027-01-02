@@ -41,13 +41,30 @@ async function fixturePage(t, options) {
 
 async function windowTest(
   t,
-  { route = '/settings', colorScheme = 'light', owner, scenario, debug, channel, pairing } = {}
+  {
+    route = '/settings',
+    colorScheme = 'light',
+    owner,
+    scenario,
+    debug,
+    channel,
+    pairing,
+    pausedClock = false,
+    viewport = { width: 520, height: 544 }
+  } = {}
 ) {
   const page = await fixturePage(t, {
     colorScheme,
-    viewport: { width: 520, height: 544 },
+    viewport,
     permissions: ['clipboard-read', 'clipboard-write']
   });
+  if (pausedClock) {
+    // A paused clock makes settings polling deterministic: navigation and the
+    // initial refresh run with timers paused, then the test advances the fake
+    // clock by exact tick durations.
+    await page.clock.install({ time: new Date('2027-01-02T00:00:00Z') });
+    await page.clock.pauseAt(new Date('2027-01-02T00:00:00Z'));
+  }
   const params = new URLSearchParams();
   if (scenario) params.set('scenario', scenario);
   if (owner) params.set('owner', owner);
@@ -74,6 +91,85 @@ function button(page, name) {
   return page.getByRole('button', { name, exact: true });
 }
 
+async function boxOf(locator) {
+  return locator.evaluate((element) => {
+    const rect = element.getBoundingClientRect();
+    return {
+      left: rect.left,
+      top: rect.top,
+      right: rect.right,
+      bottom: rect.bottom,
+      width: rect.width,
+      height: rect.height
+    };
+  });
+}
+
+function assertBoxInside(inner, outer, label) {
+  const slack = 0.5;
+  assert.ok(
+    inner.left >= outer.left - slack &&
+      inner.right <= outer.right + slack &&
+      inner.top >= outer.top - slack &&
+      inner.bottom <= outer.bottom + slack,
+    `${label} is not fully inside its bounds: ${JSON.stringify(inner)} vs ${JSON.stringify(outer)}`
+  );
+}
+
+async function viewportBox(page) {
+  return page.evaluate(() => ({
+    left: 0,
+    top: 0,
+    right: window.innerWidth,
+    bottom: window.innerHeight,
+    width: window.innerWidth,
+    height: window.innerHeight
+  }));
+}
+
+async function dialogScrollState(page) {
+  return page.evaluate(() => {
+    const dialog = document.querySelector('[role="dialog"]');
+    const active = document.activeElement;
+    const scrollers = [dialog, ...dialog.querySelectorAll('*')].filter((element) => {
+      const style = getComputedStyle(element);
+      return (
+        (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
+        element.scrollHeight > element.clientHeight + 1
+      );
+    });
+    return {
+      dialogScrollTop: dialog.scrollTop,
+      dialogScrollHeight: dialog.scrollHeight,
+      dialogClientHeight: dialog.clientHeight,
+      scrollers: scrollers.map((element) => ({
+        className: element.className,
+        scrollTop: element.scrollTop
+      })),
+      activeTag: active?.tagName ?? '',
+      activeText: (active?.textContent ?? '').trim().replace(/\s+/g, ' ').slice(0, 80),
+      activeLabel: active?.getAttribute('aria-label') ?? ''
+    };
+  });
+}
+
+async function assertContextMenuInsideViewport(page, label) {
+  const viewport = await viewportBox(page);
+  const menu = page.locator('.wr-menu');
+  await expect(menu).toBeVisible();
+  const menuBox = await boxOf(menu);
+  assertBoxInside(menuBox, viewport, `${label} context menu`);
+  const items = page.getByRole('menuitem');
+  const count = await items.count();
+  assert.ok(count >= 2, `${label} context menu should expose both items`);
+  for (let index = 0; index < count; index += 1) {
+    const item = items.nth(index);
+    const itemBox = await boxOf(item);
+    assertBoxInside(itemBox, viewport, `${label} context menu item ${index}`);
+    assertBoxInside(itemBox, menuBox, `${label} context menu item ${index} inside menu`);
+  }
+}
+
 // 32 random bytes, base64url without padding: the only token shape the shared
 // enrollment parser accepts. This is a fixture, never a real enrollment code.
 const ENROLL_TOKEN = 'A'.repeat(43);
@@ -88,6 +184,223 @@ async function openEnrollDialog(page) {
   const dialog = page.getByRole('dialog');
   await expect(dialog.getByRole('heading', { name: 'Connect a self-hosted server' })).toBeVisible();
   return dialog;
+}
+
+// Native-bridge fixture: model the Tauri runtime with a scripted IPC double so
+// UI tests can exercise failures the browser mock cannot express — a backend
+// action rejection while every read stays healthy, an outage whose recovery
+// returns an identical snapshot, and re-enrollment while another window stays
+// mounted. The script runs before the app module so `bridge.ts` selects the
+// real native bridge (`bridge.native.ts`) instead of the browser mock.
+function nativeIpcDouble(config) {
+  const state = {
+    calls: [],
+    listeners: {},
+    settings: config.settings,
+    signIn: config.signIn,
+    owner: config.owner,
+    controls: config.controls,
+    failReads: false,
+    failToggle: false,
+    failDevice: false,
+    failBegin: config.failBegin === true,
+    failApply: false,
+    readError: config.readError,
+    toggleError: config.toggleError,
+    deviceError: config.deviceError,
+    beginError: config.beginError,
+    applyError: config.applyError,
+    pairingActive: false
+  };
+  let nextId = 1;
+  window.__nativeIpc = state;
+  state.fireState = () => {
+    for (const callback of Object.values(state.listeners)) callback({ event: 'hub-state-changed' });
+  };
+  const clone = (value) => JSON.parse(JSON.stringify(value));
+  window.__TAURI_INTERNALS__ = {
+    transformCallback(callback) {
+      const id = nextId++;
+      state.listeners[id] = callback;
+      return id;
+    },
+    async invoke(command, args) {
+      state.calls.push({ command, args });
+      if (command === 'plugin:event|listen') return 1;
+      if (command === 'plugin:event|unlisten') return undefined;
+      switch (command) {
+        case 'service_settings':
+          if (state.failReads) throw new Error(state.readError);
+          return clone(state.settings);
+        case 'sign_in_status':
+          if (state.failReads) throw new Error(state.readError);
+          return clone(state.signIn);
+        case 'owner_snapshot':
+          if (state.failReads) throw new Error(state.readError);
+          return clone(state.owner);
+        case 'runtime_snapshot':
+          if (state.failReads) throw new Error(state.readError);
+          return clone(state.owner.runtime);
+        case 'diagnostics_endpoint':
+          if (state.failReads) throw new Error(state.readError);
+          return { endpoint: '127.0.0.1:39471' };
+        case 'list_sources':
+          if (state.failReads) throw new Error(state.readError);
+          return clone(state.controls);
+        case 'confirm_native':
+          return true;
+        case 'disconnect_device':
+          if (state.failReads || state.failDevice) throw new Error(state.deviceError);
+          state.owner.clients = state.owner.clients.filter((c) => c.device_id !== args.deviceId);
+          state.owner.paired_devices = state.owner.paired_devices.map((d) =>
+            d.device_id === args.deviceId ? { ...d, connected: false } : d
+          );
+          return undefined;
+        case 'revoke_device':
+          if (state.failReads || state.failDevice) throw new Error(state.deviceError);
+          state.owner.clients = state.owner.clients.filter((c) => c.device_id !== args.deviceId);
+          state.owner.paired_devices = state.owner.paired_devices.map((d) =>
+            d.device_id === args.deviceId ? { ...d, revoked: true, connected: false } : d
+          );
+          return undefined;
+        case 'set_source_remote_enabled':
+          if (state.failToggle) throw new Error(state.toggleError);
+          return clone(state.controls);
+        case 'apply_dsh_app_server':
+        case 'apply_opencode_app_server':
+          if (state.failApply) throw new Error(state.applyError);
+          return { sources: clone(state.controls), restartRequired: false };
+        case 'begin_standalone_pairing':
+          if (state.failBegin) throw new Error(state.beginError);
+          state.pairingActive = true;
+          return {
+            invitation:
+              'whalerein://pair?v=1&access=https%3A%2F%2Faccess.example.test&host=host-test-1&token=0123456789abcdef0123456789abcdef&exp=4102444800&fp=4F2A9C1D77B03E58',
+            fingerprint: '4F2A9C1D77B03E58',
+            expiresAtUnixMs: Date.now() + 600000
+          };
+        case 'pairing_status':
+          if (state.failReads) throw new Error(state.readError);
+          return state.pairingActive
+            ? { state: 'waiting', detail: null }
+            : { state: 'idle', detail: null };
+        case 'open_advanced_window':
+        case 'cancel_standalone_pairing':
+        case 'close_window':
+          return undefined;
+        default:
+          return undefined;
+      }
+    }
+  };
+}
+
+const NATIVE_STARTED_AT = Date.now() - 125000;
+
+function nativeRuntime(sources, cloudState = 'ready') {
+  return {
+    schema_version: 2,
+    generated_at_unix_ms: Date.now(),
+    started_at_unix_ms: NATIVE_STARTED_AT,
+    build: {
+      name: 'whalerein-hub',
+      version: '0.1.0',
+      target: 'aarch64-macos',
+      profile: 'debug',
+      git_commit: 'deadbeef'
+    },
+    cloud: {
+      state: cloudState,
+      authority: 'cloud:x',
+      reconnects: 0,
+      last_ready_unix_ms: NATIVE_STARTED_AT,
+      last_error: null
+    },
+    sources,
+    channels: [],
+    watches: [],
+    recent_errors: []
+  };
+}
+
+function nativeAttachedSource(product, name) {
+  return {
+    product,
+    name,
+    state: 'attached',
+    channels: 1,
+    watches: 0,
+    last_attached_unix_ms: NATIVE_STARTED_AT,
+    last_error: null
+  };
+}
+
+const NATIVE_SERVICE_FIELDS = {
+  buildChannel: 'prod',
+  cloudEnvironment: 'production',
+  allowEnvironmentSelection: false,
+  standaloneRelay: null,
+  legacyStandaloneRelay: false,
+  hostName: 'Studio Mac',
+  hostId: 'host-test-1',
+  fingerprint: 'A4F29C0188E37B1D'
+};
+
+const NATIVE_BOUND_SERVER = {
+  accessOrigin: 'https://access.example.test',
+  displayName: 'Studio Mac',
+  hostId: 'host-test-1',
+  authorityId: 'auth-1',
+  caConfigured: false
+};
+
+const NATIVE_LOCAL_SERVICE_ERROR =
+  'WhaleRein Hub could not reach its local service at /Users/example/.whalerein/hub.sock (token=abc123).';
+
+function nativeSourceControl(overrides = {}) {
+  return {
+    id: 'dsh_web',
+    product: 'dsh',
+    label: 'DSH · web',
+    status: 'ready',
+    remoteEnabled: true,
+    canToggle: true,
+    detail: null,
+    agentId: 'agent-1',
+    profile: 'default',
+    clients: 0,
+    conflict: false,
+    appServer: null,
+    ...overrides
+  };
+}
+
+async function nativeWindowTest(t, { config, route = '/settings' }) {
+  const page = await fixturePage(t, {
+    viewport: { width: 520, height: 544 },
+    permissions: ['clipboard-read', 'clipboard-write']
+  });
+  const html = await (await fetch(`${harness.baseURL}/`)).text();
+  const injected = html.replace(
+    '<head>',
+    `<head><script>(${nativeIpcDouble.toString()})(${JSON.stringify(config)});</script>`
+  );
+  await page.route('**/*', async (routeRequest) => {
+    if (routeRequest.request().resourceType() === 'document') {
+      await routeRequest.fulfill({ status: 200, contentType: 'text/html', body: injected });
+    } else {
+      await routeRequest.continue();
+    }
+  });
+  await page.goto(`${harness.baseURL}/#${route}`);
+  return page;
+}
+
+function nativeCalls(page, name) {
+  return page.evaluate(
+    (command) => window.__nativeIpc.calls.filter((call) => call.command === command),
+    name
+  );
 }
 
 for (const colorScheme of ['light', 'dark']) {
@@ -469,7 +782,117 @@ test('A runtime read failure does not report the Cloud relay as offline', async 
   await expect(button(page, 'Sign out')).toBeVisible();
   await expect(page.getByRole('alert')).toContainText('Runtime snapshot unavailable.');
   await expect(page.getByText('Relay offline', { exact: true })).toHaveCount(0);
-  assert.equal((await calls(page, 'runtime_snapshot')).length > 0, true);
+  // The owner snapshot now carries the runtime projection, so a failed runtime
+  // read is observed through that single consolidated command.
+  assert.equal((await calls(page, 'owner_snapshot')).length > 0, true);
+  assert.equal((await calls(page, 'runtime_snapshot')).length, 0);
+});
+
+// Settings polls while its window stays open. These tests hold the clock and
+// the source read still so the call counts per tick and the in-flight overlap
+// are deterministic instead of racing real 2 s timers.
+async function pausedSettings(t, options = {}) {
+  const page = await windowTest(t, { ...options, pausedClock: true });
+  // Flush the initial mount reads without reaching the first 2 s poll boundary.
+  await page.clock.runFor(1000);
+  return page;
+}
+
+test('BP-039 Settings derives runtime from the owner snapshot with no redundant runtime read', async (t) => {
+  const page = await pausedSettings(t, { scenario: 'cloud', owner: 'devices' });
+  await expect(page.locator('li.agent').first()).toBeVisible();
+  await expect(page.locator('footer')).toContainText('v0.1.0');
+  await page.evaluate(() => window.__whaleReinHubMock.resetCalls());
+  await page.clock.runFor(2000);
+  assert.equal(
+    (await calls(page, 'runtime_snapshot')).length,
+    0,
+    'one poll tick must not issue a second runtime projection'
+  );
+  assert.equal((await calls(page, 'owner_snapshot')).length, 1);
+  assert.equal((await calls(page, 'list_sources')).length, 1);
+  assert.equal((await calls(page, 'sign_in_status')).length, 1);
+  assert.equal((await calls(page, 'service_settings')).length, 1);
+  // The owner snapshot's runtime keeps the canonical status/version projection.
+  await expect(page.locator('footer')).toContainText('v0.1.0');
+  await expect(page.locator('li.agent').first()).toBeVisible();
+});
+
+test('BP-039 Settings coalesces ticks during a held source read and applies the latest result', async (t) => {
+  const page = await pausedSettings(t, { scenario: 'cloud', owner: 'devices' });
+  await expect(page.locator('li.agent').first()).toBeVisible();
+  await page.evaluate(() => window.__whaleReinHubMock.resetCalls());
+  await page.evaluate(() => window.__whaleReinHubMock.holdNextListSources());
+  await page.clock.runFor(2000);
+  await expect.poll(async () => (await calls(page, 'list_sources')).length).toBe(1);
+  assert.equal((await calls(page, 'owner_snapshot')).length, 1);
+  // A new source appears while the first refresh is still waiting on discovery.
+  await page.evaluate(() => window.__whaleReinHubMock.setExternalPresence(true, false));
+  await page.clock.runFor(2000);
+  assert.equal(
+    (await calls(page, 'list_sources')).length,
+    1,
+    'a pending refresh must not start an overlapping source read'
+  );
+  assert.equal(
+    (await calls(page, 'owner_snapshot')).length,
+    1,
+    'a pending refresh must not start an overlapping owner read'
+  );
+  assert.equal((await calls(page, 'runtime_snapshot')).length, 0);
+  // Release the stale first response: one coalesced rerun must fetch the latest state.
+  await page.evaluate(() => window.__whaleReinHubMock.releaseListSources());
+  await page.clock.runFor(50);
+  await expect.poll(async () => (await calls(page, 'list_sources')).length).toBe(2);
+  assert.equal((await calls(page, 'owner_snapshot')).length, 2);
+  assert.equal((await calls(page, 'runtime_snapshot')).length, 0);
+  await expect(page.getByText('DSH · External profile')).toBeVisible();
+});
+
+test('BP-039 Settings skips interval polling while hidden and refreshes once when visible again', async (t) => {
+  const page = await pausedSettings(t, { scenario: 'cloud', owner: 'devices' });
+  await expect(page.locator('li.agent').first()).toBeVisible();
+  await page.evaluate(() => window.__whaleReinHubMock.resetCalls());
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'hidden'
+    });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.clock.runFor(6000);
+  assert.equal((await calls(page, 'owner_snapshot')).length, 0);
+  assert.equal((await calls(page, 'list_sources')).length, 0);
+  assert.equal((await calls(page, 'runtime_snapshot')).length, 0);
+  assert.equal((await calls(page, 'sign_in_status')).length, 0);
+  assert.equal((await calls(page, 'service_settings')).length, 0);
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'visible'
+    });
+    document.dispatchEvent(new Event('visibilitychange'));
+    // Returning to a window commonly fires focus right after visibilitychange;
+    // the pair is one catch-up refresh, not two overlapping chains.
+    window.dispatchEvent(new Event('focus'));
+  });
+  await page.clock.runFor(1);
+  assert.equal((await calls(page, 'owner_snapshot')).length, 1);
+  assert.equal((await calls(page, 'list_sources')).length, 1);
+  assert.equal((await calls(page, 'runtime_snapshot')).length, 0);
+  assert.equal((await calls(page, 'sign_in_status')).length, 1);
+  assert.equal((await calls(page, 'service_settings')).length, 1);
+  // Polling resumes on the next 2 s boundary after the window is visible.
+  await page.clock.runFor(1000);
+  assert.equal((await calls(page, 'owner_snapshot')).length, 2);
+  assert.equal((await calls(page, 'list_sources')).length, 2);
+  assert.equal((await calls(page, 'runtime_snapshot')).length, 0);
+  // A later focus while visible still refreshes once on its own.
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await page.clock.runFor(1);
+  assert.equal((await calls(page, 'owner_snapshot')).length, 3);
+  assert.equal((await calls(page, 'list_sources')).length, 3);
+  assert.equal((await calls(page, 'runtime_snapshot')).length, 0);
 });
 
 test('AC-16 Hub source contains no WebView alert dialog or custom appearance control', async () => {
@@ -497,12 +920,21 @@ test('Pairing window asks for a self-hosted server before minting an invitation'
   const page = await windowTest(t, { route: '/pairing', scenario: 'standalone-unset' });
   await expect(page.getByText("Standalone pairing couldn't start", { exact: true })).toBeVisible();
   await expect(page.getByText(/not connected to a self-hosted server/)).toBeVisible();
-  await expect(
-    page.getByText(/Connect this Hub to a self-hosted server in Settings/)
-  ).toBeVisible();
   await expect(page.getByRole('img', { name: 'Pairing QR code' })).toHaveCount(0);
-  await expect(button(page, 'Try again')).toBeVisible();
+  // The backend sentence already names the fix. A second hard-coded "connect a
+  // self-hosted server in Settings" paragraph duplicated it with different
+  // wording ("then try again" vs "create a new invitation").
+  await expect(page.getByText(/Connect this Hub to a self-hosted server/)).toHaveCount(0);
+  await expect(page.getByText(/create a new invitation/)).toHaveCount(0);
+  // Retrying cannot bind an unbound Hub; the error view used to be a dead-end
+  // loop of the same failure. Offer the real fix instead.
+  await expect(button(page, 'Try again')).toHaveCount(0);
+  const openAdvanced = button(page, 'Open Advanced settings');
+  await expect(openAdvanced).toBeVisible();
   assert.equal((await calls(page, 'pairing_status')).length, 0);
+  assert.equal((await calls(page, 'begin_standalone_pairing')).length, 1);
+  await openAdvanced.click();
+  await waitForCall(page, 'open_advanced_window', null);
 });
 
 test('AC-19 Codex appears as a standard agent row with a remote-control switch', async (t) => {
@@ -525,12 +957,31 @@ test('AC-24 Agent context menu copies the existing Agent ID without enabling For
   await row.getByText('DSH · web').click({ button: 'right' });
   const copy = page.getByRole('menuitem', { name: 'Copy Agent ID' });
   await expect(copy).toBeVisible();
+  await assertContextMenuInsideViewport(page, '520px');
   await expect(page.getByRole('menuitem', { name: 'Forget Agent…' })).toHaveAttribute(
     'aria-disabled',
     'true'
   );
   await copy.click();
   assert.ok(await page.evaluate(() => navigator.clipboard.readText()));
+});
+
+test('Agent context menu stays inside the viewport at 520 and 360 widths', async (t) => {
+  for (const width of [520, 360]) {
+    const page = await windowTest(t, {
+      scenario: 'cloud',
+      owner: 'devices',
+      viewport: { width, height: 580 }
+    });
+    const row = page.locator('li.agent').filter({ hasText: 'DSH · web' });
+    // Right-click the middle of the row, the same gesture as the context-menu
+    // snapshot, so the floating layer starts well right of the window's center.
+    await row.click({ button: 'right' });
+    await expect(page.getByRole('menuitem', { name: 'Copy Agent ID' })).toBeVisible();
+    await assertContextMenuInsideViewport(page, `${width}px`);
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('menuitem')).toHaveCount(0);
+  }
 });
 
 test('Agent row toggles inline details without interfering with sharing switch', async (t) => {
@@ -1980,6 +2431,15 @@ test('An expired pairing invitation can be replaced and cancelled with the keybo
 test('Pairing shows a recoverable error when the Host loses connectivity', async (t) => {
   const page = await windowTest(t, { route: '/pairing', scenario: 'network-error' });
   await expect(page.getByText("Standalone pairing couldn't start", { exact: true })).toBeVisible();
+  // The local service could not be reached. That is not a missing server
+  // binding, so the old "connect a self-hosted server in Settings" remediation
+  // was the wrong diagnosis. Retrying stays available and is the useful action.
+  await expect(page.getByRole('alert')).toContainText('could not reach its local service');
+  await expect(
+    page.getByText(/local service did not answer\. Check that WhaleRein Hub is running/)
+  ).toBeVisible();
+  await expect(page.getByText(/self-hosted server/i)).toHaveCount(0);
+  await expect(button(page, 'Try again')).toBeVisible();
   await page.evaluate(() => window.__whaleReinHubMock.setNetwork('ok'));
   await button(page, 'Try again').click();
   await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting');
@@ -2038,32 +2498,30 @@ test('Advanced renames the Hub, keeps the CA state and disconnects the server', 
   await expect(connection.getByText('No self-hosted server connected')).toBeVisible();
 });
 
-test('Display names accept 120 Unicode characters and reject control characters', async (t) => {
+test('Display names enforce the 64-byte UTF-8 limit and reject control characters', async (t) => {
   const page = await windowTest(t, { route: '/advanced', scenario: 'standalone' });
   const connection = page.getByRole('region', { name: 'Connection' });
   const name = page.getByLabel('Display name');
   const save = button(page, 'Save name');
-  const emoji = '😀'.repeat(70);
+  const emoji = '😀'.repeat(16); // 16 * 4 = 64 UTF-8 bytes
 
-  // Rust counts Unicode scalar values, so 70 emoji are 70 of the 120 characters.
+  // Rust enforces a 64-byte UTF-8 canonical limit shared with the peer directory.
   await name.fill(emoji);
   await expect(save).toBeEnabled();
   await save.click();
   await waitForCall(page, 'update_standalone_display_name', { name: emoji });
   await expect(connection).toContainText(emoji);
 
-  // The boundary is characters, not UTF-16 code units (120 emoji = 240 units).
-  await name.fill('😀'.repeat(120));
-  await expect(save).toBeEnabled();
-  await name.fill('😀'.repeat(121));
+  // 17 emoji = 68 UTF-8 bytes > 64-byte limit.
+  await name.fill('😀'.repeat(17));
   await expect(save).toBeDisabled();
-  await expect(connection.getByRole('alert')).toContainText('120 characters or fewer');
+  await expect(connection.getByRole('alert')).toContainText('64 bytes or fewer');
 
   // C1 controls are rejected by the backend; U+0085 is Unicode whitespace and
   // collapses exactly like Rust's split_whitespace normalization.
   await name.fill('A\u009fB');
   await expect(save).toBeDisabled();
-  await expect(connection.getByRole('alert')).toContainText('120 characters or fewer');
+  await expect(connection.getByRole('alert')).toContainText('64 bytes or fewer');
   await name.fill('A\u0085B');
   await expect(save).toBeEnabled();
   await expect(connection.getByRole('alert')).toHaveCount(0);
@@ -2077,9 +2535,9 @@ test('Display names accept 120 Unicode characters and reject control characters'
   await enroll.getByLabel('Host enrollment code').fill(enrollCode('https://access.example.test'));
   await expect(enroll.getByText(/Server recognized:/)).toBeVisible();
   const enrollName = enroll.getByLabel("This computer's display name");
-  await enrollName.fill('😀'.repeat(70));
+  await enrollName.fill('😀'.repeat(16));
   await expect(button(enroll, 'Connect and verify')).toBeEnabled();
-  await enrollName.fill('😀'.repeat(121));
+  await enrollName.fill('😀'.repeat(17));
   await expect(button(enroll, 'Connect and verify')).toBeDisabled();
   await enrollName.fill('A\u009fB');
   await expect(button(enroll, 'Connect and verify')).toBeDisabled();
@@ -2386,9 +2844,143 @@ test('A failed local enrollment request keeps the form and can be retried', asyn
   await expect(page.getByRole('dialog').getByRole('alert')).toContainText(
     'did not accept the enrollment request'
   );
+  // A rejected request moves focus to the error notice that explains it.
+  await expect(page.locator('.enroll-error-notice')).toBeFocused();
   await expect(button(page, 'Connect and verify')).toBeEnabled();
   await button(page, 'Connect and verify').click();
   await expect(page.getByText('Self-hosted server connected', { exact: true })).toBeVisible();
+});
+
+async function assertDialogChromeAndActionsVisible(page, dialog, labels) {
+  const viewport = await viewportBox(page);
+  const dialogBox = await boxOf(dialog);
+  assertBoxInside(dialogBox, viewport, 'enrollment dialog');
+  const title = dialog.getByRole('heading', { name: 'Connect a self-hosted server' });
+  assertBoxInside(await boxOf(title), dialogBox, 'dialog title');
+  assertBoxInside(await boxOf(title), viewport, 'dialog title in viewport');
+  const close = dialog.getByRole('button', { name: 'Close' });
+  assertBoxInside(await boxOf(close), dialogBox, 'dialog Close');
+  assertBoxInside(await boxOf(close), viewport, 'dialog Close in viewport');
+  for (const label of labels) {
+    const action = button(page, label);
+    await expect(action, `${label} is visible`).toBeVisible();
+    const actionBox = await boxOf(action);
+    assertBoxInside(actionBox, dialogBox, `${label} inside dialog`);
+    assertBoxInside(actionBox, viewport, `${label} in viewport`);
+  }
+}
+
+test('Enrollment failures reveal the failed step and retry actions inside the dialog', async (t) => {
+  const cases = [
+    [
+      'tls_fail',
+      'transport',
+      'The TLS certificate for access.example.test is not trusted by this computer.',
+      'Import the self-signed CA certificate (PEM)'
+    ],
+    [
+      'ws_fail',
+      'ws',
+      'rejected the WebSocket handshake',
+      'forwards the Upgrade and Connection headers'
+    ]
+  ];
+  for (const [outcome, stepId, message, hint] of cases) {
+    const page = await windowTest(t, {
+      scenario: 'signed-out',
+      viewport: { width: 520, height: 580 }
+    });
+    await page.evaluate((value) => window.__whaleReinHubMock.setEnrollOutcome(value), outcome);
+    const dialog = await openEnrollDialog(page);
+    await dialog.getByLabel('Host enrollment code').fill(enrollCode('https://access.example.test'));
+    await expect(dialog.getByText('Server recognized:')).toBeVisible();
+    await button(page, 'Connect and verify').click();
+    const failed = dialog.locator(`.enroll-step[data-step="${stepId}"]`);
+    await expect(failed).toHaveAttribute('data-status', 'failed');
+    await expect(failed).toContainText(message);
+    await expect(failed).toContainText(hint);
+    // The resolved failure moves focus off the submit control to the result
+    // heading and scrolls the diagnostic into view inside the dialog.
+    await expect(dialog.locator('.enroll-steps h3')).toBeFocused();
+    const state = await dialogScrollState(page);
+    assert.equal(state.activeTag, 'H3');
+    assert.equal(state.activeText, 'Connection check');
+    assert.ok(state.scrollers.length >= 1, 'the dialog body scrolls the result into view');
+    assert.ok(
+      state.scrollers.some((scroller) => scroller.scrollTop > 0),
+      'the result was scrolled into view'
+    );
+    const dialogBox = await boxOf(dialog);
+    const viewport = await viewportBox(page);
+    const failedBox = await boxOf(failed);
+    assertBoxInside(failedBox, dialogBox, `failed ${stepId} step inside dialog`);
+    assertBoxInside(failedBox, viewport, `failed ${stepId} step in viewport`);
+    for (const text of [message, hint]) {
+      const line = failed.getByText(text);
+      assertBoxInside(await boxOf(line), dialogBox, `failed ${stepId} explanation "${text}"`);
+      assertBoxInside(
+        await boxOf(line),
+        viewport,
+        `failed ${stepId} explanation "${text}" in viewport`
+      );
+    }
+    await assertDialogChromeAndActionsVisible(page, dialog, ['Connect and verify', 'Cancel']);
+  }
+});
+
+test('An insecure HTTP enrollment warning fits its actions inside the dialog', async (t) => {
+  const page = await windowTest(t, {
+    scenario: 'signed-out',
+    viewport: { width: 520, height: 580 }
+  });
+  const dialog = await openEnrollDialog(page);
+  await dialog.getByLabel('Host enrollment code').fill(enrollCode('http://192.168.1.20:8443'));
+  await expect(dialog.getByText('Unencrypted HTTP connection')).toBeVisible();
+  await expect(dialog.getByText(/not protected in transit/)).toBeVisible();
+  await assertDialogChromeAndActionsVisible(page, dialog, ['Connect anyway', 'Cancel']);
+  // The warning state must fit without an un-signposted internal scroll.
+  const overflow = await page.evaluate(() => {
+    const node = document.querySelector('[role="dialog"]');
+    return {
+      dialog: node.scrollHeight - node.clientHeight,
+      scrollers: [node, ...node.querySelectorAll('*')].filter((element) => {
+        const style = getComputedStyle(element);
+        return (
+          (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
+          element.scrollHeight > element.clientHeight + 1
+        );
+      }).length
+    };
+  });
+  assert.ok(overflow.dialog <= 1, `dialog overflows by ${overflow.dialog}px`);
+  assert.equal(overflow.scrollers, 0, 'no dialog scroll container should be needed');
+});
+
+test('A pasted CA validation error keeps the dialog header and fix actions in view', async (t) => {
+  const page = await windowTest(t, {
+    scenario: 'signed-out',
+    viewport: { width: 520, height: 580 }
+  });
+  const dialog = await openEnrollDialog(page);
+  await dialog.getByLabel('Host enrollment code').fill(enrollCode('https://access.example.test'));
+  await expect(dialog.getByText('Server recognized:')).toBeVisible();
+  await dialog.getByRole('button', { name: /Custom CA certificate/i }).click();
+  await dialog.getByRole('button', { name: 'Paste PEM text' }).click();
+  const caPem = dialog.getByLabel('CA certificate PEM');
+  await caPem.fill('not-a-valid-pem');
+  await button(page, 'Connect and verify').click();
+  const caError = dialog.getByText(
+    'The CA certificate must be PEM text that contains a certificate.'
+  );
+  await expect(caError).toBeVisible();
+  // The invalid field takes focus and its section scrolls into view, instead
+  // of leaving the scrolled dialog with its title and Close off-screen.
+  await expect(caPem).toBeFocused();
+  const dialogBox = await boxOf(dialog);
+  const viewport = await viewportBox(page);
+  assertBoxInside(await boxOf(caError), dialogBox, 'CA validation error inside dialog');
+  assertBoxInside(await boxOf(caError), viewport, 'CA validation error in viewport');
+  await assertDialogChromeAndActionsVisible(page, dialog, ['Connect and verify', 'Cancel']);
 });
 
 test('Enrollment verdicts always describe the code currently in the field', async (t) => {
@@ -2758,4 +3350,670 @@ test('Expanded Agent details refetch after failure and a new incarnation', async
   await expect(details).not.toContainText('Incarnation incarnat');
   await expect(details).not.toContainText('Local socket');
   assert.equal((await calls(page, 'owner_agent_incarnation')).length, 2);
+});
+
+// BP-108: a rejection while every read stays healthy is a current backend
+// refusal, not a stale connectivity error. The row error must survive the
+// post-action refresh and later polls; only an observed read outage that
+// recovers may clear it.
+test('BP-108 a rejected toggle-off on a ready Agent keeps its row error across healthy polls', async (t) => {
+  const page = await nativeWindowTest(t, {
+    route: '/settings',
+    config: {
+      settings: {
+        ...NATIVE_SERVICE_FIELDS,
+        mode: 'cloud',
+        accountEmail: 'operator@example.test',
+        standalone: null
+      },
+      signIn: { state: 'signedIn', url: null, error: null },
+      owner: {
+        runtime: nativeRuntime([nativeAttachedSource('dsh', 'DSH · web')], 'ready'),
+        clients: [],
+        paired_devices: [],
+        pairing_requests: []
+      },
+      controls: [nativeSourceControl()],
+      readError: 'WhaleRein Hub could not reach its local service.',
+      toggleError:
+        'Wait for WhaleRein Hub to finish switching modes before changing remote control.',
+      deviceError: NATIVE_LOCAL_SERVICE_ERROR
+    }
+  });
+  const row = page.locator('li.agent').filter({ hasText: 'DSH · web' });
+  const toggle = row.getByRole('switch');
+  await expect(toggle).toBeChecked();
+  await expect(row).toContainText('Ready');
+
+  await page.evaluate(() => {
+    window.__nativeIpc.failToggle = true;
+  });
+  await toggle.click();
+  await expect(row.getByRole('alert')).toContainText(
+    'Wait for WhaleRein Hub to finish switching modes before changing remote control.'
+  );
+  // The post-action refresh and two later 2-second polls all read successfully
+  // and report the same ready row. None of them may erase the current refusal.
+  const readsBefore = (await nativeCalls(page, 'list_sources')).length;
+  await expect
+    .poll(async () => (await nativeCalls(page, 'list_sources')).length, { timeout: 8000 })
+    .toBeGreaterThanOrEqual(readsBefore + 2);
+  await expect(toggle).toBeChecked();
+  await expect(row).toContainText('Ready');
+  await expect(row.getByRole('alert')).toHaveCount(1);
+  await expect(row.getByRole('alert')).toContainText(
+    'Wait for WhaleRein Hub to finish switching modes before changing remote control.'
+  );
+  assert.equal((await nativeCalls(page, 'set_source_remote_enabled')).length, 1);
+});
+
+test('BP-108 a rejected toggle-off during a read outage clears once the service recovers', async (t) => {
+  const page = await nativeWindowTest(t, {
+    route: '/settings',
+    config: {
+      settings: {
+        ...NATIVE_SERVICE_FIELDS,
+        mode: 'cloud',
+        accountEmail: 'operator@example.test',
+        standalone: null
+      },
+      signIn: { state: 'signedIn', url: null, error: null },
+      owner: {
+        runtime: nativeRuntime([nativeAttachedSource('dsh', 'DSH · web')], 'ready'),
+        clients: [],
+        paired_devices: [],
+        pairing_requests: []
+      },
+      controls: [nativeSourceControl()],
+      readError: 'WhaleRein Hub could not reach its local service.',
+      toggleError: NATIVE_LOCAL_SERVICE_ERROR,
+      deviceError: NATIVE_LOCAL_SERVICE_ERROR
+    }
+  });
+  const row = page.locator('li.agent').filter({ hasText: 'DSH · web' });
+  const toggle = row.getByRole('switch');
+  await expect(toggle).toBeChecked();
+  await expect(row).toContainText('Ready');
+
+  await page.evaluate(() => {
+    window.__nativeIpc.failReads = true;
+    window.__nativeIpc.failToggle = true;
+  });
+  await toggle.click();
+  // The action rejection is followed by a failing refresh read, which marks
+  // the row error as outage-origin. The global connectivity notice appears.
+  await expect(row.getByRole('alert')).toContainText('could not reach its local service');
+  await expect(page.getByRole('button', { name: 'Retry', exact: true })).toBeVisible({
+    timeout: 5000
+  });
+  assert.equal(await toggle.isChecked(), true);
+
+  // Reads recover with the same ready row; the stale connectivity error clears.
+  await page.evaluate(() => {
+    window.__nativeIpc.failReads = false;
+  });
+  await expect(row.getByRole('alert')).toHaveCount(0, { timeout: 8000 });
+  await expect(page.getByRole('button', { name: 'Retry', exact: true })).toHaveCount(0);
+  await expect(row).toContainText('Ready');
+  await expect(toggle).toBeChecked();
+  // The backend still refuses a later toggle for a current reason: that new
+  // healthy-read rejection must be kept, not mistaken for the recovered outage.
+  await toggle.click();
+  await expect(row.getByRole('alert')).toContainText('could not reach its local service');
+  const readsAfter = (await nativeCalls(page, 'list_sources')).length;
+  await expect
+    .poll(async () => (await nativeCalls(page, 'list_sources')).length, { timeout: 8000 })
+    .toBeGreaterThanOrEqual(readsAfter + 1);
+  await expect(row.getByRole('alert')).toHaveCount(1);
+});
+
+test('BP-108 a rejected App Server repair while reads stay healthy keeps its row error', async (t) => {
+  const repairRow = nativeSourceControl({
+    id: 'dsh_work',
+    label: 'DSH · Work',
+    agentId: 'agent-2',
+    appServer: {
+      state: 'conflict',
+      bundledVersion: '0.1.0',
+      installedVersion: '0.1.0',
+      runningVersion: null,
+      detail: 'Both DSH support packages are set up. Repair this profile and restart DSH.',
+      repairable: true
+    }
+  });
+  const page = await nativeWindowTest(t, {
+    route: '/settings',
+    config: {
+      settings: {
+        ...NATIVE_SERVICE_FIELDS,
+        mode: 'standalone',
+        accountEmail: null,
+        standalone: NATIVE_BOUND_SERVER
+      },
+      signIn: { state: 'idle', url: null, error: null },
+      owner: {
+        runtime: nativeRuntime([nativeAttachedSource('dsh', 'DSH · Work')], 'disabled'),
+        clients: [],
+        paired_devices: [],
+        pairing_requests: []
+      },
+      controls: [repairRow],
+      readError: 'WhaleRein Hub could not reach its local service.',
+      toggleError: NATIVE_LOCAL_SERVICE_ERROR,
+      deviceError: NATIVE_LOCAL_SERVICE_ERROR,
+      applyError: 'This DSH profile cannot be repaired.'
+    }
+  });
+  const row = page.locator('li.agent').filter({ hasText: 'DSH · Work' });
+  const repair = row.getByRole('button', { name: 'Repair DSH App Server for DSH · Work' });
+  await expect(repair).toBeVisible();
+  await expect(row).toContainText('Plugin conflict');
+  await page.evaluate(() => {
+    window.__nativeIpc.failApply = true;
+  });
+  await repair.click();
+  await expect(row.getByRole('alert')).toContainText('This DSH profile cannot be repaired.');
+  const readsBefore = (await nativeCalls(page, 'list_sources')).length;
+  await expect
+    .poll(async () => (await nativeCalls(page, 'list_sources')).length, { timeout: 8000 })
+    .toBeGreaterThanOrEqual(readsBefore + 2);
+  await expect(row).toContainText('Plugin conflict');
+  await expect(row.getByRole('alert')).toHaveCount(1);
+  await expect(row.getByRole('alert')).toContainText('This DSH profile cannot be repaired.');
+});
+
+// BP-109: the pairing window stays mounted while Advanced re-enrolls the
+// server in a separate native window. The enrollment's hub-state-changed event
+// must refresh the window's service projection and recover from the stale
+// settings start failure instead of keeping the old CTA-only error.
+test('BP-109 pairing recovers after re-enrollment emits a state change while the window stays mounted', async (t) => {
+  const page = await nativeWindowTest(t, {
+    route: '/pairing',
+    config: {
+      settings: {
+        ...NATIVE_SERVICE_FIELDS,
+        mode: 'standalone',
+        accountEmail: null,
+        standalone: NATIVE_BOUND_SERVER,
+        error: 'The self-hosted server configuration could not be read.'
+      },
+      signIn: { state: 'idle', url: null, error: null },
+      owner: {
+        runtime: nativeRuntime([], 'disabled'),
+        clients: [],
+        paired_devices: [],
+        pairing_requests: []
+      },
+      controls: [],
+      readError: 'WhaleRein Hub could not reach its local service.',
+      beginError:
+        'The self-hosted server configuration could not be read. Re-enroll the server in Advanced, then try again.',
+      failBegin: true
+    }
+  });
+  await expect(page.getByText("Standalone pairing couldn't start", { exact: true })).toBeVisible();
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'error');
+  await expect(button(page, 'Open Advanced settings')).toBeVisible();
+  await expect(button(page, 'Try again')).toHaveCount(0);
+  await expect(page.getByRole('img', { name: 'Pairing QR code' })).toHaveCount(0);
+  assert.equal((await nativeCalls(page, 'begin_standalone_pairing')).length, 1);
+  const serviceCallsBefore = (await nativeCalls(page, 'service_settings')).length;
+  assert.ok(serviceCallsBefore >= 1);
+  assert.equal((await nativeCalls(page, 'pairing_status')).length, 0);
+
+  // Advanced re-enrolls the server successfully and emits hub-state-changed;
+  // the pairing window is still mounted because native Advanced is a separate
+  // window rather than a route swap.
+  await page.evaluate(() => {
+    window.__nativeIpc.settings.error = undefined;
+    window.__nativeIpc.settings.standalone = {
+      accessOrigin: 'https://access.example.test',
+      displayName: 'Studio Mac',
+      hostId: 'host-test-1',
+      authorityId: 'auth-1',
+      caConfigured: false
+    };
+    window.__nativeIpc.failBegin = false;
+    window.__nativeIpc.fireState();
+  });
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting', {
+    timeout: 4000
+  });
+  await expect(page.getByRole('img', { name: 'Pairing QR code' })).toBeVisible();
+  await expect(page.getByText("Standalone pairing couldn't start", { exact: true })).toHaveCount(0);
+  await expect(page.getByText('https://access.example.test', { exact: true })).toBeVisible();
+  assert.equal((await nativeCalls(page, 'begin_standalone_pairing')).length, 2);
+  assert.ok((await nativeCalls(page, 'service_settings')).length > serviceCallsBefore);
+  assert.equal((await nativeCalls(page, 'pairing_status')).length, 1);
+});
+
+test('BP-109 legacy relay pairing window recovers after re-enrollment becomes healthy', async (t) => {
+  const page = await nativeWindowTest(t, {
+    route: '/pairing',
+    config: {
+      settings: {
+        ...NATIVE_SERVICE_FIELDS,
+        mode: 'standalone',
+        accountEmail: null,
+        standalone: null,
+        legacyStandaloneRelay: true
+      },
+      signIn: { state: 'idle', url: null, error: null },
+      owner: {
+        runtime: nativeRuntime([], 'disabled'),
+        clients: [],
+        paired_devices: [],
+        pairing_requests: []
+      },
+      controls: [],
+      readError: 'WhaleRein Hub could not reach its local service.',
+      beginError:
+        'This Hub was configured with an old relay address. Re-enroll it with a new enrollment code, then try again.',
+      failBegin: true
+    }
+  });
+  await expect(page.getByText('Older relay configuration', { exact: true })).toBeVisible();
+  await expect(button(page, 'Open Advanced settings')).toBeVisible();
+  await expect(button(page, 'Try again')).toHaveCount(0);
+  await page.evaluate(() => {
+    window.__nativeIpc.settings.legacyStandaloneRelay = false;
+    window.__nativeIpc.settings.standalone = {
+      accessOrigin: 'https://access.example.test',
+      displayName: 'Studio Mac',
+      hostId: 'host-test-1',
+      authorityId: 'auth-1',
+      caConfigured: false
+    };
+    window.__nativeIpc.failBegin = false;
+    window.__nativeIpc.fireState();
+  });
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'waiting', {
+    timeout: 4000
+  });
+  await expect(page.getByRole('img', { name: 'Pairing QR code' })).toBeVisible();
+  await expect(page.getByText('Older relay configuration', { exact: true })).toHaveCount(0);
+  await expect(page.getByText('https://access.example.test', { exact: true })).toBeVisible();
+  assert.equal((await nativeCalls(page, 'begin_standalone_pairing')).length, 2);
+});
+
+// BP-110: an OwnerConnections action error raised during a read outage must
+// clear after the service recovers and the global connectivity notice clears,
+// even though the recovered owner snapshot is identical. A rejection while
+// reads stay healthy is kept across polls until the device state changes.
+test('BP-110 OwnerConnections error clears only after an observed read outage recovers', async (t) => {
+  const client = {
+    device_id: 'phone-1',
+    display_name: 'Work phone',
+    platform: 'iOS',
+    connected_at: NATIVE_STARTED_AT + 1000,
+    last_activity: NATIVE_STARTED_AT + 2000,
+    agents: [{ agent_id: 'agent-1', name: 'DSH · web' }],
+    sessions: 1,
+    watches: 2
+  };
+  const page = await nativeWindowTest(t, {
+    route: '/settings',
+    config: {
+      settings: {
+        ...NATIVE_SERVICE_FIELDS,
+        mode: 'standalone',
+        accountEmail: null,
+        standalone: NATIVE_BOUND_SERVER
+      },
+      signIn: { state: 'idle', url: null, error: null },
+      owner: {
+        runtime: nativeRuntime([nativeAttachedSource('dsh', 'DSH · web')], 'disabled'),
+        clients: [client],
+        paired_devices: [{ ...client, connected: true, revoked: false }],
+        pairing_requests: []
+      },
+      controls: [nativeSourceControl({ clients: 1 })],
+      readError: 'WhaleRein Hub could not reach its local service.',
+      toggleError: NATIVE_LOCAL_SERVICE_ERROR,
+      deviceError: NATIVE_LOCAL_SERVICE_ERROR
+    }
+  });
+  const devices = page.getByRole('region', { name: 'Devices' });
+  const disconnect = button(page, 'Disconnect Work phone');
+  await expect(disconnect).toBeVisible();
+  await expect(disconnect).toBeEnabled();
+
+  // The action fails while the local service is down; the next poll also fails
+  // and shows the global connectivity notice with Retry.
+  await page.evaluate(() => {
+    window.__nativeIpc.failReads = true;
+  });
+  await disconnect.click();
+  await expect(devices.getByRole('alert')).toContainText('could not reach its local service');
+  await expect(page.getByRole('button', { name: 'Retry', exact: true })).toBeVisible({
+    timeout: 5000
+  });
+  // While the outage lasts, both the Devices error and the global notice stay.
+  await expect(devices.getByRole('alert')).toHaveCount(1);
+  await expect(page.getByRole('button', { name: 'Retry', exact: true })).toBeVisible();
+
+  // Reads recover and return the same device snapshot; the global notice and
+  // the stale Devices connectivity error clear together.
+  const ownerCallsBefore = (await nativeCalls(page, 'owner_snapshot')).length;
+  await page.evaluate(() => {
+    window.__nativeIpc.failReads = false;
+  });
+  await expect
+    .poll(async () => (await nativeCalls(page, 'owner_snapshot')).length, { timeout: 8000 })
+    .toBeGreaterThanOrEqual(ownerCallsBefore + 2);
+  await expect(page.getByRole('button', { name: 'Retry', exact: true })).toHaveCount(0);
+  await expect(devices.getByRole('alert')).toHaveCount(0, { timeout: 2000 });
+  await expect(disconnect).toBeEnabled();
+
+  // A later action rejection while reads stay healthy must not be cleared by
+  // identical polls; it clears only when the device snapshot changes.
+  await page.evaluate(() => {
+    window.__nativeIpc.failDevice = true;
+  });
+  await disconnect.click();
+  await expect(devices.getByRole('alert')).toContainText('could not reach its local service');
+  const healthyReadsBefore = (await nativeCalls(page, 'owner_snapshot')).length;
+  await expect
+    .poll(async () => (await nativeCalls(page, 'owner_snapshot')).length, { timeout: 8000 })
+    .toBeGreaterThanOrEqual(healthyReadsBefore + 2);
+  await expect(devices.getByRole('alert')).toHaveCount(1);
+  await page.evaluate(() => {
+    window.__nativeIpc.failDevice = false;
+  });
+  await disconnect.click();
+  await expect(devices.getByText('Work phone')).toHaveCount(1);
+  await expect(devices.getByText('iOS · Offline')).toBeVisible();
+  await expect(devices.getByRole('alert')).toHaveCount(0);
+});
+
+// BP-111: the visible CA input owns the value submitted. Switching from paste
+// to file mode discards the hidden pasted PEM, so a rejected or cancelled file
+// cannot send a CA; a slow File.text() read cannot overwrite newer paste text.
+test('BP-111 enrollment file mode never submits a hidden pasted CA after a rejected file', async (t) => {
+  const page = await windowTest(t, { scenario: 'signed-out' });
+  const dialog = await openEnrollDialog(page);
+  await dialog.getByLabel('Host enrollment code').fill(enrollCode('https://access.example.test'));
+  await expect(page.getByText(/Server recognized:/)).toBeVisible();
+  await dialog.getByRole('button', { name: /Custom CA certificate/ }).click();
+  await button(page, 'Paste PEM text').click();
+  await dialog.getByLabel('CA certificate PEM').fill(CA_PEM);
+
+  const chooserPromise = page.waitForEvent('filechooser', { timeout: 3000 });
+  await button(page, 'Choose a file').click();
+  const chooser = await chooserPromise;
+  await chooser.setFiles({
+    name: 'broken.pem',
+    mimeType: 'application/x-pem-file',
+    buffer: Buffer.from('not a certificate')
+  });
+  await expect(page.getByText('That file does not contain a PEM certificate.')).toBeVisible();
+  await expect(page.getByLabel('CA certificate file')).toHaveCount(1);
+  await expect(page.getByLabel('CA certificate PEM')).toHaveCount(0);
+  await expect(page.getByText(/Selected /)).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Remove' })).toHaveCount(0);
+
+  await page.evaluate(() => window.__whaleReinHubMock.resetCalls());
+  await button(page, 'Connect and verify').click();
+  await waitForCall(page, 'enroll_standalone_server', {
+    displayName: 'Studio Mac',
+    hasCa: false
+  });
+  assert.equal(
+    await page.evaluate(() => window.__whaleReinHubMock.lastEnrollCaPem()),
+    null,
+    'a rejected file must not submit any hidden CA payload'
+  );
+  await expect(page.getByText('Self-hosted server connected', { exact: true })).toBeVisible();
+});
+
+test('BP-111 a slow CA file read cannot overwrite newer pasted CA input', async (t) => {
+  const page = await windowTest(t, { scenario: 'signed-out' });
+  await page.evaluate(() => {
+    window.__pendingCaReads = [];
+    const original = File.prototype.text;
+    File.prototype.text = function deferred() {
+      return new Promise((resolve, reject) => {
+        window.__pendingCaReads.push({
+          resolve: () => resolve(original.call(this)),
+          reject
+        });
+      });
+    };
+  });
+  const dialog = await openEnrollDialog(page);
+  await dialog.getByLabel('Host enrollment code').fill(enrollCode('https://access.example.test'));
+  await expect(page.getByText(/Server recognized:/)).toBeVisible();
+  await dialog.getByRole('button', { name: /Custom CA certificate/ }).click();
+  await page.evaluate(() => {
+    window.__caFileInput = document.querySelector('input[type="file"]');
+  });
+  assert.equal(await page.evaluate(() => Boolean(window.__caFileInput)), true);
+  await page.getByLabel('CA certificate file').setInputFiles({
+    name: 'ca.pem',
+    mimeType: 'application/x-pem-file',
+    buffer: Buffer.from(CA_PEM)
+  });
+  // The file read is now suspended at the deferred File.text(); nothing has
+  // resolved yet, so the race ordering is controlled by this test.
+  await page.waitForFunction(() => window.__pendingCaReads.length === 1);
+  // Switch to paste while the file read is still pending, then type a
+  // different CA into the visible field before the old read resolves.
+  await button(page, 'Paste PEM text').click();
+  // No trailing whitespace: enrollment trims the CA before submitting, so this
+  // exact visible text is also the exact payload the bridge must receive.
+  const CUSTOM_PEM = '-----BEGIN CERTIFICATE-----\nCUSTOM-PASTED-CA\n-----END CERTIFICATE-----';
+  await dialog.getByLabel('CA certificate PEM').fill(CUSTOM_PEM);
+  await expect(dialog.getByLabel('CA certificate PEM')).toHaveValue(CUSTOM_PEM);
+  // Resolve the superseded read explicitly. The file input is cleared in the
+  // read's `finally`, so an empty file list is the settlement signal that the
+  // stale continuation has fully run (and either applied or rejected its CA).
+  await page.evaluate(() => window.__pendingCaReads.shift().resolve());
+  await page.waitForFunction(
+    () =>
+      window.__caFileInput instanceof HTMLInputElement && window.__caFileInput.files.length === 0
+  );
+  await expect(dialog.getByLabel('CA certificate PEM')).toHaveValue(CUSTOM_PEM);
+  await expect(page.getByText(/Selected /)).toHaveCount(0);
+  await expect(page.getByLabel('CA certificate file')).toHaveCount(0);
+
+  await page.evaluate(() => window.__whaleReinHubMock.resetCalls());
+  await button(page, 'Connect and verify').click();
+  await waitForCall(page, 'enroll_standalone_server', {
+    displayName: 'Studio Mac',
+    hasCa: true
+  });
+  const submittedCa = await page.evaluate(() => window.__whaleReinHubMock.lastEnrollCaPem());
+  assert.equal(submittedCa, CUSTOM_PEM, 'the submitted CA must be the visible pasted PEM');
+  assert.notEqual(submittedCa, CA_PEM.trim(), 'the superseded file CA must not be submitted');
+  await expect(page.getByText('Self-hosted server connected', { exact: true })).toBeVisible();
+});
+
+// BP-112: a rename failure belongs to the binding it was attempted against.
+// Successful mode switches, disconnect/re-enroll and a refresh that observes a
+// different binding clear it; a real failure on the same binding stays visible.
+test('BP-112 Advanced clears a stale rename failure across mode switch and disconnect/re-enroll', async (t) => {
+  const page = await windowTest(t, { route: '/advanced', scenario: 'standalone' });
+  const connection = page.getByRole('region', { name: 'Connection' });
+  await expect(connection).toContainText('https://access.example.test');
+  const name = page.getByLabel('Display name');
+  const save = button(page, 'Save name');
+
+  await page.evaluate(() => window.__whaleReinHubMock.setDisplayNameFailure(true));
+  await name.fill('Broken name');
+  await save.click();
+  await expect(connection.getByRole('alert')).toContainText(
+    'The display name could not be saved. Try again.'
+  );
+  // A same-binding refresh that succeeds keeps the real in-progress failure.
+  // Hold the service read so the in-flight state is observed before the
+  // refreshed Host name renders through the StatusBar.
+  const statusBar = page.locator('footer.status-bar');
+  await expect(statusBar).toContainText('Studio Mac');
+  const readsBefore = (await calls(page, 'service_settings')).length;
+  await page.evaluate(() => {
+    window.__whaleReinHubMock.holdNextServiceSettings();
+    window.__whaleReinHubMock.setServiceHostName('Studio Mac Refreshed');
+    window.dispatchEvent(new Event('focus'));
+  });
+  await expect
+    .poll(async () => (await calls(page, 'service_settings')).length)
+    .toBe(readsBefore + 1);
+  await expect(statusBar).not.toContainText('Studio Mac Refreshed');
+  await expect(connection.getByRole('alert')).toContainText(
+    'The display name could not be saved. Try again.'
+  );
+  await page.evaluate(() => window.__whaleReinHubMock.releaseServiceSettings());
+  await expect(statusBar).toContainText('Studio Mac Refreshed');
+  await expect(connection.getByRole('alert')).toContainText(
+    'The display name could not be saved. Try again.'
+  );
+  // Restore the Host name before later steps: the enrollment dialog seeds its
+  // display-name field from `settings.hostName`.
+  await page.evaluate(() => window.__whaleReinHubMock.setServiceHostName('Studio Mac'));
+
+  await page.evaluate(() => window.__whaleReinHubMock.setDisplayNameFailure(false));
+  await button(page, 'Use Cloud').click();
+  await expect(connection.getByText('WhaleRein Cloud', { exact: true })).toBeVisible();
+  await button(page, 'Switch to Standalone').click();
+  await expect(connection.getByText('https://access.example.test')).toBeVisible();
+  await expect(connection.getByRole('alert')).toHaveCount(0);
+  await expect(name).toHaveValue('Studio Mac');
+  await expect(save).toBeDisabled();
+
+  // A failure recorded against the bound server must not survive disconnecting
+  // it and enrolling a fresh server.
+  await page.evaluate(() => window.__whaleReinHubMock.setDisplayNameFailure(true));
+  await name.fill('Broken again');
+  await save.click();
+  await expect(connection.getByRole('alert')).toContainText(
+    'The display name could not be saved. Try again.'
+  );
+  await page.evaluate(() => window.__whaleReinHubMock.setDisplayNameFailure(false));
+  await button(page, 'Disconnect server…').click();
+  await expect(connection.getByText('No self-hosted server connected')).toBeVisible();
+  await expect(connection.getByRole('alert')).toHaveCount(0);
+
+  await button(page, 'Connect server…').click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel('Host enrollment code').fill(enrollCode('https://access.example.test'));
+  await expect(page.getByText(/Server recognized:/)).toBeVisible();
+  await button(page, 'Connect and verify').click();
+  await expect(page.getByText('Self-hosted server connected', { exact: true })).toBeVisible();
+  await button(page, 'Done').click();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(connection).toContainText('https://access.example.test');
+  await expect(connection.getByRole('alert')).toHaveCount(0);
+  await expect(name).toHaveValue('Studio Mac');
+});
+
+// BP-113: once Advanced has loaded its settings, a later refresh failure keeps
+// the loaded content but must still offer a Retry that recovers and moves
+// focus to the restored section heading instead of dropping it to <body>.
+test('BP-113 Advanced offers a working Retry after a post-load refresh failure', async (t) => {
+  const page = await windowTest(t, { route: '/advanced', scenario: 'standalone' });
+  const connection = page.getByRole('region', { name: 'Connection' });
+  await expect(connection).toContainText('https://access.example.test');
+  await page.evaluate(() => window.__whaleReinHubMock.setNetwork('error'));
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(page.getByRole('alert')).toContainText('could not reach its local service');
+  const retry = button(page, 'Retry');
+  await expect(retry).toBeVisible();
+  await expect(retry).toBeEnabled();
+  // The previously loaded settings stay visible behind the notice.
+  await expect(connection).toContainText('https://access.example.test');
+
+  // A retry that fails again keeps the notice and leaves focus on Retry. The
+  // held service read makes both its in-flight state and failed settlement
+  // explicit: the notice changes only when the held read is released.
+  await page.evaluate(() => window.__whaleReinHubMock.holdNextServiceSettings(true));
+  await retry.click();
+  await expect(page.getByRole('alert')).toContainText('could not reach its local service');
+  await expect(retry).toBeFocused();
+  await page.evaluate(() => window.__whaleReinHubMock.releaseServiceSettings());
+  await expect(page.getByRole('alert')).toContainText('The service settings could not be read.');
+  await expect(retry).toBeFocused();
+  await expect(retry).toBeVisible();
+
+  await page.evaluate(() => window.__whaleReinHubMock.setNetwork('ok'));
+  await retry.click();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: 'Connection', exact: true })).toBeFocused();
+  await expect(connection).toContainText('https://access.example.test');
+});
+
+// BP-114: when the success view's automatic close fails, the owner gets a
+// persistent Close/Try again action, the close is retried automatically a
+// bounded number of times, and a manual retry still works.
+test('BP-114 a failed pairing auto-close offers Close and Try again and retries boundedly', async (t) => {
+  const AUTO_CLOSE_MS = 1200;
+  const page = await windowTest(t, {
+    route: '/pairing',
+    pairing: 'paired',
+    pausedClock: true
+  });
+  await page.clock.runFor(1);
+  await expect(page.getByRole('heading', { name: 'Paired with New phone' })).toBeVisible();
+  const pairedStatus = page.locator('.pairing-success');
+  assert.equal((await calls(page, 'close_window')).length, 0);
+  // First automatic attempt: the fake clock fires the 1.2 s timer exactly, and
+  // the held close keeps the attempt in flight until explicitly released.
+  await page.evaluate(() => window.__whaleReinHubMock.holdNextWindowClose(true));
+  await page.clock.runFor(AUTO_CLOSE_MS);
+  await expect.poll(async () => (await calls(page, 'close_window')).length).toBe(1);
+  await page.evaluate(() => window.__whaleReinHubMock.releaseWindowClose());
+  await expect(page.getByText('The window could not close', { exact: true })).toBeVisible();
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired');
+  await expect(button(page, 'Close')).toBeVisible();
+  await expect(button(page, 'Try again')).toBeVisible();
+  await expect(button(page, 'Pair another')).toBeVisible();
+  await expect(pairedStatus).toContainText('Trying again');
+
+  // Two automatic reschedules fail as well; the third failure exhausts the
+  // bounded attempts instead of looping forever.
+  await page.evaluate(() => window.__whaleReinHubMock.holdNextWindowClose(true));
+  await page.clock.runFor(AUTO_CLOSE_MS);
+  await expect.poll(async () => (await calls(page, 'close_window')).length).toBe(2);
+  await page.evaluate(() => window.__whaleReinHubMock.releaseWindowClose());
+  await expect(pairedStatus).toContainText('Trying again');
+  await page.evaluate(() => window.__whaleReinHubMock.holdNextWindowClose(true));
+  await page.clock.runFor(AUTO_CLOSE_MS);
+  await expect.poll(async () => (await calls(page, 'close_window')).length).toBe(3);
+  await page.evaluate(() => window.__whaleReinHubMock.releaseWindowClose());
+  await expect(pairedStatus).toContainText('The window could not close. Close it or try again.');
+  // Advancing far past every configured auto-close interval on the fake clock
+  // proves no retry timer remains pending after the third attempt.
+  await page.clock.runFor(60_000);
+  assert.equal((await calls(page, 'close_window')).length, 3);
+  await expect(page.locator('main')).toHaveAttribute('data-phase', 'paired');
+  await expect(pairedStatus).toContainText('The window could not close. Close it or try again.');
+  await expect(button(page, 'Close')).toBeVisible();
+  await expect(button(page, 'Try again')).toBeVisible();
+
+  // The explicit retry closes the window once the failure clears.
+  await button(page, 'Try again').click();
+  await expect(page.getByText('This window is closed')).toBeVisible();
+  assert.equal((await calls(page, 'close_window')).length, 4);
+});
+
+test('BP-114 pairing auto-close recovers automatically after a transient close failure', async (t) => {
+  const AUTO_CLOSE_MS = 1200;
+  const page = await windowTest(t, {
+    route: '/pairing',
+    pairing: 'paired',
+    pausedClock: true
+  });
+  await page.clock.runFor(1);
+  await expect(page.getByRole('heading', { name: 'Paired with New phone' })).toBeVisible();
+  const pairedStatus = page.locator('.pairing-success');
+  await page.evaluate(() => window.__whaleReinHubMock.holdNextWindowClose(true));
+  await page.clock.runFor(AUTO_CLOSE_MS);
+  await expect.poll(async () => (await calls(page, 'close_window')).length).toBe(1);
+  await page.evaluate(() => window.__whaleReinHubMock.releaseWindowClose());
+  await expect(page.getByText('The window could not close', { exact: true })).toBeVisible();
+  await expect(pairedStatus).toContainText('Trying again');
+  // The single rescheduled attempt fires on the next fake-clock interval and
+  // succeeds without any user interaction.
+  await page.clock.runFor(AUTO_CLOSE_MS);
+  await expect(page.getByText('This window is closed')).toBeVisible();
+  assert.equal((await calls(page, 'close_window')).length, 2);
 });

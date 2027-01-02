@@ -27,6 +27,26 @@ fn session(id: &str) -> NativeSessionId {
     NativeSessionId(id.into())
 }
 
+async fn next_notice(
+    watch: &mut whalerein_hub::WatchStream,
+) -> whalerein_hub::types::NoticeContent {
+    use whalerein_hub::types::HistoryBlock;
+
+    match next_event(watch).await {
+        SourceEvent::HistoryBatch { messages, .. } => {
+            let message = messages
+                .into_iter()
+                .find(|message| message.role == "notice")
+                .expect("a notice message");
+            match message.blocks.into_iter().next() {
+                Some(HistoryBlock::Notice(notice)) => notice,
+                other => panic!("unexpected notice block: {other:?}"),
+            }
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
 fn position(log: &[String], method: &str) -> Option<usize> {
     log.iter().position(|entry| entry == method)
 }
@@ -1800,7 +1820,7 @@ async fn thread_notifications_update_cached_metadata() {
     server
         .notify(serde_json::json!({
             "method": "thread/name/updated",
-            "params": {"threadId": thread, "name": "Renamed thread"},
+            "params": {"threadId": thread, "threadName": "Renamed thread"},
         }))
         .await;
     let event = next_event(&mut watch).await;
@@ -1841,11 +1861,26 @@ async fn thread_notifications_update_cached_metadata() {
         "idle"
     );
 
+    // Older releases carried the same notification as `name`; the legacy
+    // spelling must keep updating the live title for pinned 0.130 servers.
+    server
+        .notify(serde_json::json!({
+            "method": "thread/name/updated",
+            "params": {"threadId": thread, "name": "Legacy renamed thread"},
+        }))
+        .await;
+    match next_event(&mut watch).await {
+        SourceEvent::SessionUpserted(summary) => {
+            assert_eq!(summary.title, "Legacy renamed thread")
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
     // Notifications about an uncached thread are dropped without publishing.
     server
         .notify(serde_json::json!({
             "method": "thread/name/updated",
-            "params": {"threadId": "thr-unknown", "name": "ignored"},
+            "params": {"threadId": "thr-unknown", "threadName": "ignored"},
         }))
         .await;
     server
@@ -1918,6 +1953,10 @@ async fn error_and_protocol_notifications_publish_scoped_gaps() {
                 whalerein_hub::HistoryBlock::Notice(notice)
                     if notice.category == whalerein_hub::NoticeCategory::Omission
                         && notice.state == whalerein_hub::NoticeState::Failed
+                        && notice
+                            .summary
+                            .as_deref()
+                            .is_some_and(|summary| summary.contains("native failure"))
             ));
         }
         other => panic!("unexpected {other:?}"),
@@ -1959,6 +1998,218 @@ async fn error_and_protocol_notifications_publish_scoped_gaps() {
         next_event(&mut watch).await,
         SourceEvent::Gap { reason, .. } if reason == "protocol error"
     ));
+}
+
+#[tokio::test]
+async fn retryable_error_notification_does_not_commit_a_failed_notice() {
+    use whalerein_hub::types::{HistoryBlock, NoticeCategory, NoticeState};
+
+    let directory = tempfile::tempdir().unwrap();
+    let (store, server, _adapter, connection) = external_harness(directory.path()).await;
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    let mut watch = connection
+        .watch(
+            &session(&thread),
+            Interests {
+                conversation: true,
+                questions: false,
+                approvals: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    let turn = server.terminal_turn(&thread, "retry prompt").await;
+    server
+        .notify(serde_json::json!({
+            "method": "error",
+            "params": {
+                "threadId": thread,
+                "turnId": turn,
+                "error": {"message": "stream disconnected", "codexErrorInfo": "streamDisconnected"},
+                "willRetry": true,
+            },
+        }))
+        .await;
+    server.complete_turn(&thread, &turn, "final answer").await;
+
+    let mut notices = Vec::new();
+    let mut answered = false;
+    loop {
+        match next_event(&mut watch).await {
+            SourceEvent::HistoryBatch { messages, .. } => {
+                for message in messages {
+                    if message.role == "notice" {
+                        if let Some(HistoryBlock::Notice(notice)) = message.blocks.first() {
+                            notices.push((notice.category, notice.state, notice.summary.clone()));
+                        }
+                    }
+                    if message.role == "assistant" && message.text == "final answer" {
+                        answered = true;
+                    }
+                }
+            }
+            SourceEvent::RunPhaseChanged { running: false, .. } => break,
+            _ => {}
+        }
+    }
+    assert!(answered, "the retried turn must still deliver its answer");
+    assert!(
+        !notices.iter().any(|(category, state, _)| {
+            *category == NoticeCategory::Omission && *state == NoticeState::Failed
+        }),
+        "a retryable error must not commit a Failed/Omission notice that survives the successful retry: {notices:?}"
+    );
+}
+
+#[tokio::test]
+async fn terminal_error_notification_reports_a_bounded_native_message() {
+    use whalerein_hub::types::{NoticeCategory, NoticeState};
+
+    let directory = tempfile::tempdir().unwrap();
+    let (store, server, _adapter, connection) = external_harness(directory.path()).await;
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    let mut watch = connection
+        .watch(
+            &session(&thread),
+            Interests {
+                conversation: true,
+                questions: false,
+                approvals: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Current `codex-cli 0.180` schema: the message is nested under `error`.
+    server
+        .notify(serde_json::json!({
+            "method": "error",
+            "params": {
+                "threadId": thread,
+                "turnId": "turn-terminal",
+                "error": {"message": "rate limit exceeded\nretry later please"},
+                "willRetry": false,
+            },
+        }))
+        .await;
+    let notice = next_notice(&mut watch).await;
+    assert_eq!(notice.category, NoticeCategory::Omission);
+    assert_eq!(notice.state, NoticeState::Failed);
+    let summary = notice.summary.expect("terminal error summary");
+    assert!(
+        summary.contains("rate limit exceeded") && summary.contains("retry later please"),
+        "the terminal notice must carry the native error message: {summary:?}"
+    );
+    assert!(
+        !summary.chars().any(char::is_control),
+        "the native message must be sanitized into one line: {summary:?}"
+    );
+
+    // A huge, multi-line native message is bounded and marked as truncated.
+    let huge = format!("provider failed\t\x1b[31mhard\n{}", "z".repeat(4096));
+    server
+        .notify(serde_json::json!({
+            "method": "error",
+            "params": {
+                "threadId": thread,
+                "turnId": "turn-terminal",
+                "error": {"message": huge},
+                "willRetry": false,
+            },
+        }))
+        .await;
+    let notice = next_notice(&mut watch).await;
+    assert_eq!(notice.state, NoticeState::Failed);
+    let summary = notice.summary.expect("terminal error summary");
+    assert!(
+        summary.len() <= 512,
+        "terminal notice summary must stay bounded, got {} bytes",
+        summary.len()
+    );
+    assert!(
+        summary.contains("provider failed") && summary.ends_with('…'),
+        "a truncated native message must keep its head and a truncation marker: {summary:?}"
+    );
+    assert!(!summary.chars().any(char::is_control));
+    assert!(
+        summary.matches('z').count() <= 480,
+        "the bounded notice must not carry the full multi-kilobyte detail: {} z bytes",
+        summary.matches('z').count()
+    );
+}
+
+#[tokio::test]
+async fn retryable_error_is_suppressed_but_a_following_terminal_error_is_reported() {
+    use whalerein_hub::types::{HistoryBlock, NoticeCategory, NoticeState};
+
+    let directory = tempfile::tempdir().unwrap();
+    let (store, server, _adapter, connection) = external_harness(directory.path()).await;
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    let mut watch = connection
+        .watch(
+            &session(&thread),
+            Interests {
+                conversation: true,
+                questions: false,
+                approvals: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    let turn = server.terminal_turn(&thread, "retry prompt").await;
+    server
+        .notify(serde_json::json!({
+            "method": "error",
+            "params": {
+                "threadId": thread,
+                "turnId": turn,
+                "error": {"message": "stream disconnected"},
+                "willRetry": true,
+            },
+        }))
+        .await;
+    server
+        .notify(serde_json::json!({
+            "method": "error",
+            "params": {
+                "threadId": thread,
+                "turnId": turn,
+                "error": {"message": "rate limit persists"},
+                "willRetry": false,
+            },
+        }))
+        .await;
+
+    let mut notices = Vec::new();
+    for _ in 0..16 {
+        if let SourceEvent::HistoryBatch { messages, .. } = next_event(&mut watch).await {
+            for message in messages {
+                if let Some(HistoryBlock::Notice(notice)) = message.blocks.first() {
+                    notices.push((
+                        notice.category,
+                        notice.state,
+                        notice.summary.clone().unwrap_or_default(),
+                    ));
+                }
+            }
+            if !notices.is_empty() {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        notices.len(),
+        1,
+        "only the terminal error may commit a notice: {notices:?}"
+    );
+    assert_eq!(notices[0].0, NoticeCategory::Omission);
+    assert_eq!(notices[0].1, NoticeState::Failed);
+    assert!(
+        notices[0].2.contains("rate limit persists"),
+        "the terminal notice must carry the final native message: {notices:?}"
+    );
 }
 
 #[tokio::test]
@@ -3384,6 +3635,251 @@ async fn command_execution_status_maps_to_the_tool_outcome() {
     );
 }
 
+/// A routine command can print megabytes of stdout/stderr. `aggregatedOutput`
+/// is projected as both the row fallback and the tool result, so it must use
+/// the same bounded projection as every other tool item: one HistoryBatch is
+/// sealed as a single watch event and a >1 MiB event cannot be encoded as a
+/// relay frame, which would recycle the whole relay connection.
+#[tokio::test]
+async fn oversized_command_output_stays_bounded_in_live_history() {
+    use whalerein_hub::types::{HistoryBlock, ToolResultPart};
+
+    let directory = tempfile::tempdir().unwrap();
+    let (store, server, _adapter, connection) = external_harness(directory.path()).await;
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    let turn_id = store.thread(&thread).await.unwrap().turns[0].id.clone();
+    let mut watch = connection
+        .watch(
+            &session(&thread),
+            Interests {
+                conversation: true,
+                questions: false,
+                approvals: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 8 KiB tool payload plus the one-character truncation marker.
+    let bound = 8 * 1024 + '…'.len_utf8();
+    let huge_output = format!("START-MARKER{}TAIL-MARKER", "x".repeat(1_200_000));
+    let item = serde_json::json!({
+        "type": "commandExecution",
+        "id": "call-huge-output",
+        "command": "cat build.log",
+        "commandActions": [],
+        "cwd": "/tmp/project",
+        "status": "completed",
+        "aggregatedOutput": huge_output,
+    });
+    server
+        .notify(serde_json::json!({
+            "method": "item/completed",
+            "params": {"threadId": thread, "turnId": turn_id, "item": item, "completedAtMs": 2_000},
+        }))
+        .await;
+    let message = loop {
+        match next_event(&mut watch).await {
+            SourceEvent::HistoryBatch { messages, .. } => {
+                if let Some(message) = messages
+                    .into_iter()
+                    .find(|message| message.message_id == "call-huge-output")
+                {
+                    break message;
+                }
+            }
+            other => panic!("unexpected event while waiting for the command row: {other:?}"),
+        }
+    };
+    assert!(
+        message.text.len() <= bound,
+        "aggregatedOutput must be bounded to the tool payload budget, got {} bytes",
+        message.text.len()
+    );
+    assert!(message.text.starts_with("START-MARKER"));
+    assert!(
+        message.text.ends_with('…'),
+        "truncated command output must be marked: {:?}",
+        &message.text[message.text.len().saturating_sub(32)..]
+    );
+    assert!(!message.text.contains("TAIL-MARKER"));
+    let HistoryBlock::ToolActivity(activity) = &message.blocks[0] else {
+        panic!("expected ToolActivity for a command item");
+    };
+    let ToolResultPart::Text { text } = &activity.result[0] else {
+        panic!("expected the command result text");
+    };
+    assert!(
+        text.len() <= bound,
+        "the tool result copy must be bounded too, got {} bytes",
+        text.len()
+    );
+    assert_eq!(text, &message.text);
+    let serialized = serde_json::to_vec(&message).expect("bounded row serializes");
+    assert!(
+        serialized.len() < 64 * 1024,
+        "a bounded tool row must stay far below the 1 MiB relay frame bound, got {} bytes",
+        serialized.len()
+    );
+
+    // With no captured output the row falls back to the command itself; a
+    // large inline command/script must not bypass the same bound.
+    let huge_command = format!("bash -c '{}'", "y".repeat(1_200_000));
+    let item = serde_json::json!({
+        "type": "commandExecution",
+        "id": "call-huge-command",
+        "command": huge_command,
+        "commandActions": [],
+        "cwd": "/tmp/project",
+        "status": "completed",
+        "aggregatedOutput": null,
+    });
+    server
+        .notify(serde_json::json!({
+            "method": "item/completed",
+            "params": {"threadId": thread, "turnId": turn_id, "item": item, "completedAtMs": 2_100},
+        }))
+        .await;
+    let fallback = loop {
+        match next_event(&mut watch).await {
+            SourceEvent::HistoryBatch { messages, .. } => {
+                if let Some(message) = messages
+                    .into_iter()
+                    .find(|message| message.message_id == "call-huge-command")
+                {
+                    break message;
+                }
+            }
+            other => panic!("unexpected event while waiting for the command row: {other:?}"),
+        }
+    };
+    assert!(
+        fallback.text.len() <= bound,
+        "the command fallback must be bounded too, got {} bytes",
+        fallback.text.len()
+    );
+    assert!(fallback.text.starts_with("bash -c '"));
+    assert!(fallback.text.ends_with('…'));
+}
+
+/// The history byte budget belongs to the adapter that owns the pagination
+/// cursors: a page must keep its newest rows within the caller's budget and
+/// return a continuation for the trimmed older rows instead of handing the
+/// Hub an over-budget page to repair.
+#[tokio::test]
+async fn budgeted_history_page_keeps_newest_rows_and_pages_older_ones() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, _server, _adapter, connection) = external_harness(directory.path()).await;
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    {
+        let mut threads = store.threads.lock().await;
+        let entry = threads
+            .iter_mut()
+            .find(|entry| entry.id == thread)
+            .expect("seed thread");
+        let turn = &mut entry.turns[0];
+        let commands: Vec<serde_json::Value> = (0..60)
+            .map(|index| {
+                serde_json::json!({
+                    "type": "commandExecution",
+                    "id": format!("call-{index:03}"),
+                    "command": format!("build step {index}"),
+                    "commandActions": [],
+                    "cwd": "/tmp/project",
+                    "status": "completed",
+                    "aggregatedOutput": format!("step-{index:03} {}", "o".repeat(10 * 1024)),
+                })
+            })
+            .collect();
+        // Keep the seeded user prompt first and the seeded assistant answer last.
+        turn.items.splice(1..1, commands);
+    }
+    let limit = 100;
+    let max_bytes = 384 * 1024;
+    let page_budget = max_bytes * 4 / 5;
+
+    let full = connection
+        .read_history(&session(&thread), None, limit)
+        .await
+        .unwrap();
+    assert_eq!(
+        full.messages.len(),
+        62,
+        "an unbudgeted history read still returns every committed row"
+    );
+    assert!(full.complete);
+    let newest = full.messages.last().unwrap();
+    assert_eq!(newest.role, "assistant");
+    assert_eq!(newest.text, "answer to seed");
+
+    let mut seen: Vec<String> = Vec::new();
+    let mut cursor: Option<HistoryCursor> = None;
+    let mut pages = 0;
+    loop {
+        let page = connection
+            .read_history_budgeted(&session(&thread), cursor.clone(), None, limit, max_bytes)
+            .await
+            .unwrap();
+        pages += 1;
+        assert!(pages <= 8, "budgeted paging must terminate");
+        assert!(
+            !page.messages.is_empty(),
+            "a budgeted page keeps at least its newest row"
+        );
+        let bytes: usize = page
+            .messages
+            .iter()
+            .map(|message| serde_json::to_vec(message).unwrap().len())
+            .sum();
+        assert!(
+            bytes <= page_budget,
+            "page {pages} exceeds the documented 4/5 budget: {bytes} > {page_budget}"
+        );
+        for message in &page.messages {
+            assert!(
+                !seen.contains(&message.message_id),
+                "row {} appeared on two pages",
+                message.message_id
+            );
+            seen.push(message.message_id.clone());
+        }
+        if pages == 1 {
+            assert_eq!(
+                page.messages.last().unwrap().text,
+                "answer to seed",
+                "the newest answer must survive on the first page"
+            );
+            assert!(
+                !page.complete,
+                "older rows were trimmed by the budget, so the page must continue"
+            );
+            assert!(page.next_cursor.is_some());
+        }
+        assert_eq!(
+            page.complete,
+            page.next_cursor.is_none(),
+            "a complete page carries no continuation and an incomplete one must"
+        );
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(
+        seen.len(),
+        62,
+        "every committed row must stay reachable through the continuation: got {} rows over {pages} pages",
+        seen.len()
+    );
+    for index in 0..60 {
+        assert!(
+            seen.contains(&format!("call-{index:03}")),
+            "trimmed row call-{index:03} was not reachable through the continuation"
+        );
+    }
+    assert!(seen.contains(&full.messages[0].message_id));
+}
+
 #[tokio::test]
 async fn read_write_watch_establishes_attested_cut_and_chains_live_batches() {
     let directory = tempfile::tempdir().unwrap();
@@ -4154,4 +4650,535 @@ async fn multi_question_batch_api_answers_and_cancels_cleanly() {
         }
     }
     assert_eq!(resolved.len(), 2);
+}
+
+/// Every member of a multi-question `answer_question_batch` must be announced
+/// as `QuestionResolved` to open watchers once the native response is written.
+/// The native `serverRequest/resolved` notification arrives only after the
+/// batch has left the Hub registry's pending set, so the adapter is the owning
+/// boundary that must publish resolution itself (mirroring the cancel path).
+#[tokio::test]
+async fn answered_question_batch_publishes_question_resolved_for_every_member() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, server, _adapter, connection) = external_harness(directory.path()).await;
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    let mut watch = connection
+        .watch(
+            &session(&thread),
+            Interests {
+                conversation: false,
+                questions: true,
+                approvals: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    let call = server
+        .request_raw(
+            "item/tool/requestUserInput",
+            serde_json::json!({
+                "threadId": thread,
+                "turnId": "turn-answered-batch",
+                "itemId": "item-answered-batch",
+                "questions": [
+                    {
+                        "id": "q1",
+                        "header": "First",
+                        "question": "One?",
+                        "options": [{"label": "a", "description": "Option A"}],
+                        "isOther": false
+                    },
+                    {
+                        "id": "q2",
+                        "header": "Second",
+                        "question": "Two?",
+                        "options": [{"label": "b", "description": "Option B"}],
+                        "isOther": true
+                    }
+                ]
+            }),
+        )
+        .await;
+
+    let mut requested = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while requested.len() < 2 {
+        match tokio::time::timeout_at(deadline, watch.events.recv()).await {
+            Ok(Some(SourceEvent::QuestionRequested(request))) => {
+                requested.push(request.native_id);
+            }
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("watch stream closed before both questions were requested"),
+            Err(_) => panic!("timed out waiting for both QuestionRequested events"),
+        }
+    }
+    requested.sort();
+    requested.dedup();
+    assert_eq!(requested.len(), 2, "two distinct sub-questions requested");
+
+    let inventory = connection
+        .question_batches(&session(&thread))
+        .await
+        .unwrap();
+    assert_eq!(inventory.batches.len(), 1);
+    let batch = inventory.batches[0].clone();
+    assert_eq!(batch.questions.len(), 2);
+
+    let outcome = connection
+        .answer_question_batch(
+            &batch,
+            &[
+                whalerein_hub::question::BatchAnswerItem {
+                    id: "q1".into(),
+                    selected: vec!["a".into()],
+                    custom: None,
+                },
+                whalerein_hub::question::BatchAnswerItem {
+                    id: "q2".into(),
+                    selected: vec!["b".into()],
+                    custom: Some("note".into()),
+                },
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, ExecutionOutcome::Confirmed(_)));
+    let response = call.response().await;
+    assert_eq!(
+        response["answers"]["q1"]["answers"],
+        serde_json::json!(["a"])
+    );
+    assert_eq!(
+        response["answers"]["q2"]["answers"],
+        serde_json::json!(["b", "note"])
+    );
+
+    // The answer is confirmed, but the native `serverRequest/resolved`
+    // notification races `finish_batch` and cannot be the only resolution
+    // signal: watchers must observe both aliases resolving from the adapter.
+    let mut resolved = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+    while resolved.len() < 2 {
+        match tokio::time::timeout_at(deadline, watch.events.recv()).await {
+            Ok(Some(SourceEvent::QuestionResolved { native_id })) => resolved.push(native_id),
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("watch stream closed before both resolutions were published"),
+            Err(_) => break,
+        }
+    }
+    resolved.sort();
+    resolved.dedup();
+    assert_eq!(
+        resolved, requested,
+        "answering a two-question batch must publish QuestionResolved for both members within the watch window"
+    );
+
+    // The later native resolution notification must not publish a second copy.
+    let mut duplicates = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    loop {
+        match tokio::time::timeout_at(deadline, watch.events.recv()).await {
+            Ok(Some(SourceEvent::QuestionResolved { native_id })) => duplicates.push(native_id),
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("watch stream closed while checking for duplicate resolutions"),
+            Err(_) => break,
+        }
+    }
+    assert!(
+        duplicates.is_empty(),
+        "native resolution and adapter publication must not both emit QuestionResolved: {duplicates:?}"
+    );
+}
+
+/// Legacy single-question `answer_question` follows the same settlement and
+/// must publish `QuestionResolved` for its member once the native reply is
+/// confirmed.
+#[tokio::test]
+async fn answered_legacy_question_publishes_question_resolved() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, server, _adapter, connection) = external_harness(directory.path()).await;
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    let mut watch = connection
+        .watch(
+            &session(&thread),
+            Interests {
+                conversation: false,
+                questions: true,
+                approvals: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    let call = server
+        .request_user_input(
+            &thread,
+            "turn-legacy-answer",
+            "item-legacy-answer",
+            "q1",
+            false,
+        )
+        .await;
+    let request = match next_event(&mut watch).await {
+        SourceEvent::QuestionRequested(request) => request,
+        other => panic!("expected QuestionRequested, got {other:?}"),
+    };
+
+    let outcome = connection
+        .answer_question(
+            &request,
+            QuestionAnswer {
+                selected: vec!["Yes".into()],
+                free_text: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, ExecutionOutcome::Confirmed(_)));
+    let response = call.response().await;
+    assert_eq!(
+        response["answers"]["q1"]["answers"],
+        serde_json::json!(["Yes"])
+    );
+
+    let resolved = tokio::time::timeout(Duration::from_millis(300), async {
+        loop {
+            match watch.events.recv().await {
+                Some(SourceEvent::QuestionResolved { native_id }) => return native_id,
+                Some(_) => continue,
+                None => panic!("watch stream closed before the resolution was published"),
+            }
+        }
+    })
+    .await
+    .expect("answered legacy question must publish QuestionResolved");
+    assert_eq!(resolved, request.native_id);
+
+    let mut duplicates = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    loop {
+        match tokio::time::timeout_at(deadline, watch.events.recv()).await {
+            Ok(Some(SourceEvent::QuestionResolved { native_id })) => duplicates.push(native_id),
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("watch stream closed while checking for duplicate resolutions"),
+            Err(_) => break,
+        }
+    }
+    assert!(
+        duplicates.is_empty(),
+        "legacy answer must publish exactly one QuestionResolved: {duplicates:?}"
+    );
+}
+
+/// `resolve_approval` shares the same settlement race as question answers: the
+/// native `serverRequest/resolved` arrives after the approval left the pending
+/// set, so a confirmed decision must publish `ApprovalResolved` itself for
+/// watchers (and for the Hub's State revision refresh).
+#[tokio::test]
+async fn confirmed_approval_resolution_publishes_approval_resolved() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, server, _adapter, connection) = external_harness(directory.path()).await;
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    let mut watch = connection
+        .watch(
+            &session(&thread),
+            Interests {
+                conversation: false,
+                questions: false,
+                approvals: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    let call = server
+        .request_approval(
+            &thread,
+            "turn-approval-resolved",
+            "item-approval-resolved",
+            None,
+        )
+        .await;
+    let request = match next_event(&mut watch).await {
+        SourceEvent::ApprovalRequested(request) => request,
+        other => panic!("expected ApprovalRequested, got {other:?}"),
+    };
+
+    let outcome = connection
+        .resolve_approval(&request, Decision::Approve)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, ExecutionOutcome::Confirmed(_)));
+    assert_eq!(call.response().await["decision"], "accept");
+
+    let resolved = tokio::time::timeout(Duration::from_millis(300), async {
+        loop {
+            match watch.events.recv().await {
+                Some(SourceEvent::ApprovalResolved { native_id }) => return native_id,
+                Some(_) => continue,
+                None => panic!("watch stream closed before the resolution was published"),
+            }
+        }
+    })
+    .await
+    .expect("confirmed approval resolution must publish ApprovalResolved");
+    assert_eq!(resolved, request.native_id);
+
+    let mut duplicates = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    loop {
+        match tokio::time::timeout_at(deadline, watch.events.recv()).await {
+            Ok(Some(SourceEvent::ApprovalResolved { native_id })) => duplicates.push(native_id),
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("watch stream closed while checking for duplicate resolutions"),
+            Err(_) => break,
+        }
+    }
+    assert!(
+        duplicates.is_empty(),
+        "confirmed resolution must publish exactly one ApprovalResolved: {duplicates:?}"
+    );
+}
+
+/// Minimal delegating adapter used to observe the exact connection the Hub
+/// attaches to the real Codex adapter without a transport router.
+struct CapturingCodexAdapter {
+    inner: CodexAdapter,
+    attached: Arc<std::sync::Mutex<Option<Arc<dyn AgentConnection>>>>,
+}
+
+#[async_trait::async_trait]
+impl AgentAdapter for CapturingCodexAdapter {
+    fn product_key(&self) -> &'static str {
+        self.inner.product_key()
+    }
+
+    async fn discover(
+        &self,
+    ) -> Result<Vec<whalerein_hub::AgentCandidate>, whalerein_hub::AdapterError> {
+        self.inner.discover().await
+    }
+
+    async fn attach(
+        &self,
+        candidate: &whalerein_hub::AgentCandidate,
+    ) -> Result<whalerein_hub::AttachedInstance, whalerein_hub::AdapterError> {
+        let instance = self.inner.attach(candidate).await?;
+        *self.attached.lock().expect("capture lock") = Some(Arc::clone(&instance.connection));
+        Ok(instance)
+    }
+}
+
+/// Cross-layer proof for the answered-batch lifecycle: with a real Hub watch
+/// open on a real Codex adapter, pending questions create Hub aliases that pin
+/// `needs_confirmation` in `ListSessions`; confirming the answer must route one
+/// `QuestionResolved` per member through the Hub watch (the signal the
+/// transport uses to refresh the Questions descriptor) and clear the session's
+/// `needs_confirmation` flag instead of leaving the aliases active for the
+/// five-minute approval TTL.
+#[tokio::test]
+async fn answered_question_batch_clears_hub_alias_and_notifies_watchers() {
+    let directory = tempfile::tempdir().unwrap();
+    let codex_store = FakeStore::new(directory.path().join("codex-home"));
+    let server = FakeServer::start(Arc::clone(&codex_store)).await;
+    let binary = fake_binary(directory.path());
+    let inner = external_adapter(&codex_store, &server.socket, &binary);
+    let attached_connection: Arc<std::sync::Mutex<Option<Arc<dyn AgentConnection>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let adapter = Arc::new(CapturingCodexAdapter {
+        inner,
+        attached: Arc::clone(&attached_connection),
+    });
+    let thread = codex_store.seed_thread("/tmp/project", "seed").await;
+
+    let hub = whalerein_hub::Hub::open_with_limits(
+        whalerein_hub::HubConfig::new(directory.path().join("hub")),
+        whalerein_hub::IsolationConfig::default(),
+    )
+    .unwrap();
+    hub.set_authority(
+        whalerein_hub::AuthorityId::cloud("acct", "ws").unwrap(),
+        whalerein_hub::ServiceMode::Cloud,
+    )
+    .unwrap();
+    let device = whalerein_hub::DeviceId::parse("phone-hub-alias").unwrap();
+    hub.admit_cloud_device(
+        &device,
+        whalerein_hub::PublicKeyRef::from_public_key(b"pk-hub-alias"),
+        whalerein_hub::Rights::FULL,
+    )
+    .unwrap();
+    hub.register_adapter(adapter).unwrap();
+    let source = hub
+        .discover()
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("discovered Codex source");
+    if let whalerein_hub::StoreKind::Shared { store_id, .. } = &source.candidate.store {
+        hub.set_store_consent(store_id, true).unwrap();
+    }
+    let attached = hub.attach(&source).await.unwrap();
+    hub.set_checked(&attached.public_id, true).unwrap();
+    hub.refresh_inventory(&attached.public_id).await.unwrap();
+    let connection = attached_connection
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the Hub attached the Codex connection");
+    let sessions = hub.sessions(&device, &attached.public_id).unwrap();
+    assert_eq!(sessions.sessions.len(), 1, "one listed Codex session");
+    let public_session = sessions.sessions[0].session_id.clone();
+    let mut watch = hub.watch(&device, &public_session).await.unwrap();
+
+    let call = server
+        .request_raw(
+            "item/tool/requestUserInput",
+            serde_json::json!({
+                "threadId": thread,
+                "turnId": "turn-hub-alias",
+                "itemId": "item-hub-alias",
+                "questions": [
+                    {
+                        "id": "q1",
+                        "header": "First",
+                        "question": "One?",
+                        "options": [{"label": "a", "description": "Option A"}],
+                        "isOther": false
+                    },
+                    {
+                        "id": "q2",
+                        "header": "Second",
+                        "question": "Two?",
+                        "options": [{"label": "b", "description": "Option B"}],
+                        "isOther": false
+                    }
+                ]
+            }),
+        )
+        .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut requested = 0usize;
+    let mut alias_confirmation;
+    loop {
+        while let Ok(event) = watch.events.try_recv() {
+            if matches!(event, whalerein_hub::RoutedEvent::QuestionRequested { .. }) {
+                requested += 1;
+            }
+        }
+        let list = hub.sessions(&device, &attached.public_id).unwrap();
+        alias_confirmation = list
+            .sessions
+            .iter()
+            .find(|session| session.session_id == public_session)
+            .is_some_and(|session| session.needs_confirmation);
+        if requested >= 2 && alias_confirmation {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        requested, 2,
+        "the Hub watch must route both requested sub-questions as aliases"
+    );
+    assert!(
+        alias_confirmation,
+        "pending Codex question aliases must pin ListSessions.needs_confirmation"
+    );
+
+    let inventory = connection
+        .question_batches(&session(&thread))
+        .await
+        .unwrap();
+    assert_eq!(inventory.batches.len(), 1);
+    let batch = inventory.batches[0].clone();
+    let outcome = connection
+        .answer_question_batch(
+            &batch,
+            &[
+                whalerein_hub::question::BatchAnswerItem {
+                    id: "q1".into(),
+                    selected: vec!["a".into()],
+                    custom: None,
+                },
+                whalerein_hub::question::BatchAnswerItem {
+                    id: "q2".into(),
+                    selected: vec!["b".into()],
+                    custom: None,
+                },
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, ExecutionOutcome::Confirmed(_)));
+    let response = call.response().await;
+    assert_eq!(
+        response["answers"]["q1"]["answers"],
+        serde_json::json!(["a"])
+    );
+    assert_eq!(
+        response["answers"]["q2"]["answers"],
+        serde_json::json!(["b"])
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+    let mut resolved = 0usize;
+    let mut cleared;
+    loop {
+        while let Ok(event) = watch.events.try_recv() {
+            if matches!(event, whalerein_hub::RoutedEvent::QuestionResolved { .. }) {
+                resolved += 1;
+            }
+        }
+        let list = hub.sessions(&device, &attached.public_id).unwrap();
+        cleared = list
+            .sessions
+            .iter()
+            .find(|session| session.session_id == public_session)
+            .is_some_and(|session| !session.needs_confirmation);
+        if resolved >= 2 && cleared {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        resolved, 2,
+        "confirmed batch answers must route one QuestionResolved per member to watchers"
+    );
+    assert!(
+        cleared,
+        "answered Codex aliases must stop pinning needs_confirmation in Hub ListSessions"
+    );
+
+    // The native resolution notification arriving after the response write must
+    // not produce extra Hub resolutions or flap the catalog flag again.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    while let Ok(event) = watch.events.try_recv() {
+        if matches!(event, whalerein_hub::RoutedEvent::QuestionResolved { .. }) {
+            resolved += 1;
+        }
+    }
+    assert_eq!(
+        resolved, 2,
+        "Hub watchers must see each answered alias resolve exactly once"
+    );
+    let list = hub.sessions(&device, &attached.public_id).unwrap();
+    assert!(
+        list.sessions
+            .iter()
+            .find(|session| session.session_id == public_session)
+            .is_some_and(|session| !session.needs_confirmation),
+        "needs_confirmation must stay clear after the native resolution race"
+    );
 }

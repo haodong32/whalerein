@@ -77,7 +77,7 @@ export const LEGACY_RELAY_HINT =
 export const CA_HINT =
   'Only needed for a self-signed HTTPS certificate. Public HTTPS servers (Caddy, Tailscale) work without one.';
 
-export const DISPLAY_NAME_LIMIT = 120;
+export const DISPLAY_NAME_MAX_BYTES = 64;
 export const CA_PEM_LIMIT_BYTES = 256 * 1024;
 
 /**
@@ -144,10 +144,10 @@ export function serverConfigured(settings: ServiceSettings): boolean {
 
 export function normalizeDisplayName(value: string): string | null {
   // Mirror `service::normalize_display_name`: collapse Unicode whitespace to
-  // single spaces, count Unicode scalar values (not UTF-16 code units), and
-  // reject control characters including C1 controls.
+  // single spaces, enforce the canonical 64-byte UTF-8 limit shared with the
+  // peer directory, and reject control characters including C1 controls.
   const name = value.split(UNICODE_WHITESPACE_RUN).filter(Boolean).join(' ');
-  if (!name || Array.from(name).length > DISPLAY_NAME_LIMIT) return null;
+  if (!name || new TextEncoder().encode(name).length > DISPLAY_NAME_MAX_BYTES) return null;
   if (CONTROL_CHARACTERS.test(name)) return null;
   return name;
 }

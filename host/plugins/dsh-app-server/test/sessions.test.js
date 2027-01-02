@@ -564,19 +564,29 @@ test('rejects malformed or foreign history cursors', async () => {
   })
 })
 
-test('an oversized history item is reported as a response size failure', async () => {
+test('an oversized history page is reported as a response size failure', async () => {
   const { call, controller, session } = makeFixture()
   // The Host turns RESPONSE_TOO_LARGE into payload_too_large so a client knows
-  // the message cannot be delivered in a page rather than treating the read as
+  // the page cannot be delivered in a frame rather than treating the read as
   // an uncertain, retryable source failure. Inventory keeps LIMIT_EXCEEDED.
-  const huge = native(9, 'user/message', {
-    id: 'huge',
-    source: { kind: 'user', rpcId: 'huge' },
+  // Each individual oversized prompt is bounded by the projector (covered by
+  // projector-content-budget.test.js); an untrimmed page (no max_bytes) can
+  // still accumulate more bounded rows than one frame can carry.
+  const huge = seq => native(seq, 'user/message', {
+    id: `huge-${seq}`,
+    source: { kind: 'user', rpcId: `huge-${seq}` },
     content: [{ type: 'text', text: 'a'.repeat(8 * 1024 * 1024) }],
   })
-  controller.events = async () => ({ cursor: 9, records: [huge], hasMore: false })
+  const records = [huge(5), huge(6), huge(7), huge(8), huge(9)]
+  controller.events = async ({ throughSeq, beforeSeq, maxMessages }) => {
+    const upper = throughSeq ?? 9
+    const filtered = records.filter(record =>
+      record.event.seq <= upper && (beforeSeq === undefined || record.event.seq < beforeSeq))
+    const slice = filtered.slice(-maxMessages)
+    return { cursor: 9, records: slice, hasMore: slice.length < filtered.length }
+  }
   await assert.rejects(call('session.history', session), { code: ERROR.RESPONSE_TOO_LARGE })
-  await assert.rejects(call('session.history', { ...session, after_seq: 8 }), { code: ERROR.RESPONSE_TOO_LARGE })
+  await assert.rejects(call('session.history', { ...session, after_seq: 4 }), { code: ERROR.RESPONSE_TOO_LARGE })
 })
 
 test('binds prompt admission, target turn checks, interrupt, and independent waits', async () => {

@@ -21,7 +21,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -36,3 +36,4 @@ dunce = "1"
 
 [dev-dependencies]
 whalerein-hub-codex = { path = "../codex" }
+tokio = { workspace = true, features = ["test-util"] }

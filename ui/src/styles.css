@@ -314,10 +314,22 @@
 }
 .wr-menu {
   box-sizing: border-box;
-  width: min(324px, var(--bits-dropdown-menu-content-available-width, calc(100vw - 24px)));
+  /* DropdownMenu exposes *-dropdown-menu-content-available-*; ContextMenu
+     exposes *-context-menu-content-available-*. Falling through both to the
+     viewport keeps each consumer capped to the space bits-ui actually has. */
+  width: min(
+    324px,
+    var(
+      --bits-context-menu-content-available-width,
+      var(--bits-dropdown-menu-content-available-width, calc(100vw - 24px))
+    )
+  );
   padding: 11px;
   z-index: 70;
-  max-height: var(--bits-dropdown-menu-content-available-height);
+  max-height: var(
+    --bits-context-menu-content-available-height,
+    var(--bits-dropdown-menu-content-available-height, calc(100dvh - 24px))
+  );
   overflow: auto;
 }
 .wr-menu-item {
@@ -530,6 +542,32 @@
   line-height: 20px;
   color: var(--wr-text-muted);
   overflow-wrap: anywhere;
+}
+/* Dialog content ownership: the title/Close stay pinned while only the body
+   scrolls, so a long or newly revealed result can never push the dialog
+   chrome or its action row out of view. Geometry matches the base dialog for
+   content that fits: 23px outer padding, 20px title-to-body gap. */
+.wr-dialog--scroll {
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding: 0;
+}
+.wr-dialog--scroll .wr-dialog-head {
+  flex: none;
+  padding: 23px 23px 0;
+}
+.wr-dialog--scroll .wr-dialog-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 20px 23px 23px;
+}
+.wr-dialog--scroll .wr-dialog-actions {
+  flex: none;
+  padding: 0 23px 23px;
 }
 .wr-dialog-close {
   position: absolute;

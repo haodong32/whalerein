@@ -35,8 +35,10 @@ use super::router::{HostRouter, LiveLane};
 
 /// The subprotocol every client must request.
 pub const SUBPROTOCOL: &str = "whalerein.v1";
-/// Default hard bound for one frame, matching Access.
-const MAX_FRAME: usize = 1 << 20;
+/// Default hard bound for one frame, matching Access. Shared with the watch
+/// event guard, which keeps every sealed event below this bound so the writer
+/// never fails to encode a frame that the router accepted.
+pub(crate) const MAX_FRAME: usize = 1 << 20;
 /// Default URL path of the transport endpoint.
 const DEFAULT_PATH: &str = "/v1/ws";
 /// A stalled socket must not wedge the writer; the connection reconnects.

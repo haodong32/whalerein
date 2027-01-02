@@ -162,8 +162,19 @@ silently skipping the reserve. In `s3` mode Access issues signed part uploads
 and download plans and does not open a local payload directory; SQLite keeps the
 same object/upload lifecycle and quota authority. A configured backend that
 differs from the startup-persisted binding is rejected while any object row is
-live or pending cleanup. Object ids, paths, ciphertext and credentials are never
-logged.
+live or pending cleanup. The destination is part of that binding. In
+`access-http` mode `storage.root_dir` is compared after `filepath.Clean`, the
+same canonicalization the payload service applies to file paths: trailing
+slashes, duplicate separators and `.`/`..` segments that clean to the same
+absolute directory are equivalent, are accepted while reserved, ready or
+pending-cleanup objects exist, and persist the canonical cleaned destination.
+A genuinely different directory, a backend switch, or an S3 destination change
+(S3 destinations remain byte-exact) fails startup with
+`object transport binding: ... retained access-http destination` (or retained
+`s3` destination) and leaves the stored binding unchanged. Symlink aliases are
+not resolved by `filepath.Clean` and are treated as a different destination.
+Drain or delete those objects or plan a migration before changing `root_dir`.
+Object ids, paths, ciphertext and credentials are never logged.
 Presence is derived from the in-process WebSocket registry. No users, subscriptions or payment records
 are stored. Standalone is the default. External account mode validates signed
 Host and Device authorization against the configured issuer and region.
@@ -252,6 +263,14 @@ or `X-Real-IP`.
 Keep `trusted_proxies` to a small, fixed network containing only the ingress and
 Access. A broad CIDR or the whole RFC1918 range would let other containers
 forge the header.
+
+The same resolved address keys public control admission: all public control
+routes share a 32-slot node-wide pool with at most 8 slots held by one source.
+Exhaustion returns `429 rate_limited` with reason `admission_limit` and
+`Retry-After: 1` (HTTP/1.x rejections also close the connection). A trusted
+peer that omits a usable header shares one fail-closed 8-slot bucket, so a
+missing or wrong `trusted_proxies` entry or a non-overwriting ingress header
+collapses clients behind that ingress or shared NAT into one budget.
 
 Access records do not contain the address. It computes a windowed HMAC:
 
@@ -482,10 +501,17 @@ releases the Device transport credential.
 
 The Host signs revocation for one exact grant ID and generation. An
 authenticated retry for an already-revoked or superseded grant returns `204`.
-Repeated admin revocation of an existing Device also returns `204`. A device that revoked itself can no longer authenticate with that
-credential, so its retry answers `401 unauthorized`; clients should treat that
-as the already-revoked terminal state. A valid device token for another device
-is `403 forbidden`, and an unknown target is `404 not_found`.
+Repeated admin revocation of an existing Device also returns `204`. A live
+managed session-only Device (no local `grants` or `devices` row yet) is an
+existing Device: administrator or device self-revoke answers `204`, revokes all
+its managed `device_sessions`, materializes a durable empty-fingerprint device
+fence and fences its session-only ciphertext. A device that revoked itself can
+no longer authenticate with that credential, so its retry answers `401
+unauthorized`; clients should treat that as the already-revoked terminal
+state. A valid device token for another device is `403 forbidden`; an unknown
+Device, or one whose only managed session has already expired, is `404
+not_found`. See [Pairing and recovery](#pairing-and-recovery) for repair and
+notify behavior.
 
 HTTP errors are `ErrorResponse` JSON with a stable `ErrorCode` name. Public
 requests may carry `X-Whalerein-Trace-Id`; Access echoes it only when it matches
@@ -641,16 +667,26 @@ requires explicit revoke/re-enrollment; an operation ID is not recovery authorit
 A Host restart before it durably processed FINISH can require a new invitation
 attempt. No private Noise state is persisted by Access.
 
-Global device revocation invalidates all its credentials. Host-scoped revocation
-preserves other live grants; the last revoked grant invalidates credentials, so a
-later explicitly approved repair cannot resurrect old tokens. A completed
+Global device revocation invalidates all its credentials and revokes every
+managed `device_sessions` row of that Device; for a session-only Device it also
+materializes the durable `devices.revocation_generation` fence (empty
+fingerprint) and fences session-only ciphertext. Host-scoped revocation
+preserves other live grants; the last revoked grant invalidates credentials, so
+a later explicitly approved repair cannot resurrect old tokens. A completed
 device-wide revocation releases its provisional in-memory device fence, so a
 later confirmed repair pairing for the same device ID is admitted without an
-Access restart (it still rotates credentials; old tokens are not restored).
-Successful pairing
-with another Host preserves earlier credentials. Repairing the only Host rotates
-its credentials; a repair with other live Hosts preserves their credentials. A new invitation is a deliberate
-operator-authorized re-enrollment, not automatic restoration of revoked access.
+Access restart (it still rotates credentials; old tokens are not restored). The
+durable device generation fence, revoked sessions and per-Host admission
+denials remain: a new Cloud-signed login session for a session-only Device is
+not authorized, and the repair lift is host-scoped so repairing one Host does
+not reopen session-only sibling Hosts in the same workspace; each sibling Host
+needs its own active repair grant. Session-only pairs have no grant-outbox
+`RevocationNotice` row (declared RV-A-005 residual), so those Hosts rely on
+Access denial and policy reconciliation rather than a notice frame. Successful
+pairing with another Host preserves earlier credentials. Repairing the only
+Host rotates its credentials; a repair with other live Hosts preserves their
+credentials. A new invitation is a deliberate operator-authorized
+re-enrollment, not automatic restoration of revoked access.
 
 ## Request forwarding
 
@@ -771,6 +807,29 @@ Pairing failures now roll back atomically rather than compensating with grant
 revocation. The device endpoint also accepts an administrator, so
 `device_request` identifies the entry point rather than a human actor. Replay
 logs include original revocation timestamps instead of implying a new revoke.
+
+### Admission cache and load failures
+
+The in-process grant admission cache stores active grants; inactive or absent
+lookups are not negatively cached. A non-denied inactive or absent pair
+therefore performs one bounded authoritative store read (`LoadTimeout`, default
+250 ms; concurrent cold loads coalesce per key). With a healthy store the
+allow/deny answers and existing `403 session_revoked`/`grant_revoked` reasons
+are unchanged, and a renewed or newly admitted live session recovers without
+waiting for the admission TTL or another Host reconcile. `Reconcile` and
+`ReconcileHost` install persistent denials only for authoritative inactive
+grant rows or existing local/device fences; `ReconcileHost` evicts cached keys
+absent from its authority snapshot rather than turning one snapshot into a
+sticky denial. If the bounded read fails or times out, `AuthorizeHost` returns
+the existing retryable `503 authority_unavailable` where a previously cached
+inactive entry returned terminal `403 grant_revoked`, and Host control-event
+routing drops the event, increments `event_route_dropped_total`, logs `event
+admission load failed` and returns an error instead of a silent known-denied
+drop. The non-blocking `Check` path treats an inactive cached observation as
+unknown and starts a bounded background load. No status/reason is added; expect
+more `grant_admission_loads_total`, `grant_admission_denied_total` and
+`grant_admission_load_errors_total` activity plus `grant load failed` / `event
+admission load failed` warnings for stale-device traffic.
 
 ### Stable identity and complete-packet relay
 

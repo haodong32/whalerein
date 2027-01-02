@@ -161,7 +161,7 @@ func TestDeviceSessionStoreFencesQueuedForwardingAndPairing(t *testing.T) {
 	var transactionErr error
 	tx := &scriptedTx{queryRowFn: func(_ context.Context, sql string, args ...any) pgx.Row {
 		value := active
-		if strings.Contains(sql, "grant_authority") {
+		if strings.Contains(sql, "LEFT JOIN grants") {
 			value = granted
 			if len(args) != 4 || args[3] != enrollment {
 				t.Fatal("wrong request enrollment generation")
