@@ -37,6 +37,10 @@ const (
 	maxResponseBytes         = 4 << 20
 )
 
+// ErrHeartbeatRejected is returned when Central rejects a heartbeat's state
+// sync (for example due to a stale report sequence) despite an HTTP 200.
+var ErrHeartbeatRejected = errors.New("control: heartbeat rejected")
+
 // advertisedReportInterval converts Central's reportIntervalMs into the
 // interval Access applies, ignoring absent or sub-second values and clamping
 // oversized ones to the heartbeat bound.
@@ -331,6 +335,10 @@ func (c *Client) Heartbeat(ctx context.Context) (HeartbeatResponse, error) {
 	var resp HeartbeatResponse
 	if err := c.postJSON(ctx, "/api/v1/nodes/heartbeat", req, &resp); err != nil {
 		return HeartbeatResponse{}, err
+	}
+	if resp.RejectionReason == "stale_sequence" {
+		c.logger.Warn("control heartbeat rejected", "reason", resp.RejectionReason, "sequence", req.Health.Sequence)
+		return resp, fmt.Errorf("%w: %s", ErrHeartbeatRejected, resp.RejectionReason)
 	}
 	if interval := advertisedReportInterval(resp.ReportIntervalMs); interval > 0 {
 		c.reportInterval.Store(int64(interval))

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -268,5 +269,125 @@ func TestWriteTransactionStillClearsSessionAuthority(t *testing.T) {
 	}
 	if got, ok := readTxAuthority(t, s); ok {
 		t.Fatalf("write Rollback left session authority %q", got)
+	}
+}
+
+func TestBeginReadContextCancelDoesNotLeakQueryOnlyToConcurrentWriter(t *testing.T) {
+	s := openTestStore(t)
+
+	readCtx, cancelRead := context.WithCancel(context.Background())
+	tx, err := s.poolReadBegin(readCtx)
+	if err != nil {
+		t.Fatalf("begin read: %v", err)
+	}
+
+	var mode int
+	if err := tx.QueryRow(readCtx, `PRAGMA query_only`).Scan(&mode); err != nil {
+		cancelRead()
+		_ = tx.Rollback(context.Background())
+		t.Fatalf("read query_only inside tx: %v", err)
+	}
+	if mode != 1 {
+		cancelRead()
+		_ = tx.Rollback(context.Background())
+		t.Fatalf("query_only inside read tx = %d, want 1", mode)
+	}
+
+	writerDone := make(chan error, 1)
+	go func() {
+		_, applyErr := s.ApplyWorkspaceBlock(context.Background(), WorkspaceBlock{
+			WorkspaceID: "ws-cancel-race",
+			Meter:       "relay",
+			Blocked:     true,
+			Reason:      "quota",
+			Until:       time.Now().Add(time.Hour),
+			Revision:    1,
+			UpdatedAt:   time.Now(),
+		})
+		writerDone <- applyErr
+	}()
+
+	// Let the writer block on MaxOpenConns(1), then cancel the read context
+	// before calling tx.Rollback so database/sql's awaitDone goroutine races
+	// with resetQueryOnly.
+	time.Sleep(25 * time.Millisecond)
+	cancelRead()
+	time.Sleep(25 * time.Millisecond)
+	_ = tx.Rollback(readCtx)
+
+	if err := <-writerDone; err != nil {
+		t.Fatalf("concurrent ApplyWorkspaceBlock failed after read tx context cancel: %v", err)
+	}
+	if mode := readTxQueryOnly(t, s); mode != 0 {
+		t.Fatalf("query_only after canceled read tx = %d, want 0", mode)
+	}
+}
+
+func TestBeginReadRejectsAlreadyCanceledContextAndCancelsQueries(t *testing.T) {
+	s := openTestStore(t)
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if tx, err := s.poolReadBegin(canceledCtx); !errors.Is(err, context.Canceled) {
+		if tx != nil {
+			_ = tx.Rollback(context.Background())
+		}
+		t.Fatalf("BeginRead(canceledCtx) err = %v, want context.Canceled", err)
+	}
+	if mode := readTxQueryOnly(t, s); mode != 0 {
+		t.Fatalf("query_only after rejected BeginRead = %d, want 0", mode)
+	}
+
+	// Queries inside an open read tx still honor caller context cancellation.
+	tx, err := s.poolReadBegin(context.Background())
+	if err != nil {
+		t.Fatalf("begin read: %v", err)
+	}
+	var one int
+	if err := tx.QueryRow(canceledCtx, `SELECT 1`).Scan(&one); !errors.Is(err, context.Canceled) {
+		_ = tx.Rollback(context.Background())
+		t.Fatalf("QueryRow(canceledCtx) err = %v, want context.Canceled", err)
+	}
+	if err := tx.Rollback(context.Background()); err != nil {
+		t.Fatalf("rollback read tx: %v", err)
+	}
+	if mode := readTxQueryOnly(t, s); mode != 0 {
+		t.Fatalf("query_only after rollback = %d, want 0", mode)
+	}
+}
+
+func TestBeginReadHonorsContextDeadlineWhileWaitingForConnection(t *testing.T) {
+	s := openTestStore(t)
+
+	// Hold the sole pooled SQLite connection (MaxOpenConns(1)) with a writer.
+	writerTx, err := s.poolBegin(context.Background())
+	if err != nil {
+		t.Fatalf("begin write: %v", err)
+	}
+	writerReleased := make(chan struct{})
+	go func() {
+		defer close(writerReleased)
+		time.Sleep(250 * time.Millisecond)
+		_ = writerTx.Rollback(context.Background())
+	}()
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	readTx, err := s.poolReadBegin(shortCtx)
+	elapsed := time.Since(start)
+	if readTx != nil {
+		_ = readTx.Rollback(context.Background())
+	}
+	<-writerReleased
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("BeginRead(shortCtx) err = %v (elapsed=%v), want context.DeadlineExceeded", err, elapsed)
+	}
+	if elapsed >= 200*time.Millisecond {
+		t.Fatalf("BeginRead(shortCtx) waited %v, expected prompt deadline failure before writer released", elapsed)
+	}
+	if mode := readTxQueryOnly(t, s); mode != 0 {
+		t.Fatalf("query_only after timed-out BeginRead = %d, want 0", mode)
 	}
 }

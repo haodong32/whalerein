@@ -275,7 +275,7 @@ func (s *Server) HostPresence(hostID string) (online, known bool) {
 	if s == nil {
 		return false, false
 	}
-	return s.registry.HostOnline(hostID), true
+	return s.registry.HostPresence(hostID)
 }
 
 func (s *Server) Available() bool { return s != nil }

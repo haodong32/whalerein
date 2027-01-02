@@ -39,6 +39,27 @@ func (s *Service) ForwardDue(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	return s.forwardClaimedRows(ctx, now, rows)
+}
+
+func (s *Service) forwardSubmitted(ctx context.Context, requestID string) error {
+	claimer, ok := s.store.(singleRequestClaimer)
+	if !ok {
+		return s.ForwardDue(ctx)
+	}
+	ctx = store.WithDeviceSessionAuthority(ctx, s.cfg.SessionAuthorityRevision)
+	now := s.now()
+	if !s.presence.Available() {
+		return nil
+	}
+	row, claimed, err := claimer.ClaimRequest(ctx, requestID, now, s.cfg.Lease)
+	if err != nil || !claimed {
+		return err
+	}
+	return s.forwardClaimedRows(ctx, now, []store.Request{row})
+}
+
+func (s *Service) forwardClaimedRows(ctx context.Context, now time.Time, rows []store.Request) error {
 	// Claim bookkeeping must survive the caller's cancellation. When Submit
 	// triggers this batch, ctx carries the request-lane deadline; if it expires
 	// mid-batch, store transitions issued with the cancelled ctx would fail and
@@ -175,7 +196,21 @@ func (s *Service) ForwardDue(ctx context.Context) error {
 				continue
 			}
 		}
-		if !s.presence.IsHostOnline(ctx, row.HostID) {
+		if online, known := s.hostPresence(ctx, row.HostID); !online {
+			if !known {
+				// Presence is uncertain (startup grace or Host reconnect grace).
+				// Release the unattempted claim so the next tick forwards once
+				// the Host reconnects or finalizes host_offline after grace,
+				// without spending a publish attempt.
+				bctx, cancel := newBookkeeping()
+				releaseErr := s.store.ReleaseForwardClaim(bctx, row.RequestID, claimedUntil, now)
+				cancel()
+				if releaseErr != nil {
+					releaseUnattempted(index + 1)
+					return releaseErr
+				}
+				continue
+			}
 			// A row that was already published (published_once), that is on a
 			// retry after an earlier attempt (forward_attempts includes this
 			// claim, so >1 means an earlier claim existed), or that is a
@@ -541,6 +576,8 @@ func (s *Service) RunNotices(ctx context.Context) error {
 
 // Run drives the forwarding retry loop until ctx is cancelled.
 func (s *Service) Run(ctx context.Context) error {
+	s.runActive.Add(1)
+	defer s.runActive.Add(-1)
 	interval := s.cfg.ForwardInterval
 	if interval <= 0 {
 		interval = 500 * time.Millisecond
@@ -551,6 +588,10 @@ func (s *Service) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-s.forwardWake:
+			if err := s.ForwardDue(ctx); err != nil && ctx.Err() == nil {
+				s.logger.Warn("forward loop failed", "error", err.Error())
+			}
 		case <-ticker.C:
 			// A retry and lease expiry can become due together. Retire the
 			// elapsed lease first so its queued command is not sent again.

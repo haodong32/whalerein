@@ -604,3 +604,60 @@ func TestHeartbeatStoresTheAdvertisedUsageReportInterval(t *testing.T) {
 		t.Fatalf("sub-second usage report hint = %s, want the last 5m", got)
 	}
 }
+
+// TestHeartbeatStaleSequenceRejectionReturnsErrorAndSkipsOnSuccess proves that
+// a 200 OK heartbeat carrying rejectionReason="stale_sequence" is treated as a
+// rejected state sync (logging a warning, returning an error, and skipping
+// OnSuccess) rather than a healthy success.
+func TestHeartbeatStaleSequenceRejectionReturnsErrorAndSkipsOnSuccess(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"placementEligible":false,"rejectionReason":"stale_sequence"}`))
+	}))
+	defer srv.Close()
+
+	var logs bytes.Buffer
+	onSuccessCalled := false
+	client, err := New(Config{
+		BaseURL:   srv.URL,
+		Token:     "tok-1",
+		NodeID:    "node-1",
+		Logger:    slog.New(slog.NewTextHandler(&logs, nil)),
+		OnSuccess: func(time.Time) { onSuccessCalled = true },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.Heartbeat(context.Background())
+	if !errors.Is(err, ErrHeartbeatRejected) {
+		t.Fatalf("Heartbeat err = %v, want ErrHeartbeatRejected for stale_sequence", err)
+	}
+	if onSuccessCalled {
+		t.Fatal("OnSuccess fired despite stale_sequence rejection")
+	}
+	if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "stale_sequence") {
+		t.Fatalf("expected warning log mentioning stale_sequence, got %q", logs.String())
+	}
+
+	// Non-stale placement eligibility reasons (e.g. draining) are still
+	// accepted heartbeats and must fire OnSuccess.
+	drainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"placementEligible":false,"rejectionReason":"draining"}`))
+	}))
+	defer drainSrv.Close()
+	drainSuccess := false
+	drainClient, err := New(Config{
+		BaseURL:   drainSrv.URL,
+		Token:     "tok-1",
+		NodeID:    "node-1",
+		OnSuccess: func(time.Time) { drainSuccess = true },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := drainClient.Heartbeat(context.Background())
+	if err != nil || resp.PlacementEligible || resp.RejectionReason != "draining" || !drainSuccess {
+		t.Fatalf("draining heartbeat: resp=%+v err=%v onSuccess=%v", resp, err, drainSuccess)
+	}
+}

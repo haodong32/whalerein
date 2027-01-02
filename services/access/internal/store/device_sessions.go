@@ -224,10 +224,12 @@ func lockActiveDeviceSession(ctx context.Context, tx pgx.Tx, id, deviceID, works
 // ErrDeviceSessionEnded means the request's original permission is inactive.
 var ErrDeviceSessionEnded = errors.New("device session ended")
 
-// PublishDuringDeviceSession serializes forwarding with explicit revocation and
-// rechecks that the request's recorded enrollment generation still matches the
-// live authority. Standalone and legacy rows with no session scope keep their
-// historical path.
+// PublishDuringDeviceSession verifies that the request's managed session and
+// recorded enrollment generation are still live before invoking publish. The
+// read-only verification transaction is always closed before publish runs so
+// network I/O never holds the sole SQLite connection or self-deadlocks
+// concurrent store reads. Standalone and legacy rows with no session scope
+// keep their historical path.
 func (s *Store) PublishDuringDeviceSession(ctx context.Context, requestID string, publish func() error) error {
 	var sessionID, authority *string
 	var hostID, deviceID string
@@ -246,12 +248,19 @@ func (s *Store) PublishDuringDeviceSession(ctx context.Context, requestID string
 	if authority == nil || (current != "" && *authority != current) {
 		return ErrDeviceSessionEnded
 	}
-	tx, err := s.poolBegin(ctx)
+	if err := s.verifyDeviceSessionPublish(ctx, *sessionID, deviceID, hostID, *authority, kind, enrollment); err != nil {
+		return err
+	}
+	return publish()
+}
+
+func (s *Store) verifyDeviceSessionPublish(ctx context.Context, sessionID, deviceID, hostID, authority string, kind int, enrollment int64) error {
+	tx, err := s.poolReadBegin(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if err := lockActiveDeviceSession(ctx, tx, *sessionID, deviceID, "", *authority); err != nil {
+	if err := lockActiveDeviceSession(ctx, tx, sessionID, deviceID, "", authority); err != nil {
 		return err
 	}
 	if kind != int(whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE) {
@@ -268,7 +277,7 @@ func (s *Store) PublishDuringDeviceSession(ctx context.Context, requestID string
 				WHERE ga.host_id=e.host_id AND ga.device_id=?2 AND NOT ga.active)
 			AND (COALESCE(g.enrollment_generation, e.generation)=?4
 			     OR (?4=0 AND COALESCE(g.enrollment_generation, e.generation) IN (0,1))))`,
-			*sessionID, deviceID, hostID, enrollment).Scan(&granted)
+			sessionID, deviceID, hostID, enrollment).Scan(&granted)
 		if err != nil {
 			return err
 		}
@@ -276,7 +285,7 @@ func (s *Store) PublishDuringDeviceSession(ctx context.Context, requestID string
 			return ErrDeviceSessionEnded
 		}
 	}
-	return publish()
+	return nil
 }
 
 // SessionCancellationReason distinguishes explicit or elapsed session authority

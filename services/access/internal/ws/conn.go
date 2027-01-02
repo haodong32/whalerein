@@ -25,6 +25,11 @@ const (
 	// maxQueuedBytes bounds the outbound queue by bytes, not only by frames, so
 	// a full queue cannot pin gigabytes of 1 MiB frames.
 	maxQueuedBytes = 8 << 20
+	// bestEffortQueueLimit and bestEffortBytesLimit bound the dedicated
+	// best-effort (/live) channel so droppable streaming bursts can never
+	// evict reliable deliveries, drop control ACKs, or sit FIFO-ahead of them.
+	bestEffortQueueLimit = sendQueue / 2
+	bestEffortBytesLimit = maxQueuedBytes / 2
 	// maxPendingBytes bounds unacknowledged reliable payloads per connection.
 	maxPendingBytes = 8 << 20
 	// authCacheTTL bounds how long one channel decision is reused. Revocation
@@ -78,9 +83,10 @@ type Conn struct {
 	usageSeq  atomic.Uint64
 	usageOnce atomic.Bool
 
-	send   chan Frame
-	closed chan struct{}
-	close  sync.Once
+	send     chan Frame
+	liveSend chan Frame
+	closed   chan struct{}
+	close    sync.Once
 
 	pendingMu sync.Mutex
 	// ackWaiters carries the delivery result: true for a peer ACK, false for a
@@ -110,10 +116,11 @@ type Conn struct {
 	// connection when a revocation or enforcement action happened since then.
 	handshakeEpoch uint64
 
-	ctx       context.Context
-	cancel    context.CancelFunc
-	queued    atomic.Int64
-	pendBytes atomic.Int64
+	ctx        context.Context
+	cancel     context.CancelFunc
+	queued     atomic.Int64
+	liveQueued atomic.Int64
+	pendBytes  atomic.Int64
 
 	authMu    sync.Mutex
 	authCache map[string]time.Time
@@ -124,8 +131,10 @@ func newConn(server *Server, principal Principal, socket *websocket.Conn, remote
 	conn := &Conn{
 		server: server, principal: principal, socket: socket, remote: remote, id: id, epoch: epoch,
 		handshakeEpoch: handshakeEpoch,
-		send:           make(chan Frame, sendQueue), closed: make(chan struct{}),
-		pending: map[uint64]*pendingMessage{}, ackWaiters: map[uint64]chan bool{},
+		send:           make(chan Frame, sendQueue),
+		liveSend:       make(chan Frame, bestEffortQueueLimit),
+		closed:         make(chan struct{}),
+		pending:        map[uint64]*pendingMessage{}, ackWaiters: map[uint64]chan bool{},
 		authCache: map[string]time.Time{}, ctx: ctx, cancel: cancel,
 	}
 	if !expiry.IsZero() {
@@ -431,11 +440,15 @@ func (c *Conn) ack(frame Frame, status uint32) {
 	c.server.logger.Debug("ws ack",
 		"device", pseudonym(c.principal.DeviceID), "host", pseudonym(c.principal.HostID),
 		"message_id", frame.MessageID, "status", status, "correlation", correlation)
-	c.enqueue(Frame{Type: TypeAck, MessageID: frame.MessageID, Correlation: correlation, ErrorCode: status})
+	if !c.enqueue(Frame{Type: TypeAck, MessageID: frame.MessageID, Correlation: correlation, ErrorCode: status}) {
+		c.closeWith(CloseSlowConsumer, "outbound queue is full")
+	}
 }
 
 func (c *Conn) sendAck(frame Frame) {
-	c.enqueue(Frame{Type: TypeAck, MessageID: frame.MessageID, Correlation: frame.Correlation})
+	if !c.enqueue(Frame{Type: TypeAck, MessageID: frame.MessageID, Correlation: frame.Correlation}) {
+		c.closeWith(CloseSlowConsumer, "outbound queue is full")
+	}
 }
 
 func (c *Conn) writeLoop() {
@@ -443,16 +456,42 @@ func (c *Conn) writeLoop() {
 	defer expiry.Stop()
 	var presenceCache presenceAuthCache
 	for {
+		// Check shutdown and permit-expiry ticks before draining c.send so
+		// sustained reliable/control traffic never starves expiry enforcement.
+		select {
+		case <-c.closed:
+			return
+		case <-expiry.C:
+			now := time.Now()
+			if c.closeIfPermitExpired(now, permitReauthGrace) {
+				return
+			}
+			c.pruneExpiredPending(now)
+			continue
+		default:
+		}
+		// Strictly prioritize shutdown and reliable/control frames over queued
+		// best-effort /live frames so a burst of /live deltas never delays
+		// reliable deliveries or control ACKs.
 		select {
 		case <-c.closed:
 			return
 		case frame := <-c.send:
-			c.releaseQueued(frame)
-			if !c.deliverable(frame, &presenceCache) {
-				c.dropQueuedDelivery(frame)
-				continue
+			if !c.writeQueued(frame, false, &presenceCache) {
+				return
 			}
-			if !c.writeFrame(frame) {
+			continue
+		default:
+		}
+		select {
+		case <-c.closed:
+			return
+		case frame := <-c.send:
+			if !c.writeQueued(frame, false, &presenceCache) {
+				return
+			}
+		case frame := <-c.liveSend:
+			if !c.writeQueued(frame, true, &presenceCache) {
 				return
 			}
 		case <-expiry.C:
@@ -465,6 +504,19 @@ func (c *Conn) writeLoop() {
 			c.pruneExpiredPending(now)
 		}
 	}
+}
+
+func (c *Conn) writeQueued(frame Frame, bestEffort bool, presenceCache *presenceAuthCache) bool {
+	if bestEffort {
+		c.releaseLiveQueued(frame)
+	} else {
+		c.releaseQueued(frame)
+	}
+	if !c.deliverable(frame, presenceCache) {
+		c.dropQueuedDelivery(frame)
+		return true
+	}
+	return c.writeFrame(frame)
 }
 
 // presenceAuthCache caches direct presence authorization results inside one
@@ -651,8 +703,31 @@ func (c *Conn) deliverFrame(fence uint64, channel string, body []byte, correlati
 	return ack, reliable
 }
 
+func isBestEffortDelivery(frame Frame) bool {
+	return frame.Type == TypeDeliver && frame.Flags&flagReliable == 0
+}
+
 func (c *Conn) enqueue(frame Frame) bool {
-	size := int64(len(frame.Channel) + len(frame.Correlation) + len(frame.Body) + frameHeaderSize)
+	size := frameQueuedSize(frame)
+	if isBestEffortDelivery(frame) {
+		if c.liveSend == nil {
+			return false
+		}
+		if c.liveQueued.Add(size) > bestEffortBytesLimit {
+			c.liveQueued.Add(-size)
+			return false
+		}
+		select {
+		case c.liveSend <- frame:
+			return true
+		case <-c.closed:
+			c.liveQueued.Add(-size)
+			return false
+		default:
+			c.liveQueued.Add(-size)
+			return false
+		}
+	}
 	if c.queued.Add(size) > maxQueuedBytes {
 		c.queued.Add(-size)
 		return false
@@ -669,9 +744,17 @@ func (c *Conn) enqueue(frame Frame) bool {
 	}
 }
 
-// frameSize accounting is released by the writer once the frame is written.
+func frameQueuedSize(frame Frame) int64 {
+	return int64(len(frame.Channel) + len(frame.Correlation) + len(frame.Body) + frameHeaderSize)
+}
+
+// frameSize accounting is released by the writer once the frame is dequeued.
 func (c *Conn) releaseQueued(frame Frame) {
-	c.queued.Add(-int64(len(frame.Channel) + len(frame.Correlation) + len(frame.Body) + frameHeaderSize))
+	c.queued.Add(-frameQueuedSize(frame))
+}
+
+func (c *Conn) releaseLiveQueued(frame Frame) {
+	c.liveQueued.Add(-frameQueuedSize(frame))
 }
 
 const frameHeaderSize = 2 + 2 + 8 + 8 + 8 + 4 + 2 + 2 + 4

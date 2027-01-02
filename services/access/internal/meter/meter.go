@@ -122,6 +122,13 @@ type Config struct {
 	// archive of the same size, so a live connection that reports again resumes
 	// from those counters instead of re-charging its cumulative bytes.
 	MaxRefs int
+	// Epoch identifies the current in-process WebSocket server epoch. When set,
+	// a first-seen reference from this epoch whose ConnSeq > 1 (for example
+	// because its ConnSeq == 1 batch was dropped on ingest overflow) still
+	// starts from (0, 0) unless archive eviction has forgotten baselines in
+	// this process. Foreign or unspecified epochs retain the ConnSeq == 1
+	// baseline rule so restart recovery never double-charges.
+	Epoch string
 }
 
 func (c Config) withDefaults() Config {
@@ -164,9 +171,10 @@ type Meter struct {
 	// under MaxRefs pressure. It is bounded by MaxRefs; a reference reporting
 	// again resumes from its archived counters so cumulative bytes that were
 	// already charged are never re-charged after an eviction.
-	archive    map[string]*refState
-	windows    map[windowKey]*window
-	unresolved int
+	archive        map[string]*refState
+	archiveEvicted bool
+	windows        map[windowKey]*window
+	unresolved     int
 	// pending is the one failed batch retained for replay. Central
 	// deduplicates a retried sequence, so the retry must carry this exact
 	// payload rather than a re-snapshot of the mutable windows.
@@ -367,7 +375,7 @@ func (m *Meter) applyLocked(ctx context.Context, sample Sample, now time.Time) {
 		// by an earlier Access process, so that line only establishes a
 		// baseline.
 		baselineIn, baselineOut := sample.InBytes, sample.OutBytes
-		if sample.ConnSeq == 1 {
+		if sample.ConnSeq == 1 || (m.cfg.Epoch != "" && sample.Epoch == m.cfg.Epoch && !m.archiveEvicted) {
 			baselineIn, baselineOut = 0, 0
 		}
 		state = &refState{
@@ -610,6 +618,7 @@ func (m *Meter) pruneArchiveLocked() {
 	if len(m.archive) <= limit {
 		return
 	}
+	m.archiveEvicted = true
 	type candidate struct {
 		key    string
 		seenAt time.Time

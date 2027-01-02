@@ -527,6 +527,42 @@ func (r *Registry) hostRequestOfflineWait(channel string) (wait time.Duration, b
 	return hostReconnectGraceWindow - elapsed, true, false
 }
 
+// HostPresence reports whether one Host currently has a live connection and
+// whether an offline observation is authoritative. During registryStartupGrace,
+// while a closed socket is still tearing down, or inside
+// hostReconnectGraceWindow after a Host's last connection closed, absence is
+// uncertain and returns (false, false) so callers treat the Host as
+// transiently unavailable instead of permanently offline.
+func (r *Registry) HostPresence(hostID string) (online, known bool) {
+	r.mu.RLock()
+	if r.liveLocked(Principal{Kind: KindHost, HostID: hostID}) {
+		r.mu.RUnlock()
+		return true, true
+	}
+	clock := r.now
+	startedAt := r.startedAt
+	tracked, live := r.hostConnectionLivenessLocked(hostID)
+	disconnectedAt, wasConnected := r.hostDisconnectedAt[hostID]
+	r.mu.RUnlock()
+	now := nowFrom(clock)
+	if now.Sub(startedAt) < registryStartupGrace {
+		return false, false
+	}
+	if tracked && !live {
+		return false, false
+	}
+	if wasConnected {
+		elapsed := now.Sub(disconnectedAt)
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		if elapsed < hostReconnectGraceWindow {
+			return false, false
+		}
+	}
+	return false, true
+}
+
 // hostConnectionLivenessLocked reports whether this Host has any tracked
 // connection and whether at least one of those sockets is still open. A closed
 // socket may linger in the routing table until its read loop finishes teardown,
