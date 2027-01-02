@@ -849,15 +849,15 @@ where
         action,
     } = &command
     {
-        // `app open <SESSION_ID>` carries the headless journeys' one
-        // `<SESSION_ID>` positional. Apply the same selector policy as every
-        // other session command (`-` reads WHALEREIN_SESSION and a unique
-        // prefix expands against one bounded recent page) before the journey
-        // runs; forwarding the literal input would open a conversation named
-        // `-` or a truncated id instead of the selected session.
+        // Headless journeys that carry a `<SESSION_ID>` selector (`app open`
+        // and `app select-model --session`) apply the same selector policy as
+        // every other session command (`-` reads WHALEREIN_SESSION, `@latest`
+        // selects the newest session, and a unique prefix expands against one
+        // bounded recent page) before dispatch; forwarding the literal input
+        // would target a session named `-`, `@latest`, or a truncated id.
         let mut action = action.clone();
         let mut resolved_host: Option<String> = cli.host.clone();
-        if let AppCommand::Open { session } = &mut action {
+        if let Some(session) = action.session_id_mut() {
             let resolved = match resolution_or_interrupt(
                 &mut signal,
                 resolve_session_target(&core, &cli, session, None),
@@ -866,9 +866,10 @@ where
             {
                 Resolution::Completed(resolved) => resolved,
                 Resolution::Interrupted => {
-                    // Read-only resolution sent nothing; `app open` is
-                    // read-only, so this is the documented exit 2 cancellation.
-                    return app_interruption_outcome(&command, &action, core.diagnostic_id());
+                    // Read-only resolution sent nothing; report pre-submission
+                    // cancellation (exit 2) even for mutating actions such as
+                    // `app select-model --session ...`.
+                    return crate::signal::pre_submission_cancelled(&command);
                 }
             };
             log_target_resolution(
