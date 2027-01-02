@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
-use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify};
 
 use whalerein_adapter_jsonrpc::{
     read_line, FrameError, PendingRequests, RegisterError, RequestIds,
@@ -455,17 +455,50 @@ impl RpcClient {
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<RpcReply, RpcFailure> {
+        self.request_inner(method, params, timeout, None).await
+    }
+
+    /// Send one correlated request and signal `write_ack` as soon as the frame
+    /// has been flushed to the agent's stdin (or failed to write).
+    pub(crate) async fn request_with_write_ack(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+        write_ack: oneshot::Sender<Result<(), RpcFailure>>,
+    ) -> Result<RpcReply, RpcFailure> {
+        self.request_inner(method, params, timeout, Some(write_ack))
+            .await
+    }
+
+    async fn request_inner(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+        write_ack: Option<oneshot::Sender<Result<(), RpcFailure>>>,
+    ) -> Result<RpcReply, RpcFailure> {
         if !self.is_alive() {
+            if let Some(tx) = write_ack {
+                let _ = tx.send(Err(RpcFailure::Closed));
+            }
             return Err(RpcFailure::Closed);
         }
         let id = self.ids.next();
-        let (guard, reply) = match self.requests.register(id) {
+        let (_guard, reply) = match self.requests.register(id) {
             Ok(entry) => entry,
-            Err(RegisterError::Closed) => return Err(RpcFailure::Closed),
+            Err(RegisterError::Closed) => {
+                if let Some(tx) = write_ack {
+                    let _ = tx.send(Err(RpcFailure::Closed));
+                }
+                return Err(RpcFailure::Closed);
+            }
             Err(RegisterError::Busy) => {
-                return Err(RpcFailure::Protocol(
-                    "too many outstanding agent requests".into(),
-                ))
+                let failure = RpcFailure::Protocol("too many outstanding agent requests".into());
+                if let Some(tx) = write_ack {
+                    let _ = tx.send(Err(failure.clone()));
+                }
+                return Err(failure);
             }
         };
         let frame = serde_json::json!({
@@ -474,26 +507,23 @@ impl RpcClient {
             "method": method,
             "params": params,
         });
-        self.write_frame(frame).await?;
-        let received = match timeout {
-            Some(timeout) => match tokio::time::timeout(timeout, reply).await {
-                Ok(received) => received,
-                Err(_) => {
-                    // The guard unregisters the id on drop, so a late answer is
-                    // discarded instead of surfacing on a later request. The
-                    // stream itself stays open: one deadline is not proof that
-                    // the agent is gone.
-                    drop(guard);
-                    return Err(RpcFailure::Timeout);
-                }
+        if let Err(failure) = self.write_frame(frame).await {
+            if let Some(tx) = write_ack {
+                let _ = tx.send(Err(failure.clone()));
+            }
+            return Err(failure);
+        }
+        if let Some(tx) = write_ack {
+            let _ = tx.send(Ok(()));
+        }
+        let awaited = match timeout {
+            Some(duration) => match tokio::time::timeout(duration, reply).await {
+                Ok(result) => result,
+                Err(_) => return Err(RpcFailure::Timeout),
             },
             None => reply.await,
         };
-        drop(guard);
-        match received {
-            Ok(reply) => Ok(reply),
-            Err(_) => Err(RpcFailure::Closed),
-        }
+        awaited.map_err(|_| RpcFailure::Closed)
     }
 
     /// Send one notification. It has no correlated answer.

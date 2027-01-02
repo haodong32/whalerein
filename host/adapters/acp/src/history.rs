@@ -279,6 +279,9 @@ impl HistoryStore {
         };
         entry.last_touch = touch;
         let head = entry.head();
+        let embedded_cut = cursor
+            .and_then(parse_before)
+            .map(|(embedded, _)| embedded.min(head));
         let requested_cut = match cut {
             Some(cursor) => match parse_seq(cursor) {
                 Some(value) => value.min(head),
@@ -288,7 +291,7 @@ impl HistoryStore {
                     ))
                 }
             },
-            None => head,
+            None => embedded_cut.unwrap_or(head),
         };
         let rows = entry.effective_rows();
         match cursor.map(|cursor| cursor.0.as_str()) {
@@ -442,11 +445,16 @@ fn clamp_block(block: &mut whalerein_hub::types::HistoryBlock) {
 }
 
 /// Truncate at a UTF-8 boundary and mark the truncation.
-pub fn clamp_text(mut text: String) -> String {
-    if text.len() <= MAX_MESSAGE_TEXT_BYTES {
+pub fn clamp_text(text: String) -> String {
+    clamp_text_to(text, MAX_MESSAGE_TEXT_BYTES)
+}
+
+/// Truncate at a UTF-8 boundary within `max_bytes` and mark the truncation.
+pub fn clamp_text_to(mut text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
         return text;
     }
-    let mut end = MAX_MESSAGE_TEXT_BYTES;
+    let mut end = max_bytes;
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }

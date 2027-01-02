@@ -593,8 +593,11 @@ async fn path_5_an_unloaded_session_is_loaded_once_with_the_cached_cwd() {
     assert_eq!(old.cwd.as_deref(), Some("/tmp/fake-acp-old"));
 
     // `watch` is the first accessor and therefore triggers the single load.
+    // Because `ensure_session_loaded` synchronizes with the FIFO dispatch
+    // queue before returning, the full replay is already committed with no
+    // sleep and no live/history event leakage.
     let (mut events, baseline) = open_watch(connection, &old.native_id).await;
-    assert!(baseline.is_some());
+    assert_eq!(baseline, Some(HistoryCursor("seq:3".into())));
     let loads = harness.log_calls("session/load");
     assert_eq!(loads.len(), 1, "the replay must run exactly once");
     assert_eq!(
@@ -603,26 +606,29 @@ async fn path_5_an_unloaded_session_is_loaded_once_with_the_cached_cwd() {
     );
     assert_eq!(loads[0]["sessionId"], "sess-old");
 
-    // Replay is history, never a live attempt.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Replay is history, never a live attempt or live history batch.
     let mut replayed = Vec::new();
     while let Ok(event) = events.try_recv() {
         replayed.push(event);
     }
     assert!(
-        !replayed
-            .iter()
-            .any(|event| matches!(event, SourceEvent::Live { .. })),
-        "a session load replay must not emit Live updates"
+        !replayed.iter().any(|event| match event {
+            SourceEvent::Live { .. } => true,
+            SourceEvent::HistoryBatch { messages, .. } => !messages.is_empty(),
+            _ => false,
+        }),
+        "a session load replay must not emit Live or non-empty HistoryBatch updates: {replayed:?}"
     );
 
     let first = connection
         .read_history(&old.native_id, None, 100)
         .await
         .expect("replayed history");
-    assert!(first.messages.len() >= 2);
+    assert_eq!(first.messages.len(), 3, "user + assistant + tool");
     assert_eq!(first.messages[0].role, "user");
     assert_eq!(first.messages[0].text, "Replayed question");
+    assert_eq!(first.messages[1].role, "assistant");
+    assert_eq!(first.messages[2].role, "tool");
     let first_ids: Vec<String> = first
         .messages
         .iter()
@@ -1119,15 +1125,35 @@ async fn path_10_a_crashed_agent_fails_fast_and_drop_reaps_the_child() {
         .await
         .expect_err("closed source");
     assert!(matches!(error, AdapterError::Transport(_)));
-
-    // kill_on_drop: the child is gone once the last connection reference drops.
-    let pid = wait_for_pid(&harness.pid_file).await;
+    let send_error = connection
+        .execute(NativeCommand::Send {
+            request_id: "send-after-crash".into(),
+            session: session.clone(),
+            input: TurnInput::Text("hello dead agent".into()),
+        })
+        .await
+        .expect_err("send on closed source must fail fast");
+    assert!(matches!(send_error, AdapterError::Transport(_)));
     drop(attached);
+
+    // kill_on_drop: verify against a *live* child process that dropping the
+    // last connection reference actually reaps it.
+    let live_harness = Harness::new(&[]);
+    let live_attached = live_harness.attach().await;
+    let live_pid = wait_for_pid(&live_harness.pid_file).await;
+    assert!(
+        process_exists(live_pid),
+        "live child must be running before drop"
+    );
+    drop(live_attached);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while process_exists(pid) && std::time::Instant::now() < deadline {
+    while process_exists(live_pid) && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(!process_exists(pid), "the child must be reaped on drop");
+    assert!(
+        !process_exists(live_pid),
+        "the live child must be reaped on drop"
+    );
 }
 
 async fn wait_for_pid(path: &Path) -> u32 {

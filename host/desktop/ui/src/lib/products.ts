@@ -65,7 +65,7 @@ const PRODUCTS: Readonly<Record<string, ProductPresentation>> = {
     appServer: true
   },
   acp: {
-    displayName: 'Antigravity',
+    displayName: 'ACP',
     icon: ANTIGRAVITY_ICON,
     appServer: false
   }

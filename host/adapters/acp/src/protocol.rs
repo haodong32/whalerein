@@ -503,7 +503,7 @@ pub enum SessionUpdate {
     SessionInfoUpdate {
         #[serde(default)]
         title: Option<String>,
-        #[serde(default, deserialize_with = "deserialize_i64_option")]
+        #[serde(default, deserialize_with = "deserialize_timestamp_option")]
         updated_at: Option<i64>,
     },
     #[serde(rename_all = "camelCase")]

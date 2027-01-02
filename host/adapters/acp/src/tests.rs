@@ -1053,7 +1053,7 @@ mod approval_tests {
     use serde_json::json;
     use whalerein_hub::types::{ApprovalRequest, Decision, NativeSessionId, RejectCode};
 
-    use crate::approval::{native_guard, ApprovalRegistry};
+    use crate::approval::{native_guard, ApprovalRegistry, ResolveFailure};
     use crate::protocol::{PermissionOption, PermissionOutcome};
 
     fn options() -> Vec<PermissionOption> {
@@ -1196,10 +1196,10 @@ mod approval_tests {
             json!(1),
             Duration::from_secs(60),
         );
-        assert_eq!(
-            registry.resolve(&request, Decision::Approve).unwrap_err(),
-            RejectCode::Conflict
-        );
+        assert!(matches!(
+            registry.resolve(&request, Decision::Approve),
+            Err(ResolveFailure::Rejected(RejectCode::Conflict))
+        ));
         assert_eq!(registry.len(), 1);
         let missing_id: Vec<PermissionOption> = serde_json::from_value(json!([
             { "name": "no id", "kind": "allow_once" }
@@ -1215,10 +1215,10 @@ mod approval_tests {
             json!(2),
             Duration::from_secs(60),
         );
-        assert_eq!(
-            registry.resolve(&request, Decision::Approve).unwrap_err(),
-            RejectCode::Conflict
-        );
+        assert!(matches!(
+            registry.resolve(&request, Decision::Approve),
+            Err(ResolveFailure::Rejected(RejectCode::Conflict))
+        ));
     }
 
     #[test]
@@ -1226,36 +1226,43 @@ mod approval_tests {
         let registry = ApprovalRegistry::new();
         let request = register(&registry, Duration::from_secs(60));
         assert!(registry.resolve(&request, Decision::Approve).is_ok());
-        assert_eq!(
-            registry.resolve(&request, Decision::Approve).unwrap_err(),
-            RejectCode::Conflict,
+        assert!(
+            matches!(
+                registry.resolve(&request, Decision::Approve),
+                Err(ResolveFailure::Rejected(RejectCode::Conflict))
+            ),
             "a second submission is a conflict, never a second reply"
         );
 
         let request = register(&registry, Duration::from_secs(60));
         let mut forged = request.clone();
         forged.native_guard = "forged".into();
-        assert_eq!(
-            registry.resolve(&forged, Decision::Approve).unwrap_err(),
-            RejectCode::Conflict
-        );
+        assert!(matches!(
+            registry.resolve(&forged, Decision::Approve),
+            Err(ResolveFailure::Rejected(RejectCode::Conflict))
+        ));
         let mut stale = request.clone();
         stale.version += 1;
-        assert_eq!(
-            registry.resolve(&stale, Decision::Approve).unwrap_err(),
-            RejectCode::Conflict
-        );
+        assert!(matches!(
+            registry.resolve(&stale, Decision::Approve),
+            Err(ResolveFailure::Rejected(RejectCode::Conflict))
+        ));
         assert!(registry.resolve(&request, Decision::Approve).is_ok());
     }
 
     #[test]
     fn expired_requests_are_dropped_and_reported() {
         let registry = ApprovalRegistry::new();
-        register(&registry, Duration::ZERO);
+        let first = register(&registry, Duration::ZERO);
         assert!(
             registry.snapshot(None).is_empty(),
-            "expired entries are pruned"
+            "expired entries are hidden from snapshot"
         );
+        let pruned = registry.prune_expired();
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(pruned[0].native_id, first.native_id);
+        assert_eq!(pruned[0].outcome, PermissionOutcome::Cancelled);
+
         let request = registry.register(
             "s",
             None,
@@ -1266,11 +1273,13 @@ mod approval_tests {
             json!(1),
             Duration::ZERO,
         );
-        assert_eq!(
-            registry.resolve(&request, Decision::Approve).unwrap_err(),
-            RejectCode::Expired
-        );
-        let _ = request;
+        match registry.resolve(&request, Decision::Approve) {
+            Err(ResolveFailure::Expired(cancelled)) => {
+                assert_eq!(cancelled.native_id, request.native_id);
+                assert_eq!(cancelled.outcome, PermissionOutcome::Cancelled);
+            }
+            other => panic!("expected expired cancellation, got {other:?}"),
+        }
     }
 
     #[test]
@@ -4128,13 +4137,74 @@ mod extra_tests {
             json!(1),
             Duration::from_secs(60),
         );
-        assert_eq!(
-            registry
-                .resolve(&request, whalerein_hub::types::Decision::Approve)
-                .unwrap_err(),
-            whalerein_hub::types::RejectCode::Conflict
-        );
+        assert!(matches!(
+            registry.resolve(&request, whalerein_hub::types::Decision::Approve),
+            Err(crate::approval::ResolveFailure::Rejected(
+                whalerein_hub::types::RejectCode::Conflict
+            ))
+        ));
         let _ = BTreeMap::<String, String>::new();
+    }
+
+    #[test]
+    fn utf8_tool_summary_truncation_and_pinned_cursor_and_protocol_updates() {
+        // P0 #1: multi-byte UTF-8 tool summary must never panic on char boundary.
+        let multibyte = "你好世界".repeat(120);
+        let clamped = crate::history::clamp_text_to(multibyte, 256);
+        assert!(clamped.ends_with("\n…[truncated]"));
+        assert!(clamped.len() <= 256 + "\n…[truncated]".len());
+
+        // P1 #5: backward paging with `acp:<cut>:<before>` pins the embedded cut
+        // even when new messages arrive and `cut` is omitted.
+        let store = crate::history::HistoryStore::new();
+        for i in 1..=5 {
+            store.append(
+                "s",
+                whalerein_hub::types::HistoryMessage {
+                    message_id: String::new(),
+                    origin_attempt: None,
+                    delivery_id: None,
+                    role: "user".into(),
+                    authored_at_unix_ms: i,
+                    text: format!("m{i}"),
+                    blocks: Vec::new(),
+                },
+            );
+        }
+        let page1 = store.read("s", None, None, 2).unwrap();
+        assert_eq!(page1.head_cursor.as_ref().unwrap().0, "seq:5");
+        let next = page1.next_cursor.clone().unwrap();
+        assert!(next.0.starts_with("acp:5:"));
+        // New message arrives after page 1 was taken.
+        store.append(
+            "s",
+            whalerein_hub::types::HistoryMessage {
+                message_id: String::new(),
+                origin_attempt: None,
+                delivery_id: None,
+                role: "assistant".into(),
+                authored_at_unix_ms: 6,
+                text: "m6".into(),
+                blocks: Vec::new(),
+            },
+        );
+        let page2 = store.read("s", Some(&next), None, 2).unwrap();
+        assert_eq!(page2.head_cursor.as_ref().unwrap().0, "seq:5");
+
+        // P2 #8: SessionInfoUpdate accepts ISO-8601 updatedAt.
+        let update: crate::protocol::SessionUpdate = serde_json::from_value(json!({
+            "sessionUpdate": "session_info_update",
+            "title": "Renamed",
+            "updatedAt": "2026-01-02T03:04:05Z"
+        }))
+        .unwrap();
+        match update {
+            crate::protocol::SessionUpdate::SessionInfoUpdate { title, updated_at } => {
+                assert_eq!(title.as_deref(), Some("Renamed"));
+                assert_eq!(updated_at, Some(1_767_323_045_000));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
     }
 }
 

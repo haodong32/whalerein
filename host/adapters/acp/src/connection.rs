@@ -440,8 +440,9 @@ impl AcpConnection {
                             } else {
                                 updated_at
                             };
+                        } else {
+                            meta.updated_at_unix_ms = meta.updated_at_unix_ms.max(now_unix_ms());
                         }
-                        meta.updated_at_unix_ms = meta.updated_at_unix_ms.max(now_unix_ms());
                     }
                 }
                 self.publish_summary(&session_id).await;
@@ -467,6 +468,7 @@ impl AcpConnection {
                     if let Some(meta) = sessions.get_mut(&session_id) {
                         if !config_options.is_empty() {
                             meta.config_options = config_options;
+                            sync_selectors_from_config(meta);
                         }
                         if let (Some(config_id), Some(value)) = (config_id, value) {
                             apply_config_option(meta, &config_id, &value);
@@ -547,10 +549,11 @@ impl AcpConnection {
     }
 
     async fn commit_tool(&self, session_id: &str, call_id: &str, activity: ToolActivity) {
-        {
+        let publish = {
             let mut sessions = self.state.sessions.lock().await;
             if let Some(meta) = sessions.get_mut(session_id) {
-                if meta.loading {
+                let loading = meta.loading;
+                if loading {
                     // Keep replayed history in order: the user and assistant
                     // messages already seen precede this tool card.
                     flush_replay_user(meta, session_id, &self.state.history);
@@ -558,9 +561,12 @@ impl AcpConnection {
                 }
                 meta.tool_cards
                     .insert(call_id.to_string(), activity.clone());
+                !loading
+            } else {
+                true
             }
-        }
-        self.publish_tool(session_id, call_id, activity);
+        };
+        self.publish_tool(session_id, call_id, activity, publish);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -574,12 +580,13 @@ impl AcpConnection {
         content: &[ToolCallContent],
         raw_input: Option<&Value>,
     ) {
-        let activity = {
+        let (activity, publish) = {
             let mut sessions = self.state.sessions.lock().await;
             let Some(meta) = sessions.get_mut(session_id) else {
                 return;
             };
-            if meta.loading {
+            let loading = meta.loading;
+            if loading {
                 flush_replay_user(meta, session_id, &self.state.history);
                 flush_replay_assistant(meta, session_id, &self.state.history);
             }
@@ -619,12 +626,12 @@ impl AcpConnection {
             }
             meta.tool_cards
                 .insert(call_id.to_string(), activity.clone());
-            activity
+            (activity, !loading)
         };
-        self.publish_tool(session_id, call_id, activity);
+        self.publish_tool(session_id, call_id, activity, publish);
     }
 
-    fn publish_tool(&self, session_id: &str, call_id: &str, activity: ToolActivity) {
+    fn publish_tool(&self, session_id: &str, call_id: &str, activity: ToolActivity, publish: bool) {
         let message = HistoryMessage {
             message_id: history::tool_message_id(session_id, call_id),
             origin_attempt: None,
@@ -639,12 +646,14 @@ impl AcpConnection {
             &history::tool_message_id(session_id, call_id),
             message,
         );
-        self.publish(SourceEvent::HistoryBatch {
-            session: NativeSessionId(session_id.to_string()),
-            from: None,
-            messages: vec![row.message],
-            cursor: row.cursor,
-        });
+        if publish {
+            self.publish(SourceEvent::HistoryBatch {
+                session: NativeSessionId(session_id.to_string()),
+                from: None,
+                messages: vec![row.message],
+                cursor: row.cursor,
+            });
+        }
     }
 
     async fn on_permission_request(&self, id: Value, params: Value) {
@@ -760,6 +769,18 @@ impl AcpConnection {
             .await;
         match reply {
             Ok(Ok(value)) => {
+                // Synchronize with the FIFO dispatch loop so every replayed
+                // `session/update` that arrived before the `session/load`
+                // response is folded into history before we seal the replay.
+                let (barrier_tx, barrier_rx) = tokio::sync::oneshot::channel();
+                let _ = self
+                    .state
+                    .incoming
+                    .send(Incoming::Work(Box::pin(async move {
+                        let _ = barrier_tx.send(());
+                    })));
+                let _ = barrier_rx.await;
+
                 let result: LoadSessionResult = protocol::decode_object(value);
                 self.flush_replay(session_id).await;
                 let mut sessions = self.state.sessions.lock().await;
@@ -799,12 +820,17 @@ impl AcpConnection {
     }
 
     async fn clear_loading(&self, session_id: &str) {
-        let mut sessions = self.state.sessions.lock().await;
-        if let Some(meta) = sessions.get_mut(session_id) {
-            meta.loading = false;
-            meta.blocks.clear();
-            meta.tool_cards.clear();
+        {
+            let mut sessions = self.state.sessions.lock().await;
+            if let Some(meta) = sessions.get_mut(session_id) {
+                meta.loading = false;
+                meta.blocks.clear();
+                meta.tool_cards.clear();
+                meta.replay_user_text = None;
+                meta.replay_blocks.clear();
+            }
         }
+        self.state.history.clear_session(session_id);
     }
 
     // -----------------------------------------------------------------------
@@ -817,6 +843,11 @@ impl AcpConnection {
         session: &NativeSessionId,
         input: &TurnInput,
     ) -> Result<ExecutionOutcome, AdapterError> {
+        if whalerein_hub::AgentConnection::is_closed(self) {
+            return Err(AdapterError::Transport(
+                "the ACP agent connection is closed".into(),
+            ));
+        }
         let text = match turn_input_text(input) {
             Ok(text) => text,
             Err(AdapterError::Rejected(code)) => {
@@ -835,6 +866,7 @@ impl AcpConnection {
         }
         let session_id = session.0.clone();
         self.ensure_session_loaded(&session_id).await?;
+        let attempt = format!("acp-turn:{session_id}:{request_id}");
         {
             let mut sessions = self.state.sessions.lock().await;
             let meta = sessions
@@ -850,8 +882,57 @@ impl AcpConnection {
             meta.cancelling = false;
             meta.blocks.clear();
             meta.tool_cards.clear();
+            meta.turn = Some(attempt.clone());
+            meta.attempt = Some(attempt.clone());
             meta.updated_at_unix_ms = now_unix_ms();
         }
+
+        let (write_ack_tx, write_ack_rx) = tokio::sync::oneshot::channel();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let state = Arc::clone(&self.state);
+        let rpc = Arc::clone(&self.rpc);
+        let session_for_task = session_id.clone();
+        let attempt_for_task = attempt.clone();
+        let text_for_task = text.clone();
+        tokio::spawn(async move {
+            run_prompt(
+                state,
+                rpc,
+                session_for_task,
+                attempt_for_task,
+                text_for_task,
+                write_ack_tx,
+                ready_rx,
+            )
+            .await;
+        });
+
+        match write_ack_rx.await {
+            Ok(Ok(())) => {}
+            Ok(Err(failure)) => {
+                let mut sessions = self.state.sessions.lock().await;
+                if let Some(meta) = sessions.get_mut(&session_id) {
+                    meta.running = false;
+                    meta.cancelling = false;
+                    meta.turn = None;
+                    meta.attempt = None;
+                }
+                return Err(failure_with_tail(&failure, &self.state.stderr));
+            }
+            Err(_) => {
+                let mut sessions = self.state.sessions.lock().await;
+                if let Some(meta) = sessions.get_mut(&session_id) {
+                    meta.running = false;
+                    meta.cancelling = false;
+                    meta.turn = None;
+                    meta.attempt = None;
+                }
+                return Err(AdapterError::Transport(
+                    "the ACP agent connection closed before sending the prompt".into(),
+                ));
+            }
+        }
+
         let row = self.state.history.append(
             &session_id,
             HistoryMessage {
@@ -861,17 +942,9 @@ impl AcpConnection {
                 role: "user".into(),
                 authored_at_unix_ms: now_unix_ms(),
                 text: text.clone(),
-                blocks: vec![HistoryBlock::Text { text: text.clone() }],
+                blocks: vec![HistoryBlock::Text { text }],
             },
         );
-        let attempt = format!("acp-turn:{session_id}:{}", row.seq);
-        {
-            let mut sessions = self.state.sessions.lock().await;
-            if let Some(meta) = sessions.get_mut(&session_id) {
-                meta.turn = Some(attempt.clone());
-                meta.attempt = Some(attempt.clone());
-            }
-        }
         self.state.history.set_running(&session_id, true);
         self.publish(SourceEvent::HistoryBatch {
             session: session.clone(),
@@ -881,7 +954,7 @@ impl AcpConnection {
         });
         self.publish(SourceEvent::Live {
             session: session.clone(),
-            attempt: attempt.clone(),
+            attempt,
             update: LiveUpdate::Started {
                 turn: row.seq.min(u32::MAX as u64) as u32,
                 step: 0,
@@ -896,13 +969,7 @@ impl AcpConnection {
             running: true,
         });
         self.publish_summary(&session_id).await;
-
-        let state = Arc::clone(&self.state);
-        let rpc = Arc::clone(&self.rpc);
-        let session_for_task = session_id.clone();
-        tokio::spawn(async move {
-            run_prompt(state, rpc, session_for_task, attempt, text).await;
-        });
+        let _ = ready_tx.send(());
 
         Ok(ExecutionOutcome::Confirmed(
             Receipt::new(format!("acp-prompt:{}", row.seq)).with_message(
@@ -1083,9 +1150,17 @@ impl AcpConnection {
             )
             .await;
         match reply {
-            Ok(Ok(_)) => {
+            Ok(Ok(reply_value)) => {
                 let mut sessions = self.state.sessions.lock().await;
                 if let Some(meta) = sessions.get_mut(session_id) {
+                    if let Some(options) = reply_value
+                        .get("configOptions")
+                        .and_then(|v| serde_json::from_value::<Vec<ConfigOption>>(v.clone()).ok())
+                        .filter(|options| !options.is_empty())
+                    {
+                        meta.config_options = options;
+                        sync_selectors_from_config(meta);
+                    }
                     apply_config_option(meta, config_id, value);
                 }
                 Ok(())
@@ -1149,7 +1224,7 @@ impl whalerein_hub::AgentConnection for AcpConnection {
         &self,
         cursor: Option<String>,
     ) -> Result<whalerein_hub::types::SessionPage, AdapterError> {
-        if self.is_closed() {
+        if whalerein_hub::AgentConnection::is_closed(self) {
             // A closed transport is never a live incarnation: the supervisor
             // must reattach instead of trusting a cached inventory.
             return Err(AdapterError::Transport(
@@ -1581,23 +1656,21 @@ impl whalerein_hub::AgentConnection for AcpConnection {
         &self,
         session: Option<&NativeSessionId>,
     ) -> Result<Vec<ApprovalRequest>, AdapterError> {
-        // An expired permission is no longer answerable, so tell every watcher
-        // it is gone instead of letting a stale prompt linger on a client that
-        // is not polling the list.
+        // An expired permission is no longer answerable, so settle the blocked
+        // agent with `cancelled` and tell every watcher it is gone instead of
+        // letting a stale prompt linger on a client that is not polling.
         let expired = self.state.approvals.prune_expired();
-        if !expired.is_empty() {
-            for native_id in &expired {
-                self.publish(SourceEvent::ApprovalResolved {
-                    native_id: native_id.clone(),
-                });
-            }
-            if let Some(session) = session {
-                self.publish_activity(ActivityEvent::AttentionChanged {
-                    session: session.clone(),
-                });
-            } else {
-                self.publish_activity(ActivityEvent::AttentionChangedAll);
-            }
+        for resolution in expired {
+            let _ = self
+                .rpc
+                .respond(&resolution.upstream_id, resolution.outcome.to_wire())
+                .await;
+            self.publish(SourceEvent::ApprovalResolved {
+                native_id: resolution.native_id,
+            });
+            self.publish_activity(ActivityEvent::AttentionChanged {
+                session: resolution.session,
+            });
         }
         Ok(self.state.approvals.snapshot(session))
     }
@@ -1635,7 +1708,23 @@ impl whalerein_hub::AgentConnection for AcpConnection {
     ) -> Result<ExecutionOutcome, AdapterError> {
         let resolution = match self.state.approvals.resolve(request, decision) {
             Ok(resolution) => resolution,
-            Err(code) => {
+            Err(crate::approval::ResolveFailure::Expired(cancelled)) => {
+                let _ = self
+                    .rpc
+                    .respond(&cancelled.upstream_id, cancelled.outcome.to_wire())
+                    .await;
+                self.publish(SourceEvent::ApprovalResolved {
+                    native_id: cancelled.native_id,
+                });
+                self.publish_activity(ActivityEvent::AttentionChanged {
+                    session: cancelled.session,
+                });
+                return Ok(ExecutionOutcome::Rejected {
+                    code: RejectCode::Expired,
+                    detail: "the approval expired".into(),
+                });
+            }
+            Err(crate::approval::ResolveFailure::Rejected(code)) => {
                 return Ok(ExecutionOutcome::Rejected {
                     code,
                     detail: "the approval is no longer pending".into(),
@@ -1687,11 +1776,22 @@ async fn run_prompt(
     session_id: String,
     attempt: String,
     text: String,
+    write_ack: tokio::sync::oneshot::Sender<Result<(), RpcFailure>>,
+    ready: tokio::sync::oneshot::Receiver<()>,
 ) {
     let params = protocol::prompt_params(&session_id, &[PromptBlock::text(text)]);
     let reply = rpc
-        .request_with_timeout(method::SESSION_PROMPT, params, state.prompt_timeout)
+        .request_with_write_ack(
+            method::SESSION_PROMPT,
+            params,
+            state.prompt_timeout,
+            write_ack,
+        )
         .await;
+    if ready.await.is_err() {
+        // `send()` rolled back after a write failure, so no turn was started.
+        return;
+    }
     let mut outcome = TurnOutcome {
         committed: false,
         notice: None,
@@ -2045,12 +2145,14 @@ fn mention(path: &str) -> String {
 fn apply_config_option(meta: &mut SessionMeta, config_id: &str, value: &str) {
     // Prefer the option's own semantic category; fall back to its id so an
     // agent that ships no category still updates the right selector.
-    let category = meta
-        .config_options
-        .iter()
-        .find(|option| option.id() == Some(config_id))
-        .map(|option| option.category().to_string())
-        .unwrap_or_default();
+    let mut category = String::new();
+    for option in &mut meta.config_options {
+        if option.id() == Some(config_id) {
+            option.current_value = Some(value.to_string());
+            category = option.category().to_string();
+            break;
+        }
+    }
     match category.as_str() {
         "model" | "model_config" => meta.selected_model = Some(value.to_string()),
         "thought_level" => meta.selected_effort = Some(value.to_string()),
@@ -2060,6 +2162,20 @@ fn apply_config_option(meta: &mut SessionMeta, config_id: &str, value: &str) {
             "model" | "model_id" | "modelId" => meta.selected_model = Some(value.to_string()),
             _ => {}
         },
+    }
+}
+
+/// Sync cached model and effort selectors from the latest `config_options`.
+fn sync_selectors_from_config(meta: &mut SessionMeta) {
+    if let Some(model) = protocol::model_config_option(&meta.config_options)
+        .and_then(|option| option.current_value.clone())
+    {
+        meta.selected_model = Some(model);
+    }
+    if let Some(effort) = protocol::thought_level_config_option(&meta.config_options)
+        .and_then(|option| option.current_value.clone())
+    {
+        meta.selected_effort = Some(effort);
     }
 }
 
@@ -2148,10 +2264,7 @@ fn push_result(activity: &mut ToolActivity, summary: String) {
 }
 
 fn bound_summary(summary: &str) -> String {
-    if summary.len() <= TOOL_SUMMARY_BYTES {
-        return summary.to_string();
-    }
-    history::clamp_text(summary[..TOOL_SUMMARY_BYTES].to_string())
+    history::clamp_text_to(summary.to_string(), TOOL_SUMMARY_BYTES)
 }
 
 fn tool_activity(

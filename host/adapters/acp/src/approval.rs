@@ -40,6 +40,17 @@ pub struct Resolution {
     pub session: NativeSessionId,
 }
 
+/// Why one permission resolution did not succeed.
+#[derive(Clone, Debug)]
+pub enum ResolveFailure {
+    /// The entry was missing, mismatched, or unsupported; no wire reply is
+    /// required.
+    Rejected(RejectCode),
+    /// The entry expired before the owner answered; the caller must still send
+    /// the returned `cancelled` resolution so the agent is not left waiting.
+    Expired(Resolution),
+}
+
 struct Pending {
     upstream_id: Value,
     request: ApprovalRequest,
@@ -119,11 +130,13 @@ impl ApprovalRegistry {
     /// Every unexpired pending permission, optionally scoped to one session.
     pub fn snapshot(&self, session: Option<&NativeSessionId>) -> Vec<ApprovalRequest> {
         let now = now_unix_ms();
-        let mut pending = self.lock();
-        pending.retain(|_, entry| entry.request.expires_at_unix_ms > now);
+        let pending = self.lock();
         let mut requests: Vec<ApprovalRequest> = pending
             .values()
-            .filter(|entry| session.is_none_or(|session| entry.request.session == *session))
+            .filter(|entry| {
+                entry.request.expires_at_unix_ms > now
+                    && session.is_none_or(|session| entry.request.session == *session)
+            })
             .map(|entry| entry.request.clone())
             .collect();
         requests.sort_by(|left, right| {
@@ -134,35 +147,40 @@ impl ApprovalRegistry {
         requests
     }
 
-    /// Resolve exactly once. A repeated or stale submission is a conflict.
+    /// Resolve exactly once. A repeated or stale submission is a conflict; an
+    /// expired entry returns its cancellation resolution so the caller can
+    /// settle the blocked agent before reporting `RejectCode::Expired`.
     pub fn resolve(
         &self,
         request: &ApprovalRequest,
         decision: Decision,
-    ) -> Result<Resolution, RejectCode> {
+    ) -> Result<Resolution, ResolveFailure> {
         let mut pending = self.lock();
         let entry = pending
             .get(&request.native_id)
-            .ok_or(RejectCode::Conflict)?;
+            .ok_or(ResolveFailure::Rejected(RejectCode::Conflict))?;
         // The guard and the version are the CAS precondition: a request the Host
         // never issued (or a stale view of one) can never settle this entry.
         if entry.request.native_guard != request.native_guard
             || entry.request.version != request.version
         {
-            return Err(RejectCode::Conflict);
+            return Err(ResolveFailure::Rejected(RejectCode::Conflict));
         }
         if entry.request.expires_at_unix_ms <= now_unix_ms() {
-            pending.remove(&request.native_id);
-            return Err(RejectCode::Expired);
+            if let Some(cancelled) = drain_one(&mut pending, &request.native_id) {
+                return Err(ResolveFailure::Expired(cancelled));
+            }
+            return Err(ResolveFailure::Rejected(RejectCode::Expired));
         }
         let outcome = match decision {
-            Decision::Approve => select_option(&entry.options, &["allow_once", "allow_always"])?,
+            Decision::Approve => select_option(&entry.options, &["allow_once", "allow_always"])
+                .map_err(ResolveFailure::Rejected)?,
             Decision::Reject => select_option(&entry.options, &["reject_once", "reject_always"])
                 .unwrap_or(PermissionOutcome::Cancelled),
         };
         let entry = pending
             .remove(&request.native_id)
-            .ok_or(RejectCode::Conflict)?;
+            .ok_or(ResolveFailure::Rejected(RejectCode::Conflict))?;
         Ok(Resolution {
             upstream_id: entry.upstream_id,
             outcome,
@@ -171,9 +189,9 @@ impl ApprovalRegistry {
         })
     }
 
-    /// Drop every entry whose TTL elapsed and return the native ids that were
-    /// removed, so a caller can publish their resolution.
-    pub fn prune_expired(&self) -> Vec<String> {
+    /// Drop every entry whose TTL elapsed and return a `cancelled` resolution
+    /// for each so the caller can unblock the agent and notify watchers.
+    pub fn prune_expired(&self) -> Vec<Resolution> {
         let now = now_unix_ms();
         let mut pending = self.lock();
         let expired: Vec<String> = pending
@@ -181,10 +199,10 @@ impl ApprovalRegistry {
             .filter(|(_, entry)| entry.request.expires_at_unix_ms <= now)
             .map(|(native_id, _)| native_id.clone())
             .collect();
-        for native_id in &expired {
-            pending.remove(native_id);
-        }
         expired
+            .iter()
+            .filter_map(|native_id| drain_one(&mut pending, native_id))
+            .collect()
     }
 
     /// Drop and return every pending permission of one session. The transport
