@@ -72,9 +72,12 @@ def collect(project, runner, execute=False, only=None, coverage=False):
             measured = CoverageResult(project.name, "python", project.rel)
             try:
                 totals = json.loads(coverage_path.read_text())["totals"]
-                measured.percent = float(totals["percent_covered"])
                 measured.covered = int(totals["covered_lines"])
                 measured.total = int(totals["num_statements"])
+                if measured.total > 0:
+                    measured.percent = float(totals["percent_covered"])
+                else:
+                    measured.error = "Empty pytest coverage measurement (0 statements)"
                 if not result.ok:
                     measured.error = "Coverage execution failed"
             except (OSError, ValueError, KeyError, TypeError):

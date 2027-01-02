@@ -808,8 +808,7 @@ def dispatch(args, root, runner):
                 ]
                 completed = runner.run(command, root / "host/desktop/ui", env=env)
                 counts = _node_snapshot_summary(events_path)
-            gallery = snapshot_html.render(root)
-            runner.out.info("Snapshot gallery: " + gallery["html"])
+            gallery = snapshot_html.refresh_gallery(runner, root)
             data = {
                 "target": target.name,
                 "returncode": completed.returncode,

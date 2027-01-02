@@ -37,15 +37,20 @@ def collect(project, runner, execute=False, only=None, coverage=False, coverage_
                         atomic_write(coverage_output, raw_profile)
                     except OSError:
                         scope.setdefault("errors", []).append("Could not save Go coverage profile")
-                for name, values in parsed.items():
-                    if "/proto/" in name:
-                        continue
+                first_party = {
+                    name: values for name, values in parsed.items() if "/proto/" not in name
+                }
+                if not first_party:
+                    raise ValueError("no first-party packages in coverage profile")
+                for name, values in first_party.items():
                     measured = CoverageResult(
                         name, "go", project.rel, covered=values["covered"], total=values["total"]
                     )
                     measured.percent = (
                         values["covered"] / values["total"] * 100 if values["total"] else None
                     )
+                    if values["total"] <= 0:
+                        measured.error = "Empty Go coverage measurement (0 statements)"
                     if scope["exit_code"] != 0:
                         measured.error = "Coverage execution failed"
                     scope["coverage"].append(

@@ -1424,3 +1424,14 @@ def serve(repo_root, html_path, *, host="127.0.0.1", port=0, open_browser=True, 
     finally:
         server.server_close()
     return url
+
+
+def refresh_gallery(runner, root):
+    """Regenerate the offline gallery; a render failure never masks the run."""
+    try:
+        outcome = render(root)
+    except Exception as exc:
+        runner.out.error(f"Snapshot gallery could not be rendered: {exc}")
+        return None
+    runner.out.info("Snapshot gallery: " + outcome["html"])
+    return outcome
