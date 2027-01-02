@@ -555,23 +555,40 @@ export function unresolvedRetryTurns(events) {
 }
 
 /**
- * Budget one aggregated page within both `limit` and `maxBytes`, trimming only
- * from the oldest end. Mutates `entries`; returns the continuation cursor, or
- * `null` when nothing was trimmed.
+ * Budget one aggregated page within `limit`, `maxBytes`, and an optional hard
+ * serialized JSON array byte cap (`maxSerializedBytes`), trimming only from
+ * the oldest end. Mutates `entries`; returns the continuation cursor, or `null`
+ * when nothing was trimmed.
  */
-export function retainNewest(entries, limit, maxBytes, head, previousCursor) {
+export function retainNewest(
+  entries,
+  limit,
+  maxBytes,
+  head,
+  previousCursor,
+  { maxSerializedBytes = Number.POSITIVE_INFINITY } = {},
+) {
   if (entries.length === 0) return null
   const previous = normalizeProjectedCursor(previousCursor)
   const budget = byteBudgetFor(maxBytes)
   let retained = 0
   let totalBytes = 0
+  let totalSerializedBytes = 2 // JSON array brackets `[]`
   let start = entries.length
   while (start > 0 && retained < limit) {
-    const nextBytes = estimatedMessageBytes(entries[start - 1].message)
-    if (retained > 0 && totalBytes + nextBytes > budget) break
+    const message = entries[start - 1].message
+    const nextBytes = estimatedMessageBytes(message)
+    const nextSerialized = Number.isFinite(maxSerializedBytes)
+      ? serializedMessageBytes(message) + (retained > 0 ? 1 : 0)
+      : 0
+    if (retained > 0 && (
+      totalBytes + nextBytes > budget
+      || totalSerializedBytes + nextSerialized > maxSerializedBytes
+    )) break
     start -= 1
     retained += 1
     totalBytes += nextBytes
+    totalSerializedBytes += nextSerialized
   }
   if (start === 0) return null
   const firstRetained = entries[start].firstSeq
@@ -625,6 +642,7 @@ export function buildHistoryPage({
   projection,
   limit,
   maxBytes = 0,
+  maxSerializedBytes = Number.POSITIVE_INFINITY,
   headSeq,
   nextCursor,
   hasMore,
@@ -653,11 +671,13 @@ export function buildHistoryPage({
       // segment of the same native turn under a new message id.
       throw new HistoryTooLargeError('projected DSH history page starts inside a turn')
     }
-    if (messages.length > effectiveLimit || maxBytes > 0) {
+    if (messages.length > effectiveLimit || maxBytes > 0 || Number.isFinite(maxSerializedBytes)) {
       if (headSeq === undefined || headSeq === null) {
         throw new HistoryCursorError('DSH history cut is missing')
       }
-      const trimmed = retainNewest(messages, effectiveLimit, maxBytes, headSeq, previous)
+      const trimmed = retainNewest(messages, effectiveLimit, maxBytes, headSeq, previous, {
+        maxSerializedBytes,
+      })
       if (trimmed !== null) {
         cursor = trimmed
         complete = false

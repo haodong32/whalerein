@@ -1541,6 +1541,384 @@ async fn result_objects_are_reserved_uploaded_and_finished() {
 }
 
 #[tokio::test]
+async fn bug79_upload_result_object_aborts_reservation_on_put_failure() {
+    let identity = HostIdentity::generate();
+    let object_id = "0123456789abcdef0123456789abcdef";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (requests_tx, mut requests_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let tx = requests_tx.clone();
+            tokio::spawn(async move {
+                let request = read_http_request(&mut stream).await;
+                let first_line = request.lines().next().unwrap_or_default().to_string();
+                let _ = tx.send(request);
+                let response = if first_line.starts_with("POST /v1/relay/objects ") {
+                    let body = access_http_reservation();
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if first_line
+                    .starts_with(&format!("PUT /v1/relay/objects/{object_id}/upload "))
+                {
+                    "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        .to_string()
+                } else if first_line.starts_with(&format!("DELETE /v1/relay/objects/{object_id} "))
+                {
+                    "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                } else {
+                    "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let err = AccessClient::new(format!("http://{address}"))
+        .upload_result_object(
+            b"sealed-result",
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "request-1",
+            crate::util::now_unix_ms() + 60_000,
+            0,
+            "",
+            &identity,
+        )
+        .await
+        .expect_err("PUT 500 must fail upload_result_object");
+    assert!(matches!(err, AccessError::Rejected { status: 500 }));
+
+    let delete = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while let Some(request) = requests_rx.recv().await {
+            if request.starts_with(&format!("DELETE /v1/relay/objects/{object_id} ")) {
+                return request;
+            }
+        }
+        panic!("DELETE abort request never arrived");
+    })
+    .await
+    .expect("failed PUT in upload_result_object must abort the reserved relay object");
+    assert_relay_object_abort(&delete, &identity);
+    server.abort();
+}
+
+#[tokio::test]
+async fn bug79_upload_result_object_aborts_reservation_on_finish_failure() {
+    let identity = HostIdentity::generate();
+    let object_id = "0123456789abcdef0123456789abcdef";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (requests_tx, mut requests_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let tx = requests_tx.clone();
+            tokio::spawn(async move {
+                let request = read_http_request(&mut stream).await;
+                let first_line = request.lines().next().unwrap_or_default().to_string();
+                let _ = tx.send(request);
+                let response = if first_line.starts_with("POST /v1/relay/objects ") {
+                    let body = access_http_reservation();
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if first_line
+                    .starts_with(&format!("PUT /v1/relay/objects/{object_id}/upload "))
+                {
+                    "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                } else if first_line
+                    .starts_with(&format!("POST /v1/relay/objects/{object_id}/finish "))
+                {
+                    "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        .to_string()
+                } else if first_line.starts_with(&format!("DELETE /v1/relay/objects/{object_id} "))
+                {
+                    "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                } else {
+                    "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let err = AccessClient::new(format!("http://{address}"))
+        .upload_result_object(
+            b"sealed-result",
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "request-1",
+            crate::util::now_unix_ms() + 60_000,
+            0,
+            "",
+            &identity,
+        )
+        .await
+        .expect_err("finish 500 must fail upload_result_object");
+    assert!(matches!(err, AccessError::Rejected { status: 500 }));
+
+    let delete = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while let Some(request) = requests_rx.recv().await {
+            if request.starts_with(&format!("DELETE /v1/relay/objects/{object_id} ")) {
+                return request;
+            }
+        }
+        panic!("DELETE abort request never arrived");
+    })
+    .await
+    .expect("failed finish in upload_result_object must abort the reserved relay object");
+    assert_relay_object_abort(&delete, &identity);
+    server.abort();
+}
+
+#[tokio::test]
+async fn bug79_cancelled_upload_result_object_aborts_reservation() {
+    let identity = HostIdentity::generate();
+    let object_id = "0123456789abcdef0123456789abcdef";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (requests_tx, mut requests_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let tx = requests_tx.clone();
+            tokio::spawn(async move {
+                let request = read_http_request(&mut stream).await;
+                let first_line = request.lines().next().unwrap_or_default().to_string();
+                let response = if first_line.starts_with("POST /v1/relay/objects ") {
+                    let body = access_http_reservation();
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if first_line
+                    .starts_with(&format!("PUT /v1/relay/objects/{object_id}/upload "))
+                {
+                    let _ = tx.send(request);
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    return;
+                } else if first_line.starts_with(&format!("DELETE /v1/relay/objects/{object_id} "))
+                {
+                    let _ = tx.send(request);
+                    "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                } else {
+                    "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let upload_identity = identity.clone();
+    let task = tokio::spawn(async move {
+        AccessClient::new(format!("http://{address}"))
+            .upload_result_object(
+                b"sealed-result",
+                "host-1",
+                "device-1",
+                "session-1",
+                "channel-1",
+                "request-1",
+                crate::util::now_unix_ms() + 60_000,
+                0,
+                "",
+                &upload_identity,
+            )
+            .await
+    });
+
+    let mut put_seen = false;
+    while let Some(request) = requests_rx.recv().await {
+        if request.starts_with(&format!("PUT /v1/relay/objects/{object_id}/upload ")) {
+            put_seen = true;
+            break;
+        }
+    }
+    assert!(
+        put_seen,
+        "upload_result_object must reach PUT before cancellation"
+    );
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+
+    let delete = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while let Some(request) = requests_rx.recv().await {
+            if request.starts_with(&format!("DELETE /v1/relay/objects/{object_id} ")) {
+                return request;
+            }
+        }
+        panic!("DELETE abort request never arrived");
+    })
+    .await
+    .expect("cancelled upload_result_object must abort the reserved relay object");
+    assert_relay_object_abort(&delete, &identity);
+    server.abort();
+}
+
+#[tokio::test]
+async fn bug79_published_result_object_does_not_abort_reservation() {
+    let identity = HostIdentity::generate();
+    let (url, server) = serve_scripted(vec![
+        ScriptedResponse::Reply {
+            status: 200,
+            content_type: "application/json",
+            body: access_http_reservation(),
+        },
+        ScriptedResponse::Reply {
+            status: 200,
+            content_type: "text/plain",
+            body: String::new(),
+        },
+        ScriptedResponse::Reply {
+            status: 200,
+            content_type: "application/json",
+            body: "{}".to_string(),
+        },
+    ])
+    .await;
+
+    let reference = AccessClient::new(url)
+        .with_timeouts(
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_millis(500),
+        )
+        .upload_result_object(
+            b"sealed-result",
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "request-1",
+            crate::util::now_unix_ms() + 60_000,
+            0,
+            "",
+            &identity,
+        )
+        .await
+        .expect("a completed finish publishes the result object");
+    assert_eq!(reference.object_id, "0123456789abcdef0123456789abcdef");
+    let requests = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .expect("the fixture has answered every request")
+        .expect("access fixture");
+    assert_eq!(
+        requests.len(),
+        3,
+        "a published result object must not be deleted: {requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug79_upload_attachment_object_aborts_reservation_on_put_failure() {
+    let identity = HostIdentity::generate();
+    let object_id = "0123456789abcdef0123456789abcdef";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (requests_tx, mut requests_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let tx = requests_tx.clone();
+            tokio::spawn(async move {
+                let request = read_http_request(&mut stream).await;
+                let first_line = request.lines().next().unwrap_or_default().to_string();
+                let _ = tx.send(request);
+                let response = if first_line.starts_with("POST /v1/relay/objects ") {
+                    let body = access_http_reservation();
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if first_line
+                    .starts_with(&format!("PUT /v1/relay/objects/{object_id}/upload "))
+                {
+                    "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        .to_string()
+                } else if first_line.starts_with(&format!("DELETE /v1/relay/objects/{object_id} "))
+                {
+                    "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                } else {
+                    "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let err = AccessClient::new(format!("http://{address}"))
+        .upload_attachment_object(
+            b"sealed-attachment",
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "part-1",
+            crate::util::now_unix_ms() + 60_000,
+            &identity,
+        )
+        .await
+        .expect_err("PUT 500 must fail upload_attachment_object");
+    assert!(matches!(err, AccessError::Rejected { status: 500 }));
+
+    let delete = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while let Some(request) = requests_rx.recv().await {
+            if request.starts_with(&format!("DELETE /v1/relay/objects/{object_id} ")) {
+                return request;
+            }
+        }
+        panic!("DELETE abort request never arrived");
+    })
+    .await
+    .expect("failed PUT in upload_attachment_object must abort the reserved relay object");
+    assert_relay_object_abort(&delete, &identity);
+    server.abort();
+}
+
+fn assert_relay_object_abort(request: &str, identity: &HostIdentity) {
+    let object_id = "0123456789abcdef0123456789abcdef";
+    assert!(
+        request.starts_with(&format!("DELETE /v1/relay/objects/{object_id} ")),
+        "the abort must delete the reserved object: {request}"
+    );
+    let header = |name: &str| {
+        request.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_string())
+        })
+    };
+    assert_eq!(header("WhaleRein-Relay-Epoch").as_deref(), Some("6"));
+    assert_eq!(header("WhaleRein-Host-Id").as_deref(), Some("host-1"));
+    assert_eq!(header("WhaleRein-Device-Id").as_deref(), Some("device-1"));
+    let signed_at = header("WhaleRein-Host-Signed-At-Unix-Ms")
+        .expect("abort signature timestamp")
+        .parse::<i64>()
+        .expect("abort signature timestamp is numeric");
+    let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(
+            header("WhaleRein-Host-Signature")
+                .expect("abort signature")
+                .as_bytes(),
+        )
+        .expect("abort signature is base64url");
+    let message = format!("whalerein/v1/host-auth|relay|object|6|{object_id}|{signed_at}");
+    verify_hybrid(identity, message.as_bytes(), &signature);
+}
+
+#[tokio::test]
 async fn result_objects_upload_s3_parts() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

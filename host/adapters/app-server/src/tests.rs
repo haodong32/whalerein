@@ -4942,3 +4942,400 @@ async fn file_copy_reinstall_and_uninstall_round_trip() {
         .unwrap());
     assert!(!home.installed().exists());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn uninstall_running_package_plugin_fences_incarnation_and_reports_missing() {
+    let home = TestHome::new();
+    let adapter = home.installer_adapter();
+    assert_eq!(
+        adapter.install_plugin("work").await,
+        crate::InstallOutcome::Installed {
+            restart_required: true
+        }
+    );
+
+    let mut listener = home.listen(INCARNATION);
+    let hello = home.hello(INCARNATION);
+    let server = tokio::spawn(async move {
+        while let Some(socket) = listener.accept().await {
+            tokio::spawn(serve_client(socket, hello.clone()));
+        }
+    });
+
+    let rows = adapter.discover().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.install, InstallState::Installed);
+    assert_eq!(
+        adapter.app_server_health(row).await.unwrap().state,
+        AppServerState::Ready
+    );
+
+    let restart_required = adapter
+        .uninstall_bundled_app_server(row)
+        .await
+        .expect("uninstall running package plugin");
+    assert!(restart_required);
+
+    let health = adapter.app_server_health(row).await.unwrap();
+    assert_eq!(
+        health.state,
+        AppServerState::Missing,
+        "uninstalled running plugin must report Missing, not Update: {health:?}"
+    );
+    assert!(health.repairable);
+
+    let after = adapter.discover().await.unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(
+        after[0].install,
+        InstallState::Unsupported,
+        "uninstalled running incarnation must be fenced in discover()"
+    );
+    assert!(
+        adapter.attach(row).await.is_err(),
+        "attach() must reject the fenced uninstalled incarnation"
+    );
+
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn uninstall_running_file_copy_plugin_fences_incarnation_and_reports_missing() {
+    let home = FileHome::new();
+    home.write_install(file_bundle_version());
+    FILE_PLATFORM.with(|cell| cell.set(true));
+    FILE_BINARY.with(|cell| cell.set(true));
+    let work = home.base.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let work = crate::paths::canonical_profile_path(&work).unwrap();
+    let canonical_home = crate::paths::canonical_profile_path(&home.home).unwrap();
+    let adapter = home.adapter();
+
+    let (path, listener) = file_listener(&home, "12345678-66666666");
+    let hello = file_hello(
+        &canonical_home,
+        &work,
+        "66666666666666666666666666666666",
+        file_bundle_version(),
+        &["session.list"],
+    );
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(serve_client(socket, hello.clone()));
+        }
+    });
+
+    let rows = adapter.discover().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.install, InstallState::Installed);
+    assert_eq!(
+        adapter.app_server_health(row).await.unwrap().state,
+        AppServerState::Ready
+    );
+
+    let restart_required = adapter
+        .uninstall_bundled_app_server(row)
+        .await
+        .expect("uninstall running file-copy plugin");
+    assert!(restart_required);
+
+    let health = adapter.app_server_health(row).await.unwrap();
+    assert_eq!(
+        health.state,
+        AppServerState::Missing,
+        "uninstalled running file-copy plugin must report Missing, not Update: {health:?}"
+    );
+    assert!(health.repairable);
+
+    let after = adapter.discover().await.unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(
+        after[0].install,
+        InstallState::Unsupported,
+        "uninstalled running file-copy incarnation must be fenced in discover()"
+    );
+    assert!(
+        adapter.attach(row).await.is_err(),
+        "attach() must reject the fenced uninstalled file-copy incarnation"
+    );
+
+    server.abort();
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_copy_reinstall_while_running_fences_incarnation_and_reports_restart() {
+    let home = FileHome::new();
+    home.write_install(file_bundle_version());
+    FILE_PLATFORM.with(|cell| cell.set(true));
+    FILE_BINARY.with(|cell| cell.set(true));
+    let work = home.base.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let work = crate::paths::canonical_profile_path(&work).unwrap();
+    let canonical_home = crate::paths::canonical_profile_path(&home.home).unwrap();
+    let adapter = home.adapter();
+
+    let (path, listener) = file_listener(&home, "12345678-77777777");
+    let hello = file_hello(
+        &canonical_home,
+        &work,
+        "77777777777777777777777777777777",
+        file_bundle_version(),
+        &["session.list"],
+    );
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(serve_client(socket, hello.clone()));
+        }
+    });
+
+    let rows = adapter.discover().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.install, InstallState::Installed);
+    assert_eq!(
+        adapter.app_server_health(row).await.unwrap().state,
+        AppServerState::Ready
+    );
+
+    let restart_required = adapter
+        .reinstall_bundled_app_server(row)
+        .await
+        .expect("reinstall running file-copy plugin");
+    assert!(restart_required);
+
+    let health = adapter.app_server_health(row).await.unwrap();
+    assert_eq!(
+        health.state,
+        AppServerState::Restart,
+        "reinstalled running file-copy plugin must report Restart, not Ready: {health:?}"
+    );
+    assert!(!health.repairable);
+
+    let after = adapter.discover().await.unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(
+        after[0].install,
+        InstallState::Unsupported,
+        "reinstalled running file-copy incarnation must be fenced in discover()"
+    );
+    assert!(
+        adapter.attach(row).await.is_err(),
+        "attach() must reject the fenced pre-reinstall file-copy incarnation"
+    );
+
+    server.abort();
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_package_manager_install_does_not_fence_live_incarnation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = TestHome::new();
+    let ok_adapter = home.installer_adapter();
+    assert_eq!(
+        ok_adapter.install_plugin("work").await,
+        crate::InstallOutcome::Installed {
+            restart_required: true
+        }
+    );
+
+    let fail_script = home.home.join("fail-installer.sh");
+    std::fs::write(&fail_script, "#!/bin/sh\necho 'install boom' >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(&fail_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let adapter = AppServerAdapter::with_runtime(
+        home.config()
+            .with_product_bin(fail_script.to_str().unwrap()),
+        Some(home.run.clone()),
+    )
+    .unwrap();
+
+    let mut listener = home.listen(INCARNATION);
+    let hello = home.hello(INCARNATION);
+    let server = tokio::spawn(async move {
+        while let Some(socket) = listener.accept().await {
+            tokio::spawn(serve_client(socket, hello.clone()));
+        }
+    });
+
+    let rows = adapter.discover().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.install, InstallState::Installed);
+    assert_eq!(
+        adapter.app_server_health(row).await.unwrap().state,
+        AppServerState::Ready
+    );
+
+    assert!(
+        adapter.reinstall_bundled_app_server(row).await.is_err(),
+        "failing package manager script must return Err"
+    );
+
+    // A failed install must NOT fence the still-running live incarnation.
+    let after = adapter.discover().await.unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(
+        after[0].install,
+        InstallState::Installed,
+        "failed package-manager install must not fence live incarnation in discover()"
+    );
+    assert_eq!(
+        adapter.app_server_health(row).await.unwrap().state,
+        AppServerState::Ready,
+        "failed package-manager install must keep health Ready, not Restart"
+    );
+
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_copy_reinstall_fence_persists_across_adapter_restart() {
+    let home = FileHome::new();
+    home.write_install(file_bundle_version());
+    FILE_PLATFORM.with(|cell| cell.set(true));
+    FILE_BINARY.with(|cell| cell.set(true));
+    let work = home.base.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let work = crate::paths::canonical_profile_path(&work).unwrap();
+    let canonical_home = crate::paths::canonical_profile_path(&home.home).unwrap();
+
+    let (path, listener) = file_listener(&home, "12345678-88888888");
+    let hello = file_hello(
+        &canonical_home,
+        &work,
+        "88888888888888888888888888888888",
+        file_bundle_version(),
+        &["session.list"],
+    );
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(serve_client(socket, hello.clone()));
+        }
+    });
+
+    // First adapter instance reinstalls while the live peer is running.
+    let row = {
+        let adapter = home.adapter();
+        let rows = adapter.discover().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = rows[0].clone();
+        assert_eq!(
+            adapter.app_server_health(&row).await.unwrap().state,
+            AppServerState::Ready
+        );
+        let restart_required = adapter
+            .reinstall_bundled_app_server(&row)
+            .await
+            .expect("reinstall running file-copy plugin");
+        assert!(restart_required);
+        row
+    };
+
+    // Simulate Hub restart: brand-new AppServerAdapter against the SAME
+    // still-running peer must still enforce the persisted restart fence.
+    let restarted = home.adapter();
+    let health = restarted.app_server_health(&row).await.unwrap();
+    assert_eq!(
+        health.state,
+        AppServerState::Restart,
+        "restarted adapter must still report Restart for fenced file-copy incarnation: {health:?}"
+    );
+    assert!(!health.repairable);
+
+    let after = restarted.discover().await.unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(
+        after[0].install,
+        InstallState::Unsupported,
+        "restarted adapter must still fence the pre-reinstall incarnation in discover()"
+    );
+    assert!(
+        restarted.attach(&row).await.is_err(),
+        "restarted adapter must still reject attach() for the fenced incarnation"
+    );
+
+    // Ensure the product's plugin auto-load directory was NOT polluted with marker files.
+    let plugin_dir = home.installed().parent().unwrap().to_path_buf();
+    let plugin_entries: Vec<_> = std::fs::read_dir(&plugin_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        plugin_entries,
+        vec![FILE_INSTALL.bundle_relative_file.to_string()],
+        "plugin auto-load dir must not be polluted with restart markers: {plugin_entries:?}"
+    );
+
+    server.abort();
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_copy_explicit_restart_marker_dir_persists_without_touching_plugin_dir() {
+    let home = FileHome::new();
+    home.write_install(file_bundle_version());
+    FILE_PLATFORM.with(|cell| cell.set(true));
+    FILE_BINARY.with(|cell| cell.set(true));
+    let work = home.base.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let work = crate::paths::canonical_profile_path(&work).unwrap();
+    let canonical_home = crate::paths::canonical_profile_path(&home.home).unwrap();
+    let marker_dir = home.base.join("hub-state").join("opencode-markers");
+
+    let (path, listener) = file_listener(&home, "12345678-99999999");
+    let hello = file_hello(
+        &canonical_home,
+        &work,
+        "99999999999999999999999999999999",
+        file_bundle_version(),
+        &["session.list"],
+    );
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(serve_client(socket, hello.clone()));
+        }
+    });
+
+    let make_adapter = || {
+        AppServerAdapter::with_runtime(
+            home.config().with_restart_marker_dir(&marker_dir),
+            Some(home.run.clone()),
+        )
+        .unwrap()
+    };
+
+    let row = {
+        let adapter = make_adapter();
+        let rows = adapter.discover().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = rows[0].clone();
+        assert!(adapter.reinstall_bundled_app_server(&row).await.unwrap());
+        row
+    };
+
+    assert!(
+        std::fs::read_dir(&marker_dir).unwrap().next().is_some(),
+        "restart marker must be persisted in the explicit Hub-owned restart_marker_dir"
+    );
+
+    let restarted = make_adapter();
+    assert_eq!(
+        restarted.app_server_health(&row).await.unwrap().state,
+        AppServerState::Restart
+    );
+    assert!(restarted.attach(&row).await.is_err());
+
+    server.abort();
+    let _ = std::fs::remove_file(&path);
+}

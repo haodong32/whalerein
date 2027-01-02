@@ -497,6 +497,23 @@ impl Hub {
         guard.release();
     }
 
+    /// Deterministically shut down all live adapter connections and close the Hub.
+    pub async fn shutdown(&self) {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.open_answers.cancel_where(|_| true);
+        self.registry.clear_live_and_shutdown().await;
+        if let Some(binding) = self.authority.current() {
+            let _ = self.registry.mark_all_offline(&binding.authority);
+        }
+        let guard = self
+            .state_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.release();
+    }
+
     /// Whether [`Hub::close`] already ran. Readiness uses this as its local
     /// store/state probe without opening a second SQLite connection.
     pub fn is_closed(&self) -> bool {

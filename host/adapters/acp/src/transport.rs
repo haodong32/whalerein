@@ -374,7 +374,7 @@ pub(crate) enum Incoming {
 }
 
 pub(crate) struct RpcClient {
-    writer: AsyncMutex<Box<dyn JsonWriter>>,
+    writer: AsyncMutex<Option<Box<dyn JsonWriter>>>,
     requests: Arc<PendingRequests<u64, RpcReply>>,
     ids: RequestIds,
     closed: AtomicBool,
@@ -391,7 +391,7 @@ impl RpcClient {
         default_timeout: Duration,
     ) -> Arc<Self> {
         let client = Arc::new(Self {
-            writer: AsyncMutex::new(writer),
+            writer: AsyncMutex::new(Some(writer)),
             requests: Arc::new(PendingRequests::new(MAX_PENDING_REQUESTS)),
             ids: RequestIds::default(),
             closed: AtomicBool::new(false),
@@ -570,8 +570,18 @@ impl RpcClient {
         self.write_frame(frame).await
     }
 
-    async fn write_frame(&self, frame: Value) -> Result<(), RpcFailure> {
+    /// Drop the underlying writer (closing child stdin / sending EOF) without
+    /// waiting for all `Arc<RpcClient>` references to be dropped.
+    pub(crate) async fn close_writer(&self) {
         let mut writer = self.writer.lock().await;
+        drop(writer.take());
+    }
+
+    async fn write_frame(&self, frame: Value) -> Result<(), RpcFailure> {
+        let mut guard = self.writer.lock().await;
+        let Some(writer) = guard.as_mut() else {
+            return Err(RpcFailure::Closed);
+        };
         match writer.write(frame).await {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -581,7 +591,7 @@ impl RpcClient {
                     TransportError::Io(detail) => RpcFailure::Io(detail),
                     TransportError::Protocol(detail) => RpcFailure::Protocol(detail),
                 };
-                drop(writer);
+                drop(guard);
                 self.close();
                 Err(failure)
             }

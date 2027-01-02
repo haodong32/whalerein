@@ -312,9 +312,10 @@ impl HistoryStore {
     }
 
     /// Read one page at an optional cursor, cut and response byte budget
-    /// (`0` = unbounded). Backward pages stop at the documented 4/5 byte
-    /// budget (always keeping at least the newest row so paging makes
-    /// progress) and return an `acp:<cut>:<before>` continuation cursor.
+    /// (`0` = unbounded). Both forward and backward pages stop at the
+    /// documented 4/5 byte budget (always keeping at least one row so paging
+    /// makes progress) and return a continuation cursor (`seq:<n>` for forward
+    /// pages, `acp:<cut>:<before>` for backward pages).
     pub fn read_budgeted(
         &self,
         session: &str,
@@ -363,13 +364,13 @@ impl HistoryStore {
                 limit,
                 max_bytes,
             )),
-            Some(HISTORY_START) => Ok(forward_page(&rows, requested_cut, 0, limit)),
+            Some(HISTORY_START) => Ok(forward_page(&rows, requested_cut, 0, limit, max_bytes)),
             Some(value) => {
                 if let Some(seq) = value.strip_prefix(SEQ_PREFIX) {
                     let seq = seq.parse::<u64>().map_err(|_| {
                         AdapterError::Protocol("ACP history cursor is invalid".into())
                     })?;
-                    return Ok(forward_page(&rows, requested_cut, seq, limit));
+                    return Ok(forward_page(&rows, requested_cut, seq, limit, max_bytes));
                 }
                 if let Some((_cut, before)) = value
                     .strip_prefix(BEFORE_PREFIX)
@@ -394,18 +395,40 @@ impl HistoryStore {
     }
 }
 
-/// Forward page: rows strictly newer than `anchor`, up to the cut.
+/// Forward page: rows strictly newer than `anchor`, up to the cut, stopping at
+/// the 4/5 byte budget when `max_bytes > 0` while always keeping at least one
+/// row so paging makes progress.
 fn forward_page(
     rows: &[(u64, HistoryMessage)],
     cut: u64,
     anchor: u64,
     limit: usize,
+    max_bytes: usize,
 ) -> HistoryPage {
     let candidates: Vec<&(u64, HistoryMessage)> = rows
         .iter()
         .filter(|(ordinal, _)| *ordinal > anchor && *ordinal <= cut)
         .collect();
-    let taken = candidates.iter().take(limit).copied().collect::<Vec<_>>();
+    let max_rows = candidates.len().min(limit);
+    let take_count = if max_bytes == 0 || max_rows <= 1 {
+        max_rows
+    } else {
+        let budget = (max_bytes / 5).saturating_mul(4).max(1);
+        let mut used = 0usize;
+        let mut count = 0usize;
+        for (_, message) in candidates.iter().take(max_rows) {
+            let row_bytes = serde_json::to_vec(message)
+                .map(|bytes| bytes.len())
+                .unwrap_or_else(|_| message.text.len());
+            if count > 0 && used.saturating_add(row_bytes) > budget {
+                break;
+            }
+            used = used.saturating_add(row_bytes);
+            count += 1;
+        }
+        count
+    };
+    let taken = &candidates[..take_count];
     let more = candidates.len() > taken.len();
     let next_cursor = if more {
         taken.last().map(|(ordinal, _)| seq_cursor(*ordinal))
@@ -413,10 +436,7 @@ fn forward_page(
         None
     };
     HistoryPage {
-        messages: taken
-            .into_iter()
-            .map(|(_, message)| message.clone())
-            .collect(),
+        messages: taken.iter().map(|(_, message)| message.clone()).collect(),
         head_cursor: Some(seq_cursor(cut)),
         next_cursor,
         complete: !more,

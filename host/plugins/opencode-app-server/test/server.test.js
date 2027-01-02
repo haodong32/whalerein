@@ -487,3 +487,91 @@ test('event pump does not resubscribe after workspace detach or server close', a
     await failingServer.close()
   }
 })
+
+test('concurrent attachWorkspace and dispose keeps the surviving workspace on a live singleton server', async () => {
+  const fixture = await createFixture()
+  const ws2Dir = join(fixture.root, 'project-concurrent')
+  await mkdir(ws2Dir, { recursive: true })
+  const runDir = await realpath(await mkdtemp('/tmp/wr-oc-race-'))
+  const fakeA = createFakeOpenCode({ directory: fixture.directory, configDir: fixture.configDir })
+  const fakeB = createFakeOpenCode({ directory: ws2Dir, configDir: fixture.configDir })
+  const opts = { directory: runDir, env: { XDG_CONFIG_HOME: join(fixture.root, 'config') } }
+  const slotKey = Symbol.for('whalerein.opencode.appServerHost')
+
+  const disposeA = await plugin.setup(fakeA.ctx, opts)
+  const slot = globalThis[slotKey]
+  assert.ok(slot?.host, 'workspace A started the singleton server')
+
+  let enteredAddWorkspace
+  let releaseAddWorkspace
+  const addEntered = new Promise(resolve => { enteredAddWorkspace = resolve })
+  const addGate = new Promise(resolve => { releaseAddWorkspace = resolve })
+  const origAddWorkspace = slot.host.addWorkspace
+  slot.host.addWorkspace = async workspaceCtx => {
+    enteredAddWorkspace()
+    await addGate
+    return origAddWorkspace(workspaceCtx)
+  }
+
+  let disposeB
+  try {
+    const attachBPromise = plugin.setup(fakeB.ctx, opts)
+    await addEntered
+    const disposeAPromise = disposeA()
+    // Allow unserialized disposeA to race and tear down the singleton.
+    await delay(30)
+    releaseAddWorkspace()
+    const [resolvedDisposeB] = await Promise.all([attachBPromise, disposeAPromise])
+    disposeB = resolvedDisposeB
+
+    assert.ok(slot.host !== null, 'singleton host must remain live for workspace B')
+    const socks = (await readdir(runDir)).filter(f => f.endsWith('.sock'))
+    assert.equal(socks.length, 1, 'live singleton socket must still exist for workspace B')
+    const rpc = await connectRpc(join(runDir, socks[0]))
+    try {
+      const init = await rpc.call('initialize', {
+        protocol_version: 1,
+        client: { name: 'test', version: '0.1.0' },
+      })
+      const created = await rpc.call('session.create', {
+        cwd: ws2Dir,
+        expected_incarnation_id: init.incarnation_id,
+      })
+      assert.ok(created.session_id, 'workspace B can create sessions on the live singleton')
+    } finally {
+      rpc.close()
+    }
+  } finally {
+    await disposeB?.()
+    await rm(runDir, { recursive: true, force: true })
+  }
+})
+
+test('addWorkspace returns false on a closed server and attachWorkspace recovers with a fresh server', async () => {
+  const fixture = await createFixture()
+  const ws2Dir = join(fixture.root, 'project-recovery')
+  await mkdir(ws2Dir, { recursive: true })
+  const runDir = await realpath(await mkdtemp('/tmp/wr-oc-recover-'))
+  const fakeA = createFakeOpenCode({ directory: fixture.directory, configDir: fixture.configDir })
+  const fakeB = createFakeOpenCode({ directory: ws2Dir, configDir: fixture.configDir })
+  const opts = { directory: runDir, env: { XDG_CONFIG_HOME: join(fixture.root, 'config') } }
+  const slotKey = Symbol.for('whalerein.opencode.appServerHost')
+
+  const disposeA = await plugin.setup(fakeA.ctx, opts)
+  const slot = globalThis[slotKey]
+  const closedServer = slot.host
+  await closedServer.close()
+  assert.equal(await closedServer.addWorkspace(fakeB.ctx), false, 'closed server must refuse addWorkspace')
+
+  // attachWorkspace sees the closed server refused addWorkspace and starts a fresh singleton.
+  const disposeB = await plugin.setup(fakeB.ctx, opts)
+  try {
+    assert.ok(slot.host && slot.host !== closedServer, 'attachWorkspace must start a fresh singleton after closed server')
+    const socks = (await readdir(runDir)).filter(f => f.endsWith('.sock'))
+    assert.equal(socks.length, 1)
+  } finally {
+    await disposeA()
+    await disposeB()
+    await rm(runDir, { recursive: true, force: true })
+  }
+})

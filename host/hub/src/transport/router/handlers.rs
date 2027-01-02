@@ -131,7 +131,6 @@ impl HostRouter {
             maintenance_started: AtomicBool::new(false),
             session_alerts_started: AtomicBool::new(false),
             retained_session_alerts: Mutex::new(None),
-            revocations_pending: AtomicBool::new(false),
             revocation_gate: RevocationGate::default(),
             relay_link: AtomicU8::new(LINK_CONNECTING),
             disconnect_times: Mutex::new(std::collections::VecDeque::new()),
@@ -254,11 +253,12 @@ impl HostRouter {
 
     /// Whether an authoritative revocation replay is still outstanding.
     pub(crate) fn revocations_pending(&self) -> bool {
-        self.revocations_pending.load(Ordering::SeqCst)
+        self.revocation_gate.is_pending()
     }
 
+    #[cfg(test)]
     pub(crate) fn set_revocations_pending(&self, pending: bool) {
-        self.revocations_pending.store(pending, Ordering::SeqCst);
+        self.revocation_gate.set_pending(pending);
     }
 
     /// Fence new channels until Access replays its authoritative revocations.
@@ -266,7 +266,6 @@ impl HostRouter {
     /// handshake.
     pub(crate) fn note_transport_connected(&self) {
         self.revocation_gate.reset();
-        self.set_revocations_pending(true);
     }
 
     /// The WebSocket transport completed its handshake. Only this transition

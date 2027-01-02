@@ -937,6 +937,12 @@ impl AccessClient {
             .get("expiresAtUnixMs")
             .and_then(json_i64)
             .unwrap_or(expires_at);
+        // The reservation is charged at Access as soon as this response is
+        // accepted. From here on every error return or dropped upload future
+        // releases it through the abort guard; a confirmed Finish disarms the
+        // guard so a published object is never deleted.
+        let mut abort =
+            AttachmentObjectAbort::new(self, object_id, host_id, device_id, "", identity);
         let completed = self
             .upload_reserved_bytes(&reservation, object_id, bytes, &sha256, identity)
             .await?;
@@ -972,6 +978,7 @@ impl AccessClient {
                 status: response.status().as_u16(),
             });
         }
+        abort.disarm();
         Ok(whalerein_proto::PayloadReference {
             object_id: object_id.to_string(),
             owner_node_id,

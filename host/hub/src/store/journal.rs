@@ -385,19 +385,20 @@ impl Store {
         Ok(())
     }
 
-    /// Recover the original operation for a device, never crossing scopes.
+    /// Read the original operation for a device, never crossing scopes.
     ///
-    /// A row left `admitted` by a crash is durably reported as `unknown`; it is
-    /// never handed back to a dispatcher for another native invocation.
+    /// This lookup is strictly read-only so querying a live in-flight
+    /// `admitted` operation never mutates it. Reconciling `admitted` rows left
+    /// behind by a crashed Host process is owned exclusively by
+    /// [`Self::recover_interrupted_admissions`] during Hub startup.
     pub fn recover_journal(
         &self,
         authority: &str,
         device: &str,
         operation_id: &str,
     ) -> StoreResult<Option<JournalRow>> {
-        let mut conn = self.lock();
-        let tx = conn.transaction()?;
-        let row: Option<JournalRow> = tx
+        let conn = self.lock();
+        Ok(conn
             .query_row(
                 &format!(
                     "{JOURNAL_SELECT} FROM journal j
@@ -408,29 +409,7 @@ impl Store {
                 params![authority, device, operation_id],
                 journal_from_row,
             )
-            .optional()?;
-        let row = match row {
-            Some(mut row) if row.state == JournalState::Admitted => {
-                tx.execute(
-                    "UPDATE journal SET state = 'unknown', detail = ?4, updated_at = ?5
-                     WHERE authority = ?1 AND grant_id = ?2 AND operation_id = ?3
-                       AND state = 'admitted'",
-                    params![
-                        authority,
-                        row.grant_id,
-                        row.operation_id,
-                        RECOVERED_AFTER_RESTART_DETAIL,
-                        now_unix_ms(),
-                    ],
-                )?;
-                row.state = JournalState::Unknown;
-                row.detail = Some(RECOVERED_AFTER_RESTART_DETAIL.to_string());
-                Some(row)
-            }
-            other => other,
-        };
-        tx.commit()?;
-        Ok(row)
+            .optional()?)
     }
 }
 

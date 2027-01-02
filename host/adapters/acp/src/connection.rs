@@ -67,6 +67,15 @@ const TOOL_SUMMARY_BYTES: usize = 2048;
 /// events that stop the client from showing "working…" forever.
 const CLOSING_GRACE: Duration = Duration::from_secs(1);
 
+/// Maximum time `Drop` waits to flush pending approval cancellations before
+/// closing the transport and reaping the child process.
+const DROP_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Brief grace period after closing stdin so a child that just received a
+/// permission cancellation can finish reading it before `kill_on_drop` sends
+/// `SIGKILL`.
+const DROP_CHILD_GRACE: Duration = Duration::from_millis(50);
+
 /// One streaming block of the current turn.
 struct TurnBlock {
     kind: LiveBlockKind,
@@ -87,6 +96,7 @@ struct SessionMeta {
     selected_mode: Option<String>,
     running: bool,
     cancelling: bool,
+    turn_seq: u64,
     turn: Option<String>,
     attempt: Option<String>,
     /// The agent has replayed this session on this connection (or created it),
@@ -99,6 +109,9 @@ struct SessionMeta {
     created_here: bool,
     load_lock: Arc<AsyncMutex<()>>,
     blocks: Vec<TurnBlock>,
+    /// Monotonic block offset within the current turn so post-tool live deltas
+    /// never reuse an earlier `block_id` after `flush_live_assistant`.
+    block_offset: usize,
     /// Tool card state of the current turn, by native call id.
     tool_cards: HashMap<String, ToolActivity>,
     /// Accumulated text of the user message currently being replayed by
@@ -122,6 +135,7 @@ impl SessionMeta {
             selected_mode: None,
             running: false,
             cancelling: false,
+            turn_seq: 0,
             turn: None,
             attempt: None,
             loaded: false,
@@ -129,6 +143,7 @@ impl SessionMeta {
             created_here: false,
             load_lock: Arc::new(AsyncMutex::new(())),
             blocks: Vec::new(),
+            block_offset: 0,
             tool_cards: HashMap::new(),
             replay_user_text: None,
             replay_blocks: Vec::new(),
@@ -152,7 +167,17 @@ impl SessionMeta {
     }
 
     fn block_id(&self, attempt: &str, index: usize) -> String {
-        format!("acp-block:{attempt}:{index}")
+        format!("acp-block:{attempt}:{}", self.block_offset + index)
+    }
+
+    fn reset_turn(&mut self) {
+        self.running = false;
+        self.cancelling = false;
+        self.turn = None;
+        self.attempt = None;
+        self.blocks.clear();
+        self.block_offset = 0;
+        self.tool_cards.clear();
     }
 }
 
@@ -193,32 +218,56 @@ pub(crate) struct AcpConnection {
     closing: AtomicBool,
 }
 
+async fn shutdown_parts(state: &State, rpc: &RpcClient, child: Option<tokio::process::Child>) {
+    let pending = state.approvals.drain_all();
+    let flushed_any = !pending.is_empty();
+    if flushed_any {
+        let _ = tokio::time::timeout(DROP_FLUSH_TIMEOUT, async {
+            for resolution in pending {
+                let _ = rpc
+                    .respond(&resolution.upstream_id, resolution.outcome.to_wire())
+                    .await;
+            }
+        })
+        .await;
+    }
+    rpc.close();
+    let _ = tokio::time::timeout(DROP_CHILD_GRACE, rpc.close_writer()).await;
+    if let Some(mut child) = child {
+        let grace = if flushed_any {
+            DROP_FLUSH_TIMEOUT
+        } else {
+            DROP_CHILD_GRACE
+        };
+        let _ = tokio::time::timeout(grace, child.wait()).await;
+        drop(child);
+    }
+}
+
 impl Drop for AcpConnection {
     fn drop(&mut self) {
         if self.closing.swap(true, Ordering::AcqRel) {
             return;
         }
-        // Dropping a live source connection detaches. The child is reaped by
-        // `kill_on_drop`, so no orphan keeps talking ACP after the Hub lets go.
-        //
-        // Outstanding requests fail immediately, but the write side stays open
-        // for one last best-effort settlement: an agent blocked on
-        // `session/request_permission` must not be abandoned mid-prompt.
+        // Safety net for unawaited drops: move the child handle into a
+        // shutdown task so `kill_on_drop` does not send `SIGKILL` before
+        // pending `session/request_permission` cancellations are flushed.
         self.rpc.fail_pending();
         let state = Arc::clone(&self.state);
         let rpc = Arc::clone(&self.rpc);
+        let child = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                for resolution in state.approvals.drain_all() {
-                    let _ = rpc
-                        .respond(&resolution.upstream_id, resolution.outcome.to_wire())
-                        .await;
-                }
-                rpc.close();
+                shutdown_parts(&state, &rpc, child).await;
             });
         } else {
             state.approvals.clear();
             rpc.close();
+            drop(child);
         }
     }
 }
@@ -593,16 +642,19 @@ impl AcpConnection {
         content: &[ToolCallContent],
         raw_input: Option<&Value>,
     ) {
-        let (activity, publish) = {
+        let (activity, publish, flushed_row) = {
             let mut sessions = self.state.sessions.lock().await;
             let Some(meta) = sessions.get_mut(session_id) else {
                 return;
             };
             let loading = meta.loading;
-            if loading {
+            let flushed_row = if loading {
                 flush_replay_user(meta, session_id, &self.state.history);
                 flush_replay_assistant(meta, session_id, &self.state.history);
-            }
+                None
+            } else {
+                flush_live_assistant(meta, session_id, &self.state.history)
+            };
             let mut activity =
                 meta.tool_cards
                     .get(call_id)
@@ -639,8 +691,16 @@ impl AcpConnection {
             }
             meta.tool_cards
                 .insert(call_id.to_string(), activity.clone());
-            (activity, !loading)
+            (activity, !loading, flushed_row)
         };
+        if let Some(row) = flushed_row {
+            self.publish(SourceEvent::HistoryBatch {
+                session: NativeSessionId(session_id.to_string()),
+                from: None,
+                messages: vec![row.message],
+                cursor: row.cursor,
+            });
+        }
         self.publish_tool(session_id, call_id, activity, publish);
     }
 
@@ -731,22 +791,32 @@ impl AcpConnection {
         if session_id.is_empty() {
             return Err(AdapterError::Rejected(RejectCode::NotFound));
         }
-        self.ensure_meta(session_id).await;
-        let load_lock = {
+        let (load_lock, provisional) = {
             let mut sessions = self.state.sessions.lock().await;
-            let meta = sessions
-                .get_mut(session_id)
-                .ok_or(AdapterError::Rejected(RejectCode::NotFound))?;
-            if meta.loaded
-                && (!self.state.capabilities.load_session
-                    || self.state.history.has_session(session_id))
-            {
-                return Ok(());
+            if let Some(meta) = sessions.get_mut(session_id) {
+                if meta.loaded
+                    && (!self.state.capabilities.load_session
+                        || self.state.history.has_session(session_id))
+                {
+                    return Ok(());
+                }
+                if meta.loaded && !self.state.history.has_session(session_id) {
+                    meta.loaded = false;
+                }
+                (meta.load_lock.clone(), false)
+            } else {
+                if !self.state.capabilities.load_session {
+                    // Without `loadSession`, never insert a phantom entry into
+                    // `state.sessions`; callers that require an existing
+                    // session (`read_history`, `read_state`, `send`) check
+                    // membership explicitly.
+                    return Ok(());
+                }
+                let meta = SessionMeta::new(session_id);
+                let lock = meta.load_lock.clone();
+                sessions.insert(session_id.to_string(), meta);
+                (lock, true)
             }
-            if meta.loaded && !self.state.history.has_session(session_id) {
-                meta.loaded = false;
-            }
-            meta.load_lock.clone()
         };
         if !self.state.capabilities.load_session {
             // The agent cannot replay a persisted session. The local window is
@@ -770,6 +840,7 @@ impl AcpConnection {
             meta.loaded = false;
             meta.loading = true;
             meta.blocks.clear();
+            meta.block_offset = 0;
             meta.tool_cards.clear();
             meta.replay_user_text = None;
             meta.replay_blocks.clear();
@@ -787,11 +858,12 @@ impl AcpConnection {
         let mut cancel_guard = LoadCancelGuard {
             state: Arc::clone(&self.state),
             session_id: session_id.to_string(),
+            provisional,
             armed: true,
         };
         let Some(cwd) = cwd else {
             cancel_guard.armed = false;
-            self.clear_loading(session_id).await;
+            self.clear_loading(session_id, provisional).await;
             return Err(AdapterError::AttachmentRejected(
                 "no working directory is available to load this ACP session".into(),
             ));
@@ -830,17 +902,23 @@ impl AcpConnection {
             }
             Ok(Err(error)) => {
                 cancel_guard.armed = false;
-                self.clear_loading(session_id).await;
                 if protocol::is_authentication_error(
                     error.code,
                     &error.message,
                     error.data.as_ref(),
                 ) {
+                    self.clear_loading(session_id, provisional).await;
                     return Err(AdapterError::Unauthorized);
                 }
                 if error.code == protocol::METHOD_NOT_FOUND {
+                    if provisional {
+                        self.clear_loading(session_id, true).await;
+                        return Err(AdapterError::Rejected(RejectCode::NotFound));
+                    }
                     // `session/load` is not implemented after all: fall back to
-                    // the local window instead of failing every later read.
+                    // the local window for a known session instead of failing
+                    // every later read.
+                    self.clear_loading(session_id, false).await;
                     let mut sessions = self.state.sessions.lock().await;
                     if let Some(meta) = sessions.get_mut(session_id) {
                         meta.loaded = true;
@@ -848,26 +926,21 @@ impl AcpConnection {
                     self.state.history.touch_session(session_id);
                     return Ok(());
                 }
+                self.clear_loading(session_id, provisional).await;
                 Err(AdapterError::Protocol(error.message))
             }
             Err(failure) => {
                 cancel_guard.armed = false;
-                self.clear_loading(session_id).await;
+                self.clear_loading(session_id, provisional).await;
                 Err(failure_with_tail(&failure, &self.state.stderr))
             }
         }
     }
 
-    async fn clear_loading(&self, session_id: &str) {
+    async fn clear_loading(&self, session_id: &str, remove_if_provisional: bool) {
         {
             let mut sessions = self.state.sessions.lock().await;
-            if let Some(meta) = sessions.get_mut(session_id) {
-                meta.loading = false;
-                meta.blocks.clear();
-                meta.tool_cards.clear();
-                meta.replay_user_text = None;
-                meta.replay_blocks.clear();
-            }
+            clear_loading_locked(&mut sessions, session_id, remove_if_provisional);
         }
         self.state.history.clear_session(session_id);
     }
@@ -906,7 +979,7 @@ impl AcpConnection {
         let session_id = session.0.clone();
         self.ensure_session_loaded(&session_id).await?;
         let attempt = format!("acp-turn:{session_id}:{request_id}");
-        {
+        let turn_seq = {
             let mut sessions = self.state.sessions.lock().await;
             let meta = sessions
                 .get_mut(&session_id)
@@ -919,12 +992,22 @@ impl AcpConnection {
             }
             meta.running = true;
             meta.cancelling = false;
+            meta.turn_seq = meta.turn_seq.wrapping_add(1);
             meta.blocks.clear();
+            meta.block_offset = 0;
             meta.tool_cards.clear();
             meta.turn = Some(attempt.clone());
             meta.attempt = Some(attempt.clone());
             meta.updated_at_unix_ms = now_unix_ms();
-        }
+            meta.turn_seq
+        };
+        let mut cancel_guard = SendCancelGuard {
+            state: Arc::clone(&self.state),
+            session_id: session_id.clone(),
+            attempt: attempt.clone(),
+            turn_seq,
+            armed: true,
+        };
 
         // Hold the FIFO dispatch loop behind a short gate while `run_prompt`
         // flushes the `session/prompt` frame and `send()` commits the user row
@@ -952,6 +1035,7 @@ impl AcpConnection {
                 rpc,
                 session_for_task,
                 attempt_for_task,
+                turn_seq,
                 text_for_task,
                 write_ack_tx,
                 ready_rx,
@@ -963,30 +1047,43 @@ impl AcpConnection {
             Ok(Ok(())) => {}
             Ok(Err(failure)) => {
                 drop(gate_tx);
-                let mut sessions = self.state.sessions.lock().await;
-                if let Some(meta) = sessions.get_mut(&session_id) {
-                    meta.running = false;
-                    meta.cancelling = false;
-                    meta.turn = None;
-                    meta.attempt = None;
+                {
+                    let mut sessions = self.state.sessions.lock().await;
+                    if let Some(meta) = sessions.get_mut(&session_id) {
+                        if meta.attempt.as_deref() == Some(attempt.as_str()) {
+                            meta.reset_turn();
+                        }
+                    }
                 }
+                cancel_guard.armed = false;
                 return Err(failure_with_tail(&failure, &self.state.stderr));
             }
             Err(_) => {
                 drop(gate_tx);
-                let mut sessions = self.state.sessions.lock().await;
-                if let Some(meta) = sessions.get_mut(&session_id) {
-                    meta.running = false;
-                    meta.cancelling = false;
-                    meta.turn = None;
-                    meta.attempt = None;
+                {
+                    let mut sessions = self.state.sessions.lock().await;
+                    if let Some(meta) = sessions.get_mut(&session_id) {
+                        if meta.attempt.as_deref() == Some(attempt.as_str()) {
+                            meta.reset_turn();
+                        }
+                    }
                 }
+                cancel_guard.armed = false;
                 return Err(AdapterError::Transport(
                     "the ACP agent connection closed before sending the prompt".into(),
                 ));
             }
         }
 
+        let summary = {
+            let mut sessions = self.state.sessions.lock().await;
+            sessions.get_mut(&session_id).map(|meta| {
+                if meta.title.trim().is_empty() {
+                    meta.title = fallback_session_title(&text);
+                }
+                self.summarize(meta)
+            })
+        };
         let row = self.state.history.append(
             &session_id,
             HistoryMessage {
@@ -999,14 +1096,6 @@ impl AcpConnection {
                 blocks: vec![HistoryBlock::Text { text: text.clone() }],
             },
         );
-        {
-            let mut sessions = self.state.sessions.lock().await;
-            if let Some(meta) = sessions.get_mut(&session_id) {
-                if meta.title.trim().is_empty() {
-                    meta.title = fallback_session_title(&text);
-                }
-            }
-        }
         self.state.history.set_running(&session_id, true);
         self.publish(SourceEvent::HistoryBatch {
             session: session.clone(),
@@ -1030,7 +1119,10 @@ impl AcpConnection {
             session: session.clone(),
             running: true,
         });
-        self.publish_summary(&session_id).await;
+        if let Some(summary) = summary {
+            self.publish(SourceEvent::SessionUpserted(summary));
+        }
+        cancel_guard.armed = false;
         let _ = gate_tx.send(());
         let _ = ready_tx.send(());
 
@@ -1340,6 +1432,19 @@ impl whalerein_hub::AgentConnection for AcpConnection {
         !self.is_closed()
     }
 
+    async fn shutdown(&self) {
+        if self.closing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.rpc.fail_pending();
+        let child = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        shutdown_parts(&self.state, &self.rpc, child).await;
+    }
+
     async fn list_sessions(
         &self,
         cursor: Option<String>,
@@ -1480,6 +1585,12 @@ impl whalerein_hub::AgentConnection for AcpConnection {
         max_bytes: usize,
     ) -> Result<HistoryPage, AdapterError> {
         self.ensure_session_loaded(&session.0).await?;
+        {
+            let sessions = self.state.sessions.lock().await;
+            if !sessions.contains_key(&session.0) {
+                return Err(AdapterError::Rejected(RejectCode::NotFound));
+            }
+        }
         self.state.history.read_budgeted(
             &session.0,
             cursor.as_ref(),
@@ -1490,46 +1601,45 @@ impl whalerein_hub::AgentConnection for AcpConnection {
     }
 
     async fn read_state(&self, session: &NativeSessionId) -> Result<RuntimeState, AdapterError> {
-        if !session.0.is_empty() && !whalerein_hub::AgentConnection::is_closed(self) {
-            let needs_load = {
-                let sessions = self.state.sessions.lock().await;
-                sessions.get(&session.0).is_none_or(|meta| !meta.loaded)
-            };
-            if needs_load {
-                let _ = self.ensure_session_loaded(&session.0).await;
-            }
+        if whalerein_hub::AgentConnection::is_closed(self) {
+            return Err(AdapterError::Transport(
+                "the ACP agent connection is closed".into(),
+            ));
         }
-        if !session.0.is_empty() {
-            self.ensure_meta(&session.0).await;
+        if session.0.is_empty() {
+            return Err(AdapterError::Rejected(RejectCode::NotFound));
         }
+        self.ensure_session_loaded(&session.0).await?;
         let sessions = self.state.sessions.lock().await;
-        let meta = sessions.get(&session.0);
-        let choice = meta.and_then(|meta| {
-            meta.selected_model
-                .as_ref()
-                .map(|model| whalerein_hub::types::ModelChoice {
-                    provider: self.state.profile.clone(),
-                    model: model.clone(),
-                    effort: meta.selected_effort.clone(),
-                })
-        });
+        let meta = sessions
+            .get(&session.0)
+            .ok_or(AdapterError::Rejected(RejectCode::NotFound))?;
+        let choice = meta
+            .selected_model
+            .as_ref()
+            .map(|model| whalerein_hub::types::ModelChoice {
+                provider: self.state.profile.clone(),
+                model: model.clone(),
+                effort: meta.selected_effort.clone(),
+            });
         Ok(RuntimeState {
             session: session.clone(),
-            phase: match meta {
-                Some(meta) if meta.cancelling => "cancelling".into(),
-                Some(meta) if meta.running => "running".into(),
-                _ => "idle".into(),
+            phase: if meta.cancelling {
+                "cancelling".into()
+            } else if meta.running {
+                "running".into()
+            } else {
+                "idle".into()
             },
-            turn: meta.and_then(|meta| meta.turn.clone()).map(NativeTurnId),
+            turn: meta.turn.clone().map(NativeTurnId),
             // The Hub projects a bare selection as `provider/model`; qualify it
             // with the profile so the fallback projection matches the catalog's
             // provider instead of reporting an empty one.
-            selected_model: meta.and_then(|meta| {
-                meta.selected_model
-                    .as_ref()
-                    .map(|model| format!("{}/{model}", self.state.profile))
-            }),
-            selected_effort: meta.and_then(|meta| meta.selected_effort.clone()),
+            selected_model: meta
+                .selected_model
+                .as_ref()
+                .map(|model| format!("{}/{model}", self.state.profile)),
+            selected_effort: meta.selected_effort.clone(),
             model_read: choice.map(|choice| whalerein_hub::types::SessionModel {
                 pending: Some(choice.clone()),
                 last_used: None,
@@ -1898,37 +2008,47 @@ struct TurnOutcome {
 /// Sealing must observe every `session/update` that arrived before the prompt
 /// response, so it cannot run on this task: the settlement is posted onto the
 /// connection's FIFO dispatch queue and runs after those frames.
+#[allow(clippy::too_many_arguments)]
 async fn run_prompt(
     state: Arc<State>,
     rpc: Arc<RpcClient>,
     session_id: String,
     attempt: String,
+    turn_seq: u64,
     text: String,
     write_ack: tokio::sync::oneshot::Sender<Result<(), RpcFailure>>,
-    ready: tokio::sync::oneshot::Receiver<()>,
+    mut ready: tokio::sync::oneshot::Receiver<()>,
 ) {
     let params = protocol::prompt_params(&session_id, &[PromptBlock::text(text)]);
-    let reply = rpc
-        .request_with_write_ack(
+    let mut is_ready = false;
+    let reply = {
+        let mut prompt_fut = Box::pin(rpc.request_with_write_ack(
             method::SESSION_PROMPT,
             params,
             state.prompt_timeout,
             write_ack,
-        )
-        .await;
-    if ready.await.is_err() {
-        // `send()` rolled back or was cancelled before committing; ensure the
-        // session is never left stuck in `running`.
-        let mut sessions = state.sessions.lock().await;
-        if let Some(meta) = sessions.get_mut(&session_id) {
-            if meta.attempt.as_deref() == Some(attempt.as_str()) {
-                meta.running = false;
-                meta.cancelling = false;
-                meta.turn = None;
-                meta.attempt = None;
+        ));
+        loop {
+            tokio::select! {
+                reply = &mut prompt_fut => break reply,
+                ready_res = &mut ready, if !is_ready => {
+                    match ready_res {
+                        Ok(()) => {
+                            is_ready = true;
+                        }
+                        Err(_) => {
+                            // `send()` rolled back or was cancelled before committing.
+                            drop(prompt_fut);
+                            cleanup_cancelled_send(&state, &rpc, &session_id, &attempt, turn_seq, true).await;
+                            return;
+                        }
+                    }
+                }
             }
         }
-        state.history.set_running(&session_id, false);
+    };
+    if !is_ready && ready.await.is_err() {
+        cleanup_cancelled_send(&state, &rpc, &session_id, &attempt, turn_seq, reply.is_ok()).await;
         return;
     }
     let mut outcome = TurnOutcome {
@@ -2021,11 +2141,7 @@ async fn seal_turn(
             })
             .collect();
         let cancelled = meta.cancelling;
-        meta.running = false;
-        meta.cancelling = false;
-        meta.turn = None;
-        meta.attempt = None;
-        meta.tool_cards.clear();
+        meta.reset_turn();
         meta.updated_at_unix_ms = now_unix_ms();
         // A cancelled turn is never a committed turn, even when the agent's
         // partial output arrived first.
@@ -2423,7 +2539,9 @@ fn flush_live_assistant(
     if meta.blocks.is_empty() {
         return None;
     }
-    let blocks: Vec<HistoryBlock> = std::mem::take(&mut meta.blocks)
+    let flushed = std::mem::take(&mut meta.blocks);
+    meta.block_offset = meta.block_offset.saturating_add(flushed.len());
+    let blocks: Vec<HistoryBlock> = flushed
         .into_iter()
         .map(|block| match block.kind {
             LiveBlockKind::Text => HistoryBlock::Text { text: block.text },
@@ -2452,11 +2570,129 @@ fn flush_live_assistant(
     ))
 }
 
+/// Resets turn state, notifies `session/cancel` when appropriate, and drains
+/// pending approvals if `send()` was cancelled before committing.
+async fn cleanup_cancelled_send(
+    state: &Arc<State>,
+    rpc: &Arc<RpcClient>,
+    session_id: &str,
+    attempt: &str,
+    turn_seq: u64,
+    notify_cancel: bool,
+) {
+    let owns_session = {
+        let mut sessions = state.sessions.lock().await;
+        match sessions.get_mut(session_id) {
+            Some(meta) if meta.turn_seq == turn_seq => {
+                if meta.attempt.as_deref() == Some(attempt) {
+                    meta.reset_turn();
+                }
+                true
+            }
+            _ => false,
+        }
+    };
+    if !owns_session {
+        return;
+    }
+    state.history.set_running(session_id, false);
+    if notify_cancel && rpc.is_alive() {
+        let _ = rpc
+            .notify(method::SESSION_CANCEL, protocol::cancel_params(session_id))
+            .await;
+    }
+    let pending = state
+        .approvals
+        .drain_session(&NativeSessionId(session_id.to_string()));
+    if !pending.is_empty() {
+        for resolution in pending {
+            let _ = rpc
+                .respond(&resolution.upstream_id, resolution.outcome.to_wire())
+                .await;
+            let _ = state.events.send(SourceEvent::ApprovalResolved {
+                native_id: resolution.native_id,
+            });
+        }
+        let _ = state.activity.send(ActivityEvent::AttentionChanged {
+            session: NativeSessionId(session_id.to_string()),
+        });
+    }
+}
+
+/// Resets turn state immediately if a `send()` future is cancelled before
+/// committing `ready_tx`.
+struct SendCancelGuard {
+    state: Arc<State>,
+    session_id: String,
+    attempt: String,
+    turn_seq: u64,
+    armed: bool,
+}
+
+impl Drop for SendCancelGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut sessions) = self.state.sessions.try_lock() {
+            if let Some(meta) = sessions.get_mut(&self.session_id) {
+                if meta.turn_seq == self.turn_seq
+                    && meta.attempt.as_deref() == Some(self.attempt.as_str())
+                {
+                    meta.reset_turn();
+                    self.state.history.set_running(&self.session_id, false);
+                }
+            }
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let state = Arc::clone(&self.state);
+            let session_id = self.session_id.clone();
+            let attempt = self.attempt.clone();
+            let turn_seq = self.turn_seq;
+            handle.spawn(async move {
+                let mut sessions = state.sessions.lock().await;
+                if let Some(meta) = sessions.get_mut(&session_id) {
+                    if meta.turn_seq == turn_seq
+                        && meta.attempt.as_deref() == Some(attempt.as_str())
+                    {
+                        meta.reset_turn();
+                        state.history.set_running(&session_id, false);
+                    }
+                }
+            });
+        }
+    }
+}
+
+fn clear_loading_locked(
+    sessions: &mut HashMap<String, SessionMeta>,
+    session_id: &str,
+    provisional: bool,
+) {
+    if provisional {
+        let can_remove = sessions
+            .get(session_id)
+            .is_some_and(|meta| !meta.loaded && !meta.created_here && !meta.running);
+        if can_remove {
+            sessions.remove(session_id);
+        }
+    } else if let Some(meta) = sessions.get_mut(session_id) {
+        meta.loading = false;
+        meta.blocks.clear();
+        meta.block_offset = 0;
+        meta.tool_cards.clear();
+        meta.replay_user_text = None;
+        meta.replay_blocks.clear();
+    }
+}
+
 /// Resets `meta.loading` and clears partial replay buffers if an
 /// `ensure_session_loaded` future is cancelled mid-RPC.
 struct LoadCancelGuard {
     state: Arc<State>,
     session_id: String,
+    provisional: bool,
     armed: bool,
 }
 
@@ -2467,27 +2703,16 @@ impl Drop for LoadCancelGuard {
         }
         self.state.history.clear_session(&self.session_id);
         if let Ok(mut sessions) = self.state.sessions.try_lock() {
-            if let Some(meta) = sessions.get_mut(&self.session_id) {
-                meta.loading = false;
-                meta.blocks.clear();
-                meta.tool_cards.clear();
-                meta.replay_user_text = None;
-                meta.replay_blocks.clear();
-            }
+            clear_loading_locked(&mut sessions, &self.session_id, self.provisional);
             return;
         }
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let state = Arc::clone(&self.state);
             let session_id = self.session_id.clone();
+            let provisional = self.provisional;
             handle.spawn(async move {
                 let mut sessions = state.sessions.lock().await;
-                if let Some(meta) = sessions.get_mut(&session_id) {
-                    meta.loading = false;
-                    meta.blocks.clear();
-                    meta.tool_cards.clear();
-                    meta.replay_user_text = None;
-                    meta.replay_blocks.clear();
-                }
+                clear_loading_locked(&mut sessions, &session_id, provisional);
             });
         }
     }

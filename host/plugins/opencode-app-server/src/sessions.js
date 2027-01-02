@@ -476,6 +476,7 @@ export function createSessions({
   async function watch(params = {}, transportClient) {
     const sessionId = sessionIdOf(params)
     const fromSeq = optionalInteger(params, 'from_seq', { min: 0, max: MAX_SAFE })
+    if (transportClient?.signal?.aborted) throw rpcError(ERROR.UNAVAILABLE, 'client disconnected')
     // Snapshot messages, register the watch, and emit its opening batch in one
     // per-session event-queue task. No message/turn event can be marked
     // emitted or broadcast between the snapshot and registration, and no
@@ -485,6 +486,7 @@ export function createSessions({
     // watch right after its opening batch.
     const result = await enqueueSession(sessionId, async () => {
       const entries = await syncMessages(sessionId)
+      if (transportClient?.signal?.aborted) throw rpcError(ERROR.UNAVAILABLE, 'client disconnected')
       const baseline = entries.length
       const entry = watches.open(transportClient, {
         session_id: sessionId,
@@ -710,9 +712,10 @@ export function createSessions({
     const previous = sessionQueues.get(sessionId) ?? Promise.resolve()
     const next = previous.catch(() => {}).then(task)
     sessionQueues.set(sessionId, next)
-    void next.finally(() => {
+    const release = () => {
       if (sessionQueues.get(sessionId) === next) sessionQueues.delete(sessionId)
-    })
+    }
+    void next.then(release, release)
     return next
   }
 

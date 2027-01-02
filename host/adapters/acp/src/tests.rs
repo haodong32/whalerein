@@ -1054,6 +1054,98 @@ mod history_tests {
             HistoryBlock::Text { ref text } if text.len() <= MAX_MESSAGE_TEXT_BYTES + 16
         ));
     }
+
+    #[test]
+    fn bug3_forward_read_budgeted_enforces_byte_budget() {
+        let store = HistoryStore::new();
+        for index in 0..10 {
+            store.append("s", message(&format!("{index}:{}", "x".repeat(4096))));
+        }
+        let max_bytes = 10_000;
+        let budget = (max_bytes / 5) * 4;
+
+        // Forward catch-up via `seq:0` must respect the 4/5 byte budget while
+        // still making progress (at least 1 row even if one row > budget).
+        let page = store
+            .read_budgeted("s", Some(&seq_cursor(0)), None, 100, max_bytes)
+            .expect("forward budgeted page");
+        assert!(
+            page.messages.len() < 10,
+            "forward catch-up must not ignore max_bytes and return all 10 messages (got {})",
+            page.messages.len()
+        );
+        assert!(
+            !page.complete,
+            "truncated forward page must not be complete"
+        );
+        assert!(
+            page.next_cursor.is_some(),
+            "truncated forward page must return a continuation cursor"
+        );
+
+        // Also test multi-row fit within budget (~2.2 KiB serialized each) via
+        // both `seq:0` and `history-start`.
+        let store2 = HistoryStore::new();
+        for index in 0..10 {
+            store2.append("s2", message(&format!("{index}:{}", "y".repeat(1024))));
+        }
+        for cursor in [seq_cursor(0), HistoryCursor("history-start".into())] {
+            let page = store2
+                .read_budgeted("s2", Some(&cursor), None, 100, max_bytes)
+                .expect("forward budgeted page");
+            let total_bytes: usize = page
+                .messages
+                .iter()
+                .map(|m| serde_json::to_vec(m).unwrap().len())
+                .sum();
+            assert!(
+                total_bytes <= budget,
+                "forward page bytes {total_bytes} exceeded 4/5 budget {budget} for cursor {}",
+                cursor.0
+            );
+            assert!(!page.messages.is_empty() && page.messages.len() < 10);
+            assert!(!page.complete);
+            assert!(page.next_cursor.is_some());
+        }
+
+        // Adjacent boundaries: single row > budget still makes progress;
+        // limit=0 clamps to 1; full forward catch-up loop visits all 10 rows
+        // with no duplicates or gaps.
+        let one_over = store
+            .read_budgeted("s", Some(&seq_cursor(0)), None, 0, 100)
+            .expect("single oversized row");
+        assert_eq!(one_over.messages.len(), 1);
+        assert!(!one_over.complete);
+        assert_eq!(one_over.next_cursor, Some(seq_cursor(1)));
+
+        let mut collected = Vec::new();
+        let mut cursor = Some(seq_cursor(0));
+        loop {
+            let page = store2
+                .read_budgeted("s2", cursor.as_ref(), None, 100, max_bytes)
+                .expect("paged forward catch-up");
+            collected.extend(page.messages.into_iter().map(|m| m.message_id));
+            if page.complete {
+                assert!(page.next_cursor.is_none());
+                break;
+            }
+            cursor = page.next_cursor;
+            assert!(cursor.is_some());
+        }
+        assert_eq!(collected.len(), 10, "must visit all 10 rows across pages");
+        let unique: std::collections::HashSet<_> = collected.iter().collect();
+        assert_eq!(unique.len(), 10, "no duplicate rows across pages");
+
+        // Exact fit boundary: budget == exact serialized size of first 2 rows.
+        let row1_len = serde_json::to_vec(&store2.snapshot("s2")[0]).unwrap().len();
+        let row2_len = serde_json::to_vec(&store2.snapshot("s2")[1]).unwrap().len();
+        let exact_max_bytes = ((row1_len + row2_len) * 5).div_ceil(4);
+        let exact = store2
+            .read_budgeted("s2", Some(&seq_cursor(0)), None, 100, exact_max_bytes)
+            .expect("exact fit");
+        assert_eq!(exact.messages.len(), 2);
+        assert!(!exact.complete);
+    }
 }
 
 mod approval_tests {
@@ -2483,11 +2575,21 @@ mod connection_tests {
         });
         let (connection, _scripted) = connect(init(false, false), handler).await;
         let session = NativeSessionId("s-4".into());
+        // Agent-level ListModels with no loaded session returns Unsupported;
+        // targeting a non-empty unknown session returns NotFound.
         let error = connection
-            .models(&session)
+            .models(&NativeSessionId(String::new()))
             .await
             .expect_err("no models yet");
         assert!(matches!(error, AdapterError::Unsupported), "got {error:?}");
+        let not_found = connection
+            .models(&session)
+            .await
+            .expect_err("unknown session must return NotFound");
+        assert!(
+            matches!(not_found, AdapterError::Rejected(RejectCode::NotFound)),
+            "got {not_found:?}"
+        );
 
         connection
             .create_session(CreateRequest {
@@ -2528,11 +2630,25 @@ mod connection_tests {
 
     #[tokio::test]
     async fn set_model_failures_map_to_unsupported_unauthorized_and_protocol() {
-        let unsupported: Handler = Arc::new(|_method: &str, _params: &Value| Script::Error {
-            code: -32601,
-            message: "no set_model".into(),
+        let create_req = || CreateRequest {
+            request_id: "c".into(),
+            preferred_session: None,
+            cwd: None,
+            workspace: None,
+            preset: None,
+        };
+        let unsupported: Handler = Arc::new(|method: &str, _params: &Value| match method {
+            "session/new" => Script::Result(json!({ "sessionId": "s" })),
+            _ => Script::Error {
+                code: -32601,
+                message: "no set_model".into(),
+            },
         });
         let (connection, _scripted) = connect(init(false, false), unsupported).await;
+        connection
+            .create_session(create_req())
+            .await
+            .expect("create");
         assert!(matches!(
             connection
                 .execute(NativeCommand::SetModel {
@@ -2544,7 +2660,18 @@ mod connection_tests {
             Err(AdapterError::Unsupported)
         ));
 
-        let (connection, _scripted) = connect(init(false, false), always(-32000, "login")).await;
+        let unauthorized: Handler = Arc::new(|method: &str, _params: &Value| match method {
+            "session/new" => Script::Result(json!({ "sessionId": "s" })),
+            _ => Script::Error {
+                code: -32000,
+                message: "login".into(),
+            },
+        });
+        let (connection, _scripted) = connect(init(false, false), unauthorized).await;
+        connection
+            .create_session(create_req())
+            .await
+            .expect("create");
         assert!(matches!(
             connection
                 .execute(NativeCommand::SetModel {
@@ -2556,7 +2683,18 @@ mod connection_tests {
             Err(AdapterError::Unauthorized)
         ));
 
-        let (connection, _scripted) = connect(init(false, false), always(-32603, "boom")).await;
+        let protocol_err: Handler = Arc::new(|method: &str, _params: &Value| match method {
+            "session/new" => Script::Result(json!({ "sessionId": "s" })),
+            _ => Script::Error {
+                code: -32603,
+                message: "boom".into(),
+            },
+        });
+        let (connection, _scripted) = connect(init(false, false), protocol_err).await;
+        connection
+            .create_session(create_req())
+            .await
+            .expect("create");
         assert!(matches!(
             connection
                 .execute(NativeCommand::SetModel {
@@ -3972,6 +4110,967 @@ mod connection_tests {
             connection.read_state(&session).await.expect("state").phase,
             "cancelling"
         );
+    }
+
+    #[tokio::test]
+    async fn bug1_post_tool_live_deltas_must_not_reuse_block_id() {
+        let handler: Handler = Arc::new(|method: &str, _params: &Value| match method {
+            "session/new" => Script::Result(json!({ "sessionId": "s-b1a" })),
+            "session/prompt" => Script::Notify(vec![
+                (
+                    "session/update".into(),
+                    json!({
+                        "sessionId": "s-b1a",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": "before tool" }
+                        }
+                    }),
+                ),
+                (
+                    "session/update".into(),
+                    json!({
+                        "sessionId": "s-b1a",
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "call-b1a",
+                            "title": "Read file",
+                            "status": "completed"
+                        }
+                    }),
+                ),
+                (
+                    "session/update".into(),
+                    json!({
+                        "sessionId": "s-b1a",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": "after tool" }
+                        }
+                    }),
+                ),
+            ]),
+            _ => Script::Result(json!({})),
+        });
+        let (connection, _scripted) = connect(init(false, false), handler).await;
+        let session = NativeSessionId("s-b1a".into());
+        connection
+            .create_session(CreateRequest {
+                request_id: "c".into(),
+                preferred_session: None,
+                cwd: None,
+                workspace: None,
+                preset: None,
+            })
+            .await
+            .expect("create");
+        let mut watch = connection
+            .watch(
+                &session,
+                Interests {
+                    conversation: true,
+                    questions: false,
+                    approvals: false,
+                },
+            )
+            .await
+            .expect("watch");
+        connection
+            .execute(NativeCommand::Send {
+                request_id: "r-1".into(),
+                session: session.clone(),
+                input: TurnInput::Text("run tool".into()),
+            })
+            .await
+            .expect("send");
+
+        let mut deltas = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline - tokio::time::Instant::now();
+            let Ok(Some(event)) = tokio::time::timeout(remaining, watch.events.recv()).await else {
+                break;
+            };
+            match event {
+                SourceEvent::Live {
+                    update: whalerein_hub::types::LiveUpdate::Delta { block_id, text, .. },
+                    ..
+                } => deltas.push((block_id, text)),
+                SourceEvent::RunPhaseChanged { running: false, .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(
+            deltas.len(),
+            2,
+            "expected before and after deltas: {deltas:?}"
+        );
+        assert_eq!(deltas[0].1, "before tool");
+        assert_eq!(deltas[1].1, "after tool");
+        assert_ne!(
+            deltas[0].0, deltas[1].0,
+            "post-tool live delta must not reuse pre-tool block_id ({:?})",
+            deltas
+        );
+    }
+
+    #[tokio::test]
+    async fn bug1_tool_call_update_flushes_pre_tool_assistant_matching_replay() {
+        let live_handler: Handler = Arc::new(|method: &str, _params: &Value| match method {
+            "session/new" => Script::Result(json!({ "sessionId": "s-b1b" })),
+            "session/prompt" => Script::Notify(vec![
+                (
+                    "session/update".into(),
+                    json!({
+                        "sessionId": "s-b1b",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": "before update" }
+                        }
+                    }),
+                ),
+                (
+                    "session/update".into(),
+                    json!({
+                        "sessionId": "s-b1b",
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": "call-u1",
+                            "title": "Search",
+                            "status": "completed"
+                        }
+                    }),
+                ),
+                (
+                    "session/update".into(),
+                    json!({
+                        "sessionId": "s-b1b",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": "after update" }
+                        }
+                    }),
+                ),
+            ]),
+            _ => Script::Result(json!({})),
+        });
+        let (live_conn, _scripted) = connect(init(false, false), live_handler).await;
+        let session = NativeSessionId("s-b1b".into());
+        live_conn
+            .create_session(CreateRequest {
+                request_id: "c".into(),
+                preferred_session: None,
+                cwd: None,
+                workspace: None,
+                preset: None,
+            })
+            .await
+            .expect("create");
+        let mut watch = live_conn
+            .watch(
+                &session,
+                Interests {
+                    conversation: true,
+                    questions: false,
+                    approvals: false,
+                },
+            )
+            .await
+            .expect("watch");
+        live_conn
+            .execute(NativeCommand::Send {
+                request_id: "r-1".into(),
+                session: session.clone(),
+                input: TurnInput::Text("run".into()),
+            })
+            .await
+            .expect("send");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline - tokio::time::Instant::now();
+            let Ok(Some(event)) = tokio::time::timeout(remaining, watch.events.recv()).await else {
+                break;
+            };
+            if matches!(event, SourceEvent::RunPhaseChanged { running: false, .. }) {
+                break;
+            }
+        }
+        let live_history = live_conn
+            .read_history(&session, None, 100)
+            .await
+            .expect("live history");
+
+        let replay_handler: Handler = Arc::new(|method: &str, _params: &Value| match method {
+            "session/load" => Script::Notify(vec![
+                (
+                    "session/update".into(),
+                    json!({
+                        "sessionId": "s-b1b",
+                        "update": {
+                            "sessionUpdate": "user_message_chunk",
+                            "content": { "type": "text", "text": "run" }
+                        }
+                    }),
+                ),
+                (
+                    "session/update".into(),
+                    json!({
+                        "sessionId": "s-b1b",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": "before update" }
+                        }
+                    }),
+                ),
+                (
+                    "session/update".into(),
+                    json!({
+                        "sessionId": "s-b1b",
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": "call-u1",
+                            "title": "Search",
+                            "status": "completed"
+                        }
+                    }),
+                ),
+                (
+                    "session/update".into(),
+                    json!({
+                        "sessionId": "s-b1b",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": "after update" }
+                        }
+                    }),
+                ),
+            ]),
+            _ => Script::Result(json!({})),
+        });
+        let (replay_conn, _scripted) = connect(init(true, false), replay_handler).await;
+        let replay_history = replay_conn
+            .read_history(&session, None, 100)
+            .await
+            .expect("replay history");
+
+        let live_roles: Vec<&str> = live_history
+            .messages
+            .iter()
+            .map(|m| m.role.as_str())
+            .collect();
+        let replay_roles: Vec<&str> = replay_history
+            .messages
+            .iter()
+            .map(|m| m.role.as_str())
+            .collect();
+        assert_eq!(live_roles, replay_roles, "live and replay roles diverged");
+        assert_eq!(live_roles, vec!["user", "assistant", "tool", "assistant"]);
+        let live_ids: Vec<&str> = live_history
+            .messages
+            .iter()
+            .map(|m| m.message_id.as_str())
+            .collect();
+        let replay_ids: Vec<&str> = replay_history
+            .messages
+            .iter()
+            .map(|m| m.message_id.as_str())
+            .collect();
+        assert_eq!(live_ids, replay_ids, "live and replay message ids diverged");
+    }
+
+    #[tokio::test]
+    async fn bug2_unknown_session_when_load_unsupported_is_rejected_without_phantom_entry() {
+        let handler: Handler = Arc::new(|_method: &str, _params: &Value| Script::Result(json!({})));
+        let (connection, _scripted) = connect(init(false, false), handler).await;
+        let err = connection
+            .read_history(&NativeSessionId("ghost".into()), None, 10)
+            .await
+            .expect_err("unknown session must be rejected when loadSession is unsupported");
+        assert!(
+            matches!(err, AdapterError::Rejected(RejectCode::NotFound)),
+            "expected NotFound, got {err:?}"
+        );
+        let list = connection.list_sessions(None).await.expect("list");
+        assert!(
+            !list.sessions.iter().any(|s| s.native_id.0 == "ghost"),
+            "rejected unknown session must not appear in list_sessions: {:?}",
+            list.sessions
+        );
+    }
+
+    #[tokio::test]
+    async fn bug2_set_model_and_models_reject_unknown_session_when_load_unsupported() {
+        let handler: Handler = Arc::new(|_method: &str, _params: &Value| Script::Result(json!({})));
+        let (connection, scripted) = connect(init(false, false), handler).await;
+        let ghost = NativeSessionId("ghost-model".into());
+
+        let models_err = connection.models(&ghost).await.expect_err(
+            "models() on unknown session must return NotFound when loadSession is unsupported",
+        );
+        assert!(
+            matches!(models_err, AdapterError::Rejected(RejectCode::NotFound)),
+            "expected NotFound from models(), got {models_err:?}"
+        );
+
+        let set_err = connection
+            .execute(NativeCommand::SetModel {
+                session: ghost.clone(),
+                model: "gemini-2.5-pro".into(),
+                effort: None,
+            })
+            .await
+            .expect_err("set_model() on unknown session must return NotFound when loadSession is unsupported");
+        assert!(
+            matches!(set_err, AdapterError::Rejected(RejectCode::NotFound)),
+            "expected NotFound from set_model(), got {set_err:?}"
+        );
+        assert!(
+            !scripted
+                .journal
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|f| f.get("method").and_then(Value::as_str) == Some("session/set_model")),
+            "set_model() on unknown session must not send session/set_model RPC"
+        );
+    }
+
+    #[tokio::test]
+    async fn bug2_failed_session_load_does_not_leave_phantom_session_in_inventory() {
+        let handler: Handler = Arc::new(|method: &str, _params: &Value| match method {
+            "session/load" => Script::Error {
+                code: -32602,
+                message: "unknown session".into(),
+            },
+            _ => Script::Result(json!({})),
+        });
+        let (connection, _scripted) = connect(init(true, false), handler).await;
+        let err = connection
+            .read_history(&NativeSessionId("ghost".into()), None, 10)
+            .await
+            .expect_err("failed load must return error");
+        assert!(matches!(err, AdapterError::Protocol(_)), "got {err:?}");
+        let list = connection.list_sessions(None).await.expect("list");
+        assert!(
+            !list.sessions.iter().any(|s| s.native_id.0 == "ghost"),
+            "failed session/load must not leave phantom session in list_sessions: {:?}",
+            list.sessions
+        );
+    }
+
+    #[tokio::test]
+    async fn bug2_read_state_propagates_load_errors_and_does_not_insert_phantom() {
+        let handler: Handler = Arc::new(|method: &str, _params: &Value| match method {
+            "session/load" => Script::Error {
+                code: -32000,
+                message: "login required".into(),
+            },
+            _ => Script::Result(json!({})),
+        });
+        let (connection, _scripted) = connect(init(true, false), handler).await;
+        let err = connection
+            .read_state(&NativeSessionId("ghost".into()))
+            .await
+            .expect_err("read_state must propagate Unauthorized instead of returning Ok(idle)");
+        assert!(
+            matches!(err, AdapterError::Unauthorized),
+            "expected Unauthorized, got {err:?}"
+        );
+        let list = connection.list_sessions(None).await.expect("list");
+        assert!(
+            !list.sessions.iter().any(|s| s.native_id.0 == "ghost"),
+            "read_state error must not leave phantom session in list_sessions"
+        );
+        // Empty session id is rejected with NotFound.
+        assert!(matches!(
+            connection.read_state(&NativeSessionId(String::new())).await,
+            Err(AdapterError::Rejected(RejectCode::NotFound))
+        ));
+        // Closed connection returns Transport error instead of Ok(idle).
+        connection.close_for_test();
+        assert!(matches!(
+            connection
+                .read_state(&NativeSessionId("ghost".into()))
+                .await,
+            Err(AdapterError::Transport(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn bug4_cancelled_send_before_commit_clears_running_and_cancels_turn() {
+        struct GatedWriter {
+            out: mpsc::UnboundedSender<Value>,
+            prompt_seen: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release_prompt: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        }
+
+        #[async_trait]
+        impl JsonWriter for GatedWriter {
+            async fn write(&mut self, value: Value) -> Result<(), TransportError> {
+                let is_prompt =
+                    value.get("method").and_then(Value::as_str) == Some("session/prompt");
+                let _ = self.out.send(value);
+                if is_prompt {
+                    if let Some(tx) = self.prompt_seen.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let rx = self.release_prompt.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let (to_hub, from_hub) = mpsc::unbounded_channel::<Value>();
+        let (hub_out, mut hub_out_rx) = mpsc::unbounded_channel::<Value>();
+        let (incoming_tx, incoming_rx) = mpsc::unbounded_channel::<Incoming>();
+        let journal = Arc::new(Mutex::new(Vec::new()));
+        let (prompt_seen_tx, prompt_seen_rx) = tokio::sync::oneshot::channel();
+        let (release_prompt_tx, release_prompt_rx) = tokio::sync::oneshot::channel();
+
+        let rpc = RpcClient::start(
+            Box::new(GatedWriter {
+                out: hub_out,
+                prompt_seen: Mutex::new(Some(prompt_seen_tx)),
+                release_prompt: Mutex::new(Some(release_prompt_rx)),
+            }),
+            Box::new(Feed(from_hub)),
+            incoming_tx.clone(),
+            Duration::from_secs(2),
+        );
+        let init_res = init(false, false);
+        let identity = whalerein_hub::types::InstanceIdentity {
+            product_key: "acp".into(),
+            registration: "registration".into(),
+            incarnation: "incarnation".into(),
+            label: "Antigravity".into(),
+            store: whalerein_hub::types::StoreKind::Isolated,
+        };
+        let connection = AcpConnection::start(
+            identity,
+            capabilities_for(&init_res),
+            init_res,
+            Arc::clone(&rpc),
+            incoming_tx,
+            incoming_rx,
+            None,
+            StderrTail::default(),
+            ConnectionConfig {
+                prompt_timeout: None,
+                ..connection_config()
+            },
+        );
+        let scripted = Scripted {
+            feed: to_hub.clone(),
+            journal: Arc::clone(&journal),
+        };
+        tokio::spawn(async move {
+            while let Some(frame) = hub_out_rx.recv().await {
+                journal.lock().unwrap().push(frame.clone());
+                let Some(method) = frame.get("method").and_then(Value::as_str) else {
+                    continue;
+                };
+                if method == "session/new" {
+                    if let Some(id) = frame.get("id").cloned() {
+                        let _ = to_hub.send(result_frame(id, json!({ "sessionId": "s-b4" })));
+                    }
+                }
+                // `session/prompt` intentionally left pending until cancelled.
+            }
+        });
+
+        let session = NativeSessionId("s-b4".into());
+        connection
+            .create_session(CreateRequest {
+                request_id: "c".into(),
+                preferred_session: None,
+                cwd: None,
+                workspace: None,
+                preset: None,
+            })
+            .await
+            .expect("create");
+        let mut watch = connection
+            .watch(
+                &session,
+                Interests {
+                    conversation: true,
+                    questions: false,
+                    approvals: true,
+                },
+            )
+            .await
+            .expect("watch");
+        // Drain opening HistoryBatch.
+        let _ = watch.events.recv().await;
+
+        // Start `send()` and cancel it as soon as `session/prompt` reaches the writer.
+        {
+            let mut send_fut = Box::pin(connection.execute(NativeCommand::Send {
+                request_id: "r-cancel".into(),
+                session: session.clone(),
+                input: TurnInput::Text("hello".into()),
+            }));
+            tokio::select! {
+                _ = &mut send_fut => panic!("send should not complete before prompt_seen"),
+                _ = prompt_seen_rx => {
+                    // Drop `send_fut` here, simulating caller cancellation before commit.
+                }
+            }
+        }
+        // Let the writer finish flushing `session/prompt`.
+        let _ = release_prompt_tx.send(());
+
+        // `session/cancel` must be sent and `meta.running` must return to idle.
+        assert!(
+            wait_for(&scripted, |frames| {
+                frames
+                    .iter()
+                    .any(|f| f.get("method").and_then(Value::as_str) == Some("session/cancel"))
+            })
+            .await,
+            "cancelling send() after flush must notify session/cancel"
+        );
+        let state = connection.read_state(&session).await.expect("state");
+        assert_eq!(
+            state.phase, "idle",
+            "cancelled send() must not leave session stuck in running"
+        );
+
+        // A subsequent agent chunk must not emit an orphan Live::Delta.
+        scripted.send(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s-b4",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "orphan" }
+                }
+            }
+        }));
+        let maybe_event =
+            tokio::time::timeout(Duration::from_millis(100), watch.events.recv()).await;
+        assert!(
+            !matches!(
+                maybe_event,
+                Ok(Some(SourceEvent::Live {
+                    update: whalerein_hub::types::LiveUpdate::Delta { .. },
+                    ..
+                }))
+            ),
+            "cancelled send() must not emit orphan Live::Delta: {maybe_event:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bug4_stale_cancelled_send_cleanup_does_not_clobber_subsequent_turn() {
+        struct GateFirstPromptWriter {
+            out: mpsc::UnboundedSender<Value>,
+            prompt_seen: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release_prompt: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        }
+
+        #[async_trait]
+        impl JsonWriter for GateFirstPromptWriter {
+            async fn write(&mut self, value: Value) -> Result<(), TransportError> {
+                let is_prompt =
+                    value.get("method").and_then(Value::as_str) == Some("session/prompt");
+                let _ = self.out.send(value);
+                if is_prompt {
+                    let tx = self.prompt_seen.lock().unwrap().take();
+                    if let Some(tx) = tx {
+                        let _ = tx.send(());
+                        let rx = self.release_prompt.lock().unwrap().take();
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let (to_hub, from_hub) = mpsc::unbounded_channel::<Value>();
+        let (hub_out, mut hub_out_rx) = mpsc::unbounded_channel::<Value>();
+        let (incoming_tx, incoming_rx) = mpsc::unbounded_channel::<Incoming>();
+        let journal = Arc::new(Mutex::new(Vec::new()));
+        let (prompt_seen_tx, prompt_seen_rx) = tokio::sync::oneshot::channel();
+        let (release_prompt_tx, release_prompt_rx) = tokio::sync::oneshot::channel();
+
+        let rpc = RpcClient::start(
+            Box::new(GateFirstPromptWriter {
+                out: hub_out,
+                prompt_seen: Mutex::new(Some(prompt_seen_tx)),
+                release_prompt: Mutex::new(Some(release_prompt_rx)),
+            }),
+            Box::new(Feed(from_hub)),
+            incoming_tx.clone(),
+            Duration::from_secs(2),
+        );
+        let init_res = init(false, false);
+        let identity = whalerein_hub::types::InstanceIdentity {
+            product_key: "acp".into(),
+            registration: "registration".into(),
+            incarnation: "incarnation".into(),
+            label: "Antigravity".into(),
+            store: whalerein_hub::types::StoreKind::Isolated,
+        };
+        let connection = AcpConnection::start(
+            identity,
+            capabilities_for(&init_res),
+            init_res,
+            Arc::clone(&rpc),
+            incoming_tx,
+            incoming_rx,
+            None,
+            StderrTail::default(),
+            ConnectionConfig {
+                prompt_timeout: None,
+                ..connection_config()
+            },
+        );
+        let scripted = Scripted {
+            feed: to_hub.clone(),
+            journal: Arc::clone(&journal),
+        };
+        tokio::spawn(async move {
+            while let Some(frame) = hub_out_rx.recv().await {
+                journal.lock().unwrap().push(frame.clone());
+                if frame.get("method").and_then(Value::as_str) == Some("session/new") {
+                    if let Some(id) = frame.get("id").cloned() {
+                        let _ = to_hub.send(result_frame(id, json!({ "sessionId": "s-b4-race" })));
+                    }
+                }
+            }
+        });
+
+        let session = NativeSessionId("s-b4-race".into());
+        connection
+            .create_session(CreateRequest {
+                request_id: "c".into(),
+                preferred_session: None,
+                cwd: None,
+                workspace: None,
+                preset: None,
+            })
+            .await
+            .expect("create");
+
+        // Start attempt 1 and cancel it while its write_ack is blocked in the writer.
+        {
+            let mut send_1 = Box::pin(connection.execute(NativeCommand::Send {
+                request_id: "r-1".into(),
+                session: session.clone(),
+                input: TurnInput::Text("first".into()),
+            }));
+            tokio::select! {
+                _ = &mut send_1 => panic!("send_1 should still be waiting on write_ack"),
+                _ = prompt_seen_rx => {}
+            }
+        }
+        // SendCancelGuard::drop cleared meta.running immediately. Start attempt 2
+        // BEFORE attempt 1's run_prompt wakes up to run cleanup_cancelled_send.
+        let send_2 = connection
+            .execute(NativeCommand::Send {
+                request_id: "r-2".into(),
+                session: session.clone(),
+                input: TurnInput::Text("second".into()),
+            })
+            .await
+            .expect("send_2 must succeed");
+        assert!(matches!(send_2, ExecutionOutcome::Confirmed(_)));
+
+        // Register a pending approval belonging to attempt 2.
+        scripted.send(json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "s-b4-race",
+                "toolCall": { "toolCallId": "call-2", "title": "Edit" },
+                "options": [{ "optionId": "allow", "kind": "allow_once" }]
+            }
+        }));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while connection
+            .approvals(Some(&session))
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "approval never registered"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Now release attempt 1's writer so run_prompt wakes and invokes cleanup_cancelled_send.
+        let _ = release_prompt_tx.send(());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert!(
+            !scripted
+                .journal
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|f| f.get("method").and_then(Value::as_str) == Some("session/cancel")),
+            "stale attempt_1 cleanup must not send session/cancel for active attempt_2"
+        );
+        assert_eq!(
+            connection.approvals(Some(&session)).await.unwrap().len(),
+            1,
+            "stale attempt_1 cleanup must not drain attempt_2's pending approval"
+        );
+        assert_eq!(
+            connection.read_state(&session).await.unwrap().phase,
+            "running",
+            "stale attempt_1 cleanup must not clobber attempt_2's running state"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bug5_drop_flushes_pending_approval_cancellation_before_killing_child() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_file = dir.path().join("perm_reply.txt");
+        let script = r#"printf '{"jsonrpc":"2.0","id":77,"method":"session/request_permission","params":{"sessionId":"s-b5","toolCall":{"toolCallId":"c1","title":"Run"},"options":[{"optionId":"allow","kind":"allow_once"}]}}\n'
+IFS= read -r line && printf '%s\n' "$line" > "$1"
+"#;
+        let transport = crate::transport::spawn_stdio(
+            std::path::Path::new("/bin/sh"),
+            &[
+                "-c".into(),
+                script.into(),
+                "_".into(),
+                out_file.display().to_string(),
+            ],
+            None,
+            &std::collections::BTreeMap::new(),
+        )
+        .await
+        .expect("spawn_stdio");
+        let (incoming_tx, incoming_rx) = mpsc::unbounded_channel::<Incoming>();
+        let rpc = RpcClient::start(
+            transport.parts.writer,
+            transport.parts.reader,
+            incoming_tx.clone(),
+            Duration::from_secs(2),
+        );
+        let init_res = init(false, false);
+        let identity = whalerein_hub::types::InstanceIdentity {
+            product_key: "acp".into(),
+            registration: "registration".into(),
+            incarnation: "incarnation".into(),
+            label: "Antigravity".into(),
+            store: whalerein_hub::types::StoreKind::Isolated,
+        };
+        let connection = AcpConnection::start(
+            identity,
+            capabilities_for(&init_res),
+            init_res,
+            Arc::clone(&rpc),
+            incoming_tx,
+            incoming_rx,
+            Some(transport.child),
+            transport.stderr,
+            connection_config(),
+        );
+
+        // Wait for the child's permission request to be registered.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while connection
+            .approvals(None)
+            .await
+            .expect("approvals")
+            .is_empty()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "permission request never arrived"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        drop(connection);
+
+        // The child must receive the `cancelled` reply before being killed.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+        let mut received = String::new();
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(content) = std::fs::read_to_string(&out_file) {
+                if !content.trim().is_empty() {
+                    received = content;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            received.contains("\"cancelled\""),
+            "child must receive cancelled permission reply before SIGKILL; got {received:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bug5_shutdown_deterministically_flushes_cancellation_and_reaps_child() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_file = dir.path().join("perm_reply.txt");
+        let exit_file = dir.path().join("exited.txt");
+        let script = r#"printf '{"jsonrpc":"2.0","id":78,"method":"session/request_permission","params":{"sessionId":"s-b5-sd","toolCall":{"toolCallId":"c2","title":"Run"},"options":[{"optionId":"allow","kind":"allow_once"}]}}\n'
+IFS= read -r line && printf '%s\n' "$line" > "$1"
+printf 'clean-exit\n' > "$2"
+"#;
+        let transport = crate::transport::spawn_stdio(
+            std::path::Path::new("/bin/sh"),
+            &[
+                "-c".into(),
+                script.into(),
+                "_".into(),
+                out_file.display().to_string(),
+                exit_file.display().to_string(),
+            ],
+            None,
+            &std::collections::BTreeMap::new(),
+        )
+        .await
+        .expect("spawn_stdio");
+        let (incoming_tx, incoming_rx) = mpsc::unbounded_channel::<Incoming>();
+        let rpc = RpcClient::start(
+            transport.parts.writer,
+            transport.parts.reader,
+            incoming_tx.clone(),
+            Duration::from_secs(2),
+        );
+        let init_res = init(false, false);
+        let identity = whalerein_hub::types::InstanceIdentity {
+            product_key: "acp".into(),
+            registration: "registration".into(),
+            incarnation: "incarnation".into(),
+            label: "Antigravity".into(),
+            store: whalerein_hub::types::StoreKind::Isolated,
+        };
+        let connection = AcpConnection::start(
+            identity,
+            capabilities_for(&init_res),
+            init_res,
+            Arc::clone(&rpc),
+            incoming_tx,
+            incoming_rx,
+            Some(transport.child),
+            transport.stderr,
+            connection_config(),
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while connection
+            .approvals(None)
+            .await
+            .expect("approvals")
+            .is_empty()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "permission request never arrived"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Explicit shutdown must deterministically flush cancellation, close RPC,
+        // and reap the child BEFORE returning (no detached-task race or polling).
+        connection.shutdown().await;
+
+        assert!(
+            !rpc.is_alive(),
+            "rpc must already be closed when shutdown().await returns"
+        );
+        let received = std::fs::read_to_string(&out_file).unwrap_or_default();
+        assert!(
+            received.contains("\"cancelled\""),
+            "child must already have received cancelled reply before shutdown().await returns; got {received:?}"
+        );
+        let exited = std::fs::read_to_string(&exit_file).unwrap_or_default();
+        assert_eq!(
+            exited.trim(),
+            "clean-exit",
+            "child must already have exited cleanly before shutdown().await returns"
+        );
+        // Subsequent Drop must be a clean no-op.
+        drop(connection);
+    }
+
+    #[tokio::test]
+    async fn bug5_drop_times_out_wedged_approval_flush_and_closes_rpc() {
+        struct HangingWriter;
+
+        #[async_trait]
+        impl JsonWriter for HangingWriter {
+            async fn write(&mut self, _value: Value) -> Result<(), TransportError> {
+                std::future::pending::<()>().await;
+                Ok(())
+            }
+        }
+
+        let (to_hub, from_hub) = mpsc::unbounded_channel::<Value>();
+        let (incoming_tx, incoming_rx) = mpsc::unbounded_channel::<Incoming>();
+        let rpc = RpcClient::start(
+            Box::new(HangingWriter),
+            Box::new(Feed(from_hub)),
+            incoming_tx.clone(),
+            Duration::from_secs(2),
+        );
+        let init_res = init(false, false);
+        let identity = whalerein_hub::types::InstanceIdentity {
+            product_key: "acp".into(),
+            registration: "registration".into(),
+            incarnation: "incarnation".into(),
+            label: "Antigravity".into(),
+            store: whalerein_hub::types::StoreKind::Isolated,
+        };
+        let connection = AcpConnection::start(
+            identity,
+            capabilities_for(&init_res),
+            init_res,
+            Arc::clone(&rpc),
+            incoming_tx,
+            incoming_rx,
+            None,
+            StderrTail::default(),
+            connection_config(),
+        );
+        let _ = to_hub.send(json!({
+            "jsonrpc": "2.0",
+            "id": 88,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "s-b5-hang",
+                "toolCall": { "toolCallId": "c-hang", "title": "Hang" },
+                "options": [{ "optionId": "allow", "kind": "allow_once" }]
+            }
+        }));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while connection
+            .approvals(None)
+            .await
+            .expect("approvals")
+            .is_empty()
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        drop(connection);
+
+        // Even with a wedged writer, Drop's shutdown task must time out and
+        // close `rpc` instead of hanging forever.
+        tokio::time::timeout(Duration::from_secs(1), rpc.wait_closed())
+            .await
+            .expect("Drop must time out wedged approval flush and call rpc.close()");
     }
 }
 

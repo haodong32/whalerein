@@ -32,19 +32,10 @@ export function createApprovals({ client, arbiter, now = Date.now } = {}) {
   if (!arbiter || typeof arbiter.hold !== 'function') throw new TypeError('OpenCode approvals require the kit arbiter hold API')
   if (!client || typeof client.permissionReply !== 'function') throw new TypeError('OpenCode approvals require the OpenCode client')
   const held = new Map()
+  const inFlight = new Map()
 
-  function reply(nativeId, sessionId, decision) {
-    // The decision is already final; a native reply failure cannot be undone.
-    void client.permissionReply(sessionId, nativeId, decision).catch(() => {})
-  }
-
-  function settle(nativeId, outcome) {
-    const entry = held.get(nativeId)
+  function settle(nativeId) {
     held.delete(nativeId)
-    if (!entry || (entry.locallyAnswered === true && entry.remoteWon !== true)) return
-    if (outcome === 'allowed-always') reply(nativeId, entry.sessionId, 'always')
-    else if (outcome === 'allowed-once') reply(nativeId, entry.sessionId, 'once')
-    else if (outcome === 'rejected') reply(nativeId, entry.sessionId, 'reject')
   }
 
   /**
@@ -66,13 +57,14 @@ export function createApprovals({ client, arbiter, now = Date.now } = {}) {
       return null
     }
     const registered = arbiter.methods['approval.list']({ session_id: approval.session_id })
-      .items.some(item => item.approval_id === approval.approval_id)
+      .items.find(item => item.approval_id === approval.approval_id)
     if (!registered) {
       held.delete(approval.approval_id)
       entry.resolveLocal?.('cancelled')
       return null
     }
-    entry.settled = pending.then(outcome => settle(approval.approval_id, outcome)).catch(() => {
+    entry.item = registered
+    entry.settled = pending.then(() => settle(approval.approval_id)).catch(() => {
       held.delete(approval.approval_id)
     })
     return approval
@@ -95,7 +87,12 @@ export function createApprovals({ client, arbiter, now = Date.now } = {}) {
     }
     const before = new Map()
     for (const [nativeId, entry] of held) {
-      if (entry.sessionId === sessionId && entry.locallyAnswered !== true && entry.remoteWon !== true) {
+      if (
+        entry.sessionId === sessionId
+        && entry.locallyAnswered !== true
+        && entry.remoteWon !== true
+        && !inFlight.has(nativeId)
+      ) {
         before.set(nativeId, entry)
       }
     }
@@ -119,7 +116,11 @@ export function createApprovals({ client, arbiter, now = Date.now } = {}) {
       // The entry must still be the exact one observed before the await: an
       // entry replaced or retired concurrently already has newer state.
       if (held.get(nativeId) !== snapshotEntry) continue
-      if (snapshotEntry.locallyAnswered === true || snapshotEntry.remoteWon === true) continue
+      if (
+        snapshotEntry.locallyAnswered === true
+        || snapshotEntry.remoteWon === true
+        || inFlight.has(nativeId)
+      ) continue
       // Resolve the arbiter locally as a cancellation; the permission is gone
       // natively, so no `permission.reply` is posted.
       snapshotEntry.locallyAnswered = true
@@ -134,12 +135,15 @@ export function createApprovals({ client, arbiter, now = Date.now } = {}) {
 
   /**
    * Resolve a held item from a native `permission.replied` event. Replies sent
-   * by this plugin are ignored because `remoteWon` is already set.
+   * by this plugin are ignored while a remote `decide()` is in flight or after
+   * `remoteWon` is set.
    */
   function replied(payload) {
     const nativeId = typeof payload?.requestID === 'string' ? payload.requestID : ''
     const entry = held.get(nativeId)
-    if (!entry || entry.locallyAnswered === true || entry.remoteWon === true) return false
+    if (!entry || entry.locallyAnswered === true || entry.remoteWon === true || inFlight.has(nativeId)) {
+      return false
+    }
     const outcome = REPLIES[payload.reply] ?? 'rejected'
     entry.locallyAnswered = true
     entry.resolveLocal?.(outcome)
@@ -172,16 +176,57 @@ export function createApprovals({ client, arbiter, now = Date.now } = {}) {
   function close() {
     for (const entry of held.values()) entry.resolveLocal?.('cancelled')
     held.clear()
+    inFlight.clear()
     arbiter.close()
   }
 
-  function decide(params) {
-    const result = arbiter.methods['approval.decide'](params)
-    if (result?.outcome === 'confirmed') {
-      const entry = held.get(params?.approval_id)
-      if (entry) entry.remoteWon = true
+  async function decide(params = {}) {
+    const decision = params?.decision
+    if (decision !== 'approve' && decision !== 'reject') {
+      throw rpcError(ERROR.INVALID_PARAMS, 'invalid_params')
     }
-    return result
+    const approvalId = params?.approval_id
+    const entry = held.get(approvalId)
+    if (
+      !entry
+      || entry.locallyAnswered === true
+      || entry.remoteWon === true
+      || now() >= entry.item.expires_at_unix_ms
+    ) {
+      return arbiter.methods['approval.decide'](params)
+    }
+    if (params.guard !== entry.item.guard || params.version !== entry.item.version) {
+      throw rpcError(ERROR.GUARD_MISMATCH, 'guard_mismatch')
+    }
+    const pending = inFlight.get(approvalId)
+    if (pending) {
+      await pending
+      return arbiter.methods['approval.decide'](params)
+    }
+    const work = (async () => {
+      try {
+        await client.permissionReply(
+          entry.sessionId,
+          approvalId,
+          decision === 'approve' ? 'once' : 'reject',
+        )
+      } catch (error) {
+        if (error && error.name === 'RpcError' && Number.isInteger(error.code) && error.code < 0) {
+          throw error
+        }
+        throw rpcError(ERROR.UNAVAILABLE, 'unavailable')
+      }
+      entry.remoteWon = true
+      return arbiter.methods['approval.decide'](params)
+    })()
+    inFlight.set(approvalId, work)
+    try {
+      return await work
+    } finally {
+      if (inFlight.get(approvalId) === work) {
+        inFlight.delete(approvalId)
+      }
+    }
   }
 
   const methods = {

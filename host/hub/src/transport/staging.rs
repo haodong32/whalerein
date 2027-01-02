@@ -51,6 +51,7 @@ fn content_uuid_from_digest(digest: &[u8]) -> Option<uuid::Uuid> {
 }
 
 /// Content-addressed UUID used as the staged file name prefix.
+#[cfg(test)]
 fn content_uuid(bytes: &[u8]) -> uuid::Uuid {
     use sha2::Digest as _;
     let digest = sha2::Sha256::digest(bytes);
@@ -111,7 +112,8 @@ pub fn stage_bytes(
 }
 
 /// Stage one file and report whether this call created the content-addressed
-/// path (`create_new` succeeded) instead of rewriting an existing staged file.
+/// path (`hard_link` / atomic create succeeded) instead of reusing or
+/// atomically replacing an existing staged file.
 fn stage_bytes_with_creation(
     hub_data: &Path,
     session_id: &str,
@@ -119,6 +121,8 @@ fn stage_bytes_with_creation(
     media_type: &str,
     bytes: &[u8],
 ) -> io::Result<(StagedFile, bool)> {
+    use sha2::Digest as _;
+
     let session = validate_session_segment(session_id)?;
     ensure_private_directory(&staging_root(hub_data))?;
     let session_dir = staging_root(hub_data).join(session);
@@ -127,49 +131,176 @@ fn stage_bytes_with_creation(
     // SendMessage must produce the same staged path because the path is part of
     // the durable operation digest. Two identical files may share one path;
     // they are byte-identical, so nothing is lost.
-    let (file_name, display_name) = staged_file_name(content_uuid(bytes), name);
+    let expected_digest: [u8; 32] = sha2::Sha256::digest(bytes).into();
+    let uuid = content_uuid_from_digest(&expected_digest).expect("SHA-256 digest is 32 bytes");
+    let (file_name, display_name) = staged_file_name(uuid, name);
     let path = session_dir.join(&file_name);
-    let mut options = fs::File::options();
-    options.create_new(true).write(true);
-    // SEC: staged files hold user content and must never be world-readable,
-    // even with a permissive umask.
-    #[cfg(unix)]
+    let staged = StagedFile {
+        path: path.to_string_lossy().into_owned(),
+        media_type: sanitize_media_type(media_type),
+        name: display_name,
+    };
+
+    // Fast path: if the content-addressed regular file already exists with
+    // identical length and SHA-256 digest, reuse it untouched without
+    // truncating or rewriting in place (an Agent from an earlier send may hold
+    // an open reader handle to it). Symlinks and non-regular files are refused.
+    if let Some(matches) =
+        inspect_existing_staged_file(&path, bytes.len() as u64, &expected_digest)?
     {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let (mut file, created) = match options.open(&path) {
-        Ok(file) => (file, true),
-        // A retried send resolves the same content to the same path. Rewrite
-        // the existing regular file instead of failing the retry; a symlink or
-        // any other file type is refused so staging never follows or clobbers
-        // something it did not create.
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            let metadata = fs::symlink_metadata(&path)?;
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "staged path is not a regular file",
-                ));
-            }
-            (
-                fs::File::options().write(true).truncate(true).open(&path)?,
-                false,
-            )
+        if matches {
+            return Ok((staged, false));
         }
+    }
+
+    // Write the full content into a unique sibling temp file (`create_new`,
+    // mode `0600`), sync it, and publish via `hard_link` (preserving exact
+    // creator semantics) or atomic `rename` (preserving any already-open
+    // reader file descriptors on the replaced inode).
+    let mut tmp = StagedTempFile::create_and_write(&session_dir, bytes)?;
+    match fs::hard_link(&tmp.path, &path) {
+        Ok(()) => {
+            // `tmp` drop removes the temporary hard link.
+            Ok((staged, true))
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let existing =
+                inspect_existing_staged_file(&path, bytes.len() as u64, &expected_digest)?;
+            if existing == Some(true) {
+                return Ok((staged, false));
+            }
+            fs::rename(&tmp.path, &path)?;
+            tmp.disarm();
+            Ok((staged, existing.is_none()))
+        }
+        Err(_) => {
+            // Filesystems such as exFAT and SMB do not implement hard links.
+            // Check whether a target already exists (refusing symlinks/dirs)
+            // and publish atomically via rename.
+            match inspect_existing_staged_file(&path, bytes.len() as u64, &expected_digest)? {
+                Some(true) => Ok((staged, false)),
+                Some(false) => {
+                    fs::rename(&tmp.path, &path)?;
+                    tmp.disarm();
+                    Ok((staged, false))
+                }
+                None => {
+                    fs::rename(&tmp.path, &path)?;
+                    tmp.disarm();
+                    Ok((staged, true))
+                }
+            }
+        }
+    }
+}
+
+/// Inspect `path` without following symlinks.
+///
+/// Returns `Ok(None)` if `path` does not exist, `Err(InvalidInput)` if it is a
+/// symlink or non-regular file, `Ok(Some(true))` if it is a regular file whose
+/// length and SHA-256 digest match, or `Ok(Some(false))` if it is a regular
+/// file with different/incomplete content.
+fn inspect_existing_staged_file(
+    path: &Path,
+    expected_len: u64,
+    expected_digest: &[u8; 32],
+) -> io::Result<Option<bool>> {
+    use io::Read as _;
+    use sha2::Digest as _;
+
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    Ok((
-        StagedFile {
-            path: path.to_string_lossy().into_owned(),
-            media_type: sanitize_media_type(media_type),
-            name: display_name,
-        },
-        created,
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "staged path is not a regular file",
+        ));
+    }
+    if metadata.len() != expected_len {
+        return Ok(Some(false));
+    }
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let opened_metadata = file.metadata()?;
+    if !opened_metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "staged path is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if opened_metadata.dev() != metadata.dev() || opened_metadata.ino() != metadata.ino() {
+            return Ok(Some(false));
+        }
+    }
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = [0u8; 16 * 1024];
+    let mut total = 0u64;
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        total += count as u64;
+        if total > expected_len {
+            return Ok(Some(false));
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(Some(
+        total == expected_len && hasher.finalize().as_slice() == expected_digest.as_slice(),
     ))
+}
+
+struct StagedTempFile {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagedTempFile {
+    fn create_and_write(session_dir: &Path, bytes: &[u8]) -> io::Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = session_dir.join(format!(".tmp-{pid}-{id}"));
+        let mut options = fs::File::options();
+        options.create_new(true).write(true);
+        // SEC: staged files hold user content and must never be world-readable,
+        // even with a permissive umask.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
+        let guard = Self { path, armed: true };
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        Ok(guard)
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagedTempFile {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 /// In-flight ownership of one content-addressed staged path.
@@ -973,5 +1104,117 @@ mod tests {
             );
             assert_eq!(staged_path_active_owners(&path), None);
         }
+    }
+
+    #[test]
+    fn bug80_restaging_identical_bytes_never_truncates_open_reader_handle() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let data = hub_data();
+        let bytes = vec![0x5au8; 4 * 1024 * 1024];
+        let (staged, mut initial_lease) = stage_bytes_owned(
+            data.path(),
+            SESSION,
+            "payload.bin",
+            "application/octet-stream",
+            &bytes,
+        )
+        .unwrap();
+        initial_lease.commit();
+        let path = PathBuf::from(&staged.path);
+
+        let reader = fs::File::open(&path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let saw_truncation = Arc::new(AtomicBool::new(false));
+
+        let reader_stop = Arc::clone(&stop);
+        let reader_saw = Arc::clone(&saw_truncation);
+        let expected_len = bytes.len() as u64;
+
+        std::thread::scope(|scope| {
+            let reader_handle = scope.spawn(move || {
+                while !reader_stop.load(Ordering::Relaxed) {
+                    let len = reader.metadata().unwrap().len();
+                    if len != expected_len {
+                        reader_saw.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                }
+            });
+
+            for _ in 0..8 {
+                let (restaged, mut lease) = stage_bytes_owned(
+                    data.path(),
+                    SESSION,
+                    "payload.bin",
+                    "application/octet-stream",
+                    &bytes,
+                )
+                .unwrap();
+                assert_eq!(restaged.path, staged.path);
+                lease.commit();
+                if saw_truncation.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+
+            stop.store(true, Ordering::SeqCst);
+            reader_handle.join().unwrap();
+        });
+
+        assert!(
+            !saw_truncation.load(Ordering::SeqCst),
+            "restaging identical bytes truncated the open reader's file in place"
+        );
+    }
+
+    #[test]
+    fn bug80_corrupted_preexisting_file_is_atomically_replaced_without_truncating_open_reader() {
+        use std::io::Read as _;
+
+        let data = hub_data();
+        let bytes = vec![0x3cu8; 64 * 1024];
+        let (staged, mut lease) = stage_bytes_owned(
+            data.path(),
+            SESSION,
+            "repair.bin",
+            "application/octet-stream",
+            &bytes,
+        )
+        .unwrap();
+        lease.commit();
+        let path = PathBuf::from(&staged.path);
+
+        // Simulate a corrupted/stale regular file at the content-addressed path
+        // while a prior reader still holds an open handle to that inode.
+        let stale = b"stale-corrupted-bytes";
+        fs::write(&path, stale).unwrap();
+        let mut old_reader = fs::File::open(&path).unwrap();
+
+        let (repaired, mut repaired_lease) = stage_bytes_owned(
+            data.path(),
+            SESSION,
+            "repair.bin",
+            "application/octet-stream",
+            &bytes,
+        )
+        .unwrap();
+        assert_eq!(repaired.path, staged.path);
+        repaired_lease.commit();
+
+        // The already-open handle on the old inode was never truncated in place.
+        let mut old_contents = Vec::new();
+        old_reader.read_to_end(&mut old_contents).unwrap();
+        assert_eq!(old_contents, stale);
+
+        // Fresh opens atomically see the repaired content, and no temp files remain.
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let session_dir = staging_root(data.path()).join(SESSION);
+        let entries: Vec<_> = fs::read_dir(&session_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries.len(), 1, "no leftover .tmp-* files: {entries:?}");
     }
 }

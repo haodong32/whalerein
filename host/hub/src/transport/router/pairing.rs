@@ -17,6 +17,14 @@ impl HostRouter {
             token_hash.map(|value| value.to_ascii_lowercase());
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn active_pairing_token(&self) -> Option<String> {
+        self.active_pairing_token
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     /// Install (or clear) the local owner notification for a claim this Host
     /// admitted without a manual approval.
     pub fn set_pairing_completion_hook(&self, hook: Option<PairingCompletionHook>) {

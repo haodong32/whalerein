@@ -30,6 +30,9 @@ pub struct AppServerConfig {
     pub spec: &'static ProductSpec,
     pub product_home: Option<PathBuf>,
     pub bundle_cache: Option<PathBuf>,
+    /// Optional Hub-owned directory for persisting restart-fence markers across
+    /// Hub restarts without polluting the product's own plugin directory.
+    pub restart_marker_dir: Option<PathBuf>,
     pub bundle_dir: PathBuf,
     pub product_bin: String,
     /// Wall-clock deadline for one product plugin-manager command (`add` or
@@ -45,6 +48,7 @@ impl AppServerConfig {
             spec,
             product_home: None,
             bundle_cache: None,
+            restart_marker_dir: None,
             bundle_dir: bundle_dir.into(),
             product_bin: spec.executable.into(),
             command_timeout: DEFAULT_COMMAND_TIMEOUT,
@@ -53,6 +57,11 @@ impl AppServerConfig {
 
     pub fn with_product_home(mut self, home: impl Into<PathBuf>) -> Self {
         self.product_home = Some(home.into());
+        self
+    }
+
+    pub fn with_restart_marker_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.restart_marker_dir = Some(dir.into());
         self
     }
 
@@ -130,6 +139,14 @@ struct DiscoveredActive {
     at: Instant,
 }
 
+/// Live incarnations captured before a package-manager install runs so they
+/// can be fenced once installation succeeds.
+struct PendingFence {
+    profile_path: PathBuf,
+    incarnations: Vec<String>,
+    write_marker: bool,
+}
+
 /// How long a discovery pass may feed list enrichment. `source_views` calls
 /// `discover()` and then `app_server_healths()` immediately; a later health
 /// read must probe freshly, and the cached pass is single-use.
@@ -141,6 +158,10 @@ pub struct AppServerAdapter {
     runtime: Option<PathBuf>,
     install_lock: tokio::sync::Mutex<()>,
     discovered_active: Mutex<Option<DiscoveredActive>>,
+    /// Live incarnations fenced by an install, reinstall, or uninstall during
+    /// this process lifetime. Backs the on-disk `restart_marker` so `FileCopy`
+    /// and cache-less `PackageManager` configs fence reliably too.
+    fenced_incarnations: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl AppServerAdapter {
@@ -165,6 +186,7 @@ impl AppServerAdapter {
             runtime,
             install_lock: tokio::sync::Mutex::new(()),
             discovered_active: Mutex::new(None),
+            fenced_incarnations: Arc::new(Mutex::new(BTreeSet::new())),
         })
     }
 
@@ -205,6 +227,7 @@ impl AppServerAdapter {
                         == Some(&self.home)
             });
         }
+        self.prune_fenced_incarnations(&active);
         Ok(active)
     }
 
@@ -347,17 +370,32 @@ impl AppServerAdapter {
         };
         let active = self.active().await.map_err(|error| error.to_string())?;
         let profile_path = profile_dir(spec, &home, &candidate.profile);
-        let restart_required = match spec.install {
-            InstallStrategy::FileCopy(_) => !active.is_empty(),
-            InstallStrategy::PackageManager => canonical_profile_path(&profile_path)
-                .ok()
-                .is_some_and(|canonical| {
+        let canonical_profile = canonical_profile_path(&profile_path).ok();
+        let fenced: Vec<String> = match spec.install {
+            InstallStrategy::FileCopy(_) => active
+                .iter()
+                .map(|instance| instance.hello.incarnation_id.clone())
+                .collect(),
+            InstallStrategy::PackageManager => canonical_profile
+                .as_ref()
+                .map(|canonical| {
                     active
                         .iter()
-                        .any(|instance| instance.hello.profile_dir == canonical)
-                }),
+                        .filter(|instance| instance.hello.profile_dir == *canonical)
+                        .map(|instance| instance.hello.incarnation_id.clone())
+                        .collect()
+                })
+                .unwrap_or_default(),
         };
+        let restart_required = !fenced.is_empty();
         self.installer(&home).uninstall(&candidate.profile).await?;
+        if !fenced.is_empty() {
+            let scope = match spec.install {
+                InstallStrategy::FileCopy(_) => Some(self.home.as_path()),
+                InstallStrategy::PackageManager => canonical_profile.as_deref(),
+            };
+            self.record_fenced_incarnations(scope, &fenced);
+        }
         Ok(restart_required)
     }
 
@@ -374,11 +412,27 @@ impl AppServerAdapter {
         let profile_path = profile_dir(self.config.spec, home, profile);
         let installer = self.installer(home);
         if matches!(self.config.spec.install, InstallStrategy::FileCopy(_)) {
-            // Single-file installs are installation-wide and do not belong to a
-            // profile package manager, so there is no legacy fence or profile
-            // directory to verify.
-            return installer.install(profile, repair).await;
+            let active = match self.active().await {
+                Ok(active) => active,
+                Err(error) => {
+                    return InstallOutcome::Failed {
+                        detail: error.to_string(),
+                    }
+                }
+            };
+            let bundled = (spec.bundle_version)();
+            let fenced: Vec<String> = active
+                .iter()
+                .filter(|instance| repair || !live_current(instance, bundled))
+                .map(|instance| instance.hello.incarnation_id.clone())
+                .collect();
+            let outcome = installer.install(profile, repair).await;
+            if matches!(outcome, InstallOutcome::Installed { .. }) && !fenced.is_empty() {
+                self.record_fenced_incarnations(Some(&self.home), &fenced);
+            }
+            return outcome;
         }
+        let mut pending_fence: Option<PendingFence> = None;
         if let Ok(profile_path) = canonical_profile_path(&profile_path) {
             let active = match self.active().await {
                 Ok(active) => active,
@@ -393,23 +447,22 @@ impl AppServerAdapter {
             // Removing the legacy package from disk cannot unload a hook from
             // an existing process, and installing an update/repair replaces
             // the plugin files while a live process may still run the old
-            // version. Fence every incarnation that must not serve after this
-            // install before touching the profile. Current-version processes
-            // are left unfenced so a healthy or current live profile is not
-            // marked for restart by a no-op install.
-            let fenced: Vec<&str> = active
+            // version. Current-version processes are left unfenced so a
+            // healthy or current live profile is not marked for restart by a
+            // no-op install.
+            let fenced: Vec<String> = active
                 .iter()
                 .filter(|instance| instance.hello.profile_dir == profile_path)
                 .filter(|instance| repair || legacy_present || !live_current(instance, bundled))
-                .map(|instance| instance.hello.incarnation_id.as_str())
+                .map(|instance| instance.hello.incarnation_id.clone())
                 .collect();
             // The marker is mandatory for legacy removal (the running hook
             // cannot be proven unloaded otherwise). For a stale running version
-            // or explicit reinstall, the attachment deny/marker fences the live
-            // incarnation without blocking if no bundle cache is configured.
+            // or explicit reinstall, fence only after installation succeeds so
+            // a failed package-manager run does not brick a live incarnation.
             let marker_expected = legacy_present || self.restart_marker(&profile_path).is_some();
             if !fenced.is_empty()
-                && marker_expected
+                && legacy_present
                 && self.require_restart(&profile_path, &fenced).is_err()
             {
                 return InstallOutcome::Failed {
@@ -419,8 +472,22 @@ impl AppServerAdapter {
                     ),
                 };
             }
+            if !fenced.is_empty() {
+                pending_fence = Some(PendingFence {
+                    profile_path,
+                    incarnations: fenced,
+                    write_marker: marker_expected && !legacy_present,
+                });
+            }
         }
-        installer.install(profile, repair).await
+        let outcome = installer.install(profile, repair).await;
+        if matches!(outcome, InstallOutcome::Installed { .. }) {
+            if let Some(fence) = pending_fence {
+                let scope = fence.write_marker.then_some(fence.profile_path.as_path());
+                self.record_fenced_incarnations(scope, &fence.incarnations);
+            }
+        }
+        outcome
     }
 
     async fn candidate_home(&self, candidate: &AgentCandidate) -> Result<PathBuf, String> {
@@ -591,19 +658,21 @@ impl AppServerAdapter {
                 )),
                 false,
             )
-        } else if running
-            .is_some_and(|instance| self.restart_required(profile, &instance.hello.incarnation_id))
-        {
-            // The live process is fenced after an install/repair; tell the
-            // owner to restart it instead of leaving only the generic state.
-            (AppServerState::Restart, restart_detail(display), false)
         } else if let Some(instance) = running {
-            // A live process is ready only when it can serve inventory and it
-            // actually runs the bundled plugin version. The plugin reports its
-            // package version as `server_version`; an old running incarnation
-            // must be updated (stale install) or restarted (current install,
-            // old process), exactly like the single-file health path.
-            if !instance.hello.supports(spec.ready_capability) {
+            // A running process whose plugin was removed from disk must report
+            // Missing (with a restart-to-unload hint) rather than Update or
+            // Restart, so the user can either quit the product or reinstall.
+            if installed.is_none() {
+                (
+                    AppServerState::Missing,
+                    uninstall_restart_detail(display),
+                    true,
+                )
+            } else if self.restart_required(profile, &instance.hello.incarnation_id) {
+                // The live process is fenced after an install/repair; tell the
+                // owner to restart it instead of leaving only the generic state.
+                (AppServerState::Restart, restart_detail(display), false)
+            } else if !instance.hello.supports(spec.ready_capability) {
                 (
                     AppServerState::Unhealthy,
                     Some(format!(
@@ -682,7 +751,15 @@ impl AppServerAdapter {
                 false,
             )
         } else if let Some(instance) = running {
-            if !instance.hello.supports(spec.ready_capability) {
+            if installed.is_none() {
+                (
+                    AppServerState::Missing,
+                    uninstall_restart_detail(display),
+                    true,
+                )
+            } else if self.restart_required(&self.home, &instance.hello.incarnation_id) {
+                (AppServerState::Restart, restart_detail(display), false)
+            } else if !instance.hello.supports(spec.ready_capability) {
                 (
                     AppServerState::Unhealthy,
                     Some(format!(
@@ -803,18 +880,72 @@ impl AppServerAdapter {
         }
     }
 
-    fn restart_marker(&self, profile: &Path) -> Option<PathBuf> {
-        let hash = Sha256::digest(profile.as_os_str().as_encoded_bytes());
-        self.config.bundle_cache.as_ref().map(|cache| {
-            cache.join(format!(
-                "{}{}",
-                self.config.spec.install_hooks.restart_marker_prefix,
-                hex::encode(hash)
-            ))
-        })
+    fn fence_scope<'a>(&'a self, profile_dir: &'a Path) -> &'a Path {
+        match self.config.spec.install {
+            InstallStrategy::PackageManager => profile_dir,
+            InstallStrategy::FileCopy(_) => &self.home,
+        }
     }
 
-    fn require_restart(&self, profile: &Path, incarnations: &[&str]) -> std::io::Result<()> {
+    fn prune_fenced_incarnations(&self, active: &[Instance]) {
+        let mut guard = self
+            .fenced_incarnations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_empty() {
+            return;
+        }
+        let live: BTreeSet<&str> = active
+            .iter()
+            .map(|instance| instance.hello.incarnation_id.as_str())
+            .collect();
+        guard.retain(|incarnation| live.contains(incarnation.as_str()));
+    }
+
+    fn remember_fenced_incarnations(&self, incarnations: &[impl AsRef<str>]) {
+        let mut guard = self
+            .fenced_incarnations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for incarnation in incarnations {
+            guard.insert(incarnation.as_ref().to_owned());
+        }
+    }
+
+    fn record_fenced_incarnations(&self, scope: Option<&Path>, incarnations: &[impl AsRef<str>]) {
+        self.remember_fenced_incarnations(incarnations);
+        if let Some(scope) = scope {
+            if self.restart_marker(scope).is_some() {
+                let _ = self.require_restart(scope, incarnations);
+            }
+        }
+    }
+
+    fn restart_marker(&self, profile: &Path) -> Option<PathBuf> {
+        let hash = Sha256::digest(profile.as_os_str().as_encoded_bytes());
+        self.config
+            .restart_marker_dir
+            .as_ref()
+            .or(self.config.bundle_cache.as_ref())
+            .or_else(|| {
+                matches!(self.config.spec.install, InstallStrategy::FileCopy(_))
+                    .then_some(self.runtime.as_ref())
+                    .flatten()
+            })
+            .map(|dir| {
+                dir.join(format!(
+                    "{}{}",
+                    self.config.spec.install_hooks.restart_marker_prefix,
+                    hex::encode(hash)
+                ))
+            })
+    }
+
+    fn require_restart(
+        &self,
+        profile: &Path,
+        incarnations: &[impl AsRef<str>],
+    ) -> std::io::Result<()> {
         use std::io::Write;
         let marker = self.restart_marker(profile).ok_or_else(|| {
             std::io::Error::other(format!(
@@ -822,26 +953,55 @@ impl AppServerAdapter {
                 self.config.spec.display_name
             ))
         })?;
-        let cache = marker.parent().expect("marker is in cache");
-        std::fs::create_dir_all(cache)?;
-        let mut file = tempfile::NamedTempFile::new_in(cache)?;
-        file.write_all(incarnations.join("\n").as_bytes())?;
+        let dir = marker.parent().expect("marker has parent directory");
+        let existed = dir.exists();
+        std::fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        if !existed && self.runtime.as_deref() == Some(dir) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let mut merged = BTreeSet::new();
+        if let Ok(existing) = std::fs::read_to_string(&marker) {
+            for line in existing
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+            {
+                merged.insert(line.to_owned());
+            }
+        }
+        for incarnation in incarnations {
+            let id = incarnation.as_ref().trim();
+            if !id.is_empty() {
+                merged.insert(id.to_owned());
+            }
+        }
+        let payload = merged.into_iter().collect::<Vec<_>>().join("\n");
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(payload.as_bytes())?;
         file.persist(marker)?;
         Ok(())
     }
 
     fn restart_required(&self, profile: &Path, incarnation: &str) -> bool {
-        marked_for_restart(self.restart_marker(profile).as_deref(), incarnation)
+        let in_memory = self
+            .fenced_incarnations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(incarnation);
+        in_memory || marked_for_restart(self.restart_marker(profile).as_deref(), incarnation)
     }
 
     fn runtime_candidate(&self, instance: &Instance) -> AgentCandidate {
         let spec = self.config.spec;
         let hello = &instance.hello;
-        // A live process that predates the bundled plugin (or a current
-        // install, for single-file products) is fenced: it must be updated or
-        // restarted before Hub attaches it, even though it still answers.
+        let scope = self.fence_scope(&hello.profile_dir);
+        // A live process that predates the bundled plugin, or was fenced by an
+        // install/reinstall/uninstall, must be updated or restarted before Hub
+        // attaches it, even though it still answers.
         let denied = previous_plugin_installed(spec, &hello.profile_dir)
-            || self.restart_required(&hello.profile_dir, &hello.incarnation_id)
+            || self.restart_required(scope, &hello.incarnation_id)
             || !hello.supports(spec.ready_capability)
             || !live_current(instance, (spec.bundle_version)());
         // File-copy products install once per installation, so their candidate
@@ -989,10 +1149,15 @@ impl AgentAdapter for AppServerAdapter {
         let capabilities = instance.hello.operations(spec);
         let features = instance.hello.source_features();
         let profile = instance.hello.profile_dir.clone();
-        let marker = self.restart_marker(&profile);
+        let marker = self.restart_marker(self.fence_scope(&profile));
+        let fenced = Arc::clone(&self.fenced_incarnations);
         let incarnation = identity.incarnation.clone();
         instance.rpc.fence_installation(move || {
             !previous_plugin_installed(spec, &profile)
+                && !fenced
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .contains(&incarnation)
                 && !marked_for_restart(marker.as_deref(), &incarnation)
         });
         instance.rpc.start_heartbeat(identity.incarnation.clone());
@@ -1037,6 +1202,12 @@ fn update_detail(display_name: &str, bundled: &str) -> Option<String> {
 fn restart_detail(display_name: &str) -> Option<String> {
     Some(format!(
         "Restart {display_name} to load the App Server plugin."
+    ))
+}
+
+fn uninstall_restart_detail(display_name: &str) -> Option<String> {
+    Some(format!(
+        "Restart {display_name} to finish unloading the App Server plugin."
     ))
 }
 

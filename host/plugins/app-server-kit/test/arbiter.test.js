@@ -529,3 +529,16 @@ test('validates held approval fields and refuses reused approval IDs', async () 
     next: () => 'rejected',
   }), /already known/)
 })
+
+test('refuses approval subscriptions for an already-aborted client without leaking', () => {
+  const arbiter = createApprovalArbiter()
+  const abort = new AbortController()
+  abort.abort()
+  const disconnected = { ...consumer(), signal: abort.signal }
+  assert.throws(
+    () => arbiter.methods['approval.subscribe']({}, disconnected),
+    { code: ERROR.UNAVAILABLE },
+  )
+  assert.equal(disconnected.cleanups.size, 0)
+  arbiter.close()
+})

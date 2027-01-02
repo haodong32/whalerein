@@ -43,14 +43,13 @@ test('holds permission.asked items, hydrates from permission.list, and maps remo
   const list = approvals.methods['approval.list']({ session_id: 'ses_1' })
   assert.equal(list.items.length, 2)
   const per1 = list.items.find(i => i.approval_id === 'per_1')
-  const decision = approvals.decide({
+  const decision = await approvals.decide({
     approval_id: per1.approval_id,
     decision: 'approve',
     guard: per1.guard,
     version: per1.version,
   })
   assert.equal(decision.outcome, 'confirmed')
-  await tick()
   assert.deepEqual(fake.state.replyCalls, [{ sessionID: 'ses_1', requestID: 'per_1', decision: 'once' }])
 
   // Late permission.replied after remote win is ignored.
@@ -58,8 +57,7 @@ test('holds permission.asked items, hydrates from permission.list, and maps remo
 
   // Reject maps cleanly to `reject`.
   const per0 = list.items.find(i => i.approval_id === 'per_0')
-  approvals.decide({ approval_id: per0.approval_id, decision: 'reject', guard: per0.guard, version: per0.version })
-  await tick()
+  await approvals.decide({ approval_id: per0.approval_id, decision: 'reject', guard: per0.guard, version: per0.version })
   assert.deepEqual(fake.state.replyCalls[1], { sessionID: 'ses_1', requestID: 'per_0', decision: 'reject' })
   assert.equal(approvals.hasPending('ses_1'), false)
   approvals.close()
@@ -191,6 +189,167 @@ test('hydrate retires only the pre-await snapshot and preserves an approval aske
 
   const ids = approvals.methods['approval.list']({ session_id: 'ses_1' }).items.map(item => item.approval_id)
   assert.deepEqual(ids, ['per_2'], 'stale pre-await approval retires while the concurrent event is preserved')
+  assert.equal(approvals.hasPending('ses_1'), true)
+  approvals.close()
+})
+
+test('decide does not confirm when native permissionReply rejects and keeps the approval pending', async () => {
+  const client = {
+    async permissionReply() {
+      throw new Error('native permission reply failed')
+    },
+  }
+  const arbiter = createApprovalArbiter({ ttlMs: 60_000 })
+  const approvals = createApprovals({ client, arbiter })
+  approvals.asked(makePermission({ id: 'per_fail' }))
+  const [item] = approvals.methods['approval.list']({ session_id: 'ses_1' }).items
+
+  await assert.rejects(
+    async () => approvals.decide({
+      approval_id: item.approval_id,
+      guard: item.guard,
+      version: item.version,
+      decision: 'approve',
+    }),
+    { code: ERROR.UNAVAILABLE },
+  )
+  assert.equal(approvals.hasPending('ses_1'), true, 'failed native reply must not settle the approval')
+  approvals.close()
+})
+
+test('decide fences concurrent calls, allows retry after failure, and preserves guard checks before native reply', async () => {
+  let replyCount = 0
+  let shouldFail = true
+  let startedReply
+  let releaseReply
+  const replyStarted = new Promise(resolve => { startedReply = resolve })
+  const replyGate = new Promise(resolve => { releaseReply = resolve })
+  const client = {
+    async permissionReply() {
+      replyCount += 1
+      if (shouldFail) throw new Error('transient error')
+      startedReply()
+      await replyGate
+    },
+  }
+  const arbiter = createApprovalArbiter({ ttlMs: 60_000 })
+  const approvals = createApprovals({ client, arbiter })
+  approvals.asked(makePermission({ id: 'per_fence' }))
+  const [item] = approvals.methods['approval.list']({ session_id: 'ses_1' }).items
+
+  // Invalid decision and guard mismatch fail before invoking permissionReply.
+  await assert.rejects(
+    () => approvals.decide({ approval_id: item.approval_id, guard: item.guard, version: item.version, decision: 'invalid' }),
+    { code: ERROR.INVALID_PARAMS },
+  )
+  await assert.rejects(
+    () => approvals.decide({ approval_id: item.approval_id, guard: 'wrong', version: item.version, decision: 'approve' }),
+    { code: ERROR.GUARD_MISMATCH },
+  )
+  assert.equal(replyCount, 0)
+
+  // First attempt fails -> approval remains pending and inFlight is cleared.
+  await assert.rejects(
+    () => approvals.decide({ approval_id: item.approval_id, guard: item.guard, version: item.version, decision: 'approve' }),
+    { code: ERROR.UNAVAILABLE },
+  )
+  assert.equal(replyCount, 1)
+  assert.equal(approvals.hasPending('ses_1'), true)
+
+  // Retry succeeds; a concurrent second call while in-flight awaits the first without a duplicate native reply.
+  shouldFail = false
+  const first = approvals.decide({ approval_id: item.approval_id, guard: item.guard, version: item.version, decision: 'approve' })
+  await replyStarted
+  const secondPromise = approvals.decide({ approval_id: item.approval_id, guard: item.guard, version: item.version, decision: 'approve' })
+  await tick()
+  assert.equal(replyCount, 2)
+  releaseReply()
+  const [confirmed, second] = await Promise.all([first, secondPromise])
+  assert.equal(confirmed.outcome, 'confirmed')
+  assert.equal(second.outcome, 'already_resolved')
+  assert.equal(approvals.hasPending('ses_1'), false)
+  approvals.close()
+})
+
+test('replied and hydrate arriving while permissionReply is in flight do not settle as local', async () => {
+  let startedReply
+  let releaseReply
+  const replyStarted = new Promise(resolve => { startedReply = resolve })
+  const replyGate = new Promise(resolve => { releaseReply = resolve })
+  const client = {
+    async permissionList() {
+      return []
+    },
+    async permissionReply() {
+      startedReply()
+      await replyGate
+    },
+  }
+  const arbiter = createApprovalArbiter({ ttlMs: 60_000 })
+  const approvals = createApprovals({ client, arbiter })
+  approvals.asked(makePermission({ id: 'per_race' }))
+  const [item] = approvals.methods['approval.list']({ session_id: 'ses_1' }).items
+
+  const deciding = approvals.decide({
+    approval_id: item.approval_id,
+    guard: item.guard,
+    version: item.version,
+    decision: 'approve',
+  })
+  await replyStarted
+
+  // Both SSE permission.replied and hydrate() arrive before permissionReply resolves.
+  assert.equal(approvals.replied({ sessionID: 'ses_1', requestID: 'per_race', reply: 'once' }), false)
+  assert.equal(await approvals.hydrate('ses_1'), 0)
+
+  releaseReply()
+  const result = await deciding
+  assert.equal(result.outcome, 'confirmed', 'remote decide must still confirm instead of already_resolved/local')
+  assert.equal(approvals.hasPending('ses_1'), false)
+  approvals.close()
+})
+
+test('concurrent decide awaits in-flight permissionReply and does not return premature already_resolved when native reply rejects', async () => {
+  let startedReply
+  let releaseReply
+  const replyStarted = new Promise(resolve => { startedReply = resolve })
+  const replyGate = new Promise(resolve => { releaseReply = resolve })
+  const client = {
+    async permissionReply() {
+      startedReply()
+      await replyGate
+      throw new Error('upstream 503')
+    },
+  }
+  const arbiter = createApprovalArbiter({ ttlMs: 60_000 })
+  const approvals = createApprovals({ client, arbiter })
+  approvals.asked(makePermission({ id: 'per_concurrent_fail' }))
+  const [item] = approvals.methods['approval.list']({ session_id: 'ses_1' }).items
+
+  const first = approvals.decide({
+    approval_id: item.approval_id,
+    guard: item.guard,
+    version: item.version,
+    decision: 'approve',
+  })
+  await replyStarted
+
+  let secondSettledEarly = false
+  const second = approvals.decide({
+    approval_id: item.approval_id,
+    guard: item.guard,
+    version: item.version,
+    decision: 'approve',
+  }).then(
+    val => { secondSettledEarly = true; return val },
+    err => { secondSettledEarly = true; throw err },
+  )
+  await tick()
+  assert.equal(secondSettledEarly, false, 'concurrent decide must await the in-flight permissionReply')
+
+  releaseReply()
+  await assert.rejects(() => first, { code: ERROR.UNAVAILABLE })
+  await assert.rejects(() => second, { code: ERROR.UNAVAILABLE })
   assert.equal(approvals.hasPending('ses_1'), true)
   approvals.close()
 })

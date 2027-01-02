@@ -83,6 +83,7 @@ export function createApprovalArbiter({
   }
 
   function subscribe(params = {}, client) {
+    if (client?.signal?.aborted) throw rpcError(ERROR.UNAVAILABLE, 'client disconnected')
     const { items } = list(params)
     let count = 0
     for (const subscription of subscriptions.values()) {
