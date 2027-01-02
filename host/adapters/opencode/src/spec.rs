@@ -11,8 +11,9 @@ use std::path::PathBuf;
 use whalerein_hub::OperationKind;
 use whalerein_hub_app_server::spec::{
     default_valid_profile_id, default_valid_profile_name, executable_on_path,
-    generic_command_failure, no_audit_id, no_legacy_conflict, no_minimum_version, BundleLayout,
-    FileInstallSpec, InstallHooks, InstallStrategy, ProductSpec, SetupCandidate,
+    generic_command_failure, never_offline_miss, no_audit_id, no_legacy_conflict,
+    no_minimum_version, BundleLayout, FileInstallSpec, InstallHooks, InstallStrategy, ProductSpec,
+    SetupCandidate,
 };
 
 /// Bundled single-file plugin artifact (the built resource in the Hub bundle).
@@ -69,6 +70,8 @@ const OPENCODE_INSTALL_HOOKS: InstallHooks = InstallHooks {
     valid_profile_name: default_valid_profile_name,
     valid_profile_id: default_valid_profile_id,
     minimum_version: no_minimum_version,
+    offline_command: None,
+    is_offline_miss: never_offline_miss,
     command_failure: generic_command_failure,
 };
 

@@ -914,6 +914,67 @@ export function createMockBridge(): HubBridge {
         OPENCODE_RESTART_DETAIL
       );
     },
+    async reinstallAppServer(product, id) {
+      record('reinstall_app_server', { product, id });
+      ensureNetwork();
+      const agent = agents.find(
+        (entry) =>
+          entry.id === id &&
+          entry.product.trim().toLowerCase() === product &&
+          entry.appServer &&
+          entry.appServer.state !== 'missing' &&
+          entry.appServer.state !== 'unsupported'
+      );
+      if (!agent?.appServer) {
+        throw new HubBridgeError('This agent plugin cannot be reinstalled right now.');
+      }
+      const restartDetail = product === 'opencode' ? OPENCODE_RESTART_DETAIL : RESTART_DETAIL;
+      agent.appServer = {
+        ...agent.appServer,
+        state: 'restart',
+        detail: null,
+        repairable: false
+      };
+      agent.status = 'needsRestart';
+      agent.detail = restartDetail;
+      return { sources: cloneControls(), restartRequired: true };
+    },
+    async uninstallAppServer(product, id) {
+      record('uninstall_app_server', { product, id });
+      ensureNetwork();
+      const agent = agents.find(
+        (entry) =>
+          entry.id === id &&
+          entry.product.trim().toLowerCase() === product &&
+          entry.appServer &&
+          entry.appServer.state !== 'missing' &&
+          entry.appServer.state !== 'unsupported'
+      );
+      if (!agent?.appServer) {
+        throw new HubBridgeError('This agent plugin cannot be uninstalled right now.');
+      }
+      const affected =
+        product === 'opencode'
+          ? agents.filter((entry) => entry.product.trim().toLowerCase() === 'opencode')
+          : [agent];
+      const restartRequired = affected.some((entry) => entry.runtime !== null);
+      for (const entry of affected) {
+        entry.remoteEnabled = false;
+        entry.canToggle = false;
+        entry.status = 'needsSetup';
+        entry.detail = null;
+        if (entry.appServer) {
+          entry.appServer = {
+            ...entry.appServer,
+            state: 'missing',
+            installedVersion: null,
+            detail: null,
+            repairable: true
+          };
+        }
+      }
+      return { sources: cloneControls(), restartRequired };
+    },
     async setSourceRemoteEnabled(id, enabled) {
       record('set_source_remote_enabled', { id, enabled });
       await new Promise((resolve) => setTimeout(resolve, 140));

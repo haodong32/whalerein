@@ -34,8 +34,8 @@ use crate::discovery::instances;
 use crate::installer::package_present;
 use crate::protocol::MAX_FRAME_BYTES;
 use crate::spec::{
-    default_valid_profile_id, default_valid_profile_name, BundleDependency, BundleLayout,
-    FileInstallSpec, InstallHooks, InstallStrategy, ProductSpec, SetupCandidate,
+    default_valid_profile_id, default_valid_profile_name, never_offline_miss, BundleDependency,
+    BundleLayout, FileInstallSpec, InstallHooks, InstallStrategy, ProductSpec, SetupCandidate,
 };
 
 /// Product spec for the generic engine tests.
@@ -199,6 +199,8 @@ const TEST_INSTALL_HOOKS: InstallHooks = InstallHooks {
     valid_profile_name: default_valid_profile_name,
     valid_profile_id: default_valid_profile_id,
     minimum_version: no_minimum_version,
+    offline_command: None,
+    is_offline_miss: never_offline_miss,
     command_failure: test_command_failure,
 };
 
@@ -4700,4 +4702,243 @@ async fn cancelled_install_terminates_plugin_manager_child_and_releases_lock() {
         second.is_ok(),
         "plugin operation after cancellation failed: {second:?}"
     );
+}
+
+#[tokio::test]
+async fn prepare_bundle_strips_staged_dependencies_and_offline_command_falls_back_only_on_cache_miss(
+) {
+    use std::sync::{Arc, Mutex};
+
+    use crate::installer::{CommandOutput, CommandRunner, PluginInstaller};
+
+    fn offline_add(profile: &str, action: &str, package: &str) -> Vec<String> {
+        vec![
+            "plugin".into(),
+            profile.into(),
+            action.into(),
+            "--offline".into(),
+            package.into(),
+        ]
+    }
+    fn cache_miss(stdout: &str, stderr: &str) -> bool {
+        stdout.contains("ERR_PNPM_NO_OFFLINE_TARBALL")
+            || stderr.contains("ERR_PNPM_NO_OFFLINE_TARBALL")
+    }
+
+    const OFFLINE_HOOKS: InstallHooks = InstallHooks {
+        offline_command: Some(offline_add),
+        is_offline_miss: cache_miss,
+        ..TEST_INSTALL_HOOKS
+    };
+    static OFFLINE_SPEC: ProductSpec = ProductSpec {
+        install_hooks: &OFFLINE_HOOKS,
+        ..TEST_SPEC
+    };
+
+    struct ScriptedRunner {
+        calls: Mutex<Vec<Vec<String>>>,
+        responses: Mutex<Vec<CommandOutput>>,
+        profile_dir: PathBuf,
+    }
+
+    #[async_trait::async_trait]
+    impl CommandRunner for ScriptedRunner {
+        async fn run(
+            &self,
+            _program: &str,
+            args: &[String],
+            _home: &Path,
+        ) -> Result<CommandOutput, String> {
+            self.calls.lock().unwrap().push(args.to_vec());
+            let response = self.responses.lock().unwrap().remove(0);
+            if response.success {
+                let target = self
+                    .profile_dir
+                    .join("node_modules")
+                    .join(OFFLINE_SPEC.plugin_package);
+                std::fs::create_dir_all(&target).unwrap();
+                let staged = Path::new(args.last().unwrap());
+                std::fs::copy(staged.join("package.json"), target.join("package.json")).unwrap();
+            }
+            Ok(response)
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let profile = home.join("profiles").join("work");
+    std::fs::create_dir_all(&profile).unwrap();
+    let bundle = root.path().join("bundle");
+    let cache = root.path().join("cache");
+    std::fs::create_dir_all(bundle.join("src")).unwrap();
+    std::fs::create_dir_all(bundle.join("locale")).unwrap();
+    let kit = bundle.join("node_modules").join(TEST_KIT_PACKAGE);
+    std::fs::create_dir_all(kit.join("src")).unwrap();
+    std::fs::write(
+        kit.join("package.json"),
+        r#"{"name":"@example/test-kit","version":"0.1.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(kit.join("index.js"), "export {};\n").unwrap();
+    std::fs::write(kit.join("src/mod.js"), "export {};\n").unwrap();
+    std::fs::write(bundle.join("index.js"), "export {};\n").unwrap();
+    std::fs::write(bundle.join("cordis.patch.yml"), "[]\n").unwrap();
+    std::fs::write(bundle.join("icon.svg"), "<svg/>\n").unwrap();
+    std::fs::write(bundle.join("src/mod.js"), "export {};\n").unwrap();
+    std::fs::write(bundle.join("locale/en.json"), "{}\n").unwrap();
+    // Add a second unrelated dependency alongside the bundled one to confirm
+    // only staged dependencies are stripped from the prepared manifest.
+    let manifest = serde_json::json!({
+        "name": OFFLINE_SPEC.plugin_package,
+        "version": (OFFLINE_SPEC.bundle_version)(),
+        OFFLINE_SPEC.plugin_protocol_key: OFFLINE_SPEC.plugin_protocol,
+        "dependencies": {
+            TEST_KIT_PACKAGE: "0.1.0",
+            "@example/other": "2.0.0"
+        }
+    });
+    std::fs::write(
+        bundle.join("package.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Offline succeeds on the first try -> only one command invoked, and the
+    //    staged manifest stripped `TEST_KIT_PACKAGE` while preserving `@example/other`.
+    let runner = Arc::new(ScriptedRunner {
+        calls: Mutex::new(Vec::new()),
+        responses: Mutex::new(vec![CommandOutput {
+            success: true,
+            stdout: String::new(),
+            stderr: String::new(),
+        }]),
+        profile_dir: profile.clone(),
+    });
+    let installer = PluginInstaller::new(
+        &OFFLINE_SPEC,
+        home.clone(),
+        bundle.clone(),
+        Some(cache.clone()),
+        "test-cli".into(),
+        runner.clone(),
+    );
+    assert_eq!(
+        installer.install("work", false).await,
+        crate::InstallOutcome::Installed {
+            restart_required: true
+        }
+    );
+    let calls = runner.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].contains(&"--offline".to_string()));
+    let installed_manifest: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            profile
+                .join("node_modules")
+                .join(OFFLINE_SPEC.plugin_package)
+                .join("package.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(installed_manifest["dependencies"]
+        .get(TEST_KIT_PACKAGE)
+        .is_none());
+    assert_eq!(
+        installed_manifest["dependencies"]["@example/other"],
+        "2.0.0"
+    );
+
+    // 2. Offline fails with a cache miss -> retries with plugin_command.
+    let runner = Arc::new(ScriptedRunner {
+        calls: Mutex::new(Vec::new()),
+        responses: Mutex::new(vec![
+            CommandOutput {
+                success: false,
+                stdout: String::new(),
+                stderr: "ERR_PNPM_NO_OFFLINE_TARBALL".into(),
+            },
+            CommandOutput {
+                success: true,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+        ]),
+        profile_dir: profile.clone(),
+    });
+    let installer = PluginInstaller::new(
+        &OFFLINE_SPEC,
+        home.clone(),
+        bundle.clone(),
+        Some(cache.clone()),
+        "test-cli".into(),
+        runner.clone(),
+    );
+    assert_eq!(
+        installer.install("work", true).await,
+        crate::InstallOutcome::Installed {
+            restart_required: true
+        }
+    );
+    let calls = runner.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].contains(&"--offline".to_string()));
+    assert!(!calls[1].contains(&"--offline".to_string()));
+
+    // 3. Offline fails with a non-cache-miss error -> does NOT retry.
+    let runner = Arc::new(ScriptedRunner {
+        calls: Mutex::new(Vec::new()),
+        responses: Mutex::new(vec![CommandOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: "ERR_PNPM_NO_PKG_MANIFEST".into(),
+        }]),
+        profile_dir: profile,
+    });
+    let installer = PluginInstaller::new(
+        &OFFLINE_SPEC,
+        home,
+        bundle,
+        Some(cache),
+        "test-cli".into(),
+        runner.clone(),
+    );
+    assert!(matches!(
+        installer.install("work", true).await,
+        crate::InstallOutcome::Failed { .. }
+    ));
+    assert_eq!(runner.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn file_copy_reinstall_and_uninstall_round_trip() {
+    let home = FileHome::new();
+    FILE_PLATFORM.with(|cell| cell.set(true));
+    FILE_BINARY.with(|cell| cell.set(true));
+    let adapter = home.adapter();
+
+    // Missing -> reinstall rejects, uninstall is idempotent false.
+    let rows = adapter.discover().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(adapter
+        .reinstall_bundled_app_server(&rows[0])
+        .await
+        .is_err());
+    assert!(!adapter
+        .uninstall_bundled_app_server(&rows[0])
+        .await
+        .unwrap());
+
+    // Install, then force-reinstall and uninstall.
+    assert!(adapter.apply_bundled_app_server(&rows[0]).await.unwrap());
+    assert!(adapter
+        .reinstall_bundled_app_server(&rows[0])
+        .await
+        .unwrap());
+    assert!(home.installed().is_file());
+    assert!(!adapter
+        .uninstall_bundled_app_server(&rows[0])
+        .await
+        .unwrap());
+    assert!(!home.installed().exists());
 }

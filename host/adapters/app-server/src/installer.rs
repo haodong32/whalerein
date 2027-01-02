@@ -492,6 +492,13 @@ impl PluginInstaller {
         for dependency in self.spec.bundle_layout.dependencies {
             stage_dependency(display, &self.bundle_dir, prepared.path(), dependency)?;
         }
+        if !self.spec.bundle_layout.dependencies.is_empty() {
+            strip_staged_dependencies(
+                display,
+                &prepared.path().join("package.json"),
+                self.spec.bundle_layout.dependencies,
+            )?;
+        }
         #[cfg(windows)]
         for relative in native_binaries {
             let target = prepared.path().join(&relative);
@@ -509,17 +516,33 @@ impl PluginInstaller {
     }
 
     async fn command(&self, profile: &str, action: &str, package: &str) -> Result<(), String> {
+        if action == "add" {
+            if let Some(offline_command) = self.spec.install_hooks.offline_command {
+                let offline_args = offline_command(profile, action, package);
+                let result = self
+                    .runner
+                    .run(&self.executable, &offline_args, &self.home)
+                    .await?;
+                if result.success {
+                    return Ok(());
+                }
+                if !(self.spec.install_hooks.is_offline_miss)(&result.stdout, &result.stderr) {
+                    return Err((self.spec.install_hooks.command_failure)(
+                        &result.stdout,
+                        &result.stderr,
+                    ));
+                }
+            }
+        }
         let args = (self.spec.plugin_command)(profile, action, package);
         let result = self.runner.run(&self.executable, &args, &self.home).await?;
         if result.success {
             Ok(())
         } else {
-            Ok(Err::<(), String>((self
-                .spec
-                .install_hooks
-                .command_failure)(
-                &result.stdout, &result.stderr
-            ))?)
+            Err((self.spec.install_hooks.command_failure)(
+                &result.stdout,
+                &result.stderr,
+            ))
         }
     }
 }
@@ -736,6 +759,45 @@ fn copy_extension_tree(source: &Path, target: &Path, extension: &str) -> std::io
         } else if path.extension().is_some_and(|ext| ext == extension) {
             std::fs::copy(&path, &destination)?;
         }
+    }
+    Ok(())
+}
+
+/// Remove already-staged bundled dependencies from the prepared `package.json`
+/// so package managers that resolve local paths via `file:` do not query a
+/// remote registry for packages already placed in `node_modules/`.
+fn strip_staged_dependencies(
+    display: &str,
+    manifest_path: &Path,
+    dependencies: &[crate::spec::BundleDependency],
+) -> Result<(), String> {
+    let mut value = manifest(manifest_path)
+        .ok_or_else(|| format!("The bundled {display} App Server manifest is invalid."))?;
+    let Some(object) = value.as_object_mut() else {
+        return Ok(());
+    };
+    let mut changed = false;
+    let remove_empty = if let Some(deps) = object
+        .get_mut("dependencies")
+        .and_then(Value::as_object_mut)
+    {
+        for dependency in dependencies {
+            if deps.remove(dependency.package).is_some() {
+                changed = true;
+            }
+        }
+        deps.is_empty()
+    } else {
+        false
+    };
+    if remove_empty {
+        object.remove("dependencies");
+    }
+    if changed {
+        let bytes = serde_json::to_vec_pretty(&value)
+            .map_err(|_| format!("The {display} App Server package could not be prepared."))?;
+        std::fs::write(manifest_path, bytes)
+            .map_err(|_| format!("The {display} App Server package could not be prepared."))?;
     }
     Ok(())
 }

@@ -12,7 +12,13 @@
     type SourceControl
   } from '../lib/bridge';
   import { mergeAgents, type Agent } from '../lib/format';
-  import { appServerProductKey, appServerRestartToast } from '../lib/products';
+  import {
+    appServerProductKey,
+    appServerRestartToast,
+    appServerUninstallConfirm,
+    appServerUninstallRestartToast,
+    productDisplayName
+  } from '../lib/products';
   import CloudAccountSection from '../components/CloudAccountSection.svelte';
   import OwnerConnections from '../components/OwnerConnections.svelte';
   import SourceRow from '../components/SourceRow.svelte';
@@ -318,6 +324,51 @@
     }
   }
 
+  async function reinstallPlugin(agent: Agent) {
+    if (pendingSourceId) return;
+    const product = appServerProductKey(agent.product);
+    if (!product) return;
+    agentRevision += 1;
+    pendingSourceId = agent.id;
+    sourceErrors = { ...sourceErrors, [agent.id]: '' };
+    try {
+      const result = await bridge.reinstallAppServer(product, agent.id);
+      controls = result.sources;
+      if (result.restartRequired) toast.info(appServerRestartToast(agent.product));
+    } catch (cause) {
+      sourceErrors = { ...sourceErrors, [agent.id]: safeDetail(cause) };
+    } finally {
+      pendingSourceId = null;
+      void refresh();
+    }
+  }
+
+  async function uninstallPlugin(agent: Agent) {
+    if (pendingSourceId) return;
+    const product = appServerProductKey(agent.product);
+    if (!product) return;
+    const confirmCopy = appServerUninstallConfirm(agent.product, agent.label);
+    const confirmed = await bridge.confirmNative(confirmCopy.title, confirmCopy.message);
+    if (!confirmed) return;
+    agentRevision += 1;
+    pendingSourceId = agent.id;
+    sourceErrors = { ...sourceErrors, [agent.id]: '' };
+    try {
+      const result = await bridge.uninstallAppServer(product, agent.id);
+      controls = result.sources;
+      if (result.restartRequired) {
+        toast.info(appServerUninstallRestartToast(agent.product));
+      } else {
+        toast.info(`${productDisplayName(agent.product)} plugin uninstalled.`);
+      }
+    } catch (cause) {
+      sourceErrors = { ...sourceErrors, [agent.id]: safeDetail(cause) };
+    } finally {
+      pendingSourceId = null;
+      void refresh();
+    }
+  }
+
   async function toggleSource(agent: Agent, enabled: boolean) {
     if (pendingSourceId || refreshing) return;
     agentRevision += 1;
@@ -477,6 +528,8 @@
                 error={sourceErrors[agent.id]?.detail}
                 onToggle={toggleSource}
                 onAppServerAction={applyAppServer}
+                onReinstallPlugin={reinstallPlugin}
+                onUninstallPlugin={uninstallPlugin}
               />
             {/each}
           </ul>

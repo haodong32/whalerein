@@ -1019,6 +1019,44 @@ test('Agent row toggles inline details without interfering with sharing switch',
   await expect(row.locator('.agent-details')).toHaveCount(0);
 });
 
+test('Plugin-backed agents offer reinstall and uninstall in expanded details and context menu', async (t) => {
+  const page = await windowTest(t, { scenario: 'dsh-ready' });
+  const dshRow = page.locator('li.agent').filter({ hasText: 'DSH · web' });
+  const codexRow = page.locator('li.agent').filter({ hasText: 'Codex' }).first();
+
+  // Codex does not manage a plugin, so expanded details do not show plugin actions.
+  await codexRow.locator('button.agent-disclosure').click();
+  await expect(codexRow.locator('.agent-details')).toBeVisible();
+  await expect(codexRow.getByRole('button', { name: /Reinstall/i })).toHaveCount(0);
+  await expect(codexRow.getByRole('button', { name: /Uninstall/i })).toHaveCount(0);
+
+  // DSH shows Reinstall and Uninstall in expanded details.
+  await dshRow.locator('button.agent-disclosure').click();
+  await expect(dshRow.locator('.agent-details')).toBeVisible();
+  const reinstallBtn = dshRow.getByRole('button', { name: /Reinstall DSH plugin/i });
+  const uninstallBtn = dshRow.getByRole('button', { name: /Uninstall DSH plugin/i });
+  await expect(reinstallBtn).toBeVisible();
+  await expect(uninstallBtn).toBeVisible();
+
+  // Reinstall invokes reinstall_app_server and transitions to restart state.
+  await reinstallBtn.click();
+  await waitForCall(page, 'reinstall_app_server', { product: 'dsh', id: 'dsh_3080' });
+  await expect(dshRow).toContainText('Restart this DSH profile');
+
+  // Context menu also offers Uninstall plugin…, gated by native confirmation.
+  await dshRow.getByText('DSH · web').click({ button: 'right' });
+  const uninstallMenu = page.getByRole('menuitem', { name: 'Uninstall plugin…' });
+  await expect(uninstallMenu).toBeVisible();
+  await uninstallMenu.click();
+  await waitForCall(page, 'confirm_native', {
+    title: 'Uninstall DSH plugin?',
+    message:
+      'This removes the WhaleRein plugin from DSH · web and turns off remote control for this profile.'
+  });
+  await waitForCall(page, 'uninstall_app_server', { product: 'dsh', id: 'dsh_3080' });
+  await expect(dshRow.getByRole('button', { name: /Install DSH App Server/i })).toBeVisible();
+});
+
 test('Agent rows explain unavailable and non-running states with the model detail', async (t) => {
   const needsRestart = await windowTest(t, { scenario: 'needsRestart' });
   const restartRow = needsRestart.locator('li.agent').filter({ hasText: 'DSH · web · :3080' });

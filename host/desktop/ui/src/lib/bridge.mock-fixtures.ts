@@ -49,6 +49,7 @@ export type Scenario =
   | 'discovered'
   | 'identity-unstable'
   | 'codex-local'
+  | 'dsh-ready'
   | 'dsh-app-server-conflict'
   | 'opencode-installable'
   | 'opencode-update'
@@ -99,6 +100,7 @@ export const SCENARIOS = new Set<Scenario>([
   'discovered',
   'identity-unstable',
   'codex-local',
+  'dsh-ready',
   'dsh-app-server-conflict',
   'opencode-installable',
   'opencode-update',
@@ -520,6 +522,23 @@ function baseAgents(): MockAgent[] {
 
 export function demoAgents(scenario: Scenario): MockAgent[] {
   if (scenario === 'startup-error') return [];
+  if (scenario === 'dsh-ready') {
+    return [
+      {
+        ...stateToRuntime('ready'),
+        label: 'DSH · web',
+        appServer: {
+          state: 'ready',
+          installedVersion: '0.1.0',
+          bundledVersion: '0.1.0',
+          runningVersion: '0.1.0',
+          detail: null,
+          repairable: false
+        }
+      },
+      demoStudio()
+    ];
+  }
   if (scenario === 'dsh-app-server-conflict') {
     return [
       {

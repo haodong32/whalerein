@@ -18,8 +18,11 @@ import {
 import { HUB_STATE_CHANGED } from './bridge.types';
 
 /** Both bundled App Server products reply with the same setup shape. */
-async function applyAppServer(command: string, id: string): Promise<AppServerSetup> {
-  const result = await invoke<Record<string, unknown>>(command, { id });
+async function applyAppServer(
+  command: string,
+  payload: Record<string, unknown>
+): Promise<AppServerSetup> {
+  const result = await invoke<Record<string, unknown>>(command, payload);
   return {
     sources: projectSourceControls(result.sources),
     restartRequired: result.restartRequired === true
@@ -107,10 +110,16 @@ export function createTauriBridge(): HubBridge {
       return projectSourceControls(await invoke<unknown>('list_sources'));
     },
     async applyDshAppServer(id) {
-      return applyAppServer('apply_dsh_app_server', id);
+      return applyAppServer('apply_dsh_app_server', { id });
     },
     async applyOpenCodeAppServer(id) {
-      return applyAppServer('apply_opencode_app_server', id);
+      return applyAppServer('apply_opencode_app_server', { id });
+    },
+    async reinstallAppServer(product, id) {
+      return applyAppServer('reinstall_app_server', { product, id });
+    },
+    async uninstallAppServer(product, id) {
+      return applyAppServer('uninstall_app_server', { product, id });
     },
     async setSourceRemoteEnabled(id, enabled) {
       return projectSourceControls(
