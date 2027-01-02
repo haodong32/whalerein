@@ -515,10 +515,58 @@ struct AppRuntimeTests {
             "losing network must immediately move an open conversation out of live"
         )
 
+        var dispatchedNetworkRestored = false
+        var dispatchedStartHostMonitor = false
+        bridge.actionObserver = { action in
+            switch action {
+            case .networkRestored: dispatchedNetworkRestored = true
+            case .startHostMonitor: dispatchedStartHostMonitor = true
+            default: break
+            }
+        }
+        defer { bridge.actionObserver = nil }
+
         await runtime.handleNetworkPathChange(isSatisfied: true, interfaceSignature: "cellular")
         let recovered = await waitUntil { bridge.conversation?.availability == .live }
         #expect(recovered, "restoring network must automatically reattach the paused conversation")
-        #expect(bridge.isHostMonitorActive)
+        #expect(dispatchedNetworkRestored, "restoring network must dispatch .networkRestored to Core")
+        #expect(!dispatchedStartHostMonitor, "Core's .networkRestored owns host monitoring")
+    }
+
+    @Test("BUG-64: network path change dispatches networkRestored without redundant startHostMonitor")
+    func networkPathChangeDoesNotDispatchRedundantStartHostMonitor() async throws {
+        let (runtime, dir) = try makeRuntime()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await runtime.launchRestore()
+        let bridge = try #require(runtime.bridge)
+        let ready = await waitUntil { bridge.conversation?.availability == .live }
+        #expect(ready)
+
+        // Seed initial active path.
+        await runtime.handleNetworkPathChange(isSatisfied: true, interfaceSignature: "wifi")
+
+        var networkRestoredCount = 0
+        var startHostMonitorCount = 0
+        bridge.actionObserver = { action in
+            switch action {
+            case .networkRestored:
+                networkRestoredCount += 1
+            case .startHostMonitor:
+                startHostMonitorCount += 1
+            default:
+                break
+            }
+        }
+        defer { bridge.actionObserver = nil }
+
+        await runtime.handleNetworkPathChange(isSatisfied: true, interfaceSignature: "cellular")
+        try? await Task.sleep(for: .milliseconds(50))
+
+        #expect(networkRestoredCount == 1, "network path transition must dispatch .networkRestored")
+        #expect(
+            startHostMonitorCount == 0,
+            "Core's networkRestored owns host monitoring; shell must not dispatch redundant .startHostMonitor"
+        )
     }
 
     @Test("cross-host openConversation moves Host monitoring to the target Host")

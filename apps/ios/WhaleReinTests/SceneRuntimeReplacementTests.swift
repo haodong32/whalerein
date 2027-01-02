@@ -3,6 +3,7 @@
 
 import Foundation
 import Testing
+import UIKit
 @testable import WhaleRein
 
 @Suite("Scene runtime replacement")
@@ -110,4 +111,42 @@ struct SceneRuntimeReplacementTests {
         #expect(runtime.scene.isActiveAndResumed)
     }
     #endif
+
+    @Test("BUG-73: switchInstance purges ImagePipeline.shared and SwiftMathRenderer.shared")
+    func bug73_switchInstancePurgesImageAndMathCaches() async throws {
+        let (runtime, directory) = try makePatrolRuntime()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        await runtime.launchRestore()
+
+        // Seed ImagePipeline.shared with a real decoded PNG.
+        let imageURL = directory.appendingPathComponent("secret-attachment.png")
+        let png = UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8)).pngData { ctx in
+            UIColor.systemBlue.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+        }
+        try png.write(to: imageURL)
+        let decoded = await ImagePipeline.shared.displayImage(at: imageURL, fitting: 8, scale: 1)
+        #expect(decoded != nil)
+        #expect(ImagePipeline.shared.cachedImageForTesting(at: imageURL, fitting: 8, scale: 1) != nil)
+
+        // Seed SwiftMathRenderer.shared with a rendered formula.
+        if SwiftMathRenderer.isAvailable {
+            _ = SwiftMathRenderer.shared.inlineImage(for: "x^2 + 1", fontSize: 17)
+            #expect(SwiftMathRenderer.shared.cachedImageCount() > 0)
+        }
+
+        let code = await runtime.switchInstance(id: "cloud-production")
+        #expect(code == nil)
+        #expect(
+            ImagePipeline.shared.cachedImageForTesting(at: imageURL, fitting: 8, scale: 1) == nil,
+            "switchInstance must purge ImagePipeline.shared so previous-identity pixels cannot leak"
+        )
+        if SwiftMathRenderer.isAvailable {
+            #expect(
+                SwiftMathRenderer.shared.cachedImageCount() == 0,
+                "switchInstance must purge SwiftMathRenderer.shared so previous-identity formulas cannot leak"
+            )
+        }
+    }
 }

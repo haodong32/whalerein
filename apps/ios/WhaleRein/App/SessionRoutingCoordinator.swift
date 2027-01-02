@@ -228,7 +228,11 @@ final class SessionRoutingCoordinator {
             current: runtime.rootState,
             conversationOpen: runtime.conversation != nil,
             hostsEmpty: bridge.hosts.isEmpty,
-            hostHasSessions: !bridge.sessionRows.isEmpty
+            hostHasSessions: !bridge.sessionRows.isEmpty,
+            isSessionListLoading: AppStateBridge.sessionListDisplayState(
+                bridge.sessionList,
+                forHostId: runtime.selectedHostId ?? bridge.sessionList?.hostId
+            ) == .loading
         )
         runtime.isOfflineCached = (bridge.sessionList?.showingCached ?? false)
             && bridge.sessionHostId == runtime.conversation?.hostId
@@ -255,7 +259,11 @@ final class SessionRoutingCoordinator {
             current: runtime.rootState,
             conversationOpen: runtime.conversation != nil,
             hostsEmpty: bridge.hosts.isEmpty,
-            hostHasSessions: !bridge.sessionRows.isEmpty
+            hostHasSessions: !bridge.sessionRows.isEmpty,
+            isSessionListLoading: AppStateBridge.sessionListDisplayState(
+                bridge.sessionList,
+                forHostId: hostId
+            ) == .loading
         )
     }
 

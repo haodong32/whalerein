@@ -782,7 +782,8 @@ extension AppRuntime {
         current: RootState,
         conversationOpen: Bool,
         hostsEmpty: Bool,
-        hostHasSessions: Bool
+        hostHasSessions: Bool,
+        isSessionListLoading: Bool = false
     ) -> RootState {
         // An open conversation owns the detail column; its placeholder is not
         // what the user sees.
@@ -792,6 +793,7 @@ extension AppRuntime {
             return current
         case .ready, .empty, .failed:
             if hostsEmpty { return .empty(.noHosts) }
+            if isSessionListLoading { return .ready }
             return hostHasSessions ? .ready : .empty(.noSessions)
         }
     }

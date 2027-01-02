@@ -254,4 +254,60 @@ struct SessionCreateDirectoryBrowseModeTests {
             ) == .customPath
         )
     }
+
+    @Test("BUG-66: agentOptions disambiguates duplicate Agent names with subtitle")
+    func agentOptionsDisambiguatesDuplicateNames() async throws {
+        let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
+        await bridge.loadSessions(hostId: "host-local")
+        await bridge.loadCreateSupport(hostId: "host-local")
+        var management = try #require(bridge.sessionManagement)
+        let template = try #require(management.agents.first)
+
+        var dshWork = template
+        dshWork.agentId = "dsh-work"
+        dshWork.name = "DSH"
+        dshWork.profile = "work"
+        dshWork.availability = "online"
+
+        var dshPersonal = template
+        dshPersonal.agentId = "dsh-personal"
+        dshPersonal.name = "DSH"
+        dshPersonal.profile = "personal"
+        dshPersonal.availability = "online"
+
+        var codex = template
+        codex.agentId = "codex-1"
+        codex.name = "Codex"
+        codex.profile = "default"
+        codex.availability = "online"
+
+        management.revision += 1
+        management.agentsHostId = "host-local"
+        management.agents = [dshWork, dshPersonal, codex]
+        bridge.apply(.sessionManagement(management))
+
+        let options = SessionCreatePresentation.agentOptions(bridge: bridge, hostId: "host-local")
+        #expect(options.count == 3)
+        #expect(options[0].subtitle == "work", "duplicate Agent name must surface disambiguating profile subtitle")
+        #expect(options[1].subtitle == "personal", "duplicate Agent name must surface disambiguating profile subtitle")
+        #expect(options[2].subtitle == nil, "unique Agent name should not show redundant subtitle")
+
+        // Boundary: empty or colliding profiles fall back to agentId.
+        var dshEmpty = dshWork
+        dshEmpty.agentId = "dsh-empty"
+        dshEmpty.profile = ""
+        var dshSameA = dshWork
+        dshSameA.agentId = "dsh-a"
+        dshSameA.profile = "default"
+        var dshSameB = dshWork
+        dshSameB.agentId = "dsh-b"
+        dshSameB.profile = "default"
+
+        management.revision += 1
+        management.agents = [dshEmpty, dshSameA, dshSameB, codex]
+        bridge.apply(.sessionManagement(management))
+
+        let fallbackOptions = SessionCreatePresentation.agentOptions(bridge: bridge, hostId: "host-local")
+        #expect(fallbackOptions.map(\.subtitle) == ["dsh-empty", "dsh-a", "dsh-b", nil])
+    }
 }

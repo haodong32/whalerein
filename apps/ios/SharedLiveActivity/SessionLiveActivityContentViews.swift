@@ -24,7 +24,8 @@ struct SessionLiveActivityLockScreenView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        let isAX = dynamicTypeSize.isAccessibilitySize
+        VStack(alignment: .leading, spacing: isAX ? 5 : 9) {
             HStack(alignment: .center, spacing: 6) {
                 SessionActivityBrandMark(size: 16, tint: model.phase.tint, glow: true)
                 Text(sourceLine)
@@ -42,16 +43,16 @@ struct SessionLiveActivityLockScreenView: View {
                 .font(.headline.weight(.bold))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
-            VStack(spacing: 7) {
+            VStack(spacing: isAX ? 4 : 7) {
                 SessionActivityStatusRow(
                     model: model,
-                    compact: dynamicTypeSize.isAccessibilitySize
+                    compact: isAX
                 )
                 SessionActivityAccentTrack(phase: model.phase)
             }
         }
         .padding(.horizontal, 18)
-        .padding(.vertical, 14)
+        .padding(.vertical, isAX ? 8 : 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
         .background(SessionActivityAmbientWash(tint: model.phase.tint))
         .sessionLiveActivitySurface(.lockScreen, model: model)
@@ -81,8 +82,9 @@ struct SessionLiveActivityExpandedBottomView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
+        let isAX = dynamicTypeSize.isAccessibilitySize
+        VStack(alignment: .leading, spacing: isAX ? 4 : 8) {
+            VStack(alignment: .leading, spacing: isAX ? 1 : 2) {
                 Text(model.primaryTitle)
                     .font(.headline.weight(.bold))
                     .foregroundStyle(.primary)
@@ -92,10 +94,10 @@ struct SessionLiveActivityExpandedBottomView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-            VStack(spacing: 6) {
+            VStack(spacing: isAX ? 4 : 6) {
                 SessionActivityStatusRow(
                     model: model,
-                    compact: dynamicTypeSize.isAccessibilitySize
+                    compact: isAX
                 )
                 SessionActivityAccentTrack(phase: model.phase)
             }
@@ -111,8 +113,11 @@ struct SessionLiveActivityExpandedView: View {
     let model: SessionActivityDisplayModel
     var destinationURL: URL?
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let isAX = dynamicTypeSize.isAccessibilitySize
+        VStack(alignment: .leading, spacing: isAX ? 4 : 10) {
             HStack(alignment: .center) {
                 SessionActivityBrandMark(size: 20, tint: model.phase.tint, glow: true)
                 Spacer(minLength: 8)
@@ -125,7 +130,7 @@ struct SessionLiveActivityExpandedView: View {
             SessionLiveActivityExpandedBottomView(model: model)
         }
         .padding(.horizontal, 18)
-        .padding(.vertical, 14)
+        .padding(.vertical, isAX ? 8 : 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
         .background(SessionActivityAmbientWash(tint: model.phase.tint))
         .sessionLiveActivitySurface(.expandedComposite, model: model)

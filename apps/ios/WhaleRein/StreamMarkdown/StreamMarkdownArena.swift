@@ -32,6 +32,7 @@ struct StreamMarkdownRenderContext {
     let theme: StreamMarkdownTheme
     let configuration: StreamMarkdownConfiguration
     let bodyFontSize: CGFloat
+    let colorScheme: ColorScheme
     private let codeOrdinals: [UInt64: Int]
     private let tableOrdinals: [UInt64: Int]
 
@@ -39,13 +40,15 @@ struct StreamMarkdownRenderContext {
         document: MarkdownDocument,
         theme: StreamMarkdownTheme,
         configuration: StreamMarkdownConfiguration,
-        bodyFontSize: CGFloat
+        bodyFontSize: CGFloat,
+        colorScheme: ColorScheme = .light
     ) {
         let arena = StreamMarkdownArena(document: document)
         self.arena = arena
         self.theme = theme
         self.configuration = configuration
         self.bodyFontSize = bodyFontSize
+        self.colorScheme = colorScheme
 
         var codes: [UInt64: Int] = [:]
         var tables: [UInt64: Int] = [:]
@@ -88,13 +91,15 @@ struct MarkdownArenaView: View {
         document: MarkdownDocument,
         theme: StreamMarkdownTheme,
         configuration: StreamMarkdownConfiguration,
-        bodyFontSize: CGFloat
+        bodyFontSize: CGFloat,
+        colorScheme: ColorScheme = .light
     ) {
         context = StreamMarkdownRenderContext(
             document: document,
             theme: theme,
             configuration: configuration,
-            bodyFontSize: bodyFontSize
+            bodyFontSize: bodyFontSize,
+            colorScheme: colorScheme
         )
     }
 

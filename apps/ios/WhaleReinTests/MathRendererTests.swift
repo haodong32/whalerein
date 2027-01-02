@@ -5,6 +5,7 @@
 import Foundation
 import SwiftUI
 import Testing
+import UIKit
 import WhaleReinMobile
 @testable import WhaleRein
 
@@ -113,5 +114,79 @@ struct MathRendererTests {
         #expect(first != nil)
         #expect(first === second)
         #expect(first === SwiftMathRenderer.shared)
+    }
+
+    @MainActor
+    @Test("BUG-73: StreamMarkdownView threads SwiftUI colorScheme into SwiftMathRenderer without mutating UITraitCollection.current", .enabled(if: SwiftMathRenderer.isAvailable))
+    func bug73_mathRendererSeparatesLightAndDarkSchemes() {
+        let renderer = SwiftMathRenderer()
+        var configuration = StreamMarkdownConfiguration()
+        configuration.mathRenderer = renderer
+        let document = StreamMarkdownEngine.parse("$x^2$", options: configuration.options(streaming: false))
+
+        func renderView(in scheme: ColorScheme) {
+            let host = UIHostingController(
+                rootView: StreamMarkdownView(document: document, configuration: configuration)
+                    .environment(\.colorScheme, scheme)
+            )
+            host.view.frame = CGRect(x: 0, y: 0, width: 240, height: 80)
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            _ = UIGraphicsImageRenderer(size: host.view.bounds.size).image { _ in
+                host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+            }
+        }
+
+        renderView(in: .light)
+        renderView(in: .dark)
+
+        #expect(
+            renderer.renderCount() == 2,
+            "light and dark SwiftUI colorScheme must render distinct bitmaps even when UITraitCollection.current does not change"
+        )
+        #expect(renderer.cachedImageCount() == 2)
+    }
+
+    @Test("BUG-73: SwiftMathRenderer renders light ink in dark mode, keys by colorScheme, and purgeAll clears cache", .enabled(if: SwiftMathRenderer.isAvailable))
+    func bug73_swiftMathRendererDirectColorSchemeAndPurgeAll() throws {
+        let renderer = SwiftMathRenderer()
+        let light = try #require(renderer.inlineFormula(for: "x^2", fontSize: 17, colorScheme: .light))
+        let dark = try #require(renderer.inlineFormula(for: "x^2", fontSize: 17, colorScheme: .dark))
+        #expect(renderer.renderCount() == 2)
+        #expect(renderer.cachedImageCount() == 2)
+
+        func averageOpaqueLuma(_ image: UIImage) throws -> Double {
+            let cg = try #require(image.cgImage)
+            var pixels = [UInt8](repeating: 0, count: cg.width * cg.height * 4)
+            let ctx = try #require(CGContext(
+                data: &pixels,
+                width: cg.width,
+                height: cg.height,
+                bitsPerComponent: 8,
+                bytesPerRow: cg.width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: cg.width, height: cg.height))
+            var sum = 0.0
+            var count = 0
+            for i in stride(from: 0, to: pixels.count, by: 4) where pixels[i + 3] > 128 {
+                let a = Double(pixels[i + 3]) / 255.0
+                let r = Double(pixels[i]) / a
+                let g = Double(pixels[i + 1]) / a
+                let b = Double(pixels[i + 2]) / a
+                sum += (r + g + b) / 3.0
+                count += 1
+            }
+            return count > 0 ? sum / Double(count) : -1
+        }
+
+        let lightLuma = try averageOpaqueLuma(light.image)
+        let darkLuma = try averageOpaqueLuma(dark.image)
+        #expect(lightLuma >= 0 && lightLuma < 80, "light-mode math ink should be dark")
+        #expect(darkLuma > 180, "dark-mode math ink should be bright/visible on dark backgrounds")
+
+        renderer.purgeAll()
+        #expect(renderer.cachedImageCount() == 0)
     }
 }

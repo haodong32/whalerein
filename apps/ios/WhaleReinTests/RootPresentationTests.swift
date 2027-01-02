@@ -434,6 +434,33 @@ struct RootPresentationTests {
         // Blocking and in-flight states keep their own meaning.
         #expect(
             AppRuntime.rootStateAfterHostSwitch(
+                current: .ready,
+                conversationOpen: false,
+                hostsEmpty: false,
+                hostHasSessions: false,
+                isSessionListLoading: true
+            ) == .ready
+        )
+        #expect(
+            AppRuntime.rootStateAfterHostSwitch(
+                current: .empty(.noSessions),
+                conversationOpen: false,
+                hostsEmpty: false,
+                hostHasSessions: false,
+                isSessionListLoading: true
+            ) == .ready
+        )
+        #expect(
+            AppRuntime.rootStateAfterHostSwitch(
+                current: .ready,
+                conversationOpen: false,
+                hostsEmpty: true,
+                hostHasSessions: false,
+                isSessionListLoading: true
+            ) == .empty(.noHosts)
+        )
+        #expect(
+            AppRuntime.rootStateAfterHostSwitch(
                 current: .revoked,
                 conversationOpen: false,
                 hostsEmpty: false,
@@ -455,6 +482,102 @@ struct RootPresentationTests {
                 hostsEmpty: false,
                 hostHasSessions: true
             ) == .restoring
+        )
+    }
+
+    @Test("BUG-63: cold start keeps root ready and preserves pendingDeepLink while session list is loading")
+    func coldStartLoadingSessionListStaysReadyAndPreservesDeepLink() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WhaleReinBug63-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let config = AppComposition.makeFixtureConfigurationStore(dataDirectory: dir)
+        let bridge = try AppStateBridge.scenario("sessions.multi-workspace")
+        bridge.shellInstanceDirectory = dir
+        let hostId = try #require(bridge.shell?.hosts.first?.hostId)
+
+        let env = AppEnvironment(
+            appVersion: "0.1.0-test",
+            dataDirectory: dir,
+            scenario: .normal,
+            clock: SystemClock(),
+            uuid: UUID.init,
+            configuration: config,
+            activeInstance: config.activeInstance,
+            usesFixtures: false,
+            bridgeFactory: { _ in try AppStateBridge.scenario("sessions.multi-workspace") },
+            backgroundExecution: FakeBackgroundExecutionProvider()
+        )
+        let runtime = AppRuntime(environment: env, bridge: bridge)
+
+        let expectedDeepLink = AppRuntime.DeepLinkTarget.openSession(
+            hostId: hostId,
+            sessionId: "pending-session",
+            focus: nil
+        )
+        runtime.pendingDeepLink = expectedDeepLink
+        bridge.hostsLoadStatus = .loading
+
+        bridge.dispatchInterceptor = { action, _ in
+            guard case .bootstrap = action else { return false }
+            if var shell = bridge.shell {
+                shell.revision += 1
+                shell.loading = true
+                shell.landing = .paired(activeHostId: hostId, landingSession: nil)
+                bridge.apply(.shell(shell))
+            }
+            if var list = bridge.sessionList {
+                list.revision += 1
+                list.hostId = hostId
+                list.displayState = .loading
+                list.rows = []
+                bridge.apply(.sessionList(list))
+            }
+            return true
+        }
+        defer { bridge.dispatchInterceptor = nil }
+
+        await runtime.launchRestore()
+
+        #expect(
+            runtime.rootState == .ready,
+            "a loading session list during Bootstrap Phase 2 must not flash .empty(.noSessions)"
+        )
+        #expect(
+            runtime.pendingDeepLink == expectedDeepLink,
+            "pendingDeepLink must be preserved while sessions are still loading"
+        )
+    }
+
+    @Test("BUG-63: selectHostInSwitcher keeps root ready while the new Host session list is loading")
+    func hostSwitchLoadingSessionListStaysReady() async throws {
+        let (runtime, directory) = try makePatrolRuntime()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await runtime.launchRestore()
+        let bridge = try #require(runtime.bridge)
+        let hostId = try #require(bridge.hosts.first?.hostId)
+        runtime.closeConversation()
+        runtime.rootState = .ready
+
+        bridge.dispatchInterceptor = { action, _ in
+            guard case .loadSessions = action else { return false }
+            if var list = bridge.sessionList {
+                list.revision += 1
+                list.hostId = hostId
+                list.displayState = .loading
+                list.rows = []
+                bridge.apply(.sessionList(list))
+            }
+            return true
+        }
+        defer { bridge.dispatchInterceptor = nil }
+
+        await runtime.selectHostInSwitcher(hostId)
+
+        #expect(
+            runtime.rootState == .ready,
+            "switching to a Host whose session list is still .loading must not project .empty(.noSessions)"
         )
     }
 

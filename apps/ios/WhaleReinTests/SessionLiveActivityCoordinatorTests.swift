@@ -11,6 +11,8 @@ final class SessionLiveActivityCoordinatorTests: XCTestCase {
     private var directory: URL!
     private var provider: FakeLiveActivityProvider!
     private var preferences: NotificationPreferencesStore!
+    private var defaults: UserDefaults!
+    private var pushModeStore: LiveActivityPushModeStore!
     private var metadataStore: NotificationMetadataStore!
     private var log: AppLog!
     private var coordinator: SessionLiveActivityCoordinator!
@@ -22,7 +24,8 @@ final class SessionLiveActivityCoordinatorTests: XCTestCase {
 
     override func setUpWithError() throws {
         directory = try NotificationTestSupport.makeDirectory()
-        (preferences, _, suiteName) = NotificationTestSupport.makePreferences()
+        (preferences, defaults, suiteName) = NotificationTestSupport.makePreferences()
+        pushModeStore = LiveActivityPushModeStore(defaults: defaults)
         provider = FakeLiveActivityProvider()
         metadataStore = NotificationTestSupport.makeMetadataStore(in: directory)
         log = NotificationTestSupport.makeLog(in: directory)
@@ -35,6 +38,8 @@ final class SessionLiveActivityCoordinatorTests: XCTestCase {
         directory = nil
         provider = nil
         preferences = nil
+        defaults = nil
+        pushModeStore = nil
         metadataStore = nil
         log = nil
         coordinator = nil
@@ -48,6 +53,7 @@ final class SessionLiveActivityCoordinatorTests: XCTestCase {
             metadataStore: metadataStore,
             log: log,
             clock: { Date(timeIntervalSince1970: 1_700_000_000) },
+            pushModeStore: LiveActivityPushModeStore(defaults: defaults),
             onPushToken: { [weak self] token in self?.forwarded.append(token) },
             onPushToStartToken: { [weak self] hex in self?.pushToStart.append(hex) }
         )
@@ -1143,7 +1149,8 @@ final class SessionLiveActivityCoordinatorTests: XCTestCase {
                 phase: .running,
                 pendingCount: 0,
                 updatedAt: 200
-            )
+            ),
+            hasPushToken: true
         ))
 
         await coordinator.apply(
@@ -1238,6 +1245,278 @@ final class SessionLiveActivityCoordinatorTests: XCTestCase {
         XCTAssertEqual(provider.ends.map(\.id), ["activity-1"])
         XCTAssertEqual(provider.ends.first?.dismissal, .immediate)
         XCTAssertEqual(provider.startRequests.count, 2)
+    }
+
+    func testBug77_adoptedTokenlessActivityUsesLocalStaleWindowAndUpgradesInForeground() async {
+        let existing = LiveActivityRecord(
+            id: "adopted-local-1",
+            hostId: "host-1",
+            sessionId: "session-1",
+            routeKey: "0123456789abcdef0123456789abcdef",
+            hidesTitleOnLockScreen: false,
+            isActive: true,
+            contentState: SessionActivityContentState(
+                phase: .running,
+                pendingCount: 0,
+                updatedAt: 1_700_000_000
+            )
+        )
+        provider.seedSystemActivity(existing)
+
+        // While backgrounded, adopting a tokenless activity must NOT misclassify
+        // it as `.remoteActive` (3600s stale deadline); it must use localStaleWindow (300s).
+        await coordinator.sceneDidLeaveForeground()
+        await coordinator.apply(
+            projection: NotificationTestSupport.projection(phase: .awaitingApproval, pendingCount: 1),
+            hidesTitleOnLockScreen: false,
+            remotePushEligible: true
+        )
+        XCTAssertEqual(
+            provider.updates.last?.staleDate,
+            fixedNow.addingTimeInterval(SessionLiveActivityCoordinator.localStaleWindow),
+            "adopted tokenless activity must use the 300s local stale window, not 3600s remote window"
+        )
+        XCTAssertEqual(provider.startRequests.count, 0, "cannot upgrade while backgrounded")
+
+        // On foreground return with remotePushEligible, the coordinator must
+        // upgrade the tokenless adopted activity to a `.token` activity.
+        await coordinator.sceneDidBecomeActive()
+        XCTAssertEqual(
+            provider.startRequests.count,
+            1,
+            "foreground return must upgrade a tokenless adopted activity when remote push is eligible"
+        )
+        XCTAssertEqual(provider.startRequests.first?.remotePushEligible, true)
+    }
+
+    func testBug77_adoptedTokenedActivityStaysRemoteActiveWithoutRestart() async {
+        let existing = LiveActivityRecord(
+            id: "adopted-remote-1",
+            hostId: "host-1",
+            sessionId: "session-1",
+            routeKey: "0123456789abcdef0123456789abcdef",
+            hidesTitleOnLockScreen: false,
+            isActive: true,
+            contentState: SessionActivityContentState(
+                phase: .running,
+                pendingCount: 0,
+                updatedAt: 1_700_000_000
+            ),
+            hasPushToken: true
+        )
+        provider.seedSystemActivity(existing)
+
+        await coordinator.apply(
+            projection: NotificationTestSupport.projection(phase: .awaitingApproval, pendingCount: 1),
+            hidesTitleOnLockScreen: false,
+            remotePushEligible: true
+        )
+        XCTAssertEqual(provider.startRequests.count, 0, "tokened adopted activity must stay adopted without restart")
+        XCTAssertEqual(
+            provider.updates.last?.staleDate,
+            fixedNow.addingTimeInterval(SessionLiveActivityCoordinator.remoteStaleWindow),
+            "tokened adopted activity must keep the 3600s remote stale window"
+        )
+    }
+
+    func testBug77_coldRelaunchAdoptsPendingTokenActivityWithoutChurn() async {
+        provider.deliversPushTokenImmediatelyOnStart = false
+
+        // Coordinator #1 creates a `.token` activity whose initial APNs push
+        // token has not arrived yet (`hasPushToken == false`).
+        await coordinator.apply(
+            projection: running(),
+            hidesTitleOnLockScreen: false,
+            remotePushEligible: true
+        )
+        XCTAssertEqual(provider.startRequests.count, 1)
+        XCTAssertTrue(provider.ends.isEmpty)
+        let activitiesBeforeRelaunch = await provider.currentActivities()
+        XCTAssertEqual(activitiesBeforeRelaunch.map(\.id), ["activity-1"])
+        XCTAssertEqual(activitiesBeforeRelaunch.first?.hasPushToken, false)
+
+        // Simulate cold relaunch: recreate coordinator #2 sharing the same
+        // persisted store and FakeLiveActivityProvider while `hasPushToken` is
+        // still false.
+        let relaunchedCoordinator = makeCoordinator()
+        await relaunchedCoordinator.apply(
+            projection: NotificationTestSupport.projection(phase: .awaitingApproval, pendingCount: 1),
+            hidesTitleOnLockScreen: false,
+            remotePushEligible: true
+        )
+
+        XCTAssertEqual(
+            provider.startRequests.count,
+            1,
+            "cold relaunch must recognize a pending `.token` activity as `.remoteActive` without recreating it"
+        )
+        XCTAssertEqual(
+            provider.ends.count,
+            0,
+            "cold relaunch must not end a pending `.token` activity for a redundant remote_upgrade"
+        )
+        XCTAssertEqual(
+            provider.updates.count,
+            1,
+            "cold relaunch must update the adopted pending `.token` activity in place"
+        )
+        XCTAssertEqual(
+            provider.updates.last?.staleDate,
+            fixedNow.addingTimeInterval(SessionLiveActivityCoordinator.remoteStaleWindow),
+            "adopted pending `.token` activity must keep the 3600s remote stale window"
+        )
+    }
+
+    func testBug77_coldRelaunchUpgradesPersistedLocalOnlyActivityWhenRemoteBecomesEligible() async {
+        // Coordinator #1 starts a `.localOnly` activity (persisted as `.localOnly`).
+        await coordinator.apply(
+            projection: running(),
+            hidesTitleOnLockScreen: false,
+            remotePushEligible: false
+        )
+        XCTAssertEqual(pushModeStore.mode(for: "activity-1"), .localOnly)
+
+        // Simulate cold relaunch when remote push is now eligible on foreground:
+        // the persisted `.localOnly` activity MUST still upgrade to `.token`.
+        let relaunchedCoordinator = makeCoordinator()
+        await relaunchedCoordinator.apply(
+            projection: running(),
+            hidesTitleOnLockScreen: false,
+            remotePushEligible: true
+        )
+
+        XCTAssertEqual(provider.ends.map(\.id), ["activity-1"])
+        XCTAssertEqual(provider.startRequests.count, 2)
+        XCTAssertEqual(provider.startRequests.last?.remotePushEligible, true)
+        XCTAssertNil(pushModeStore.mode(for: "activity-1"), "ended activity ID must be pruned")
+        XCTAssertEqual(pushModeStore.mode(for: "activity-2"), .remoteActive)
+    }
+
+    func testBug77_pushModeStorePrunesEndedReconciledAndResetActivities() async {
+        pushModeStore.set(.remoteActive, for: "stale-ghost-activity")
+
+        await coordinator.apply(
+            projection: running(),
+            hidesTitleOnLockScreen: false,
+            remotePushEligible: true
+        )
+        XCTAssertNil(
+            pushModeStore.mode(for: "stale-ghost-activity"),
+            "absent activity IDs must be pruned during reconciliation"
+        )
+        XCTAssertEqual(pushModeStore.mode(for: "activity-1"), .remoteActive)
+
+        // System dismissal + reconcile prunes the dismissed ID.
+        provider.simulateSystemDismissAll()
+        await coordinator.reconcileSystemState()
+        XCTAssertNil(pushModeStore.mode(for: "activity-1"))
+
+        // Identity reset clears all persisted push modes.
+        await coordinator.apply(
+            projection: running(startedAtUnixMs: 1_700_000_002_000),
+            hidesTitleOnLockScreen: false,
+            remotePushEligible: true
+        )
+        XCTAssertEqual(pushModeStore.mode(for: "activity-2"), .remoteActive)
+        await coordinator.clearForIdentityReset()
+        XCTAssertNil(pushModeStore.mode(for: "activity-2"))
+    }
+
+    func testFinalRev_pushTokenArrivalUpdatesInMemoryPushModeToRemoteActive() async {
+        let existing = LiveActivityRecord(
+            id: "adopted-late-token",
+            hostId: "host-1",
+            sessionId: "session-1",
+            routeKey: "0123456789abcdef0123456789abcdef",
+            hidesTitleOnLockScreen: false,
+            isActive: true,
+            contentState: SessionActivityContentState(
+                phase: .running,
+                pendingCount: 0,
+                updatedAt: 1_700_000_000
+            )
+        )
+        provider.seedSystemActivity(existing)
+
+        // Adopt while backgrounded: initially classified as `.localOnly`.
+        await coordinator.sceneDidLeaveForeground()
+        await coordinator.apply(
+            projection: running(),
+            hidesTitleOnLockScreen: false,
+            remotePushEligible: true
+        )
+        XCTAssertEqual(pushModeStore.mode(for: "adopted-late-token"), .localOnly)
+
+        // Push token arrives asynchronously before foreground return.
+        provider.emitPushToken(activityId: "adopted-late-token", token: Data([0xaa, 0xbb, 0xcc, 0xdd]))
+        await drainMainActor()
+        XCTAssertEqual(pushModeStore.mode(for: "adopted-late-token"), .remoteActive)
+
+        // Return to foreground and apply a state change: must NOT trigger a
+        // spurious `remote_upgrade` restart, and must use remoteStaleWindow (3600s).
+        await coordinator.sceneDidBecomeActive()
+        await coordinator.apply(
+            projection: NotificationTestSupport.projection(phase: .awaitingApproval, pendingCount: 1),
+            hidesTitleOnLockScreen: false,
+            remotePushEligible: true
+        )
+
+        XCTAssertTrue(
+            provider.startRequests.isEmpty,
+            "activity that already received a push token must not trigger a spurious remote_upgrade"
+        )
+        XCTAssertTrue(
+            provider.ends.isEmpty,
+            "activity that already received a push token must not be ended on foreground return"
+        )
+        XCTAssertEqual(
+            provider.updates.last?.staleDate,
+            fixedNow.addingTimeInterval(SessionLiveActivityCoordinator.remoteStaleWindow),
+            "activity that received a push token must switch in-memory stale window to remoteStaleWindow (3600s)"
+        )
+    }
+
+    func testFinalRev_coldRelaunchPreservesPersistedRemoteRequestedWithoutRestartLoop() async {
+        // Coordinator #1 requests a `.token` activity, but the OS falls back to
+        // tokenless (`.remoteRequested`).
+        provider.remoteUpdatesActiveOnStart = false
+        await coordinator.apply(
+            projection: running(),
+            hidesTitleOnLockScreen: false,
+            remotePushEligible: true
+        )
+        XCTAssertEqual(provider.startRequests.count, 1)
+        XCTAssertEqual(pushModeStore.mode(for: "activity-1"), .remoteRequested)
+
+        // Simulate cold relaunch in foreground: adoption must preserve
+        // `.remoteRequested` rather than collapsing to `.localOnly` and
+        // triggering a restart loop.
+        let relaunchedCoordinator = makeCoordinator()
+        await relaunchedCoordinator.apply(
+            projection: NotificationTestSupport.projection(phase: .awaitingApproval, pendingCount: 1),
+            hidesTitleOnLockScreen: false,
+            remotePushEligible: true
+        )
+
+        XCTAssertEqual(
+            provider.startRequests.count,
+            1,
+            "cold relaunch must preserve persisted .remoteRequested without triggering a remote_upgrade restart loop"
+        )
+        XCTAssertTrue(
+            provider.ends.isEmpty,
+            "cold relaunch must not end a persisted .remoteRequested activity"
+        )
+        XCTAssertEqual(
+            pushModeStore.mode(for: "activity-1"),
+            .remoteRequested,
+            "persisted .remoteRequested must not be overwritten with .localOnly on adoption"
+        )
+        XCTAssertEqual(
+            provider.updates.last?.staleDate,
+            fixedNow.addingTimeInterval(SessionLiveActivityCoordinator.localStaleWindow),
+            "adopted .remoteRequested activity must keep the 300s local stale window"
+        )
     }
 
     private func waitUntil(

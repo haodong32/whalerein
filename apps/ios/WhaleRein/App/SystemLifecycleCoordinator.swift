@@ -341,18 +341,12 @@ final class SystemLifecycleCoordinator {
                 runtime.lastNetworkPathSignature = desired
                 continue
             }
-            // `.networkRestored` wakes any backoff sleep, probes live sockets
-            // with an immediate ping (3s pong budget), and resumes any paused
+            // `.networkRestored` wakes any backoff sleep, ensures the active
+            // Host monitor is running in Core, probes live sockets with an
+            // immediate ping (3s pong budget), and resumes any paused
             // conversation — without tearing down a healthy WebSocket or
             // opening empty connections to offline sibling Hosts.
             bridge.dispatchIgnoringFailure(.networkRestored)
-            if !bridge.isHostMonitorActive,
-               let activeHostId = runtime.selectedHostId
-                ?? bridge.shell?.activeHost
-                ?? bridge.shell?.defaultHost
-                ?? bridge.hosts.first?.hostId {
-                bridge.startHostMonitor(hostIds: [activeHostId])
-            }
             if runtime.conversation != nil {
                 #if DEBUG
                 if let probe = runtime.networkPathReconnectProbe {

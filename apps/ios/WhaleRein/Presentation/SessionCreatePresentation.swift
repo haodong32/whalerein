@@ -28,6 +28,14 @@ struct SessionCreateAgentOption: Identifiable, Equatable {
     let id: String
     let name: String
     let isOnline: Bool
+    let subtitle: String?
+
+    init(id: String, name: String, isOnline: Bool, subtitle: String? = nil) {
+        self.id = id
+        self.name = name
+        self.isOnline = isOnline
+        self.subtitle = subtitle
+    }
 }
 
 /// Outcome of one submitted create. The view maps it to navigation, a retained
@@ -52,17 +60,52 @@ enum SessionCreatePresentation {
         guard let bridge else { return [] }
         let managed = bridge.agents(for: hostId)
         if !managed.isEmpty {
-            return managed.map {
-                SessionCreateAgentOption(
-                    id: $0.agentId,
-                    name: $0.name,
-                    isOnline: $0.availability == "online"
-                )
-            }
+            return disambiguatedAgentOptions(
+                managed.map { ($0.agentId, $0.name, $0.availability == "online", $0.profile) }
+            )
         }
         guard bridge.sessionHostId == hostId else { return [] }
-        return bridge.sessionAgents.map {
-            SessionCreateAgentOption(id: $0.agentId, name: $0.name, isOnline: $0.isOnline)
+        return disambiguatedAgentOptions(
+            bridge.sessionAgents.map { ($0.agentId, $0.name, $0.isOnline, $0.origin ?? "") }
+        )
+    }
+
+    private struct AgentSubtitleKey: Hashable {
+        let name: String
+        let detail: String
+    }
+
+    private static func disambiguatedAgentOptions(
+        _ entries: [(id: String, name: String, isOnline: Bool, detail: String)]
+    ) -> [SessionCreateAgentOption] {
+        var nameCounts: [String: Int] = [:]
+        var detailCounts: [AgentSubtitleKey: Int] = [:]
+        for entry in entries {
+            nameCounts[entry.name, default: 0] += 1
+            let trimmed = entry.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                detailCounts[AgentSubtitleKey(name: entry.name, detail: trimmed), default: 0] += 1
+            }
+        }
+        return entries.map { entry in
+            let subtitle: String?
+            if nameCounts[entry.name, default: 0] > 1 {
+                let trimmed = entry.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty,
+                   detailCounts[AgentSubtitleKey(name: entry.name, detail: trimmed), default: 0] == 1 {
+                    subtitle = trimmed
+                } else {
+                    subtitle = entry.id
+                }
+            } else {
+                subtitle = nil
+            }
+            return SessionCreateAgentOption(
+                id: entry.id,
+                name: entry.name,
+                isOnline: entry.isOnline,
+                subtitle: subtitle
+            )
         }
     }
 

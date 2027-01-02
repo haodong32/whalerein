@@ -32,8 +32,15 @@ struct SessionCreateAgentSectionView: View {
                     .fill(option.isOnline ? Color.green : Color(.tertiaryLabel))
                     .frame(width: 8, height: 8)
                     .accessibilityHidden(true)
-                Text(verbatim: option.name)
-                    .foregroundStyle(option.isOnline ? .primary : .secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: option.name)
+                        .foregroundStyle(option.isOnline ? .primary : .secondary)
+                    if let subtitle = option.subtitle {
+                        Text(verbatim: subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 Spacer(minLength: 8)
                 if option.id == selectedAgentId {
                     Image(systemName: "checkmark")

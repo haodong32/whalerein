@@ -318,6 +318,156 @@ struct CloudSignInRecoveryTests {
         #expect(!CloudSignInModel.isCloudCallback(URL(string: "whalerein://auth/callbackx?code=x")!))
     }
 
+    @Test("BUG-74: ASWebAuthenticationSession.start() returning false unwedges CloudSignInModel, releases session, and cancels Core attempt")
+    func bug74_webAuthStartFailureCancelsAndUnwedges() async throws {
+        @MainActor
+        final class FailingStartSession: WebAuthenticationSessionControlling {
+            weak var presentationContextProvider: (any ASWebAuthenticationPresentationContextProviding)?
+            var prefersEphemeralWebBrowserSession = false
+            private(set) var startCount = 0
+            private(set) var cancelCount = 0
+
+            func start() -> Bool {
+                startCount += 1
+                return false
+            }
+
+            func cancel() {
+                cancelCount += 1
+            }
+        }
+
+        let fake = ScriptedCloud()
+        fake.authStartResult = attempt()
+        weak var weakSession: FailingStartSession?
+        var startedCount = 0
+        let runner = WebAuthenticationSessionRunner { _, _, _ in
+            let session = FailingStartSession()
+            weakSession = session
+            startedCount += 1
+            return session
+        }
+        let cloud = CloudTestFixtures.model(fake, authenticator: runner)
+
+        await cloud.signIn()
+        await waitUntil(attempts: 30) { !cloud.isBusy && fake.authCancelCount > 0 }
+
+        #expect(startedCount == 1)
+        #expect(weakSession == nil, "runner must release self.session when start() returns false")
+        #expect(!cloud.isBusy, "CloudSignInModel must not stay wedged in .authorizing when start() returns false")
+        #expect(!cloud.isAuthPresented, "authPresented must reset when start() returns false")
+        #expect(cloud.errorCode == .unavailable, "start() failure must surface a typed error")
+        #expect(fake.authCancelCount == 1, "Core's pending attempt must be cancelled when start() fails")
+    }
+
+    @Test("BUG-74: WebAuthenticationSessionRunner releases self.session after completion")
+    func bug74_webAuthCompletionReleasesSession() async throws {
+        @MainActor
+        final class CompletingSession: WebAuthenticationSessionControlling {
+            weak var presentationContextProvider: (any ASWebAuthenticationPresentationContextProviding)?
+            var prefersEphemeralWebBrowserSession = false
+            let completion: ASWebAuthenticationSession.CompletionHandler
+
+            init(completion: @escaping ASWebAuthenticationSession.CompletionHandler) {
+                self.completion = completion
+            }
+
+            func start() -> Bool {
+                let handler = completion
+                Task { @MainActor in
+                    handler(
+                        nil,
+                        NSError(
+                            domain: ASWebAuthenticationSessionErrorDomain,
+                            code: ASWebAuthenticationSessionError.canceledLogin.rawValue
+                        )
+                    )
+                }
+                return true
+            }
+
+            func cancel() {}
+        }
+
+        let fake = ScriptedCloud()
+        fake.authStartResult = attempt()
+        weak var weakSession: CompletingSession?
+        let runner = WebAuthenticationSessionRunner { _, _, completion in
+            let session = CompletingSession(completion: completion)
+            weakSession = session
+            return session
+        }
+        let cloud = CloudTestFixtures.model(fake, authenticator: runner)
+
+        await cloud.signIn()
+        await waitUntil(attempts: 30) { !cloud.isBusy && fake.authCancelCount > 0 }
+
+        #expect(weakSession == nil, "runner must release self.session once completion runs")
+        #expect(!cloud.isBusy)
+        #expect(cloud.wasCancelled)
+        #expect(fake.authCancelCount == 1)
+    }
+
+    @Test("BUG-74: start() returning false and also firing completionHandler invokes completion strictly once")
+    func bug74_webAuthStartFailureAndAsyncCompletionInvokesCompletionOnce() async throws {
+        @MainActor
+        final class FailingAndCompletingSession: WebAuthenticationSessionControlling {
+            weak var presentationContextProvider: (any ASWebAuthenticationPresentationContextProviding)?
+            var prefersEphemeralWebBrowserSession = false
+            let completion: ASWebAuthenticationSession.CompletionHandler
+            private(set) var asyncHandlerDidFire = false
+
+            init(completion: @escaping ASWebAuthenticationSession.CompletionHandler) {
+                self.completion = completion
+            }
+
+            func start() -> Bool {
+                let handler = completion
+                Task { @MainActor [weak self] in
+                    self?.asyncHandlerDidFire = true
+                    handler(
+                        nil,
+                        NSError(
+                            domain: ASWebAuthenticationSessionErrorDomain,
+                            code: ASWebAuthenticationSessionError.presentationContextNotProvided.rawValue
+                        )
+                    )
+                }
+                return false
+            }
+
+            func cancel() {}
+        }
+
+        var sessionRef: FailingAndCompletingSession?
+        let runner = WebAuthenticationSessionRunner { _, _, completion in
+            let session = FailingAndCompletingSession(completion: completion)
+            sessionRef = session
+            return session
+        }
+
+        var completionCount = 0
+        runner.authenticate(
+            url: URL(string: "https://cloud.example.com/auth")!,
+            callbackURLScheme: "whalerein",
+            ephemeral: false
+        ) { _, _ in
+            completionCount += 1
+        }
+
+        await waitUntil(attempts: 30) { sessionRef?.asyncHandlerDidFire == true }
+        // Give the runner's completion Task a couple of turns to run on MainActor.
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+
+        #expect(sessionRef?.asyncHandlerDidFire == true)
+        #expect(
+            completionCount == 1,
+            "completion must be invoked strictly once even when start() returns false and completionHandler also fires"
+        )
+    }
+
     private func waitUntil(
         attempts: Int = 100,
         _ condition: @MainActor () -> Bool

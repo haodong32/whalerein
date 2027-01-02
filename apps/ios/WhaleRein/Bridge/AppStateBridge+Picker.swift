@@ -155,13 +155,21 @@ extension AppStateBridge {
         initialSelectedPaths: [String] = []
     ) {
         remoteBrowserApplyArmed = true
-        dispatchIgnoringFailure(.remoteBrowser(action: .open(
+        remoteBrowserEpoch &+= 1
+        pendingRemoteBrowserOps.removeAll {
+            switch $0 {
+            case .search, .close: return true
+            case .open, .applySelection: return false
+            }
+        }
+        pendingRemoteBrowserOps.append(.open(
             hostId: hostId,
             mode: Self.core(mode),
             initialPath: initialPath,
             workspacePath: workspacePath,
             initialSelectedPaths: initialSelectedPaths
-        )))
+        ))
+        startRemoteBrowserDrainIfNeeded()
     }
 
     /// Opens the browser for the open conversation.
@@ -205,7 +213,13 @@ extension AppStateBridge {
     }
 
     func searchRemoteBrowser(_ query: String) {
-        dispatchIgnoringFailure(.remoteBrowser(action: .search(query: query)))
+        remoteBrowserEpoch &+= 1
+        if case .search = pendingRemoteBrowserOps.last {
+            pendingRemoteBrowserOps[pendingRemoteBrowserOps.count - 1] = .search(query: query)
+        } else {
+            pendingRemoteBrowserOps.append(.search(query: query))
+        }
+        startRemoteBrowserDrainIfNeeded()
     }
 
     func setRemoteBrowserFilter(_ filter: RemoteBrowserFilter) {
@@ -266,7 +280,15 @@ extension AppStateBridge {
         // just-applied draft references with an empty selection.
         guard remoteBrowserApplyArmed else { return }
         remoteBrowserApplyArmed = false
-        await dispatchBestEffort(.remoteBrowser(action: .applySelection))
+        remoteBrowserEpoch &+= 1
+        pendingRemoteBrowserOps.removeAll {
+            if case .search = $0 { return true }
+            return false
+        }
+        await withCheckedContinuation { continuation in
+            pendingRemoteBrowserOps.append(.applySelection(continuation))
+            startRemoteBrowserDrainIfNeeded()
+        }
         if let projected = conversation?.draft, draftText != projected {
             pendingDraftCursorUTF16 = conversation?.draftCursorUtf16.map(Int.init)
             draftText = projected
@@ -275,35 +297,118 @@ extension AppStateBridge {
 
     func closeRemoteBrowser() {
         remoteBrowserApplyArmed = false
-        dispatchIgnoringFailure(.remoteBrowser(action: .close))
+        remoteBrowserEpoch &+= 1
+        pendingRemoteBrowserOps.removeAll {
+            switch $0 {
+            case .search, .close: return true
+            case .open, .applySelection: return false
+            }
+        }
+        pendingRemoteBrowserOps.append(.close(epoch: remoteBrowserEpoch))
+        startRemoteBrowserDrainIfNeeded()
+    }
+
+    private func startRemoteBrowserDrainIfNeeded() {
+        guard remoteBrowserDrainTask == nil else { return }
+        remoteBrowserDrainTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.remoteBrowserDrainTask = nil }
+            while !self.pendingRemoteBrowserOps.isEmpty {
+                let op = self.pendingRemoteBrowserOps.removeFirst()
+                switch op {
+                case let .open(hostId, mode, initialPath, workspacePath, initialSelectedPaths):
+                    await self.dispatchBestEffort(.remoteBrowser(action: .open(
+                        hostId: hostId,
+                        mode: mode,
+                        initialPath: initialPath,
+                        workspacePath: workspacePath,
+                        initialSelectedPaths: initialSelectedPaths
+                    )))
+                case let .search(query):
+                    await self.dispatchBestEffort(.remoteBrowser(action: .search(query: query)))
+                case let .applySelection(continuation):
+                    await self.dispatchBestEffort(.remoteBrowser(action: .applySelection))
+                    continuation.resume()
+                case let .close(epoch):
+                    guard epoch == self.remoteBrowserEpoch else { continue }
+                    await self.dispatchBestEffort(.remoteBrowser(action: .close))
+                }
+            }
+        }
     }
 
     // MARK: - Completion intents
 
     /// Forwards the composer text and caret (UTF-16) so Core alone decides which
     /// `/` or `@` trigger is active and performs the `@` workspace search.
+    /// Serialized and latest-wins coalesced so rapid typing or clearing never
+    /// overtakes a newer cursor position in Core.
     func updateComposerCursor(text: String, cursorUTF16: Int) {
         let cursor = UInt32(clamping: max(0, cursorUTF16))
-        Task { [weak self] in
-            await self?.dispatchBestEffort(
-                .updateComposerCursor(text: text, cursorUtf16: cursor)
-            )
+        composerCompletionEpoch &+= 1
+        pendingComposerCompletionOps.removeAll {
+            if case .dismiss = $0 { return true }
+            return false
         }
+        if case .cursor = pendingComposerCompletionOps.last {
+            pendingComposerCompletionOps[pendingComposerCompletionOps.count - 1] = .cursor(
+                text: text,
+                cursor: cursor
+            )
+        } else {
+            pendingComposerCompletionOps.append(.cursor(text: text, cursor: cursor))
+        }
+        startComposerCompletionDrainIfNeeded()
     }
 
     func applyComposerCompletion(_ itemID: String) {
-        Task { [weak self] in
-            guard let self else { return }
-            await self.dispatchBestEffort(.applyComposerCompletion(itemId: itemID))
-            if let projected = self.conversation?.draft, self.draftText != projected {
-                self.pendingDraftCursorUTF16 = self.conversation?.draftCursorUtf16.map(Int.init)
-                self.draftText = projected
+        composerCompletionEpoch &+= 1
+        pendingComposerCompletionOps.removeAll {
+            switch $0 {
+            case .cursor, .dismiss: return true
+            case .apply: return false
             }
         }
+        pendingComposerCompletionOps.append(.apply(itemId: itemID))
+        startComposerCompletionDrainIfNeeded()
     }
 
     func dismissComposerCompletion() {
-        dispatchIgnoringFailure(.dismissComposerCompletion)
+        composerCompletionEpoch &+= 1
+        pendingComposerCompletionOps.removeAll {
+            switch $0 {
+            case .cursor, .dismiss: return true
+            case .apply: return false
+            }
+        }
+        pendingComposerCompletionOps.append(.dismiss(epoch: composerCompletionEpoch))
+        startComposerCompletionDrainIfNeeded()
+    }
+
+    private func startComposerCompletionDrainIfNeeded() {
+        guard composerCompletionDrainTask == nil else { return }
+        composerCompletionDrainTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.composerCompletionDrainTask = nil }
+            while !self.pendingComposerCompletionOps.isEmpty {
+                let op = self.pendingComposerCompletionOps.removeFirst()
+                switch op {
+                case let .cursor(text, cursor):
+                    await self.dispatchBestEffort(
+                        .updateComposerCursor(text: text, cursorUtf16: cursor)
+                    )
+                case let .apply(itemId):
+                    await self.dispatchBestEffort(.applyComposerCompletion(itemId: itemId))
+                    if let projected = self.conversation?.draft, self.draftText != projected {
+                        self.pendingDraftCursorUTF16 = self.conversation?.draftCursorUtf16.map(Int.init)
+                        self.draftText = projected
+                    }
+                case let .dismiss(epoch):
+                    guard epoch == self.composerCompletionEpoch else { continue }
+                    await self.dispatchBestEffort(.dismissComposerCompletion)
+                }
+            }
+        }
     }
 
     func loadComposerCommands(hostId: String, sessionId: String) {
