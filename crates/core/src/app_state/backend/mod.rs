@@ -396,6 +396,16 @@ pub trait CoreBackend: Send + Sync + 'static {
     ) -> BoxFuture<'_, CoreResult<()>> {
         Box::pin(async { Ok(()) })
     }
+    /// Read cached session capabilities locally without issuing a Host RPC.
+    ///
+    /// Default returns `Ok(None)` so fake backends exercise the asynchronous
+    /// remote capability refresh path when no local cache is seeded.
+    fn cached_session_capabilities(
+        &self,
+        _key: &SessionKey,
+    ) -> BoxFuture<'_, CoreResult<Option<SessionCapabilities>>> {
+        Box::pin(async { Ok(None) })
+    }
     fn load_session_capabilities(
         &self,
         key: &SessionKey,

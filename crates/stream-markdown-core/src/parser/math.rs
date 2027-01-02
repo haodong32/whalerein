@@ -1003,6 +1003,16 @@ impl Scanner<'_> {
         }
     }
 
+    /// Advance `self.line_start` when a multi-line span (`copy_inline_code` or
+    /// `rewrite_latex_delimiter`) moves `self.index` across one or more
+    /// newlines, so `in_protected_inline` and `inline_code_limit` always see
+    /// the current line's true start.
+    fn sync_line_start(&mut self, from: usize, to: usize) {
+        if let Some(rel) = self.bytes[from..to].iter().rposition(|&byte| byte == b'\n') {
+            self.line_start = from + rel + 1;
+        }
+    }
+
     /// Copy an inline code span starting at the cursor verbatim, searching for
     /// the closing backtick run no further than `end`.
     fn copy_inline_code(&mut self, end: usize) {
@@ -1012,6 +1022,7 @@ impl Scanner<'_> {
             if close_end <= end {
                 self.out.push_str(&self.source[start..close_end]);
                 self.index = close_end;
+                self.sync_line_start(start, close_end);
                 return;
             }
         }
@@ -1102,7 +1113,10 @@ impl Scanner<'_> {
             .as_ref()
             .is_some_and(|(base, end, _)| index >= *base && index < *end);
         if !covered {
-            let base = if self.line_start == usize::MAX {
+            let base = if self.line_start == usize::MAX
+                || self.line_start > index
+                || self.bytes[self.line_start..index].contains(&b'\n')
+            {
                 self.source[..index].rfind('\n').map_or(0, |pos| pos + 1)
             } else {
                 self.line_start
@@ -1154,6 +1168,7 @@ impl Scanner<'_> {
                 self.out.push_str(inner);
                 self.out.push('$');
                 self.index = close + 2;
+                self.sync_line_start(index, close + 2);
                 true
             }
             b'[' => match self.find_close("\\]", end) {
@@ -1166,6 +1181,7 @@ impl Scanner<'_> {
                     self.out.push_str(inner);
                     self.out.push_str("$$");
                     self.index = close + 2;
+                    self.sync_line_start(index, close + 2);
                     true
                 }
                 None => {

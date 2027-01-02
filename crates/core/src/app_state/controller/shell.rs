@@ -162,6 +162,7 @@ impl AppController {
         }
         let token = self.shared.identity_scope();
         let monitor_hosts = hosts.clone();
+        let monitored_hosts_for_handle = hosts.clone();
         let mut subscription = self
             .shared
             .backend
@@ -192,6 +193,11 @@ impl AppController {
                         let mut authority_lost = false;
                         let mut reconnected = false;
                         shared.commit(&token, |state| {
+                            if !state.shell.has_host(&host_id)
+                                && state.session_list.host_id() != host_id
+                            {
+                                return;
+                            }
                             let was_authority_lost = state.shell.host_authority_lost(&host_id);
                             let prev = state.shell.apply_connection(snapshot);
                             if !was_authority_lost && state.shell.host_authority_lost(&host_id) {
@@ -243,10 +249,16 @@ impl AppController {
                             continue;
                         };
                         if note_catalog_version(&mut last_catalog_version, &host_id, version) {
-                            let is_active_host = {
+                            let (has_host, is_active_host) = {
                                 let state = shared.state.lock().expect("app state");
-                                state.session_list.host_id() == host_id
+                                (
+                                    state.shell.has_host(&host_id),
+                                    state.session_list.host_id() == host_id,
+                                )
                             };
+                            if !has_host && !is_active_host {
+                                continue;
+                            }
                             if is_active_host {
                                 conversation::schedule_session_list_reconcile(
                                     Arc::clone(&shared),
@@ -263,7 +275,10 @@ impl AppController {
                 }
             }
         });
-        *self.shared.host_monitor.lock().expect("host monitor") = Some(task);
+        *self.shared.host_monitor.lock().expect("host monitor") = Some(HostMonitorHandle {
+            hosts: monitored_hosts_for_handle,
+            task,
+        });
         Ok(())
     }
 
@@ -751,10 +766,33 @@ impl AppController {
     /// is performed, so the callback never blocks, and repeated dispatch is
     /// idempotent.
     pub(super) async fn network_restored(&self) -> AppResult<()> {
-        let (host_ids, paused_host) = {
+        let (host_ids, active_host, signed_out_cloud, scope, paused_host) = {
             let state = self.shared.state.lock().expect("app state");
+            let snapshot = state.shell.snapshot();
+            let known_hosts: Vec<&str> = snapshot
+                .hosts
+                .iter()
+                .map(|host| host.host_id.as_str())
+                .collect();
+            let active_host = snapshot
+                .active_host
+                .clone()
+                .filter(|host| known_hosts.contains(&host.as_str()))
+                .or_else(|| {
+                    snapshot
+                        .default_host
+                        .clone()
+                        .filter(|host| known_hosts.contains(&host.as_str()))
+                })
+                .or_else(|| snapshot.hosts.first().map(|host| host.host_id.clone()));
+            let signed_out_cloud = snapshot.service == "whalerein_cloud"
+                && snapshot.cloud.account.is_none()
+                && snapshot.cloud.current_session_id.is_none();
             (
                 state.shell.host_ids(),
+                active_host,
+                signed_out_cloud,
+                state.scope(AccountScope::Same),
                 state
                     .conversation
                     .session()
@@ -765,6 +803,20 @@ impl AppController {
         for host_id in host_ids {
             if let Err(error) = self.shared.backend.reset_reconnect(&host_id).await {
                 failure.get_or_insert_with(|| AppError::from(error));
+            }
+        }
+        // Ensure the active Host monitor is running if it stopped or was never
+        // started, without tearing down an already-live monitor for that Host.
+        if !signed_out_cloud {
+            if let Some(target) = active_host {
+                if !self.shared.bootstrap_data_in_flight(&target)
+                    && !self.shared.host_monitor_running_for(&target)
+                {
+                    if let Err(error) = self.start_host_monitor(vec![target]).await {
+                        self.shared.apply_background_access_failure(&scope, &error);
+                        failure.get_or_insert(error);
+                    }
+                }
             }
         }
         // The paused conversation reconnect runs through the same helper as a
@@ -1500,14 +1552,26 @@ impl AppController {
         );
         match self.shared.backend.cloud_sign_out().await {
             Ok(confirmed) => {
-                let Some(keep_last_session) = self.shared.commit(&token, |state| {
-                    state.mutate_cloud(|cloud| cloud.signed_out(!confirmed));
-                    state.shell.reset_push();
-                    state.shell.clear_non_local_connections();
-                    state.shell.last_session_is_local()
-                }) else {
+                let Some((keep_last_session, has_remaining_hosts)) =
+                    self.shared.commit(&token, |state| {
+                        state.mutate_cloud(|cloud| cloud.signed_out(!confirmed));
+                        state.shell.reset_push();
+                        state.shell.clear_non_local_connections();
+                        (
+                            state.shell.last_session_is_local(),
+                            !state.shell.host_ids().is_empty(),
+                        )
+                    })
+                else {
                     return Ok(());
                 };
+                self.shared.abort_bootstrap();
+                self.shared.abort_resume();
+                self.shared.abort_watch_retry_task();
+                if !has_remaining_hosts {
+                    self.shared.stop_host_monitor_task();
+                    self.shared.stop_observation();
+                }
                 if !keep_last_session {
                     self.clear_last_session().await;
                 }

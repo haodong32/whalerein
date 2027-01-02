@@ -127,7 +127,26 @@ impl Core {
                 &record.cache_key,
             );
         }
-        self.enforce_attachment_cache_budget(&cache, &dir, None)?;
+        let evicted = self.enforce_attachment_cache_budget(&cache, &dir, None)?;
+        if !evicted.is_empty() {
+            let evicted_keys: std::collections::HashSet<(&str, &str, &str)> = evicted
+                .iter()
+                .map(|record| {
+                    (
+                        record.host_id.as_str(),
+                        record.session_id.as_str(),
+                        record.cache_key.as_str(),
+                    )
+                })
+                .collect();
+            live.retain(|record| {
+                !evicted_keys.contains(&(
+                    record.host_id.as_str(),
+                    record.session_id.as_str(),
+                    record.cache_key.as_str(),
+                ))
+            });
+        }
         Ok(live)
     }
 
@@ -149,11 +168,12 @@ impl Core {
             last_accessed_unix_ms: now,
         };
         cache.put_attachment_cache(&record)?;
-        self.enforce_attachment_cache_budget(
+        let _ = self.enforce_attachment_cache_budget(
             &cache,
             &dir,
             Some((&record.host_id, &record.session_id, &record.cache_key)),
-        )
+        )?;
+        Ok(())
     }
 
     /// Mark one cached copy as just used.
@@ -166,29 +186,34 @@ impl Core {
         Ok(())
     }
 
-    /// Forget one cached copy and delete its file.
+    /// Forget one cached copy and delete its file when no other row references
+    /// the same content key.
     pub fn forget_cached_attachment(&self, key: &SessionKey, cache_key: &str) -> CoreResult<()> {
         let Some((dir, cache)) = self.attachment_cache()? else {
             return Ok(());
         };
-        if let Some(record) =
-            cache.attachment_cache_entry(&key.host_id, &key.session_id, cache_key)?
-        {
-            let path = dir.join(attachment_cache_file_name(&record.cache_key, &record.ext));
-            let _ = std::fs::remove_file(path);
-        }
+        let record = cache.attachment_cache_entry(&key.host_id, &key.session_id, cache_key)?;
         let _ = cache.remove_attachment_cache(&key.host_id, &key.session_id, cache_key)?;
+        if let Some(record) = record {
+            if !cache.attachment_cache_has_key(&record.cache_key)? {
+                let path = dir.join(attachment_cache_file_name(&record.cache_key, &record.ext));
+                let _ = std::fs::remove_file(path);
+            }
+        }
         Ok(())
     }
 
-    /// Drop every cached copy of the given Hosts and delete their files.
+    /// Drop every cached copy of the given Hosts and delete their files when no
+    /// remaining Host still references the same content key.
     pub fn clear_cached_attachments_for_hosts(&self, hosts: &[String]) -> CoreResult<()> {
         let Some((dir, cache)) = self.attachment_cache()? else {
             return Ok(());
         };
         for host in hosts {
             for cache_key in cache.remove_attachment_cache_host(host)? {
-                remove_cached_file(&dir, &cache_key);
+                if !cache.attachment_cache_has_key(&cache_key)? {
+                    remove_cached_file(&dir, &cache_key);
+                }
             }
         }
         Ok(())
@@ -218,19 +243,23 @@ impl Core {
     }
 
     /// Evict least-recently-used copies until the row budget fits, deleting the
-    /// files of the evicted rows. The protected key is the commit that just
-    /// happened, so a large image is never evicted by its own write.
+    /// files of evicted rows whose content key is no longer referenced by any
+    /// remaining row. The protected key is the commit that just happened, so a
+    /// large image is never evicted by its own write.
     fn enforce_attachment_cache_budget(
         &self,
         cache: &Cache,
         dir: &Path,
         protect: Option<(&str, &str, &str)>,
-    ) -> CoreResult<()> {
-        for record in cache.trim_attachment_cache(ATTACHMENT_CACHE_BYTES, protect)? {
-            let path = dir.join(attachment_cache_file_name(&record.cache_key, &record.ext));
-            let _ = std::fs::remove_file(path);
+    ) -> CoreResult<Vec<AttachmentCacheRecord>> {
+        let evicted = cache.trim_attachment_cache(ATTACHMENT_CACHE_BYTES, protect)?;
+        for record in &evicted {
+            if !cache.attachment_cache_has_key(&record.cache_key)? {
+                let path = dir.join(attachment_cache_file_name(&record.cache_key, &record.ext));
+                let _ = std::fs::remove_file(path);
+            }
         }
-        Ok(())
+        Ok(evicted)
     }
 }
 

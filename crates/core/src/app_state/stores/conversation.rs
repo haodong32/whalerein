@@ -1441,6 +1441,17 @@ impl ConversationStore {
         }
     }
 
+    /// Update only the session capabilities without touching live turn state.
+    ///
+    /// Used when an asynchronous capability fetch settles after observation or
+    /// local user activity has already started.
+    pub(crate) fn update_capabilities(&mut self, capabilities: Option<SessionCapabilities>) {
+        if self.capabilities != capabilities {
+            self.capabilities = capabilities;
+            self.bump();
+        }
+    }
+
     /// Project the persisted composer draft for the open session.
     pub(crate) fn set_draft(&mut self, text: Option<String>) {
         let text = text.filter(|text| !text.is_empty());
@@ -3329,17 +3340,29 @@ impl ConversationStore {
         now_unix_ms: i64,
         delivery: AppDeliveryChoice,
     ) -> String {
-        self.begin_send_with_attachments(text, &SendAttachments::default(), now_unix_ms, delivery)
+        self.begin_send_with_attachments(
+            text,
+            &SendAttachments::default(),
+            now_unix_ms,
+            delivery,
+            None,
+        )
     }
 
     /// Insert the optimistic user bubble (including any pending attachments)
     /// and return its stable client id.
+    ///
+    /// When `reuse_client_id` is `Some`, only that exact failed bubble is
+    /// reused in place (preventing image-only or whitespace-trimmed resends
+    /// from overwriting an unrelated failed bubble). When `None`, only an
+    /// exact non-empty failed text match is reused.
     pub(crate) fn begin_send_with_attachments(
         &mut self,
         text: &str,
         attachments: &SendAttachments,
         now_unix_ms: i64,
         delivery: AppDeliveryChoice,
+        reuse_client_id: Option<&str>,
     ) -> String {
         self.client_counter += 1;
         let new_id = format!("local-{}", self.client_counter);
@@ -3349,20 +3372,30 @@ impl ConversationStore {
             self.last_turn_phase = None;
         }
         let queues_behind_running_turn = delivery == AppDeliveryChoice::Queue && self.running();
+        let reuse_index = if queues_behind_running_turn {
+            None
+        } else if let Some(target_id) = reuse_client_id {
+            self.timeline.iter().rposition(|item| {
+                item.state == ItemState::Failed
+                    && (item.item_id == target_id || item.client_id.as_deref() == Some(target_id))
+            })
+        } else if !text.trim().is_empty() {
+            self.timeline.iter().rposition(|item| {
+                // Only a definitively failed bubble may be retried in place. A
+                // pending or uncertain row still owns its own in-flight send, so
+                // reusing it would alias two distinct submissions onto one bubble
+                // and let the first receipt settle the second.
+                item.state == ItemState::Failed && text_of(item) == Some(text)
+            })
+        } else {
+            None
+        };
         let client_id = if queues_behind_running_turn {
             // Messages queued behind an active turn live in PendingQueueStrip;
             // never insert a transient optimistic bubble into the transcript.
             new_id
-        } else if let Some(index) = self.timeline.iter().rposition(|item| {
-            // Only a definitively failed bubble may be retried in place. A
-            // pending or uncertain row still owns its own in-flight send, so
-            // reusing it would alias two distinct submissions onto one bubble
-            // and let the first receipt settle the second.
-            item.state == ItemState::Failed
-                && (text_of(item) == Some(text)
-                    || (text.trim().is_empty() && text_of(item).is_none()))
-        }) {
-            // Retrying the same failed text reuses its optimistic row instead of
+        } else if let Some(index) = reuse_index {
+            // Retrying a failed bubble reuses its optimistic row instead of
             // rendering a duplicate bubble. The row reflects the new attempt,
             // so a previously failed bubble becomes pending again.
             let reuse_id = self.timeline[index].client_id.clone().unwrap_or(new_id);

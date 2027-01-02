@@ -558,6 +558,11 @@ impl Core {
         Ok(Some(instance.agent_id.clone()))
     }
 
+    pub(crate) fn cached_session(&self, key: &SessionKey) -> CoreResult<Option<SessionSummary>> {
+        self.authorized_session(key)?;
+        Ok(self.cache()?.get_session(key)?)
+    }
+
     pub async fn get_session(&self, key: &SessionKey) -> CoreResult<SessionSummary> {
         self.authorized_session(key)?;
         if let Some(session) = self.cache()?.get_session(key)? {

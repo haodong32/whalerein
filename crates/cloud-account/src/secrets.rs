@@ -233,8 +233,9 @@ impl KeyringSecretStore {
 #[cfg(feature = "keyring")]
 fn map_keyring_error(error: keyring::Error) -> SecretError {
     match error {
-        keyring::Error::NoEntry => SecretError::Unavailable,
-        keyring::Error::PlatformFailure(_) => SecretError::Unavailable,
+        keyring::Error::NoEntry
+        | keyring::Error::NoStorageAccess(_)
+        | keyring::Error::PlatformFailure(_) => SecretError::Unavailable,
         _ => SecretError::Failed,
     }
 }
@@ -575,6 +576,27 @@ mod tests {
             "whalerein:v1:pending-rotation:dev"
         );
         assert!(keys::diagnostic_salt("dev").contains("diagnostic-salt"));
+    }
+
+    #[cfg(feature = "keyring")]
+    #[test]
+    fn map_keyring_error_classifies_no_storage_access_as_unavailable() {
+        let err = keyring::Error::NoStorageAccess(Box::new(std::io::Error::other("locked")));
+        assert_eq!(map_keyring_error(err), SecretError::Unavailable);
+        assert_eq!(
+            map_keyring_error(keyring::Error::NoEntry),
+            SecretError::Unavailable
+        );
+        assert_eq!(
+            map_keyring_error(keyring::Error::PlatformFailure(Box::new(
+                std::io::Error::other("platform")
+            ))),
+            SecretError::Unavailable
+        );
+        assert_eq!(
+            map_keyring_error(keyring::Error::TooLong("key".into(), 64)),
+            SecretError::Failed
+        );
     }
 }
 

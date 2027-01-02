@@ -549,3 +549,52 @@ fn line_suffix_ranges_match_full_scans() {
         current = next;
     }
 }
+
+#[cfg(feature = "math")]
+#[test]
+fn multiline_inline_code_and_latex_update_line_start_for_inline_protection() {
+    let engine = crate::StreamMarkdownEngine::new(crate::LanguageRegistry::new());
+    let source = "Compare <a title=\"foo `code\nend` \\(x\\)";
+    let doc = engine.parse_markdown(source, &ParseOptions::default());
+    let has_math_x = doc.blocks.iter().any(|block| match &block.kind {
+        crate::MarkdownBlockKind::Paragraph { inlines } => inlines
+            .iter()
+            .any(|span| matches!(&span.kind, InlineKind::Math { latex } if latex == "x")),
+        _ => false,
+    });
+    assert!(
+        has_math_x,
+        "expected InlineKind::Math {{ latex: \"x\" }} on line 2 for {source:?}, got {doc:?}"
+    );
+
+    let multiline_latex = "\\(a\nb\\) \\(x\\)";
+    let doc2 = engine.parse_markdown(multiline_latex, &ParseOptions::default());
+    let math_items: Vec<&str> = doc2
+        .blocks
+        .iter()
+        .flat_map(|block| match &block.kind {
+            crate::MarkdownBlockKind::Paragraph { inlines } => inlines.as_slice(),
+            _ => &[],
+        })
+        .filter_map(|span| match &span.kind {
+            InlineKind::Math { latex } => Some(latex.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(math_items, vec!["a\nb", "x"]);
+
+    // Multi-line LaTeX ending on line 2 followed by an inline code span on the
+    // same line must keep `line_start` on line 2 so `inline_code_limit` works.
+    let multiline_then_code = "\\(a\nb\\) `code` \\(y\\)";
+    let doc3 = engine.parse_markdown(multiline_then_code, &ParseOptions::default());
+    let has_math_y = doc3.blocks.iter().any(|block| match &block.kind {
+        crate::MarkdownBlockKind::Paragraph { inlines } => inlines
+            .iter()
+            .any(|span| matches!(&span.kind, InlineKind::Math { latex } if latex == "y")),
+        _ => false,
+    });
+    assert!(
+        has_math_y,
+        "expected InlineKind::Math {{ latex: \"y\" }} after multiline latex + inline code"
+    );
+}

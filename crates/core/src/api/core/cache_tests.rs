@@ -532,15 +532,21 @@ async fn attachment_cache_persists_verified_copies_and_self_heals_missing_files(
         cache_key: huge_key.clone(),
         ext: "png".into(),
         media_type: "image/png".into(),
-        // Claim the whole budget plus one byte: the commit under test is
-        // protected, so the older copy is evicted instead.
-        bytes: crate::cache::ATTACHMENT_CACHE_BYTES + 1,
+        // Claim the whole budget so small_key (1 byte) + huge_key exceeds the
+        // budget: the commit under test is protected, so the older copy is
+        // evicted while huge_key remains within budget for later hydration and
+        // host-clear verification.
+        bytes: crate::cache::ATTACHMENT_CACHE_BYTES,
         sha256: "f".repeat(64),
     })
     .unwrap();
     assert!(!small_file.exists(), "the LRU copy's file is deleted");
     assert!(huge_file.exists(), "the committing copy is protected");
     assert_eq!(core.cached_attachments().unwrap().len(), 1);
+    assert!(
+        huge_file.exists(),
+        "cached_attachments must keep files for returned records"
+    );
 
     // Host removal sweeps the row and the file.
     core.clear_cached_attachments_for_hosts(std::slice::from_ref(&key.host_id))
@@ -609,5 +615,210 @@ async fn revocation_and_reset_sweep_verified_attachment_cache_files() {
             .map(|entries| entries.flatten().count() == 0)
             .unwrap_or(true),
         "attachment cache directory contains no verified user bytes after reset"
+    );
+}
+
+#[tokio::test]
+async fn bug54_cached_attachments_does_not_return_lru_evicted_records() {
+    use crate::api::AttachmentCacheWrite;
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let attachment_dir = dir.path().join("caches").join("attachments");
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    let core = core.configure_attachment_cache_dir(Some(attachment_dir.clone()));
+    let key = core.session_key("session-1").await.unwrap();
+
+    // Seed two files whose combined bytes exceed ATTACHMENT_CACHE_BYTES directly in
+    // the cache DB (simulating an over-budget cache at open/hydration time).
+    let half_plus = crate::cache::ATTACHMENT_CACHE_BYTES / 2 + 10;
+    let old_key = "1".repeat(64);
+    let new_key = "2".repeat(64);
+    let old_file = attachment_dir.join(format!("{old_key}.png"));
+    let new_file = attachment_dir.join(format!("{new_key}.png"));
+    std::fs::write(&old_file, b"old-bytes").unwrap();
+    std::fs::write(&new_file, b"new-bytes").unwrap();
+    let cache = core.cache().unwrap();
+    cache
+        .put_attachment_cache(&crate::cache::AttachmentCacheRecord {
+            host_id: key.host_id.clone(),
+            session_id: key.session_id.clone(),
+            cache_key: old_key.clone(),
+            ext: "png".into(),
+            media_type: "image/png".into(),
+            bytes: half_plus,
+            sha256: "a".repeat(64),
+            created_at_unix_ms: 100,
+            last_accessed_unix_ms: 100,
+        })
+        .unwrap();
+    cache
+        .put_attachment_cache(&crate::cache::AttachmentCacheRecord {
+            host_id: key.host_id.clone(),
+            session_id: key.session_id.clone(),
+            cache_key: new_key.clone(),
+            ext: "png".into(),
+            media_type: "image/png".into(),
+            bytes: half_plus,
+            sha256: "b".repeat(64),
+            created_at_unix_ms: 200,
+            last_accessed_unix_ms: 200,
+        })
+        .unwrap();
+
+    let live = core.cached_attachments().unwrap();
+    for record in &live {
+        assert!(
+            std::path::Path::new(&record.local_path).is_file(),
+            "cached_attachments returned an evicted record whose file was deleted: {}",
+            record.local_path
+        );
+    }
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].cache_key, new_key);
+    assert!(!old_file.exists(), "evicted file must be removed from disk");
+    assert!(new_file.exists(), "surviving file must remain on disk");
+
+    // Also verify a single over-budget record protected on write is not returned
+    // after cached_attachments() evicts it.
+    let huge_key = "3".repeat(64);
+    let huge_file = attachment_dir.join(format!("{huge_key}.png"));
+    std::fs::write(&huge_file, b"huge-bytes").unwrap();
+    core.record_cached_attachment(&AttachmentCacheWrite {
+        host_id: key.host_id.clone(),
+        session_id: key.session_id.clone(),
+        cache_key: huge_key,
+        ext: "png".into(),
+        media_type: "image/png".into(),
+        bytes: crate::cache::ATTACHMENT_CACHE_BYTES + 1,
+        sha256: "c".repeat(64),
+    })
+    .unwrap();
+    let after_huge = core.cached_attachments().unwrap();
+    for record in &after_huge {
+        assert!(
+            std::path::Path::new(&record.local_path).is_file(),
+            "cached_attachments returned record with deleted file: {}",
+            record.local_path
+        );
+    }
+}
+
+#[tokio::test]
+async fn bug54_shared_cache_key_deletion_preserves_file_for_sibling_sessions() {
+    use crate::api::AttachmentCacheWrite;
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let attachment_dir = dir.path().join("caches").join("attachments");
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    let core = core.configure_attachment_cache_dir(Some(attachment_dir.clone()));
+    let s1 = core.session_key("session-1").await.unwrap();
+    let s2 = core.session_key("session-2").await.unwrap();
+
+    let shared_key = "4".repeat(64);
+    let shared_file = attachment_dir.join(format!("{shared_key}.png"));
+    std::fs::write(&shared_file, b"shared-verified-bytes").unwrap();
+    for session in [&s1, &s2] {
+        core.record_cached_attachment(&AttachmentCacheWrite {
+            host_id: session.host_id.clone(),
+            session_id: session.session_id.clone(),
+            cache_key: shared_key.clone(),
+            ext: "png".into(),
+            media_type: "image/png".into(),
+            bytes: 21,
+            sha256: "d".repeat(64),
+        })
+        .unwrap();
+    }
+
+    // Forgetting s1 must NOT delete the physical file still referenced by s2.
+    core.forget_cached_attachment(&s1, &shared_key).unwrap();
+    assert!(
+        shared_file.exists(),
+        "forgetting s1 must not delete the shared cached file still referenced by s2"
+    );
+    let remaining = core.cached_attachments().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].session_id, s2.session_id);
+
+    // Forgetting s2 drops the final reference, so now the file must be deleted.
+    core.forget_cached_attachment(&s2, &shared_key).unwrap();
+    assert!(
+        !shared_file.exists(),
+        "forgetting the last referencing session must delete the file"
+    );
+
+    // Same-class check: LRU eviction and host-clear must also keep the physical
+    // file while another host/session row still references the same cache_key.
+    let shared_host_key = "5".repeat(64);
+    let shared_host_file = attachment_dir.join(format!("{shared_host_key}.png"));
+    std::fs::write(&shared_host_file, b"cross-host-bytes").unwrap();
+    let cache = core.cache().unwrap();
+    cache
+        .put_attachment_cache(&crate::cache::AttachmentCacheRecord {
+            host_id: s1.host_id.clone(),
+            session_id: s1.session_id.clone(),
+            cache_key: shared_host_key.clone(),
+            ext: "png".into(),
+            media_type: "image/png".into(),
+            bytes: crate::cache::ATTACHMENT_CACHE_BYTES / 2 + 10,
+            sha256: "e".repeat(64),
+            created_at_unix_ms: 100,
+            last_accessed_unix_ms: 100,
+        })
+        .unwrap();
+    cache
+        .put_attachment_cache(&crate::cache::AttachmentCacheRecord {
+            host_id: "other-host".to_owned(),
+            session_id: "other-session".to_owned(),
+            cache_key: shared_host_key.clone(),
+            ext: "png".into(),
+            media_type: "image/png".into(),
+            bytes: crate::cache::ATTACHMENT_CACHE_BYTES / 2 + 10,
+            sha256: "e".repeat(64),
+            created_at_unix_ms: 200,
+            last_accessed_unix_ms: 200,
+        })
+        .unwrap();
+    // Over-budget hydration evicts the older row (s1), but other-host still
+    // references shared_host_key so the file must stay on disk.
+    let live = core.cached_attachments().unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].host_id, "other-host");
+    assert!(
+        shared_host_file.exists(),
+        "LRU eviction must not delete a file still referenced by another row"
+    );
+
+    // Add a second row for s1 again and clear only s1's host: other-host keeps the file.
+    cache
+        .put_attachment_cache(&crate::cache::AttachmentCacheRecord {
+            host_id: s1.host_id.clone(),
+            session_id: s1.session_id.clone(),
+            cache_key: shared_host_key.clone(),
+            ext: "png".into(),
+            media_type: "image/png".into(),
+            bytes: 16,
+            sha256: "e".repeat(64),
+            created_at_unix_ms: 300,
+            last_accessed_unix_ms: 300,
+        })
+        .unwrap();
+    core.clear_cached_attachments_for_hosts(std::slice::from_ref(&s1.host_id))
+        .unwrap();
+    assert!(
+        shared_host_file.exists(),
+        "clearing one host must not delete a shared file still referenced by another host"
+    );
+    core.clear_cached_attachments_for_hosts(&["other-host".to_owned()])
+        .unwrap();
+    assert!(
+        !shared_host_file.exists(),
+        "clearing the final host referencing the key must delete the file"
     );
 }

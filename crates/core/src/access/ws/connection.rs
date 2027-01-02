@@ -341,6 +341,28 @@ pub(super) fn permit_renew_delay(expires_at: u64, now: u64) -> Duration {
     Duration::from_secs(expires_at.saturating_sub(lead).saturating_sub(now).max(1))
 }
 
+/// Effective periodic REAUTH cadence, clamped to half the remaining permit TTL
+/// (minimum 1 second) when a permit expiry is known.
+pub(super) fn reauth_interval(
+    configured: Option<Duration>,
+    permit_expiry: Option<u64>,
+    now_secs: u64,
+) -> Option<Duration> {
+    match (configured, permit_expiry) {
+        (Some(configured), Some(expires)) => {
+            let half_ttl = (expires.saturating_sub(now_secs) / 2).max(1);
+            Some(configured.min(Duration::from_secs(half_ttl)))
+        }
+        (configured, _) => configured,
+    }
+}
+
+fn new_reauth_timer(interval: Duration) -> tokio::time::Interval {
+    let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    timer
+}
+
 /// Decide what to do after a permit rejection. Returns the new consecutive
 /// rejection count when a reconnect may proceed with a fresh permit, or `None`
 /// when the client must fail closed: no fresh permit is available, or Access
@@ -1077,19 +1099,8 @@ impl DeviceWsClient {
         let permit_expiry = self.permit_expiry();
         // Send REAUTH no later than half the permit TTL while an async renewal
         // starts with one third left. The callback is never polled from here.
-        let reauth_cadence = match (self.settings.reauth_interval, permit_expiry) {
-            (Some(configured), Some(expires)) => {
-                let half_ttl = (expires.saturating_sub(now_secs) / 2).max(1);
-                Some(configured.min(Duration::from_secs(half_ttl)))
-            }
-            (configured, _) => configured,
-        };
-        let mut reauth = reauth_cadence.map(|interval| {
-            let mut timer =
-                tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            timer
-        });
+        let mut reauth = reauth_interval(self.settings.reauth_interval, permit_expiry, now_secs)
+            .map(new_reauth_timer);
         let mut renew_at = permit_expiry
             .filter(|_| self.permit_refresh.is_some())
             .map(|expires| tokio::time::Instant::now() + permit_renew_delay(expires, now_secs));
@@ -1349,8 +1360,13 @@ impl DeviceWsClient {
                     renewal_in_flight = false;
                     match update {
                         Some(PermitRefresh::Fresh { token, expires_at }) => {
-                            self.set_permit_expiry(expires_at);
+                            let prev_expiry = self.permit_expiry();
                             let changed = !token.is_empty() && token != self.current_token();
+                            if expires_at > 0 {
+                                self.set_permit_expiry(expires_at);
+                            } else if changed {
+                                *self.permit_expires_at.lock().expect("ws permit expiry") = None;
+                            }
                             if changed {
                                 self.replace_token(token.clone());
                                 if self.send_reauth(&mut sink, &token).await.is_err() {
@@ -1361,12 +1377,25 @@ impl DeviceWsClient {
                                 }
                             }
                             // An unchanged permit means the shared policy has
-                            // not minted yet: keep the bounded retry cadence.
-                            // A new permit arms the next TTL/3 schedule.
+                            // not minted yet: keep the bounded retry cadence
+                            // without resetting the periodic REAUTH timer (which
+                            // would otherwise starve REAUTH every 10s).
+                            // A new permit or updated expiry arms the next
+                            // TTL/3 schedule and rebuilds REAUTH so a
+                            // near-expiry initial permit never locks REAUTH to
+                            // a 1s loop.
+                            let now = crate::util::now_unix_ms() as u64 / 1_000;
+                            if changed || self.permit_expiry() != prev_expiry {
+                                reauth = reauth_interval(
+                                    self.settings.reauth_interval,
+                                    self.permit_expiry(),
+                                    now,
+                                )
+                                .map(new_reauth_timer);
+                            }
                             renew_at = Some(
                                 tokio::time::Instant::now()
                                     + if changed {
-                                        let now = crate::util::now_unix_ms() as u64 / 1_000;
                                         permit_renew_delay(expires_at, now)
                                     } else {
                                         PERMIT_RENEW_RETRY

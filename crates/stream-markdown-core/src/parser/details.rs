@@ -135,9 +135,8 @@ impl CloseIndex {
         let protected = protected_ranges(source);
         let mut stack = Vec::new();
         let mut pairs = std::collections::HashMap::new();
-        let mut cursor = 0usize;
-        while let Some(tag) = next_html_tag(source, cursor, 0, &protected) {
-            cursor = tag.end;
+        let mut scanner = TagScanner::new(source, 0, &protected);
+        while let Some(tag) = scanner.next_tag() {
             if !tag.name.eq_ignore_ascii_case("details") {
                 continue;
             }
@@ -248,16 +247,36 @@ fn join_body(leading: &str, trailing: &str) -> String {
     }
 }
 
+/// True when `bytes[index]` is `\n` immediately followed by another newline
+/// (`\n\n` or `\n\r\n`, which also covers `\r\n\r\n`). Raw HTML tags cannot
+/// cross a blank line.
+fn starts_blank_line(bytes: &[u8], index: usize) -> bool {
+    bytes[index] == b'\n'
+        && (bytes.get(index + 1) == Some(&b'\n')
+            || (bytes.get(index + 1) == Some(&b'\r') && bytes.get(index + 2) == Some(&b'\n')))
+}
+
 /// Byte offset one past the unquoted `>` that ends the tag starting at
-/// `text[0]`. Quoted attribute values may contain `>`, so the first `>` in the
-/// slice is not necessarily the end of the tag. A quote only opens an
+/// `text[0]`. Quoted attribute values may contain `>` or `<`, so the first `>`
+/// in the slice is not necessarily the end of the tag. A quote only opens an
 /// attribute value after `=` (with optional whitespace); an apostrophe or
 /// quotation mark in ordinary tag text cannot swallow the rest of the document.
+///
+/// An unquoted `<` or a blank line (`\n\n` / `\r\n\r\n`) cannot appear inside
+/// an HTML tag, so encountering either aborts the candidate immediately. That
+/// both keeps comparison prose like `x <a and y` from swallowing later
+/// `<details>`/`<summary>`/`</details>` tags and bounds total `tag_end` work
+/// across all `<` candidates to O(N).
 fn tag_end(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut quote: Option<u8> = None;
     let mut after_equals = false;
     for (index, &byte) in bytes.iter().enumerate().skip(1) {
+        #[cfg(test)]
+        math::record_scan_work(1);
+        if starts_blank_line(bytes, index) {
+            return None;
+        }
         match quote {
             Some(expected) if byte == expected => {
                 quote = None;
@@ -267,6 +286,9 @@ fn tag_end(text: &str) -> Option<usize> {
             None => {
                 if byte == b'>' {
                     return Some(index + 1);
+                }
+                if byte == b'<' {
+                    return None;
                 }
                 if after_equals {
                     if byte.is_ascii_whitespace() {
@@ -442,12 +464,53 @@ fn raw_text_element_end(text: &str, from: usize, element: RawTextElement) -> Opt
             .get(after)
             .is_some_and(|byte| *byte == b'>' || byte.is_ascii_whitespace());
         if boundary {
-            let end = tag_end(&text[start..])?;
-            return Some(start + end);
+            if let Some(end) = tag_end(&text[start..]) {
+                return Some(start + end);
+            }
         }
         cursor = start + 1;
     }
     None
+}
+
+/// Stateful linear-time scanner for HTML tags outside protected code ranges.
+///
+/// Tracks `last_gt` (computed once via a reverse scan) so once the cursor
+/// passes the final `>` in `text`, no further `<` candidates are examined.
+struct TagScanner<'a> {
+    text: &'a str,
+    cursor: usize,
+    base: usize,
+    protected: &'a [Range<usize>],
+    last_gt: Option<usize>,
+}
+
+impl<'a> TagScanner<'a> {
+    fn new(text: &'a str, base: usize, protected: &'a [Range<usize>]) -> Self {
+        let last_gt = text.rfind('>');
+        #[cfg(test)]
+        math::record_scan_work(match last_gt {
+            Some(pos) => text.len() - pos,
+            None => text.len(),
+        });
+        Self {
+            text,
+            cursor: 0,
+            base,
+            protected,
+            last_gt,
+        }
+    }
+
+    fn next_tag(&mut self) -> Option<ScannedTag<'a>> {
+        let last_gt = self.last_gt?;
+        if self.cursor >= last_gt {
+            return None;
+        }
+        let tag = next_html_tag(self.text, self.cursor, self.base, self.protected, last_gt)?;
+        self.cursor = tag.end;
+        Some(tag)
+    }
 }
 
 /// Next HTML tag at or after `from` that is not inside protected code.
@@ -462,15 +525,16 @@ fn next_html_tag<'a>(
     from: usize,
     base: usize,
     protected: &[Range<usize>],
+    last_gt: usize,
 ) -> Option<ScannedTag<'a>> {
     let bytes = text.as_bytes();
     let mut cursor = from;
-    while cursor < bytes.len() {
-        let offset = match find_ci(&text[cursor..], "<") {
+    while cursor < last_gt {
+        let offset = match find_ci(&text[cursor..last_gt], "<") {
             Some(offset) => offset,
             None => {
                 #[cfg(test)]
-                math::record_scan_work(bytes.len() - cursor);
+                math::record_scan_work(last_gt - cursor);
                 return None;
             }
         };
@@ -752,10 +816,9 @@ impl<'a> OpenElements<'a> {
 /// in button scope first, matching HTML parsing, so `<details><p>intro
 /// <summary>Label</summary>` still finds its label.
 fn find_summary_open(inner: &str, protected: &[Range<usize>]) -> Option<(usize, usize)> {
-    let mut from = 0usize;
+    let mut scanner = TagScanner::new(inner, 0, protected);
     let mut open = OpenElements::default();
-    while let Some(tag) = next_html_tag(inner, from, 0, protected) {
-        from = tag.end;
+    while let Some(tag) = scanner.next_tag() {
         #[cfg(test)]
         record_summary_scan_work(1);
         if !tag.closing && closes_open_paragraph(tag.name) {
@@ -790,12 +853,11 @@ fn find_summary_close(
     base: usize,
     protected: &[Range<usize>],
 ) -> Option<(usize, usize)> {
-    let mut from = 0usize;
-    while let Some(tag) = next_html_tag(rest, from, base, protected) {
+    let mut scanner = TagScanner::new(rest, base, protected);
+    while let Some(tag) = scanner.next_tag() {
         if tag.closing && tag.name.eq_ignore_ascii_case("summary") {
             return Some((tag.start, tag.end - tag.start));
         }
-        from = tag.end;
     }
     None
 }
@@ -958,10 +1020,9 @@ mod tests {
         inner: &str,
         protected: &[std::ops::Range<usize>],
     ) -> Option<(usize, usize)> {
-        let mut from = 0usize;
+        let mut scanner = super::TagScanner::new(inner, 0, protected);
         let mut open_elements: Vec<&str> = Vec::new();
-        while let Some(tag) = super::next_html_tag(inner, from, 0, protected) {
-            from = tag.end;
+        while let Some(tag) = scanner.next_tag() {
             if !tag.closing && super::closes_open_paragraph(tag.name) {
                 if let Some(position) = reference_open_paragraph_in_button_scope(&open_elements) {
                     open_elements.truncate(position);
@@ -1215,5 +1276,81 @@ mod tests {
             body: "b".to_string(),
         };
         assert_eq!(fragment.body, "b");
+    }
+
+    #[test]
+    fn unterminated_angle_brackets_after_details_scan_linearly() {
+        let cases = [
+            format!(
+                "<details><summary>s</summary>b</details>{}",
+                "<a ".repeat(4_000)
+            ),
+            format!(
+                "<details><summary>s</summary>b</details>{}",
+                "<!1".repeat(4_000)
+            ),
+            format!(
+                "<details><summary>s</summary>b</details>{}>",
+                "<a ".repeat(4_000)
+            ),
+            format!(
+                "<details><summary>s</summary>b</details>{}>",
+                "<!1".repeat(4_000)
+            ),
+            format!(
+                "<details><summary>s</summary>b</details>{}>",
+                "<a x=\"<b ".repeat(4_000)
+            ),
+        ];
+        for source in cases {
+            crate::parser::math::reset_scan_work();
+            let engine = crate::StreamMarkdownEngine::new(crate::LanguageRegistry::new());
+            let doc = engine.parse_markdown(&source, &crate::ParseOptions::default());
+            let work = crate::parser::math::take_scan_work();
+            assert!(
+                doc.blocks
+                    .iter()
+                    .any(|block| matches!(block.kind, crate::MarkdownBlockKind::Details { .. })),
+                "details block must still parse"
+            );
+            assert!(
+                work <= source.len() * 64,
+                "details tag scan walked {work} steps for {} bytes of input",
+                source.len()
+            );
+        }
+    }
+
+    #[test]
+    fn unclosed_comparison_angle_brackets_do_not_swallow_details_or_summary() {
+        let cases = [
+            "Compare x <a and y.\n\n<details><summary>Title</summary>Body</details>",
+            "Compare x <a and y.\r\n\r\n<details><summary>Title</summary>Body</details>",
+            "Compare x <a title=\"unclosed\n\n<details><summary>Title</summary>Body</details>",
+            "<details><summary>Title</summary>Check x <n and m</details>",
+            "<details>Check x <a\n<summary>Title</summary>Body</details>",
+            "<details data-x=\"<summary>\"><summary>Title</summary>Body</details>",
+        ];
+        for source in cases {
+            let engine = crate::StreamMarkdownEngine::new(crate::LanguageRegistry::new());
+            let doc = engine.parse_markdown(source, &crate::ParseOptions::default());
+            let details_summary = doc.blocks.iter().find_map(|block| match &block.kind {
+                crate::MarkdownBlockKind::Details { summary, .. } => Some(
+                    summary
+                        .iter()
+                        .filter_map(|span| match &span.kind {
+                            crate::InlineKind::Text { value } => Some(value.as_str()),
+                            _ => None,
+                        })
+                        .collect::<String>(),
+                ),
+                _ => None,
+            });
+            assert_eq!(
+                details_summary.as_deref(),
+                Some("Title"),
+                "expected Details block with summary \"Title\" for {source:?}"
+            );
+        }
     }
 }

@@ -353,9 +353,42 @@ impl AppState {
         let visible = self
             .session_list
             .visible_row(&target.host_id, &target.session_id);
+        let inventory_row = self.session_list.row(&target.host_id, &target.session_id);
         let detail = self.session_management.details().filter(|details| {
             details.host_id == target.host_id && details.session_id == target.session_id
         });
+        let live_status = self
+            .conversation
+            .session()
+            .filter(|open| *open == &target)
+            .and_then(|_| {
+                let (running, needs_confirmation, queued_prompts) =
+                    self.conversation.live_session_status();
+                let status = crate::app_state::policy::session_status(
+                    needs_confirmation,
+                    running,
+                    queued_prompts.unwrap_or(0),
+                    0,
+                    0,
+                );
+                (status != SessionStatus::Idle).then_some(status)
+            });
+        let detail_status = detail.map(|detail| {
+            crate::app_state::policy::session_status(
+                false,
+                detail.running,
+                detail.queued_prompts,
+                0,
+                0,
+            )
+        });
+        let list_status = visible.or(inventory_row).map(|row| row.status);
+        let status = match (list_status, live_status) {
+            (Some(SessionStatus::Idle), Some(live)) => live,
+            (Some(status), _) => status,
+            (None, Some(live)) => live,
+            (None, None) => detail_status.unwrap_or(SessionStatus::Idle),
+        };
         let host_name = self
             .shell
             .host_row(&target.host_id)
@@ -403,7 +436,7 @@ impl AppState {
             parent_session_id: detail
                 .map(|detail| detail.parent_session_id.clone())
                 .unwrap_or_default(),
-            status: visible.map(|row| row.status).unwrap_or(SessionStatus::Idle),
+            status,
             created_at_unix_ms: visible
                 .map(|row| row.created_at_unix_ms)
                 .or_else(|| detail.map(|detail| detail.created_at_unix_ms))
@@ -1519,5 +1552,187 @@ mod tests {
         );
         state.reconcile_attachment_hydration();
         assert_eq!(attachment_local_path(&state), None);
+    }
+
+    #[test]
+    fn bug53_inspection_display_preserves_running_and_queued_status_when_not_in_visible_row() {
+        use crate::app_state::snapshot::{AppSessionDetail, SessionStatus};
+
+        let mut state = AppState::default();
+        state.shell.apply(ShellStatus {
+            paired: true,
+            hosts: vec![HostInfo {
+                host_id: "host".to_owned(),
+                display_name: "Local Host".to_owned(),
+                online: true,
+                ..HostInfo::default()
+            }],
+            ..ShellStatus::default()
+        });
+        let target = SessionRef::new("host", "session-running");
+        state
+            .session_management
+            .set_scope("host", Some("session-running"));
+
+        // (a) session_list is empty; LoadSessionDetails arrives with running = true.
+        let token = state.session_management.begin_details(&target);
+        state.session_management.apply_details(
+            token,
+            AppSessionDetail::from_summary(
+                "host",
+                crate::api::SessionSummary {
+                    running: true,
+                    ..summary("session-running")
+                },
+            ),
+        );
+        state.reconcile_inspection_display();
+        assert_eq!(
+            state
+                .session_management_snapshot()
+                .inspection
+                .expect("inspection")
+                .display
+                .status,
+            SessionStatus::Running,
+            "running detail must not render as Idle when session_list is empty"
+        );
+
+        // (b) session_list has a running row, but it is filtered out of visible_row.
+        let mut row = summary("session-running");
+        row.running = true;
+        row.cwd = "/work/alpha".to_owned();
+        load_page(&mut state, "host", vec![row], &[]);
+        assert!(state.session_list.set_cwd_filter(Some("/elsewhere")));
+        // Reset details so only the unfiltered inventory row knows the session is running.
+        state.session_management.begin_details(&target);
+        state.reconcile_inspection_display();
+        assert_eq!(
+            state
+                .session_management_snapshot()
+                .inspection
+                .expect("inspection")
+                .display
+                .status,
+            SessionStatus::Running,
+            "filtered-out running row must still project Running in inspection display"
+        );
+
+        // (c) session_list is empty; detail reports queued_prompts > 0 while not running.
+        let mut queued_state = AppState::default();
+        let queued_target = SessionRef::new("host", "session-queued");
+        queued_state
+            .session_management
+            .set_scope("host", Some("session-queued"));
+        let token = queued_state
+            .session_management
+            .begin_details(&queued_target);
+        queued_state.session_management.apply_details(
+            token,
+            AppSessionDetail::from_summary(
+                "host",
+                crate::api::SessionSummary {
+                    running: false,
+                    queued_prompts: 2,
+                    ..summary("session-queued")
+                },
+            ),
+        );
+        queued_state.reconcile_inspection_display();
+        assert_eq!(
+            queued_state
+                .session_management_snapshot()
+                .inspection
+                .expect("inspection")
+                .display
+                .status,
+            SessionStatus::Queued,
+            "queued_prompts > 0 in detail must project Queued when session_list is empty"
+        );
+
+        // (d) session_list is empty, no detail yet, but target is the live running open conversation.
+        let mut open_state = AppState::default();
+        let open_target = SessionRef::new("host", "session-open");
+        open_state.conversation.open(&open_target);
+        open_state.conversation.mark_ready();
+        open_state.conversation.apply_capabilities(None, true);
+        open_state
+            .session_management
+            .set_scope("host", Some("session-open"));
+        open_state.session_management.begin_details(&open_target);
+        open_state.reconcile_inspection_display();
+        assert_eq!(
+            open_state
+                .session_management_snapshot()
+                .inspection
+                .expect("inspection")
+                .display
+                .status,
+            SessionStatus::Running,
+            "live open conversation status must project Running when session_list is empty"
+        );
+    }
+
+    #[test]
+    fn final_rev_inspection_display_clears_stale_running_detail_when_session_list_is_idle() {
+        use crate::app_state::snapshot::{AppSessionDetail, SessionStatus};
+
+        let mut state = AppState::default();
+        state.shell.apply(ShellStatus {
+            paired: true,
+            hosts: vec![HostInfo {
+                host_id: "host".to_owned(),
+                display_name: "Local Host".to_owned(),
+                online: true,
+                ..HostInfo::default()
+            }],
+            ..ShellStatus::default()
+        });
+        let target = SessionRef::new("host", "session-finished");
+        state
+            .session_management
+            .set_scope("host", Some("session-finished"));
+
+        // 1. One-shot detail load arrives while the session is still running.
+        let token = state.session_management.begin_details(&target);
+        state.session_management.apply_details(
+            token,
+            AppSessionDetail::from_summary(
+                "host",
+                crate::api::SessionSummary {
+                    running: true,
+                    ..summary("session-finished")
+                },
+            ),
+        );
+        state.reconcile_inspection_display();
+        assert_eq!(
+            state
+                .session_management_snapshot()
+                .inspection
+                .expect("inspection")
+                .display
+                .status,
+            SessionStatus::Running
+        );
+
+        // 2. The turn finishes and session_list updates the row to Idle
+        // (with no live running conversation). Authoritative Idle from
+        // session_list must override the stale one-shot detail_status.
+        let mut idle_row = summary("session-finished");
+        idle_row.running = false;
+        idle_row.queued_prompts = 0;
+        load_page(&mut state, "host", vec![idle_row], &[]);
+        state.reconcile_inspection_display();
+        assert_eq!(
+            state
+                .session_management_snapshot()
+                .inspection
+                .expect("inspection")
+                .display
+                .status,
+            SessionStatus::Idle,
+            "authoritative Idle from session_list must clear stale Running detail_status"
+        );
     }
 }
