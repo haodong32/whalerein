@@ -243,8 +243,29 @@ pub fn antigravity_binary_candidates(probe: &AntigravityProbe) -> Vec<PathBuf> {
                     .join(binary),
             );
         }
-    } else if let Some(home) = probe.home.as_deref().filter(|value| !value.is_empty()) {
-        candidates.push(PathBuf::from(home).join(".local").join("bin").join(binary));
+    } else {
+        if let Some(home) = probe.home.as_deref().filter(|value| !value.is_empty()) {
+            candidates.push(PathBuf::from(home).join(".local").join("bin").join(binary));
+            candidates.push(
+                PathBuf::from(home)
+                    .join("Applications")
+                    .join("Antigravity.app")
+                    .join("Contents")
+                    .join("Resources")
+                    .join("app")
+                    .join("bin")
+                    .join(binary),
+            );
+        }
+        candidates.push(
+            PathBuf::from("/Applications")
+                .join("Antigravity.app")
+                .join("Contents")
+                .join("Resources")
+                .join("app")
+                .join("bin")
+                .join(binary),
+        );
     }
     candidates
 }

@@ -74,9 +74,18 @@ mod registry_tests {
         let candidates = antigravity_binary_candidates(&probe(Some(&bin_dir), Some(&home)));
         assert_eq!(
             candidates,
-            vec![bin_dir.join("agy"), home.join(".local/bin/agy")]
+            vec![
+                bin_dir.join("agy"),
+                home.join(".local/bin/agy"),
+                home.join("Applications/Antigravity.app/Contents/Resources/app/bin/agy"),
+                PathBuf::from("/Applications/Antigravity.app/Contents/Resources/app/bin/agy"),
+            ]
         );
-        assert!(resolve_antigravity_binary(&probe(Some(&bin_dir), Some(&home))).is_none());
+        if !crate::registry::is_executable_file(Path::new(
+            "/Applications/Antigravity.app/Contents/Resources/app/bin/agy",
+        )) {
+            assert!(resolve_antigravity_binary(&probe(Some(&bin_dir), Some(&home))).is_none());
+        }
 
         // The default install directory is the fallback when PATH has no `agy`.
         let installed = executable(&home.join(".local/bin"), "agy");
@@ -3784,6 +3793,81 @@ mod connection_tests {
         assert_eq!(committed.text, "part one part two");
     }
     #[tokio::test]
+    async fn live_pre_tool_text_flushes_before_tool_card() {
+        let handler: Handler = Arc::new(|method: &str, _params: &Value| match method {
+            "session/new" => Script::Result(json!({ "sessionId": "s-tool-order" })),
+            "session/prompt" => Script::Notify(vec![
+                (
+                    "session/update".into(),
+                    json!({ "sessionId": "s-tool-order", "update": { "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": "thinking" } } }),
+                ),
+                (
+                    "session/update".into(),
+                    json!({ "sessionId": "s-tool-order", "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "before tool" } } }),
+                ),
+                (
+                    "session/update".into(),
+                    json!({ "sessionId": "s-tool-order", "update": { "sessionUpdate": "tool_call", "toolCallId": "tc-1", "title": "Read file", "status": "completed" } }),
+                ),
+                (
+                    "session/update".into(),
+                    json!({ "sessionId": "s-tool-order", "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "after tool" } } }),
+                ),
+            ]),
+            _ => Script::Result(json!({})),
+        });
+        let (connection, _scripted) = connect(init(false, false), handler).await;
+        let session = NativeSessionId("s-tool-order".into());
+        connection
+            .create_session(CreateRequest {
+                request_id: "c".into(),
+                preferred_session: None,
+                cwd: None,
+                workspace: None,
+                preset: None,
+            })
+            .await
+            .expect("create");
+        let mut watch = connection
+            .watch(
+                &session,
+                Interests {
+                    conversation: true,
+                    questions: false,
+                    approvals: true,
+                },
+            )
+            .await
+            .expect("watch");
+        connection
+            .execute(NativeCommand::Send {
+                request_id: "r".into(),
+                session: session.clone(),
+                input: TurnInput::Text("run tool".into()),
+            })
+            .await
+            .expect("send");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline - tokio::time::Instant::now();
+            let Ok(Some(event)) = tokio::time::timeout(remaining, watch.events.recv()).await else {
+                break;
+            };
+            if matches!(event, SourceEvent::RunPhaseChanged { running: false, .. }) {
+                break;
+            }
+        }
+        let history = connection
+            .read_history(&session, None, 100)
+            .await
+            .expect("history");
+        let roles: Vec<&str> = history.messages.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "tool", "assistant"]);
+        assert!(history.messages[1].text.contains("before tool"));
+        assert_eq!(history.messages[3].text, "after tool");
+    }
+
+    #[tokio::test]
     async fn cancelling_a_turn_settles_pending_permissions_immediately() {
         // ACP v1: a `session/cancel` client MUST answer every pending
         // `session/request_permission` with `cancelled`. Waiting for the prompt
@@ -4496,12 +4580,16 @@ mod lib_tests {
         let directory = tempfile::tempdir().unwrap();
         let adapter = new_adapter(config_with(vec![entry(directory.path())]));
 
+        let empty_stderr = StderrTail::default();
         let ok = scripted_rpc(vec![Ok(Some(json!({
             "jsonrpc": "2.0",
             "id": 1,
             "result": { "protocolVersion": 1, "agentInfo": { "name": "Agent" } }
         })))]);
-        let init = adapter.startup_handshake(&ok).await.expect("handshake");
+        let init = adapter
+            .startup_handshake(&ok, &empty_stderr)
+            .await
+            .expect("handshake");
         assert_eq!(init.version(), Some(1));
 
         let newer = scripted_rpc(vec![Ok(Some(json!({
@@ -4510,7 +4598,7 @@ mod lib_tests {
             "result": { "protocolVersion": 2 }
         })))]);
         let error = adapter
-            .startup_handshake(&newer)
+            .startup_handshake(&newer, &empty_stderr)
             .await
             .expect_err("version 2 is not supported");
         assert!(format!("{error}").contains("version 2"), "{error}");
@@ -4521,7 +4609,7 @@ mod lib_tests {
             "result": {}
         })))]);
         let error = adapter
-            .startup_handshake(&missing)
+            .startup_handshake(&missing, &empty_stderr)
             .await
             .expect_err("no version");
         assert!(
@@ -4535,7 +4623,7 @@ mod lib_tests {
             "error": { "code": -32603, "message": "internal" }
         })))]);
         let error = adapter
-            .startup_handshake(&refused)
+            .startup_handshake(&refused, &empty_stderr)
             .await
             .expect_err("refused");
         assert!(
@@ -4549,21 +4637,112 @@ mod lib_tests {
             "error": { "code": -32000, "message": "authentication required" }
         })))]);
         assert!(matches!(
-            adapter.startup_handshake(&signed_out).await,
+            adapter.startup_handshake(&signed_out, &empty_stderr).await,
             Err(AdapterError::Unauthorized)
         ));
 
-        // A child that closes its stream before answering fails the handshake.
+        // A child that closes its stream before answering fails the handshake
+        // and includes the redacted stderr excerpt.
+        let silent_stderr = StderrTail::default();
+        silent_stderr.push(b"startup failed: missing profile\n");
         let silent = scripted_rpc(vec![Ok(None)]);
         let error = adapter
-            .startup_handshake(&silent)
+            .startup_handshake(&silent, &silent_stderr)
             .await
             .expect_err("silent child");
         assert!(
-            format!("{error}").contains("startup handshake")
-                || format!("{error}").contains("closed"),
+            format!("{error}").contains("startup failed: missing profile"),
             "{error}"
         );
-        let _ = StderrTail::default();
+    }
+
+    #[test]
+    fn grouped_config_options_chatty_tool_revisions_and_macos_app_probe() {
+        // P2 #8: grouped `SessionConfigSelectGroup` options flatten cleanly
+        // without emitting group headers as option ids.
+        let option: crate::protocol::ConfigOption = serde_json::from_value(json!({
+            "id": "model",
+            "category": "model",
+            "options": [
+                {
+                    "group": "recommended",
+                    "name": "Recommended",
+                    "options": [
+                        { "value": "gemini-2.5-pro", "name": "Gemini 2.5 Pro" },
+                        { "value": "gemini-2.5-flash", "name": "Gemini 2.5 Flash" }
+                    ]
+                },
+                { "value": "fallback", "name": "Fallback" }
+            ]
+        }))
+        .unwrap();
+        let ids: Vec<&str> = option
+            .flatten_options()
+            .into_iter()
+            .filter_map(|v| v.value.as_deref())
+            .collect();
+        assert_eq!(ids, vec!["gemini-2.5-pro", "gemini-2.5-flash", "fallback"]);
+
+        // P2 #12: 600 revisions of one tool call do not evict earlier messages.
+        let store = crate::history::HistoryStore::new();
+        store.append(
+            "s",
+            whalerein_hub::types::HistoryMessage {
+                message_id: String::new(),
+                origin_attempt: None,
+                delivery_id: None,
+                role: "user".into(),
+                authored_at_unix_ms: 1,
+                text: "keep me".into(),
+                blocks: Vec::new(),
+            },
+        );
+        for i in 0..600 {
+            store.append_revision(
+                "s",
+                "acp-tool:s:call-1",
+                whalerein_hub::types::HistoryMessage {
+                    message_id: "acp-tool:s:call-1".into(),
+                    origin_attempt: None,
+                    delivery_id: None,
+                    role: "tool".into(),
+                    authored_at_unix_ms: i,
+                    text: format!("step {i}"),
+                    blocks: Vec::new(),
+                },
+            );
+        }
+        let snapshot = store.snapshot("s");
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot[0].text, "keep me");
+        assert_eq!(snapshot[1].text, "step 599");
+
+        // P2 #13: macOS /Applications/Antigravity.app fallback candidate.
+        let probe = AntigravityProbe {
+            bin_override: None,
+            path: None,
+            home: Some("/Users/tester".into()),
+            local_appdata: None,
+            windows: false,
+        };
+        let candidates = crate::registry::antigravity_binary_candidates(&probe);
+        assert!(candidates.iter().any(|p| p
+            == std::path::Path::new(
+                "/Applications/Antigravity.app/Contents/Resources/app/bin/agy"
+            )));
+
+        // P0 #1: profile prefix stripping for `SetModel`.
+        assert_eq!(
+            crate::connection::normalize_model_id("Antigravity", "Antigravity/gemini-2.5-pro"),
+            "gemini-2.5-pro"
+        );
+        assert_eq!(
+            crate::connection::normalize_model_id("MyACP", "MyACP/anthropic/claude-sonnet"),
+            "anthropic/claude-sonnet"
+        );
+        assert_eq!(
+            crate::connection::normalize_model_id("Antigravity", "gemini-2.5-pro"),
+            "gemini-2.5-pro"
+        );
     }
 }

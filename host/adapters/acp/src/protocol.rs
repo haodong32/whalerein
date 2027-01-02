@@ -369,6 +369,29 @@ pub struct ConfigOptionValue {
     pub value: Option<String>,
     pub name: Option<String>,
     pub description: Option<String>,
+    /// Nested choices when the agent sends a `SessionConfigSelectGroup`
+    /// (`{ group, name, options: [...] }`).
+    #[serde(default, deserialize_with = "deserialize_vec_or_default")]
+    pub options: Vec<ConfigOptionValue>,
+}
+
+impl ConfigOption {
+    /// Flatten flat and grouped (`SessionConfigSelectGroup`) option lists into
+    /// selectable leaf values, never emitting group headers as option ids.
+    pub fn flatten_options(&self) -> Vec<&ConfigOptionValue> {
+        fn collect<'a>(items: &'a [ConfigOptionValue], out: &mut Vec<&'a ConfigOptionValue>) {
+            for item in items {
+                if !item.options.is_empty() {
+                    collect(&item.options, out);
+                } else {
+                    out.push(item);
+                }
+            }
+        }
+        let mut flat = Vec::new();
+        collect(&self.options, &mut flat);
+        flat
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

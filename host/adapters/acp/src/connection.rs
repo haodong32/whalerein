@@ -549,23 +549,36 @@ impl AcpConnection {
     }
 
     async fn commit_tool(&self, session_id: &str, call_id: &str, activity: ToolActivity) {
-        let publish = {
+        let (publish, flushed_row) = {
             let mut sessions = self.state.sessions.lock().await;
             if let Some(meta) = sessions.get_mut(session_id) {
                 let loading = meta.loading;
-                if loading {
+                let flushed_row = if loading {
                     // Keep replayed history in order: the user and assistant
                     // messages already seen precede this tool card.
                     flush_replay_user(meta, session_id, &self.state.history);
                     flush_replay_assistant(meta, session_id, &self.state.history);
-                }
+                    None
+                } else {
+                    // Seal any pre-tool assistant blocks so live ordering and
+                    // deterministic ordinals match `session/load` replay.
+                    flush_live_assistant(meta, session_id, &self.state.history)
+                };
                 meta.tool_cards
                     .insert(call_id.to_string(), activity.clone());
-                !loading
+                (!loading, flushed_row)
             } else {
-                true
+                (true, None)
             }
         };
+        if let Some(row) = flushed_row {
+            self.publish(SourceEvent::HistoryBatch {
+                session: NativeSessionId(session_id.to_string()),
+                from: None,
+                messages: vec![row.message],
+                cursor: row.cursor,
+            });
+        }
         self.publish_tool(session_id, call_id, activity, publish);
     }
 
@@ -712,16 +725,26 @@ impl AcpConnection {
     ///
     /// The `load` runs at most once per session per connection, under a
     /// per-session lock, with the cached `cwd` the agent itself reported. A
-    /// session created on this connection is already loaded.
+    /// session created on this connection is already loaded unless its window
+    /// was evicted from the bounded history cache.
     async fn ensure_session_loaded(&self, session_id: &str) -> Result<(), AdapterError> {
+        if session_id.is_empty() {
+            return Err(AdapterError::Rejected(RejectCode::NotFound));
+        }
         self.ensure_meta(session_id).await;
         let load_lock = {
             let mut sessions = self.state.sessions.lock().await;
             let meta = sessions
                 .get_mut(session_id)
                 .ok_or(AdapterError::Rejected(RejectCode::NotFound))?;
-            if meta.loaded {
+            if meta.loaded
+                && (!self.state.capabilities.load_session
+                    || self.state.history.has_session(session_id))
+            {
                 return Ok(());
+            }
+            if meta.loaded && !self.state.history.has_session(session_id) {
+                meta.loaded = false;
             }
             meta.load_lock.clone()
         };
@@ -732,6 +755,7 @@ impl AcpConnection {
             if let Some(meta) = sessions.get_mut(session_id) {
                 meta.loaded = true;
             }
+            self.state.history.touch_session(session_id);
             return Ok(());
         }
         let _guard = load_lock.lock().await;
@@ -740,12 +764,15 @@ impl AcpConnection {
             let meta = sessions
                 .get_mut(session_id)
                 .ok_or(AdapterError::Rejected(RejectCode::NotFound))?;
-            if meta.loaded {
+            if meta.loaded && self.state.history.has_session(session_id) {
                 return Ok(());
             }
+            meta.loaded = false;
             meta.loading = true;
             meta.blocks.clear();
             meta.tool_cards.clear();
+            meta.replay_user_text = None;
+            meta.replay_blocks.clear();
             meta.cwd
                 .clone()
                 .or_else(|| {
@@ -756,7 +783,14 @@ impl AcpConnection {
                 })
                 .or_else(home_dir)
         };
+        self.state.history.clear_session(session_id);
+        let mut cancel_guard = LoadCancelGuard {
+            state: Arc::clone(&self.state),
+            session_id: session_id.to_string(),
+            armed: true,
+        };
         let Some(cwd) = cwd else {
+            cancel_guard.armed = false;
             self.clear_loading(session_id).await;
             return Err(AdapterError::AttachmentRejected(
                 "no working directory is available to load this ACP session".into(),
@@ -783,6 +817,7 @@ impl AcpConnection {
 
                 let result: LoadSessionResult = protocol::decode_object(value);
                 self.flush_replay(session_id).await;
+                self.state.history.touch_session(session_id);
                 let mut sessions = self.state.sessions.lock().await;
                 if let Some(meta) = sessions.get_mut(session_id) {
                     apply_load_result(meta, &result);
@@ -790,9 +825,11 @@ impl AcpConnection {
                     meta.loaded = true;
                     meta.tool_cards.clear();
                 }
+                cancel_guard.armed = false;
                 Ok(())
             }
             Ok(Err(error)) => {
+                cancel_guard.armed = false;
                 self.clear_loading(session_id).await;
                 if protocol::is_authentication_error(
                     error.code,
@@ -808,11 +845,13 @@ impl AcpConnection {
                     if let Some(meta) = sessions.get_mut(session_id) {
                         meta.loaded = true;
                     }
+                    self.state.history.touch_session(session_id);
                     return Ok(());
                 }
                 Err(AdapterError::Protocol(error.message))
             }
             Err(failure) => {
+                cancel_guard.armed = false;
                 self.clear_loading(session_id).await;
                 Err(failure_with_tail(&failure, &self.state.stderr))
             }
@@ -887,6 +926,19 @@ impl AcpConnection {
             meta.updated_at_unix_ms = now_unix_ms();
         }
 
+        // Hold the FIFO dispatch loop behind a short gate while `run_prompt`
+        // flushes the `session/prompt` frame and `send()` commits the user row
+        // + `Live::Started`. This guarantees fast `session/update` chunks and
+        // tool calls never overtake the user prompt, while dropping `gate_tx`
+        // on failure or cancellation immediately unblocks the loop.
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let _ = self
+            .state
+            .incoming
+            .send(Incoming::Work(Box::pin(async move {
+                let _ = gate_rx.await;
+            })));
+
         let (write_ack_tx, write_ack_rx) = tokio::sync::oneshot::channel();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let state = Arc::clone(&self.state);
@@ -910,6 +962,7 @@ impl AcpConnection {
         match write_ack_rx.await {
             Ok(Ok(())) => {}
             Ok(Err(failure)) => {
+                drop(gate_tx);
                 let mut sessions = self.state.sessions.lock().await;
                 if let Some(meta) = sessions.get_mut(&session_id) {
                     meta.running = false;
@@ -920,6 +973,7 @@ impl AcpConnection {
                 return Err(failure_with_tail(&failure, &self.state.stderr));
             }
             Err(_) => {
+                drop(gate_tx);
                 let mut sessions = self.state.sessions.lock().await;
                 if let Some(meta) = sessions.get_mut(&session_id) {
                     meta.running = false;
@@ -969,6 +1023,7 @@ impl AcpConnection {
             running: true,
         });
         self.publish_summary(&session_id).await;
+        let _ = gate_tx.send(());
         let _ = ready_tx.send(());
 
         Ok(ExecutionOutcome::Confirmed(
@@ -1044,6 +1099,7 @@ impl AcpConnection {
         model: &str,
         effort: Option<&str>,
     ) -> Result<ExecutionOutcome, AdapterError> {
+        let model = normalize_model_id(&self.state.profile, model);
         let session_id = session.0.clone();
         self.ensure_session_loaded(&session_id).await?;
         // ACP v1 has no `session/set_model`: the model is a session configuration
@@ -1198,6 +1254,62 @@ impl AcpConnection {
             Some(child) => matches!(child.try_wait(), Ok(None)),
         }
     }
+
+    fn build_model_catalog(&self, meta: &SessionMeta) -> Result<ModelCatalog, AdapterError> {
+        let efforts = effort_levels(&meta.config_options);
+        let default_effort = meta.selected_effort.clone().or_else(|| {
+            protocol::thought_level_config_option(&meta.config_options)
+                .and_then(|option| option.current_value.clone())
+        });
+        let mut models: Vec<ModelOption> = meta
+            .models
+            .iter()
+            .filter_map(|model| {
+                let id = model.model_id.clone().filter(|id| !id.is_empty())?;
+                Some(ModelOption {
+                    label: model.name.clone().unwrap_or_else(|| id.clone()),
+                    id,
+                    efforts: efforts.clone(),
+                    default_effort: default_effort.clone(),
+                })
+            })
+            .collect();
+        if models.is_empty() {
+            models = models_from_config(&meta.config_options);
+        }
+        if models.is_empty() {
+            return Err(AdapterError::Unsupported);
+        }
+        for model in &mut models {
+            if model.efforts.is_empty() {
+                model.efforts = efforts.clone();
+            }
+            if model.default_effort.is_none() {
+                model.default_effort = default_effort.clone();
+            }
+        }
+        let selected = meta.selected_model.clone().or_else(|| {
+            protocol::model_config_option(&meta.config_options)
+                .and_then(|option| option.current_value.clone())
+        });
+        let default_selection = selected
+            .or_else(|| models.first().map(|model| model.id.clone()))
+            .map(|model| whalerein_hub::types::ModelChoice {
+                provider: self.state.profile.clone(),
+                model,
+                effort: meta.selected_effort.clone(),
+            });
+        Ok(ModelCatalog {
+            groups: vec![ModelGroup {
+                id: self.state.profile.clone(),
+                name: self.state.profile_label.clone(),
+                models,
+            }],
+            default_selection,
+            failures: Vec::new(),
+            effect_scope: Some("session".into()),
+        })
+    }
 }
 
 #[async_trait]
@@ -1239,8 +1351,13 @@ impl whalerein_hub::AgentConnection for AcpConnection {
             match self.rpc.request(method::SESSION_LIST, params).await {
                 Ok(Ok(value)) => {
                     let mut list: SessionListResult = protocol::decode_object(value);
-                    let next_cursor = list.next_cursor.take();
-                    let mut sessions = Vec::with_capacity(list.sessions.len());
+                    let next_cursor = list
+                        .next_cursor
+                        .take()
+                        .filter(|cursor| !cursor.trim().is_empty());
+                    let truncated = list.sessions.len() > SESSION_PAGE_SIZE;
+                    let mut sessions =
+                        Vec::with_capacity(list.sessions.len().min(SESSION_PAGE_SIZE));
                     {
                         let mut known = self.state.sessions.lock().await;
                         for info in list.sessions.drain(..).take(SESSION_PAGE_SIZE) {
@@ -1248,26 +1365,27 @@ impl whalerein_hub::AgentConnection for AcpConnection {
                             else {
                                 continue;
                             };
-                            let updated_at_unix_ms = info
-                                .updated_at
-                                .map(|value| {
-                                    if value < 10_000_000_000 {
-                                        value.saturating_mul(1000)
-                                    } else {
-                                        value
-                                    }
-                                })
-                                .unwrap_or_else(now_unix_ms);
+                            let updated_at_unix_ms = info.updated_at.map(|value| {
+                                if value < 10_000_000_000 {
+                                    value.saturating_mul(1000)
+                                } else {
+                                    value
+                                }
+                            });
                             let meta = known
                                 .entry(session_id.clone())
                                 .or_insert_with(|| SessionMeta::new(&session_id));
                             if info.cwd.is_some() {
                                 meta.cwd = info.cwd;
                             }
-                            if info.title.is_some() {
-                                meta.title = history::clamp_text(info.title.unwrap_or_default());
+                            if let Some(title) = info.title.filter(|t| !t.trim().is_empty()) {
+                                meta.title = history::clamp_text(title);
                             }
-                            meta.updated_at_unix_ms = updated_at_unix_ms;
+                            if let Some(ts) = updated_at_unix_ms {
+                                meta.updated_at_unix_ms = ts;
+                            } else if meta.updated_at_unix_ms == 0 {
+                                meta.updated_at_unix_ms = now_unix_ms();
+                            }
                             sessions.push(self.summarize(meta));
                         }
                     }
@@ -1280,7 +1398,7 @@ impl whalerein_hub::AgentConnection for AcpConnection {
                     // Forward the agent's own page cursor: a device with more
                     // sessions than one page must never be reported as a
                     // complete inventory.
-                    let completeness = if next_cursor.is_some() {
+                    let completeness = if next_cursor.is_some() || truncated {
                         Completeness::Partial
                     } else {
                         Completeness::Complete
@@ -1348,9 +1466,29 @@ impl whalerein_hub::AgentConnection for AcpConnection {
     }
 
     async fn read_state(&self, session: &NativeSessionId) -> Result<RuntimeState, AdapterError> {
-        self.ensure_meta(&session.0).await;
+        if !session.0.is_empty() && !whalerein_hub::AgentConnection::is_closed(self) {
+            let needs_load = {
+                let sessions = self.state.sessions.lock().await;
+                sessions.get(&session.0).is_some_and(|meta| !meta.loaded)
+            };
+            if needs_load {
+                let _ = self.ensure_session_loaded(&session.0).await;
+            }
+        }
+        if !session.0.is_empty() {
+            self.ensure_meta(&session.0).await;
+        }
         let sessions = self.state.sessions.lock().await;
         let meta = sessions.get(&session.0);
+        let choice = meta.and_then(|meta| {
+            meta.selected_model
+                .as_ref()
+                .map(|model| whalerein_hub::types::ModelChoice {
+                    provider: self.state.profile.clone(),
+                    model: model.clone(),
+                    effort: meta.selected_effort.clone(),
+                })
+        });
         Ok(RuntimeState {
             session: session.clone(),
             phase: match meta {
@@ -1368,7 +1506,14 @@ impl whalerein_hub::AgentConnection for AcpConnection {
                     .map(|model| format!("{}/{model}", self.state.profile))
             }),
             selected_effort: meta.and_then(|meta| meta.selected_effort.clone()),
-            model_read: None,
+            model_read: choice.map(|choice| whalerein_hub::types::SessionModel {
+                pending: Some(choice.clone()),
+                last_used: None,
+                default_selection: None,
+                default_is_fallback: false,
+                next: Some(choice),
+                pending_known: true,
+            }),
         })
     }
 
@@ -1497,68 +1642,26 @@ impl whalerein_hub::AgentConnection for AcpConnection {
     }
 
     async fn models(&self, session: &NativeSessionId) -> Result<ModelCatalog, AdapterError> {
+        if session.0.is_empty() {
+            // Agent-level `ListModels` (no target session): never insert a
+            // phantom empty session or send `session/load { sessionId: "" }`.
+            // Reuse the most recently updated loaded session that has models.
+            let sessions = self.state.sessions.lock().await;
+            let meta = sessions
+                .values()
+                .filter(|meta| {
+                    !meta.models.is_empty() || !models_from_config(&meta.config_options).is_empty()
+                })
+                .max_by_key(|meta| meta.updated_at_unix_ms)
+                .ok_or(AdapterError::Unsupported)?;
+            return self.build_model_catalog(meta);
+        }
         self.ensure_session_loaded(&session.0).await?;
         let sessions = self.state.sessions.lock().await;
         let Some(meta) = sessions.get(&session.0) else {
             return Err(AdapterError::Rejected(RejectCode::NotFound));
         };
-        let efforts = effort_levels(&meta.config_options);
-        let default_effort = meta.selected_effort.clone().or_else(|| {
-            protocol::thought_level_config_option(&meta.config_options)
-                .and_then(|option| option.current_value.clone())
-        });
-        let mut models: Vec<ModelOption> = meta
-            .models
-            .iter()
-            .filter_map(|model| {
-                let id = model.model_id.clone().filter(|id| !id.is_empty())?;
-                Some(ModelOption {
-                    label: model.name.clone().unwrap_or_else(|| id.clone()),
-                    id,
-                    efforts: efforts.clone(),
-                    default_effort: default_effort.clone(),
-                })
-            })
-            .collect();
-        if models.is_empty() {
-            models = models_from_config(&meta.config_options);
-        }
-        if models.is_empty() {
-            return Err(AdapterError::Unsupported);
-        }
-        // A catalog built from the canonical model selector carries no effort
-        // data of its own; the thought-level selector supplies it.
-        for model in &mut models {
-            if model.efforts.is_empty() {
-                model.efforts = efforts.clone();
-            }
-            if model.default_effort.is_none() {
-                model.default_effort = default_effort.clone();
-            }
-        }
-        // The model selector's own current value is authoritative; the cached
-        // selection and the first catalog entry are fallbacks.
-        let selected = meta.selected_model.clone().or_else(|| {
-            protocol::model_config_option(&meta.config_options)
-                .and_then(|option| option.current_value.clone())
-        });
-        let default_selection = selected
-            .or_else(|| models.first().map(|model| model.id.clone()))
-            .map(|model| whalerein_hub::types::ModelChoice {
-                provider: self.state.profile.clone(),
-                model,
-                effort: meta.selected_effort.clone(),
-            });
-        Ok(ModelCatalog {
-            groups: vec![ModelGroup {
-                id: self.state.profile.clone(),
-                name: self.state.profile_label.clone(),
-                models,
-            }],
-            default_selection,
-            failures: Vec::new(),
-            effect_scope: Some("session".into()),
-        })
+        self.build_model_catalog(meta)
     }
 
     async fn create_session(&self, request: CreateRequest) -> Result<CreatedSession, AdapterError> {
@@ -1640,6 +1743,7 @@ impl whalerein_hub::AgentConnection for AcpConnection {
             seed_selectors_from_config(meta);
             meta.title.clone()
         };
+        self.state.history.touch_session(&session_id);
         self.publish_summary(&session_id).await;
         Ok(CreatedSession {
             native_id: NativeSessionId(session_id),
@@ -1789,7 +1893,18 @@ async fn run_prompt(
         )
         .await;
     if ready.await.is_err() {
-        // `send()` rolled back after a write failure, so no turn was started.
+        // `send()` rolled back or was cancelled before committing; ensure the
+        // session is never left stuck in `running`.
+        let mut sessions = state.sessions.lock().await;
+        if let Some(meta) = sessions.get_mut(&session_id) {
+            if meta.attempt.as_deref() == Some(attempt.as_str()) {
+                meta.running = false;
+                meta.cancelling = false;
+                meta.turn = None;
+                meta.attempt = None;
+            }
+        }
+        state.history.set_running(&session_id, false);
         return;
     }
     let mut outcome = TurnOutcome {
@@ -2218,8 +2333,8 @@ fn effort_levels(options: &[ConfigOption]) -> Vec<String> {
     protocol::thought_level_config_option(options)
         .map(|option| {
             option
-                .options
-                .iter()
+                .flatten_options()
+                .into_iter()
                 .filter_map(|value| value.value.clone().or_else(|| value.name.clone()))
                 .collect()
         })
@@ -2230,8 +2345,8 @@ fn models_from_config(options: &[ConfigOption]) -> Vec<ModelOption> {
     protocol::model_config_option(options)
         .map(|option| {
             option
-                .options
-                .iter()
+                .flatten_options()
+                .into_iter()
                 .filter_map(|value| {
                     let id = value.value.clone().or_else(|| value.name.clone())?;
                     Some(ModelOption {
@@ -2244,6 +2359,96 @@ fn models_from_config(options: &[ConfigOption]) -> Vec<ModelOption> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Strip a Hub-qualified `{profile}/` prefix when present so the ACP agent
+/// always receives its bare option/model id.
+pub(crate) fn normalize_model_id<'a>(profile: &str, model: &'a str) -> &'a str {
+    model
+        .strip_prefix(profile)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(model)
+}
+
+/// Flush any accumulated live assistant blocks into history before a tool card
+/// so live turn ordering matches `session/load` replay.
+fn flush_live_assistant(
+    meta: &mut SessionMeta,
+    session_id: &str,
+    history: &HistoryStore,
+) -> Option<history::CommittedRow> {
+    if meta.blocks.is_empty() {
+        return None;
+    }
+    let blocks: Vec<HistoryBlock> = std::mem::take(&mut meta.blocks)
+        .into_iter()
+        .map(|block| match block.kind {
+            LiveBlockKind::Text => HistoryBlock::Text { text: block.text },
+            LiveBlockKind::Reasoning => HistoryBlock::Reasoning { text: block.text },
+        })
+        .collect();
+    let text: String = blocks
+        .iter()
+        .filter_map(|block| match block {
+            HistoryBlock::Text { text } | HistoryBlock::Reasoning { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(history.append(
+        session_id,
+        HistoryMessage {
+            message_id: String::new(),
+            origin_attempt: meta.attempt.clone(),
+            delivery_id: None,
+            role: "assistant".into(),
+            authored_at_unix_ms: now_unix_ms(),
+            text,
+            blocks,
+        },
+    ))
+}
+
+/// Resets `meta.loading` and clears partial replay buffers if an
+/// `ensure_session_loaded` future is cancelled mid-RPC.
+struct LoadCancelGuard {
+    state: Arc<State>,
+    session_id: String,
+    armed: bool,
+}
+
+impl Drop for LoadCancelGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.state.history.clear_session(&self.session_id);
+        if let Ok(mut sessions) = self.state.sessions.try_lock() {
+            if let Some(meta) = sessions.get_mut(&self.session_id) {
+                meta.loading = false;
+                meta.blocks.clear();
+                meta.tool_cards.clear();
+                meta.replay_user_text = None;
+                meta.replay_blocks.clear();
+            }
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let state = Arc::clone(&self.state);
+            let session_id = self.session_id.clone();
+            handle.spawn(async move {
+                let mut sessions = state.sessions.lock().await;
+                if let Some(meta) = sessions.get_mut(&session_id) {
+                    meta.loading = false;
+                    meta.blocks.clear();
+                    meta.tool_cards.clear();
+                    meta.replay_user_text = None;
+                    meta.replay_blocks.clear();
+                }
+            });
+        }
+    }
 }
 
 fn tool_outcome(status: &str) -> ToolOutcome {

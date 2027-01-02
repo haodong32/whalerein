@@ -194,16 +194,62 @@ impl HistoryStore {
     /// Commit a new revision of one identified row (a tool card update).
     ///
     /// The row keeps its message id so readers collapse the revisions, and it
-    /// consumes a fresh ordinal so the watch cursor still advances.
+    /// consumes a fresh ordinal so the watch cursor still advances. Superseded
+    /// revisions of the same message id are removed in place so chatty tool
+    /// progress updates never evict prior user or assistant messages from the
+    /// bounded window.
     pub fn append_revision(
         &self,
         session: &str,
         message_id: &str,
         message: HistoryMessage,
     ) -> CommittedRow {
-        let mut message = message;
-        message.message_id = message_id.to_string();
-        self.append(session, message)
+        let touch = self.touch();
+        let mut sessions = self.lock();
+        let (ordinal, message) = {
+            let entry = sessions
+                .entry(session.to_string())
+                .or_insert_with(|| SessionHistory::new(touch));
+            entry.last_touch = touch;
+            let ordinal = entry.next_ordinal;
+            entry.next_ordinal = entry.next_ordinal.saturating_add(1);
+            let mut message = clamp_message(message);
+            message.message_id = message_id.to_string();
+            entry
+                .rows
+                .retain(|existing| existing.message.message_id != message_id);
+            entry.rows.push_back(Row {
+                ordinal,
+                message: message.clone(),
+            });
+            while entry.rows.len() > MAX_HISTORY_MESSAGES {
+                entry.rows.pop_front();
+            }
+            (ordinal, message)
+        };
+        evict_if_needed(&mut sessions);
+        CommittedRow {
+            cursor: seq_cursor(ordinal),
+            message,
+            seq: ordinal,
+        }
+    }
+
+    /// Ensure an entry exists for a loaded (even if empty) session so LRU
+    /// eviction can be distinguished from an empty loaded history.
+    pub fn touch_session(&self, session: &str) {
+        let touch = self.touch();
+        let mut sessions = self.lock();
+        let entry = sessions
+            .entry(session.to_string())
+            .or_insert_with(|| SessionHistory::new(touch));
+        entry.last_touch = touch;
+        evict_if_needed(&mut sessions);
+    }
+
+    /// Whether `session` is currently retained in the bounded cache.
+    pub fn has_session(&self, session: &str) -> bool {
+        self.lock().contains_key(session)
     }
 
     /// Newest committed ordinal as a `seq:<n>` cursor. An empty session is

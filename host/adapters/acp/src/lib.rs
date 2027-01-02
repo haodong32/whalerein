@@ -153,6 +153,7 @@ impl AcpAdapter {
     pub(crate) async fn startup_handshake(
         &self,
         rpc: &Arc<RpcClient>,
+        stderr: &crate::transport::StderrTail,
     ) -> Result<InitializeResult, AdapterError> {
         let reply = rpc
             .request_with_timeout(
@@ -177,10 +178,14 @@ impl AcpAdapter {
                 )));
             }
             Err(failure) => {
-                return Err(AdapterError::AttachmentRejected(format!(
+                let mut detail = format!(
                     "the ACP agent did not finish its startup handshake: {}",
                     failure.detail()
-                )))
+                );
+                if let Some(excerpt) = stderr.excerpt() {
+                    detail.push_str(&format!(" ({excerpt})"));
+                }
+                return Err(AdapterError::AttachmentRejected(detail));
             }
         };
         let init: InitializeResult = acp_protocol::decode_object(value);
@@ -302,7 +307,7 @@ impl AgentAdapter for AcpAdapter {
             incoming_tx.clone(),
             self.config.request_timeout,
         );
-        let init = self.startup_handshake(&rpc).await?;
+        let init = self.startup_handshake(&rpc, &stderr).await?;
         let incarnation = new_incarnation(&entry.registration_key());
         let identity = InstanceIdentity {
             product_key: PRODUCT_KEY.into(),

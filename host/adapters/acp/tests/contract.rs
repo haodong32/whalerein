@@ -592,7 +592,26 @@ async fn path_5_an_unloaded_session_is_loaded_once_with_the_cached_cwd() {
         .clone();
     assert_eq!(old.cwd.as_deref(), Some("/tmp/fake-acp-old"));
 
-    // `watch` is the first accessor and therefore triggers the single load.
+    // `read_state` on an unloaded session lazily triggers `session/load` once
+    // and exposes both `selected_model` and structured `model_read`.
+    let state = connection
+        .read_state(&old.native_id)
+        .await
+        .expect("read_state triggers lazy load");
+    assert_eq!(
+        state.selected_model.as_deref(),
+        Some("Antigravity/fake-pro")
+    );
+    assert_eq!(
+        state
+            .model_read
+            .as_ref()
+            .and_then(|r| r.pending.as_ref())
+            .map(|c| c.model.as_str()),
+        Some("fake-pro")
+    );
+
+    // `watch` reuses the already-loaded session without a second `session/load`.
     // Because `ensure_session_loaded` synchronizes with the FIFO dispatch
     // queue before returning, the full replay is already committed with no
     // sleep and no live/history event leakage.
@@ -958,17 +977,21 @@ async fn path_9_models_apply_and_the_activity_stream_reports_every_phase() {
         vec!["Low".to_string(), "Medium".to_string(), "High".to_string()]
     );
 
+    // Hub sends `SelectSessionModel` as `"{provider}/{model}"`. Verify the
+    // adapter strips the profile prefix before calling the ACP agent and keeps
+    // both `selected_model` and structured `model_read` accurate.
     let receipt = confirmed_receipt(
         connection
             .execute(NativeCommand::SetModel {
                 session: session.clone(),
-                model: "fake-pro".into(),
+                model: "Antigravity/fake-pro".into(),
                 effort: Some("Medium".into()),
             })
             .await
             .expect("set model"),
     );
     let selection = receipt.model_selection.expect("model selection receipt");
+    assert_eq!(selection.provider, "Antigravity");
     assert_eq!(selection.model, "fake-pro");
     assert_eq!(selection.effort.as_deref(), Some("Medium"));
     assert!(
@@ -988,6 +1011,26 @@ async fn path_9_models_apply_and_the_activity_stream_reports_every_phase() {
         Some("Antigravity/fake-pro")
     );
     assert_eq!(state.selected_effort.as_deref(), Some("Medium"));
+    let pending = state
+        .model_read
+        .as_ref()
+        .and_then(|read| read.pending.as_ref())
+        .expect("structured model_read");
+    assert_eq!(pending.provider, "Antigravity");
+    assert_eq!(pending.model, "fake-pro");
+    assert_eq!(pending.effort.as_deref(), Some("Medium"));
+
+    // Agent-level `models("")` reuses the loaded session catalog without
+    // sending an invalid `session/load { sessionId: "" }`.
+    let agent_catalog = connection
+        .models(&NativeSessionId(String::new()))
+        .await
+        .expect("agent-level models");
+    assert_eq!(agent_catalog.groups[0].models.len(), 2);
+    assert!(harness
+        .log_calls("session/load")
+        .iter()
+        .all(|call| call["sessionId"] != ""));
 
     confirmed_receipt(send(connection, &session, "please use a tool").await);
     let requested = collect_until(&mut events, |events| {
