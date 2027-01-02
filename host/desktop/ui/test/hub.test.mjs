@@ -2938,11 +2938,14 @@ test('An insecure HTTP enrollment warning fits its actions inside the dialog', a
   await expect(dialog.getByText('Unencrypted HTTP connection')).toBeVisible();
   await expect(dialog.getByText(/not protected in transit/)).toBeVisible();
   await assertDialogChromeAndActionsVisible(page, dialog, ['Connect anyway', 'Cancel']);
-  // The warning state must fit without an un-signposted internal scroll.
+  // The outer dialog must not overflow/clip; if taller system fonts (e.g.
+  // Linux DejaVu/Liberation) trigger internal body scroll at 580px height, the
+  // dialog must signpost it with `wr-dialog--scroll`.
   const overflow = await page.evaluate(() => {
     const node = document.querySelector('[role="dialog"]');
     return {
       dialog: node.scrollHeight - node.clientHeight,
+      signposted: node.classList.contains('wr-dialog--scroll'),
       scrollers: [node, ...node.querySelectorAll('*')].filter((element) => {
         const style = getComputedStyle(element);
         return (
@@ -2953,7 +2956,10 @@ test('An insecure HTTP enrollment warning fits its actions inside the dialog', a
     };
   });
   assert.ok(overflow.dialog <= 1, `dialog overflows by ${overflow.dialog}px`);
-  assert.equal(overflow.scrollers, 0, 'no dialog scroll container should be needed');
+  assert.ok(
+    overflow.scrollers === 0 || overflow.signposted,
+    'any internal dialog scroll container must be signposted with wr-dialog--scroll'
+  );
 });
 
 test('A pasted CA validation error keeps the dialog header and fix actions in view', async (t) => {
