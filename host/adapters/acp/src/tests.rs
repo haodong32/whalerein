@@ -4754,5 +4754,33 @@ mod lib_tests {
             crate::connection::normalize_model_id("Antigravity", "gemini-2.5-pro"),
             "gemini-2.5-pro"
         );
+
+        // Budgeted backward paging stops at the 4/5 byte budget and returns a
+        // continuation cursor that reconstructs every message without gaps.
+        let budgeted = crate::history::HistoryStore::new();
+        for i in 1..=4 {
+            budgeted.append(
+                "b",
+                whalerein_hub::types::HistoryMessage {
+                    message_id: String::new(),
+                    origin_attempt: None,
+                    delivery_id: None,
+                    role: "assistant".into(),
+                    authored_at_unix_ms: i,
+                    text: format!("msg-{i}-{}", "x".repeat(400)),
+                    blocks: Vec::new(),
+                },
+            );
+        }
+        let p1 = budgeted.read_budgeted("b", None, None, 10, 700).unwrap();
+        assert_eq!(p1.messages.len(), 1);
+        assert!(p1.messages[0].text.starts_with("msg-4-"));
+        assert!(!p1.complete);
+        let next = p1.next_cursor.as_ref().expect("continuation cursor");
+        let p2 = budgeted
+            .read_budgeted("b", Some(next), None, 10, 700)
+            .unwrap();
+        assert_eq!(p2.messages.len(), 1);
+        assert!(p2.messages[0].text.starts_with("msg-3-"));
     }
 }

@@ -1467,17 +1467,33 @@ impl whalerein_hub::AgentConnection for AcpConnection {
         cut: Option<HistoryCursor>,
         limit: usize,
     ) -> Result<HistoryPage, AdapterError> {
+        self.read_history_budgeted(session, cursor, cut, limit, 0)
+            .await
+    }
+
+    async fn read_history_budgeted(
+        &self,
+        session: &NativeSessionId,
+        cursor: Option<HistoryCursor>,
+        cut: Option<HistoryCursor>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<HistoryPage, AdapterError> {
         self.ensure_session_loaded(&session.0).await?;
-        self.state
-            .history
-            .read(&session.0, cursor.as_ref(), cut.as_ref(), limit)
+        self.state.history.read_budgeted(
+            &session.0,
+            cursor.as_ref(),
+            cut.as_ref(),
+            limit,
+            max_bytes,
+        )
     }
 
     async fn read_state(&self, session: &NativeSessionId) -> Result<RuntimeState, AdapterError> {
         if !session.0.is_empty() && !whalerein_hub::AgentConnection::is_closed(self) {
             let needs_load = {
                 let sessions = self.state.sessions.lock().await;
-                sessions.get(&session.0).is_some_and(|meta| !meta.loaded)
+                sessions.get(&session.0).is_none_or(|meta| !meta.loaded)
             };
             if needs_load {
                 let _ = self.ensure_session_loaded(&session.0).await;
