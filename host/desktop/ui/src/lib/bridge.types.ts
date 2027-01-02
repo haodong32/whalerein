@@ -303,6 +303,8 @@ export interface HubBridge {
   listSources(): Promise<SourceControl[]>;
   applyDshAppServer(id: string): Promise<AppServerSetup>;
   applyOpenCodeAppServer(id: string): Promise<AppServerSetup>;
+  reinstallAppServer(product: 'dsh' | 'opencode', id: string): Promise<AppServerSetup>;
+  uninstallAppServer(product: 'dsh' | 'opencode', id: string): Promise<AppServerSetup>;
   setSourceRemoteEnabled(id: string, enabled: boolean): Promise<SourceControl[]>;
   beginStandalonePairing(): Promise<PairingInfo>;
   cancelStandalonePairing(): Promise<void>;

@@ -90,6 +90,8 @@ const DSH_INSTALL_HOOKS: InstallHooks = InstallHooks {
     valid_profile_name: default_valid_profile_name,
     valid_profile_id: default_valid_profile_id,
     minimum_version: no_minimum_version,
+    offline_command: Some(offline_plugin_command),
+    is_offline_miss,
     command_failure,
 };
 
@@ -138,10 +140,44 @@ fn dsh_bundle_version() -> &'static str {
 }
 
 fn plugin_command(profile: &str, action: &str, package: &str) -> Vec<String> {
-    ["plugin", "--profile", profile, action, package]
+    match action {
+        "add" | "remove" => [
+            "plugin",
+            "--profile",
+            profile,
+            action,
+            "--prefer-offline",
+            package,
+        ]
         .into_iter()
         .map(str::to_owned)
-        .collect()
+        .collect(),
+        _ => ["plugin", "--profile", profile, action, package]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    }
+}
+
+fn offline_plugin_command(profile: &str, action: &str, package: &str) -> Vec<String> {
+    match action {
+        "add" | "remove" => ["plugin", "--profile", profile, action, "--offline", package]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        _ => plugin_command(profile, action, package),
+    }
+}
+
+fn is_offline_miss(stdout: &str, stderr: &str) -> bool {
+    const MISS_CODES: &[&str] = &[
+        "ERR_PNPM_NO_OFFLINE_META",
+        "ERR_PNPM_NO_OFFLINE_TARBALL",
+        "ERR_PNPM_OFFLINE",
+    ];
+    MISS_CODES
+        .iter()
+        .any(|code| stdout.contains(code) || stderr.contains(code))
 }
 
 fn no_minimum_version() -> Option<&'static str> {

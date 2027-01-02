@@ -141,3 +141,30 @@ export function appServerRestartToast(product: string): string {
   }
   return `Quit and reopen ${productDisplayName(product)} to finish setup.`;
 }
+
+/** Confirmation copy shown before removing a bundled App Server plugin. */
+export function appServerUninstallConfirm(
+  product: string,
+  label: string
+): { title: string; message: string } {
+  if (productKey(product) === 'opencode') {
+    return {
+      title: 'Uninstall OpenCode plugin?',
+      message:
+        'This removes the global WhaleRein plugin shared by all OpenCode workspaces and turns off remote control for them.'
+    };
+  }
+  const name = productDisplayName(product);
+  return {
+    title: `Uninstall ${name} plugin?`,
+    message: `This removes the WhaleRein plugin from ${label} and turns off remote control for this profile.`
+  };
+}
+
+/** Owner-facing instruction when a live process was running during uninstall. */
+export function appServerUninstallRestartToast(product: string): string {
+  if (productKey(product) === 'dsh') {
+    return 'Quit and reopen this DSH profile to finish removing the plugin.';
+  }
+  return `Quit and reopen ${productDisplayName(product)} to finish removing the plugin.`;
+}

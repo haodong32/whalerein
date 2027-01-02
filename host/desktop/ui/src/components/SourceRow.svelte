@@ -16,6 +16,8 @@
     error = '',
     onToggle,
     onAppServerAction,
+    onReinstallPlugin,
+    onUninstallPlugin,
     children
   }: {
     agent: Agent;
@@ -26,6 +28,8 @@
     error?: string;
     onToggle: (agent: Agent, enabled: boolean) => void;
     onAppServerAction: (agent: Agent) => void;
+    onReinstallPlugin?: (agent: Agent) => void;
+    onUninstallPlugin?: (agent: Agent) => void;
     children?: Snippet;
   } = $props();
 
@@ -46,6 +50,17 @@
   } as const);
   const appServer = $derived(agent.appServer && appServerStates[agent.appServer.state]);
   const pluginAction = $derived(agent.appServer?.repairable ? appServer?.action : null);
+  const canManagePlugin = $derived(
+    Boolean(
+      agent.appServer &&
+      agent.appServer.state !== 'missing' &&
+      agent.appServer.state !== 'unsupported'
+    )
+  );
+  const hasContextMenu = $derived(Boolean(agent.agentId || canManagePlugin));
+  const pluginVersion = $derived(
+    agent.appServer?.installedVersion ?? agent.appServer?.runningVersion ?? null
+  );
   // An unsupported App Server is a product/device limitation, not a plugin state:
   // the backend names the exact cause when it has one, otherwise the row states
   // the product-named fallback and keeps the switch explainable below.
@@ -226,16 +241,39 @@
         </div>
       {/if}
     </ContextMenu.Trigger>
-    {#if agent.agentId}
+    {#if hasContextMenu}
       <ContextMenu.Portal>
         <ContextMenu.Content class="wr-floating wr-menu" collisionPadding={12}>
-          <ContextMenu.Item
-            class="wr-menu-item"
-            onSelect={() => copyText(agent.agentId ?? '', 'Agent ID')}
-          >
-            Copy Agent ID
-          </ContextMenu.Item>
-          <ContextMenu.Item class="wr-menu-item" disabled>Forget Agent…</ContextMenu.Item>
+          {#if agent.agentId}
+            <ContextMenu.Item
+              class="wr-menu-item"
+              onSelect={() => copyText(agent.agentId ?? '', 'Agent ID')}
+            >
+              Copy Agent ID
+            </ContextMenu.Item>
+          {/if}
+          {#if agent.agentId && canManagePlugin}
+            <ContextMenu.Separator class="menu-separator" />
+          {/if}
+          {#if canManagePlugin}
+            <ContextMenu.Item
+              class="wr-menu-item"
+              disabled={busy}
+              onSelect={() => onReinstallPlugin?.(agent)}
+            >
+              Reinstall plugin
+            </ContextMenu.Item>
+            <ContextMenu.Item
+              class="wr-menu-item wr-menu-item--danger"
+              disabled={busy}
+              onSelect={() => onUninstallPlugin?.(agent)}
+            >
+              Uninstall plugin…
+            </ContextMenu.Item>
+          {/if}
+          {#if agent.agentId}
+            <ContextMenu.Item class="wr-menu-item" disabled>Forget Agent…</ContextMenu.Item>
+          {/if}
         </ContextMenu.Content>
       </ContextMenu.Portal>
     {/if}
@@ -292,6 +330,37 @@
             </span>
           {/if}
         </div>
+        {#if canManagePlugin}
+          <div class="detail-plugin-row">
+            <span class="detail-plugin-label">
+              <span class="detail-key">Plugin</span>
+              {#if pluginVersion}
+                <span class="detail-meta mono">v{pluginVersion}</span>
+              {/if}
+            </span>
+            <span class="detail-actions">
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={busy}
+                aria-label={`Reinstall ${productName} plugin for ${agent.label}`}
+                onclick={() => onReinstallPlugin?.(agent)}
+              >
+                Reinstall
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                class="plugin-uninstall-btn"
+                disabled={busy}
+                aria-label={`Uninstall ${productName} plugin for ${agent.label}`}
+                onclick={() => onUninstallPlugin?.(agent)}
+              >
+                Uninstall…
+              </Button>
+            </span>
+          </div>
+        {/if}
       </div>
     </div>
   {/if}
@@ -433,6 +502,38 @@
   .detail-meta {
     color: var(--wr-text-muted);
     font-size: 10.5px;
+  }
+  .detail-plugin-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-top: 7px;
+    border-top: 1px solid var(--hub-hairline);
+  }
+  .detail-plugin-label {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 6px;
+    min-width: 0;
+  }
+  .detail-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+  }
+  .detail-actions :global(.plugin-uninstall-btn) {
+    color: var(--wr-danger);
+  }
+  .detail-actions :global(.plugin-uninstall-btn:hover:not(:disabled)) {
+    background: var(--wr-danger-bg);
+    color: var(--wr-danger);
+  }
+  :global(.menu-separator) {
+    height: 1px;
+    margin: 4px 6px;
+    background: var(--hub-hairline);
   }
   h3 {
     margin: 0;

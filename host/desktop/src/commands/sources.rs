@@ -56,6 +56,145 @@ pub async fn apply_opencode_app_server(
     })
 }
 
+/// Force-reinstall the bundled App Server plugin for a discovered DSH or
+/// OpenCode row.
+#[tauri::command]
+pub async fn reinstall_app_server<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: State<'_, AppState>,
+    product: String,
+    id: String,
+) -> Result<AppServerSetupView, CommandError> {
+    let result = reinstall_app_server_inner(state.inner(), &product, &id).await;
+    if result.is_ok() {
+        notify_changed(&app);
+    }
+    result
+}
+
+pub(crate) async fn reinstall_app_server_inner(
+    state: &AppState,
+    product: &str,
+    id: &str,
+) -> Result<AppServerSetupView, CommandError> {
+    let hub = state.hub()?;
+    let discovered = hub.discover().await?;
+    let restart_required = match product {
+        "dsh" => {
+            let dsh = state
+                .products()
+                .dsh()
+                .ok_or("The DSH App Server is unavailable.")?;
+            let source = dsh_source(&hub, discovered, id)
+                .ok_or("This DSH profile is no longer available.")?;
+            dsh.reinstall_bundled_app_server(&source.candidate).await?
+        }
+        "opencode" => {
+            let opencode = state
+                .products()
+                .opencode()
+                .ok_or("The OpenCode App Server is unavailable.")?;
+            let source = product_source(&hub, discovered, id, "opencode")
+                .ok_or("This OpenCode profile is no longer available.")?;
+            opencode
+                .reinstall_bundled_app_server(&source.candidate)
+                .await?
+        }
+        _ => return Err("This agent does not use a managed App Server plugin.".into()),
+    };
+    state.wake_supervisor();
+    Ok(AppServerSetupView {
+        sources: source_views(state).await?,
+        restart_required,
+    })
+}
+
+/// Remove the bundled App Server plugin for a discovered DSH or OpenCode row.
+///
+/// Any active remote-control sharing on the affected agent(s) is disabled
+/// before the plugin is removed so the supervisor stops trying to reconnect.
+#[tauri::command]
+pub async fn uninstall_app_server<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: State<'_, AppState>,
+    product: String,
+    id: String,
+) -> Result<AppServerSetupView, CommandError> {
+    let result = uninstall_app_server_inner(state.inner(), &product, &id).await;
+    if result.is_ok() {
+        notify_changed(&app);
+    }
+    result
+}
+
+pub(crate) async fn uninstall_app_server_inner(
+    state: &AppState,
+    product: &str,
+    id: &str,
+) -> Result<AppServerSetupView, CommandError> {
+    let hub = state.hub()?;
+    let discovered = hub.discover().await?;
+    let (restart_required, affected) = match product {
+        "dsh" => {
+            let dsh = state
+                .products()
+                .dsh()
+                .ok_or("The DSH App Server is unavailable.")?;
+            let source = dsh_source(&hub, discovered, id)
+                .ok_or("This DSH profile is no longer available.")?;
+            let restart_required = dsh.uninstall_bundled_app_server(&source.candidate).await?;
+            (restart_required, vec![source])
+        }
+        "opencode" => {
+            let opencode = state
+                .products()
+                .opencode()
+                .ok_or("The OpenCode App Server is unavailable.")?;
+            let all_opencode: Vec<_> = discovered
+                .iter()
+                .filter(|source| source.product_key == "opencode")
+                .cloned()
+                .collect();
+            let source = product_source(&hub, discovered, id, "opencode")
+                .ok_or("This OpenCode profile is no longer available.")?;
+            let restart_required = opencode
+                .uninstall_bundled_app_server(&source.candidate)
+                .await?;
+            // OpenCode uses one global plugin file shared by all workspaces.
+            (restart_required, all_opencode)
+        }
+        _ => return Err("This agent does not use a managed App Server plugin.".into()),
+    };
+    {
+        let _ops = state.lock_service_ops().await;
+        disable_after_uninstall(&hub, &affected);
+    }
+    state.wake_supervisor();
+    Ok(AppServerSetupView {
+        sources: source_views(state).await?,
+        restart_required,
+    })
+}
+
+fn disable_after_uninstall(hub: &whalerein_hub::Hub, sources: &[DiscoveredSource]) {
+    let Ok(catalog) = hub.owner_catalog() else {
+        return;
+    };
+    for source in sources {
+        if let Some(public_id) = hub.agent_for_source(source) {
+            if catalog
+                .iter()
+                .any(|entry| entry.public_id == public_id && entry.checked)
+            {
+                let _ = hub.set_checked(&public_id, false);
+            }
+            if hub.has_source_incarnation(&public_id, source) {
+                let _ = hub.mark_offline(&public_id);
+            }
+        }
+    }
+}
+
 /// Find the discovered profile of one product a setup action targets.
 pub(crate) fn product_source(
     hub: &whalerein_hub::Hub,
@@ -831,5 +970,89 @@ mod toggle_tests {
         let rows = disable.await.expect("disable task").expect("disable");
         assert!(rows.iter().all(|row| !row.remote_enabled));
         assert!(hub.owner_catalog().unwrap().iter().all(|row| !row.checked));
+    }
+
+    #[tokio::test]
+    async fn app_server_reinstall_and_uninstall_validate_products_and_round_trip() {
+        let (app, _runtime) = enrolled_standalone_app().await;
+        let state = app.state();
+        let hub = state.hub().expect("hub");
+
+        // Non-plugin products are rejected cleanly.
+        assert_eq!(
+            reinstall_app_server_inner(state.inner(), "codex", "any")
+                .await
+                .err()
+                .map(|e| e.message),
+            Some("This agent does not use a managed App Server plugin.".into())
+        );
+        assert_eq!(
+            uninstall_app_server_inner(state.inner(), "codex", "any")
+                .await
+                .err()
+                .map(|e| e.message),
+            Some("This agent does not use a managed App Server plugin.".into())
+        );
+
+        // Missing adapters report unavailability.
+        assert!(reinstall_app_server_inner(state.inner(), "dsh", "missing")
+            .await
+            .is_err());
+        assert!(uninstall_app_server_inner(state.inner(), "dsh", "missing")
+            .await
+            .is_err());
+
+        // Wire an OpenCode adapter with a real bundle and product home.
+        let root = tempfile::tempdir().unwrap();
+        let bundle = root.path().join("bundle");
+        let home = root.path().join("opencode-home");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            bundle.join("whalerein-opencode-app-server.mjs"),
+            crate::test_support::opencode_plugin_source(),
+        )
+        .unwrap();
+        let opencode = Arc::new(
+            whalerein_hub_opencode::OpencodeAdapter::new(
+                whalerein_hub_opencode::config(bundle).with_product_home(home.clone()),
+            )
+            .expect("opencode adapter"),
+        );
+        hub.register_adapter(opencode.clone()).unwrap();
+        state.products().set_opencode(Some(opencode.clone()));
+
+        // Install directly via the adapter, then exercise reinstall + uninstall
+        // through the desktop command helpers.
+        let discovered = hub.discover().await.unwrap();
+        let Some(row) = discovered
+            .iter()
+            .find(|source| source.product_key == "opencode")
+        else {
+            // OpenCode binary is not present on this host; command validation
+            // above still ran.
+            return;
+        };
+        let row_id = source_owner_id(row);
+        opencode
+            .apply_bundled_app_server(&row.candidate)
+            .await
+            .expect("initial install");
+
+        let reinstalled = reinstall_app_server_inner(state.inner(), "opencode", &row_id)
+            .await
+            .expect("reinstall");
+        assert!(reinstalled.restart_required);
+
+        let uninstalled = uninstall_app_server_inner(state.inner(), "opencode", &row_id)
+            .await
+            .expect("uninstall");
+        assert!(!uninstalled.restart_required);
+        assert!(
+            !home
+                .join("plugins/whalerein-opencode-app-server.js")
+                .exists(),
+            "uninstall must remove the plugin file"
+        );
     }
 }

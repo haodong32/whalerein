@@ -753,6 +753,54 @@ describe('hub-01-settings', () => {
     );
   });
 
+  test('source-row/plugin-details-expanded', async (t) => {
+    await withWindow(
+      t,
+      { route: '/settings', width: 520, height: 580, scenario: 'dsh-ready' },
+      async (page) => {
+        const row = page.locator('li.agent[data-agent-id="dsh_3080"]');
+        await expect(row).toBeVisible();
+        await row.locator('button.agent-disclosure').click();
+        await expect(row.locator('.agent-details')).toBeVisible();
+        await expect(row.getByRole('button', { name: /Reinstall DSH plugin/i })).toBeVisible();
+        await harness.assertSnapshot({
+          page,
+          locator: row,
+          bucket: 'hub-01-settings',
+          kind: 'component',
+          component: 'source-row',
+          state: 'plugin-details-expanded',
+          variant: 'desktop_light',
+          testName: 'hub-01-settings/source-row/plugin-details-expanded'
+        });
+      }
+    );
+  });
+
+  test('source-row/plugin-context-menu', async (t) => {
+    await withWindow(
+      t,
+      { route: '/settings', width: 520, height: 580, scenario: 'dsh-ready' },
+      async (page) => {
+        const row = page.locator('li.agent[data-agent-id="dsh_3080"]');
+        await expect(row).toBeVisible();
+        await row.click({ button: 'right' });
+        await expect(page.getByRole('menuitem', { name: 'Reinstall plugin' })).toBeVisible();
+        await harness.assertSnapshot({
+          page,
+          bucket: 'hub-01-settings',
+          kind: 'component',
+          component: 'source-row',
+          state: 'plugin-context-menu',
+          variant: 'desktop_light',
+          fullPage: false,
+          blurFocus: false,
+          testName: 'hub-01-settings/source-row/plugin-context-menu'
+        });
+      }
+    );
+  });
+
   // Component: OwnerConnections
   test('owner-connections/empty', async (t) => {
     await withWindow(

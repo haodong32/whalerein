@@ -278,6 +278,89 @@ impl AppServerAdapter {
         }
     }
 
+    /// Force-reinstall the bundled App Server plugin for an already-installed
+    /// candidate. Running instances are fenced so the UI reports that the
+    /// product must be restarted to load the fresh plugin.
+    pub async fn reinstall_bundled_app_server(
+        &self,
+        candidate: &AgentCandidate,
+    ) -> Result<bool, String> {
+        let spec = self.config.spec;
+        let home = self.candidate_home(candidate).await?;
+        let health = self
+            .app_server_health(candidate)
+            .await
+            .ok_or_else(|| profile_unavailable(spec))?;
+        match health.state {
+            AppServerState::Unsupported => {
+                return Err(health.detail.unwrap_or_else(|| {
+                    format!("{} is not supported on this device.", spec.display_name)
+                }));
+            }
+            AppServerState::Missing => {
+                return Err(format!(
+                    "The {} App Server plugin is not installed yet.",
+                    spec.display_name
+                ));
+            }
+            AppServerState::Ready
+            | AppServerState::Restart
+            | AppServerState::Update
+            | AppServerState::Unhealthy
+            | AppServerState::Conflict => {}
+        }
+        match self.install_for(&home, &candidate.profile, true).await {
+            InstallOutcome::Installed { restart_required } => Ok(restart_required),
+            InstallOutcome::AlreadyInstalled => Ok(false),
+            InstallOutcome::Failed { detail } | InstallOutcome::Unsupported { detail } => {
+                Err(detail)
+            }
+        }
+    }
+
+    /// Remove the bundled App Server plugin for a candidate. Returns `true`
+    /// when a live product process was already loaded with the plugin and
+    /// needs a restart to finish unloading it.
+    pub async fn uninstall_bundled_app_server(
+        &self,
+        candidate: &AgentCandidate,
+    ) -> Result<bool, String> {
+        let spec = self.config.spec;
+        let home = self.candidate_home(candidate).await?;
+        let health = self
+            .app_server_health(candidate)
+            .await
+            .ok_or_else(|| profile_unavailable(spec))?;
+        if health.state == AppServerState::Unsupported {
+            return Err(health.detail.unwrap_or_else(|| {
+                format!("{} is not supported on this device.", spec.display_name)
+            }));
+        }
+        if health.state == AppServerState::Missing {
+            return Ok(false);
+        }
+        let Ok(_slot) = self.install_lock.try_lock() else {
+            return Err(format!(
+                "Another {} App Server operation is in progress.",
+                spec.display_name
+            ));
+        };
+        let active = self.active().await.map_err(|error| error.to_string())?;
+        let profile_path = profile_dir(spec, &home, &candidate.profile);
+        let restart_required = match spec.install {
+            InstallStrategy::FileCopy(_) => !active.is_empty(),
+            InstallStrategy::PackageManager => canonical_profile_path(&profile_path)
+                .ok()
+                .is_some_and(|canonical| {
+                    active
+                        .iter()
+                        .any(|instance| instance.hello.profile_dir == canonical)
+                }),
+        };
+        self.installer(&home).uninstall(&candidate.profile).await?;
+        Ok(restart_required)
+    }
+
     async fn install_for(&self, home: &Path, profile: &str, repair: bool) -> InstallOutcome {
         let spec = self.config.spec;
         let Ok(_slot) = self.install_lock.try_lock() else {
@@ -317,13 +400,13 @@ impl AppServerAdapter {
             let fenced: Vec<&str> = active
                 .iter()
                 .filter(|instance| instance.hello.profile_dir == profile_path)
-                .filter(|instance| legacy_present || !live_current(instance, bundled))
+                .filter(|instance| repair || legacy_present || !live_current(instance, bundled))
                 .map(|instance| instance.hello.incarnation_id.as_str())
                 .collect();
             // The marker is mandatory for legacy removal (the running hook
             // cannot be proven unloaded otherwise). For a stale running version
-            // the attachment deny above is already a version-based fence, so a
-            // missing bundle cache does not block the repair.
+            // or explicit reinstall, the attachment deny/marker fences the live
+            // incarnation without blocking if no bundle cache is configured.
             let marker_expected = legacy_present || self.restart_marker(&profile_path).is_some();
             if !fenced.is_empty()
                 && marker_expected

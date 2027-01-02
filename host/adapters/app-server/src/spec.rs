@@ -77,6 +77,9 @@ pub struct BundleDependency {
     pub directories: &'static [(&'static str, &'static str)],
 }
 
+/// Function building CLI arguments for one plugin-manager invocation.
+pub type PluginCommandFn = fn(profile: &str, action: &str, package: &str) -> Vec<String>;
+
 /// Install-time hooks for behaviour that is genuinely product/Cordis specific.
 #[derive(Debug)]
 pub struct InstallHooks {
@@ -95,6 +98,13 @@ pub struct InstallHooks {
     pub valid_profile_id: fn(&str) -> bool,
     /// Optional minimum product version required by the plugin/protocol.
     pub minimum_version: fn() -> Option<&'static str>,
+    /// Optional offline-first arguments for a plugin-manager command. When set,
+    /// `add` tries these arguments first and falls back to `plugin_command`
+    /// only when `is_offline_miss` reports a local cache miss.
+    pub offline_command: Option<PluginCommandFn>,
+    /// Whether a failed offline plugin-manager invocation failed solely due to
+    /// an uncached dependency and should fall back to `plugin_command`.
+    pub is_offline_miss: fn(stdout: &str, stderr: &str) -> bool,
     /// Turn a failed plugin-manager command into a redacted user-facing error.
     pub command_failure: fn(stdout: &str, stderr: &str) -> String,
 }
@@ -250,6 +260,11 @@ pub fn no_audit_id(_output: &str) -> Option<String> {
     None
 }
 
+/// Default offline-miss predicate for products without an offline retry path.
+pub fn never_offline_miss(_stdout: &str, _stderr: &str) -> bool {
+    false
+}
+
 /// Whether `executable` is found on `PATH` (honouring `PATHEXT` on Windows).
 pub fn executable_on_path(executable: &str) -> bool {
     let Some(path) = std::env::var_os("PATH") else {
@@ -298,6 +313,8 @@ mod tests {
         valid_profile_name: default_valid_profile_name,
         valid_profile_id: default_valid_profile_id,
         minimum_version: no_minimum_version,
+        offline_command: None,
+        is_offline_miss: never_offline_miss,
         command_failure: generic_command_failure,
     };
 

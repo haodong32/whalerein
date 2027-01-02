@@ -367,9 +367,55 @@ fn installer_spec_exposes_the_dsh_install_view() {
             "--profile",
             "work",
             "add",
+            "--prefer-offline",
             "@whalerein/dsh-app-server"
         ]
     );
+    assert_eq!(
+        (installer.plugin_command)("work", "remove", "@whalerein/dsh-app-server"),
+        [
+            "plugin",
+            "--profile",
+            "work",
+            "remove",
+            "--prefer-offline",
+            "@whalerein/dsh-app-server"
+        ]
+    );
+    assert_eq!(
+        (installer.hooks.offline_command.unwrap())("work", "add", "@whalerein/dsh-app-server"),
+        [
+            "plugin",
+            "--profile",
+            "work",
+            "add",
+            "--offline",
+            "@whalerein/dsh-app-server"
+        ]
+    );
+    assert_eq!(
+        (installer.hooks.offline_command.unwrap())("work", "remove", "@whalerein/dsh-app-server"),
+        [
+            "plugin",
+            "--profile",
+            "work",
+            "remove",
+            "--offline",
+            "@whalerein/dsh-app-server"
+        ]
+    );
+    assert!((installer.hooks.is_offline_miss)(
+        "",
+        "ERR_PNPM_NO_OFFLINE_TARBALL"
+    ));
+    assert!((installer.hooks.is_offline_miss)(
+        "ERR_PNPM_NO_OFFLINE_META",
+        ""
+    ));
+    assert!(!(installer.hooks.is_offline_miss)(
+        "",
+        "ERR_PNPM_NO_PKG_MANIFEST"
+    ));
     assert_eq!((installer.hooks.minimum_version)(), None);
     assert_eq!(
         installer.bundle_layout.dependencies[0].package,
