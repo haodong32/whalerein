@@ -31,11 +31,33 @@
   let accountBusy = $state(false);
   let refreshing = $state(false);
   let pendingSourceId = $state<string | null>(null);
-  let sourceErrors = $state<Record<string, string>>({});
+  // One failed per-row action. A rejection recorded while reads stayed healthy
+  // is a current backend refusal and remains visible until the next action. A
+  // rejection observed alongside a failing refresh read is the stale
+  // connectivity result of an outage and may clear once the row is healthy
+  // again after recovery. `recordedAtRead` notices whether any successful
+  // read has already confirmed the error as a current refusal.
+  type SourceError = {
+    detail: string;
+    recordedAtRead: number;
+    outageOrigin: boolean;
+  };
+  let sourceErrors = $state<Record<string, SourceError>>({});
+  // Number of applied refresh reads. Used only to attribute a row error to an
+  // outage: a read failure that arrives before a healthy read has completed.
+  let completedReads = 0;
   let enrollOpen = $state(false);
   let revision = 0;
   let agentRevision = 0;
   let destroyed = false;
+  // One refresh chain at a time. Requests that arrive while a chain is in
+  // flight collapse into one pending rerun, so a slow discovery/handshake pass
+  // cannot accumulate overlapping reads every 2 s.
+  let refreshInFlight: Promise<void> | null = null;
+  let refreshPending = false;
+  // A return to a visible window commonly fires both `visibilitychange` and
+  // `focus`; both should share one catch-up refresh chain, not queue two.
+  let wakeInFlight = false;
 
   const agents = $derived(mergeAgents(snapshot, controls));
   const connection = $derived(snapshot?.cloud.state);
@@ -61,27 +83,50 @@
     standaloneUnbound ? 'Paused until server connected' : 'Paused until signed in'
   );
 
-  // A per-row action error describes the attempt that failed. Once a later
-  // successful refresh proves the service reachable and that row healthy, the
-  // stale error must clear with the global connectivity notice. Keep it while
-  // sharing is paused or the row is not ready (the action was rejected for a
-  // current reason, or the row still needs attention).
+  // A per-row action error describes the attempt that failed. A healthy read
+  // is not proof that a rejection was stale: the backend can refuse a current
+  // action while every read succeeds. Only an error recorded around an
+  // observed read outage clears, and only once a later successful refresh
+  // proves the row healthy again with the global connectivity notice gone.
+  // Keep errors while sharing is paused or the row still needs attention.
   function clearRecoveredSourceErrors(freshAgents: Agent[]) {
     if (sharingPaused || Object.keys(sourceErrors).length === 0) return;
     const recovered = new Set(
       freshAgents.filter((agent) => agent.status === 'ready').map((agent) => agent.id)
     );
-    if (recovered.size === 0) return;
-    sourceErrors = Object.fromEntries(
-      Object.entries(sourceErrors).filter(([id]) => !recovered.has(id))
-    );
+    let changed = false;
+    const next = { ...sourceErrors };
+    for (const [id, entry] of Object.entries(next)) {
+      if (!entry.outageOrigin || !recovered.has(id)) continue;
+      delete next[id];
+      changed = true;
+    }
+    if (changed) sourceErrors = next;
   }
 
-  async function refresh() {
+  function clearSourceError(id: string) {
+    if (!(id in sourceErrors)) return;
+    const next = { ...sourceErrors };
+    delete next[id];
+    sourceErrors = next;
+  }
+
+  function recordSourceError(id: string, detail: string) {
+    sourceErrors = {
+      ...sourceErrors,
+      [id]: { detail, recordedAtRead: completedReads, outageOrigin: false }
+    };
+  }
+
+  async function runRefresh() {
     const request = ++revision;
     const sourceRequest = agentRevision;
+    // The owner snapshot already carries the canonical runtime snapshot built
+    // for this read; deriving it here avoids a second runtime projection every
+    // tick. The same read is shared with the slow source/discovery group below.
+    const ownerRead = bridge.ownerSnapshot();
     const accountRead = Promise.all([
-      bridge.ownerSnapshot().catch(() => null),
+      ownerRead.catch(() => null),
       bridge.signInStatus(),
       bridge.serviceSettings()
     ])
@@ -97,7 +142,7 @@
         if (!destroyed && request === revision && !settings) error = safeDetail(cause);
       });
     // Slow discovery must not delay sign-in or device updates.
-    void Promise.allSettled([bridge.runtimeSnapshot(), bridge.listSources()]).then(
+    const slowRead = Promise.allSettled([ownerRead, bridge.listSources()]).then(
       ([runtime, sources]) => {
         if (
           destroyed ||
@@ -107,26 +152,72 @@
           refreshing
         )
           return;
+        const runtimeSnapshot = runtime.status === 'fulfilled' ? runtime.value.runtime : null;
         const loadError =
           runtime.status === 'rejected'
             ? safeDetail(runtime.reason)
             : sources.status === 'rejected'
               ? safeDetail(sources.reason)
               : '';
-        if (runtime.status === 'fulfilled') snapshot = runtime.value;
+        if (runtimeSnapshot) snapshot = runtimeSnapshot;
+        if (loadError) {
+          // A read failed while a row error was still unconfirmed by any
+          // successful read: the action rejection belongs to this outage.
+          let marked = false;
+          const next = { ...sourceErrors };
+          for (const [id, entry] of Object.entries(next)) {
+            if (entry.outageOrigin || entry.recordedAtRead !== completedReads) continue;
+            next[id] = { ...entry, outageOrigin: true };
+            marked = true;
+          }
+          if (marked) sourceErrors = next;
+        }
         if (sources.status === 'fulfilled') {
           controls = sources.value;
-          if (runtime.status === 'fulfilled') {
-            clearRecoveredSourceErrors(mergeAgents(runtime.value, sources.value));
+          if (runtimeSnapshot) {
+            clearRecoveredSourceErrors(mergeAgents(runtimeSnapshot, sources.value));
           }
         }
+        completedReads += 1;
         // Surface an initial/background read failure without replacing the
         // account and standalone shell that loaded independently. A successful
         // read clears the stale error; periodic refresh and Retry both retry.
         agentsLoadError = loadError;
       }
     );
-    await accountRead;
+    // Keep the chain in flight until both groups settle so a slow discovery
+    // pass still counts as the one in-flight refresh.
+    await Promise.all([accountRead, slowRead]);
+  }
+
+  function refresh(): Promise<void> {
+    if (destroyed) return Promise.resolve();
+    if (refreshInFlight) {
+      refreshPending = true;
+      return refreshInFlight;
+    }
+    const chain = (async () => {
+      try {
+        do {
+          refreshPending = false;
+          await runRefresh();
+        } while (refreshPending && !destroyed);
+      } finally {
+        refreshInFlight = null;
+      }
+    })();
+    refreshInFlight = chain;
+    return chain;
+  }
+
+  // Focus/visibility catch-up. Hidden windows never refresh here, and the two
+  // events from one return-to-window action collapse into a single chain.
+  function wakeRefresh() {
+    if (destroyed || document.visibilityState !== 'visible' || wakeInFlight) return;
+    wakeInFlight = true;
+    void refresh().finally(() => {
+      wakeInFlight = false;
+    });
   }
 
   async function accountAction(action: () => Promise<void>) {
@@ -211,7 +302,7 @@
     if (pendingSourceId) return;
     agentRevision += 1;
     pendingSourceId = agent.id;
-    sourceErrors = { ...sourceErrors, [agent.id]: '' };
+    clearSourceError(agent.id);
     try {
       const result =
         appServerProductKey(agent.product) === 'opencode'
@@ -220,7 +311,7 @@
       controls = result.sources;
       if (result.restartRequired) toast.info(appServerRestartToast(agent.product));
     } catch (cause) {
-      sourceErrors = { ...sourceErrors, [agent.id]: safeDetail(cause) };
+      recordSourceError(agent.id, safeDetail(cause));
     } finally {
       pendingSourceId = null;
       void refresh();
@@ -236,7 +327,7 @@
     controls = controls.map((control) =>
       control.id === agent.id ? { ...control, remoteEnabled: enabled } : control
     );
-    sourceErrors = { ...sourceErrors, [agent.id]: '' };
+    clearSourceError(agent.id);
     let currentId = agent.id;
     try {
       const next = await bridge.setSourceRemoteEnabled(agent.id, enabled);
@@ -250,7 +341,7 @@
       controls = controls.map((control) =>
         control.id === agent.id ? { ...control, remoteEnabled: agent.remoteEnabled } : control
       );
-      sourceErrors = { ...sourceErrors, [agent.id]: safeDetail(cause) };
+      recordSourceError(agent.id, safeDetail(cause));
     } finally {
       pendingSourceId = null;
       if (hadFocus) {
@@ -274,17 +365,23 @@
       })
       .catch(() => {});
     void refresh();
+    // Returning to a visible window catches up once; hidden windows do not poll.
+    const onVisibilityChange = () => wakeRefresh();
+    document.addEventListener('visibilitychange', onVisibilityChange);
     // Presence and transport status can change while no local command is running.
-    const timer = setInterval(() => void refresh(), 2000);
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') void refresh();
+    }, 2000);
     return () => {
       destroyed = true;
       clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       unsubscribe?.();
     };
   });
 </script>
 
-<svelte:window onfocus={() => void refresh()} />
+<svelte:window onfocus={wakeRefresh} />
 
 <main class="hub-window">
   <h1 class="sr-only">WhaleRein Hub</h1>
@@ -316,6 +413,7 @@
           {settings}
           {owner}
           busy={accountBusy}
+          loadError={agentsLoadError}
           onPair={openPairing}
           onEnroll={openEnroll}
           onOwnerChange={refresh}
@@ -376,7 +474,7 @@
                 pausedStatus={pausedRowStatus}
                 busy={pendingSourceId !== null || refreshing}
                 pending={pendingSourceId === agent.id}
-                error={sourceErrors[agent.id]}
+                error={sourceErrors[agent.id]?.detail}
                 onToggle={toggleSource}
                 onAppServerAction={applyAppServer}
               />
@@ -385,7 +483,12 @@
         {/if}
       </section>
       {#if !standalone && owner && email}
-        <OwnerConnections {owner} allowRevoke={false} onChange={refresh} />
+        <OwnerConnections
+          {owner}
+          allowRevoke={false}
+          loadError={agentsLoadError}
+          onChange={refresh}
+        />
       {/if}
     {/if}
   </div>

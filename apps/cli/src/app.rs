@@ -200,12 +200,37 @@ async fn execute_with_open_budget(
             session,
         } => {
             let action = match session {
-                Some(session_id) => AppAction::SelectModelAt {
-                    session: SessionRef::new(host.to_owned(), session_id.clone()),
-                    provider: provider.clone(),
-                    model: model.clone(),
-                    effort: effort.clone(),
-                },
+                Some(session_id) => {
+                    let session = SessionRef::new(host.to_owned(), session_id.clone());
+                    // The CLI is one-shot: a fresh controller has no inspection
+                    // catalog for the target session, and SelectModelAt refuses
+                    // an uncontained choice before any Host call. Preload the
+                    // targeted session's catalog (the same sequence iOS runs)
+                    // so `--session` works for non-active or unopened sessions
+                    // and an unknown session surfaces the catalog read's own
+                    // error (e.g. not_found) instead of stale_catalog.
+                    if let Err(error) = controller
+                        .dispatch(AppAction::LoadSessionModelCatalog {
+                            session: session.clone(),
+                        })
+                        .await
+                    {
+                        return failure(command, &error);
+                    }
+                    // Best-effort passive model read so the inspected badge is
+                    // populated like iOS; it does not gate the selection.
+                    let _ = controller
+                        .dispatch(AppAction::LoadSessionModel {
+                            session: session.clone(),
+                        })
+                        .await;
+                    AppAction::SelectModelAt {
+                        session,
+                        provider: provider.clone(),
+                        model: model.clone(),
+                        effort: effort.clone(),
+                    }
+                }
                 None => AppAction::SelectModel {
                     provider: provider.clone(),
                     model: model.clone(),
@@ -2516,6 +2541,229 @@ mod tests {
         }
     }
 
+    mod model_preload {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Arc;
+
+        use whalerein_core::api::*;
+        use whalerein_core::app_state::{
+            AttachmentRequest, CoreBackend, SessionSubscription, ShellStatus,
+        };
+        use whalerein_core::history::HistoryPage;
+
+        type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = CoreResult<T>> + Send + 'a>>;
+        type SelectCall = (String, String, String, String, Option<String>);
+
+        /// A selectable catalog containing the exact choice the tests submit.
+        fn selectable_catalog() -> ModelCatalog {
+            ModelCatalog {
+                default_selection: Some(ModelChoice {
+                    provider: "openai".into(),
+                    model: "gpt-5-mini".into(),
+                    effort: Some("low".into()),
+                }),
+                groups: vec![ModelProvider {
+                    id: "openai".into(),
+                    name: "OpenAI".into(),
+                    models: vec![ModelEntry {
+                        id: "gpt-5-mini".into(),
+                        name: "GPT-5 mini".into(),
+                        efforts: vec![ModelEffort {
+                            id: "low".into(),
+                            name: "Low".into(),
+                        }],
+                        default_effort: "low".into(),
+                    }],
+                }],
+                failures: Vec::new(),
+                effect_scope: "session".into(),
+                complete: true,
+            }
+        }
+
+        /// The live backend with a scripted session-model catalog that records
+        /// the catalog preload and selection calls. Every other call (including
+        /// `select_session_model`) is forwarded unchanged to the real Core over
+        /// the fake Access/Host, so a successful confirmed selection proves the
+        /// backend path was reached.
+        pub(super) struct ModelPreloadBackend {
+            inner: Arc<dyn CoreBackend>,
+            catalog_loads: std::sync::Mutex<Vec<(String, String)>>,
+            select_calls: std::sync::Mutex<Vec<SelectCall>>,
+        }
+
+        impl ModelPreloadBackend {
+            pub(super) fn new(inner: Arc<dyn CoreBackend>) -> Self {
+                Self {
+                    inner,
+                    catalog_loads: std::sync::Mutex::new(Vec::new()),
+                    select_calls: std::sync::Mutex::new(Vec::new()),
+                }
+            }
+
+            pub(super) fn catalog_loads(&self) -> Vec<(String, String)> {
+                self.catalog_loads.lock().expect("catalog loads").clone()
+            }
+
+            pub(super) fn select_calls(&self) -> Vec<SelectCall> {
+                self.select_calls.lock().expect("select calls").clone()
+            }
+        }
+
+        impl CoreBackend for ModelPreloadBackend {
+            fn load_shell(&self) -> BackendFuture<'_, ShellStatus> {
+                self.inner.load_shell()
+            }
+            fn connect_host(&self, host_id: &str) -> BackendFuture<'_, ConnectionSnapshot> {
+                self.inner.connect_host(host_id)
+            }
+            fn disconnect_host(&self, host_id: &str) {
+                self.inner.disconnect_host(host_id);
+            }
+            fn load_session_page(
+                &self,
+                request: &SessionListRequest,
+            ) -> BackendFuture<'_, SessionList> {
+                self.inner.load_session_page(request)
+            }
+            fn load_session_capabilities(
+                &self,
+                key: &SessionKey,
+            ) -> BackendFuture<'_, Option<SessionCapabilities>> {
+                self.inner.load_session_capabilities(key)
+            }
+            fn load_model_catalog(&self, key: &SessionKey) -> BackendFuture<'_, ModelCatalog> {
+                self.inner.load_model_catalog(key)
+            }
+            fn load_session_model_catalog(
+                &self,
+                key: &SessionKey,
+            ) -> BackendFuture<'_, ModelCatalog> {
+                let key = key.clone();
+                Box::pin(async move {
+                    self.catalog_loads
+                        .lock()
+                        .expect("catalog loads")
+                        .push((key.host_id.clone(), key.session_id.clone()));
+                    if key.session_id == "missing-session" {
+                        return Err(CoreError::NotFound("session not found".to_owned()));
+                    }
+                    Ok(selectable_catalog())
+                })
+            }
+            fn read_session_model(&self, key: &SessionKey) -> BackendFuture<'_, SessionModel> {
+                self.inner.read_session_model(key)
+            }
+            fn select_session_model(
+                &self,
+                key: &SessionKey,
+                provider: &str,
+                model: &str,
+                effort: Option<&str>,
+            ) -> BackendFuture<'_, CommandHandle> {
+                self.select_calls.lock().expect("select calls").push((
+                    key.host_id.clone(),
+                    key.session_id.clone(),
+                    provider.to_owned(),
+                    model.to_owned(),
+                    effort.map(str::to_owned),
+                ));
+                self.inner
+                    .select_session_model(key, provider, model, effort)
+            }
+            fn create_session(
+                &self,
+                host_id: &str,
+                input: CreateSessionInput,
+                instance_id: Option<&str>,
+            ) -> BackendFuture<'_, CommandHandle> {
+                self.inner.create_session(host_id, input, instance_id)
+            }
+            fn fork_session(&self, key: &SessionKey) -> BackendFuture<'_, ForkOutcome> {
+                self.inner.fork_session(key)
+            }
+            fn load_history(
+                &self,
+                key: &SessionKey,
+                continuation: Option<String>,
+            ) -> BackendFuture<'_, HistoryPage> {
+                self.inner.load_history(key, continuation)
+            }
+            fn send_message(
+                &self,
+                key: &SessionKey,
+                text: &str,
+                delivery: DeliveryMode,
+            ) -> BackendFuture<'_, CommandHandle> {
+                self.inner.send_message(key, text, delivery)
+            }
+            fn load_queue(&self, key: &SessionKey) -> BackendFuture<'_, PendingQueue> {
+                self.inner.load_queue(key)
+            }
+            fn mutate_queue(
+                &self,
+                key: &SessionKey,
+                item_id: &str,
+                action: PendingQueueAction,
+                text: &str,
+            ) -> BackendFuture<'_, CommandHandle> {
+                self.inner.mutate_queue(key, item_id, action, text)
+            }
+            fn interrupt(&self, key: &SessionKey) -> BackendFuture<'_, CommandHandle> {
+                self.inner.interrupt(key)
+            }
+            fn wait_for_quiescence(
+                &self,
+                key: &SessionKey,
+                timeout_ms: u64,
+            ) -> BackendFuture<'_, WaitObservation> {
+                self.inner.wait_for_quiescence(key, timeout_ms)
+            }
+            fn resolve_approval(
+                &self,
+                host_id: &str,
+                approval_id: &str,
+                approve: bool,
+                digest: &[u8],
+                version: i64,
+            ) -> BackendFuture<'_, CommandHandle> {
+                self.inner
+                    .resolve_approval(host_id, approval_id, approve, digest, version)
+            }
+            fn answer_questions(
+                &self,
+                key: &SessionKey,
+                batch: &QuestionBatchInfo,
+                answers: Vec<QuestionAnswer>,
+            ) -> BackendFuture<'_, CommandHandle> {
+                self.inner.answer_questions(key, batch, answers)
+            }
+            fn observe(
+                &self,
+                key: &SessionKey,
+                interests: ObservationInterests,
+            ) -> BackendFuture<'_, SessionSubscription> {
+                self.inner.observe(key, interests)
+            }
+            fn load_diagnostics(&self) -> BackendFuture<'_, DiagnosticsSnapshot> {
+                self.inner.load_diagnostics()
+            }
+            fn export_diagnostics(&self, path: &str) -> BackendFuture<'_, ExportManifest> {
+                self.inner.export_diagnostics(path)
+            }
+            fn download_attachment(
+                &self,
+                request: AttachmentRequest,
+                progress: tokio::sync::mpsc::UnboundedSender<DownloadProgress>,
+                cancellation: Cancellation,
+            ) -> BackendFuture<'_, DownloadOutcome> {
+                self.inner
+                    .download_attachment(request, progress, cancellation)
+            }
+        }
+    }
+
     // BUG-032: a first attach that has not settled by the `app open` deadline
     // must not exit 0 with a partial `loading` projection. The typed timeout
     // (exit 7) keeps the latest projection in `data.snapshot` so scripts can
@@ -2688,6 +2936,237 @@ mod tests {
             seeded["draft_remote_refs"].as_array().map(Vec::len),
             Some(1),
             "{snapshot_data}"
+        );
+    }
+
+    // `app select-model --session <id>` must preload the target
+    // session's model catalog before dispatching SelectModelAt. A fresh
+    // one-shot controller has no inspection catalog, so selecting at a
+    // non-active or unopened session used to fail `stale_catalog` (exit 2)
+    // before reaching the Host.
+
+    fn select_model_command(scenario: Option<&str>, action: &AppCommand) -> Command {
+        Command::App {
+            scenario: scenario.map(str::to_owned),
+            action: action.clone(),
+        }
+    }
+
+    #[tokio::test]
+    async fn bp075_select_model_with_session_preloads_catalog_for_non_active_session() {
+        let action = AppCommand::SelectModel {
+            provider: "openai".to_owned(),
+            model: "gpt-5-mini".to_owned(),
+            effort: None,
+            session: Some("session-activity-other".to_owned()),
+        };
+        let command = select_model_command(Some("activity.multi-session"), &action);
+        let mut output = Vec::new();
+        let outcome = run_scenario(
+            "activity.multi-session",
+            &action,
+            &command,
+            true,
+            &mut output,
+        )
+        .await;
+        assert_eq!(
+            outcome.exit, 0,
+            "select-model --session must preload the target catalog instead of failing stale_catalog: {outcome:?}"
+        );
+        assert!(outcome.error.is_none(), "{outcome:?}");
+        let data = outcome.data.expect("data");
+        assert_eq!(data["schema"], "whalerein/app-state/v1");
+        assert_eq!(data["snapshot"]["store"], "session_management");
+        let state = &data["snapshot"]["state"];
+        let inspection = &state["inspection"];
+        assert_eq!(inspection["session"]["host_id"], "host-local", "{data}");
+        assert_eq!(
+            inspection["session"]["session_id"], "session-activity-other",
+            "the targeted session, not the open conversation, owns the inspection projection: {data}"
+        );
+        assert_eq!(inspection["catalog_status"], "ready", "{data}");
+        assert_eq!(inspection["selection"]["status"], "confirmed", "{data}");
+        assert_eq!(inspection["selection"]["selected"]["provider"], "openai");
+        assert_eq!(inspection["selection"]["selected"]["model"], "gpt-5-mini");
+        assert_eq!(
+            inspection["session_model"]["next"]["model"], "gpt-5-mini",
+            "the confirmed target model is reflected on the inspected session: {data}"
+        );
+        // The open conversation's own model selection was not the target.
+        assert!(
+            state["selection"]["status"] != "confirmed",
+            "targeting another session must not confirm the active conversation's selection: {data}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bp075_select_model_with_session_targets_unopened_session_in_fresh_controller() {
+        let action = AppCommand::SelectModel {
+            provider: "openai".to_owned(),
+            model: "gpt-5-mini".to_owned(),
+            effort: None,
+            session: Some("session-a".to_owned()),
+        };
+        let command = select_model_command(Some("sessions.multi-workspace"), &action);
+        let mut output = Vec::new();
+        let outcome = run_scenario(
+            "sessions.multi-workspace",
+            &action,
+            &command,
+            true,
+            &mut output,
+        )
+        .await;
+        assert_eq!(
+            outcome.exit, 0,
+            "a scenario with no open conversation mirrors a fresh live one-shot controller: {outcome:?}"
+        );
+        assert!(outcome.error.is_none(), "{outcome:?}");
+        let data = outcome.data.expect("data");
+        let inspection = &data["snapshot"]["state"]["inspection"];
+        assert_eq!(inspection["session"]["host_id"], "host-local");
+        assert_eq!(inspection["session"]["session_id"], "session-a");
+        assert_eq!(inspection["selection"]["status"], "confirmed", "{data}");
+        assert_eq!(inspection["selection"]["selected"]["model"], "gpt-5-mini");
+        assert_eq!(
+            inspection["session_model"]["next"]["model"], "gpt-5-mini",
+            "{data}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bp075_select_model_with_session_targeting_the_open_conversation_still_works() {
+        let action = AppCommand::SelectModel {
+            provider: "openai".to_owned(),
+            model: "gpt-5-mini".to_owned(),
+            effort: None,
+            session: Some("session-activity".to_owned()),
+        };
+        let command = select_model_command(Some("activity.multi-session"), &action);
+        let mut output = Vec::new();
+        let outcome = run_scenario(
+            "activity.multi-session",
+            &action,
+            &command,
+            true,
+            &mut output,
+        )
+        .await;
+        assert_eq!(outcome.exit, 0, "{outcome:?}");
+        let data = outcome.data.expect("data");
+        let state = &data["snapshot"]["state"];
+        assert_eq!(state["session"]["session_id"], "session-activity", "{data}");
+        assert_eq!(state["selection"]["status"], "confirmed", "{data}");
+        assert_eq!(state["selection"]["selected"]["model"], "gpt-5-mini");
+        assert_eq!(
+            state["session_model"]["next"]["model"], "gpt-5-mini",
+            "targeting the open conversation keeps using the active selection slot: {data}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bp075_live_select_model_with_session_reaches_backend_and_keeps_output_contract() {
+        let (_directory, _access, core) = paired_live_core().await;
+        let backend = Arc::new(model_preload::ModelPreloadBackend::new(live_backend(
+            Arc::new(core),
+        )));
+        let controller = AppController::new(backend.clone());
+        let action = AppCommand::SelectModel {
+            provider: "openai".to_owned(),
+            model: "gpt-5-mini".to_owned(),
+            effort: Some("low".to_owned()),
+            session: Some("session-1".to_owned()),
+        };
+        let command = select_model_command(None, &action);
+        let mut output = Vec::new();
+        let outcome = execute(&controller, "host-1", &action, &command, true, &mut output).await;
+        assert_eq!(
+            outcome.exit, 0,
+            "a fresh live one-shot controller must select at --session after preloading its catalog: {outcome:?}"
+        );
+        assert!(outcome.error.is_none(), "{outcome:?}");
+        assert!(output.is_empty(), "JSON mode emits only the final envelope");
+        let data = outcome.data.expect("data");
+        assert_eq!(
+            data["schema"], "whalerein/app-state/v1",
+            "the success envelope is unchanged"
+        );
+        assert_eq!(data["snapshot"]["store"], "session_management");
+        let state = &data["snapshot"]["state"];
+        let inspection = &state["inspection"];
+        assert_eq!(inspection["session"]["host_id"], "host-1", "{data}");
+        assert_eq!(inspection["session"]["session_id"], "session-1", "{data}");
+        assert_eq!(
+            inspection["catalog"]["providers"][0]["id"], "openai",
+            "the preloaded catalog reached the inspection projection: {data}"
+        );
+        assert_eq!(inspection["selection"]["status"], "confirmed", "{data}");
+        assert_eq!(inspection["selection"]["selected"]["provider"], "openai");
+        assert_eq!(inspection["selection"]["selected"]["model"], "gpt-5-mini");
+        // The live FakeAccess receipt (not a scenario fixture) proves the
+        // SelectSessionModel request reached the real backend path.
+        assert_eq!(
+            inspection["selection"]["effect_scope"], "session_and_source_default_attempt",
+            "{data}"
+        );
+        assert_eq!(
+            inspection["selection"]["default_persistence"], "unconfirmed",
+            "{data}"
+        );
+        assert_eq!(
+            inspection["session_model"]["next"]["model"], "gpt-5-mini",
+            "{data}"
+        );
+        assert_eq!(
+            backend.catalog_loads(),
+            vec![("host-1".to_owned(), "session-1".to_owned())],
+            "inspection catalog preload for the targeted session"
+        );
+        assert_eq!(
+            backend.select_calls(),
+            vec![(
+                "host-1".to_owned(),
+                "session-1".to_owned(),
+                "openai".to_owned(),
+                "gpt-5-mini".to_owned(),
+                Some("low".to_owned())
+            )],
+            "SelectModelAt must reach the backend exactly once with the targeted session"
+        );
+    }
+
+    #[tokio::test]
+    async fn bp075_live_select_model_unknown_session_reports_not_found_not_stale_catalog() {
+        let (_directory, _access, core) = paired_live_core().await;
+        let backend = Arc::new(model_preload::ModelPreloadBackend::new(live_backend(
+            Arc::new(core),
+        )));
+        let controller = AppController::new(backend.clone());
+        let action = AppCommand::SelectModel {
+            provider: "openai".to_owned(),
+            model: "gpt-5-mini".to_owned(),
+            effort: None,
+            session: Some("missing-session".to_owned()),
+        };
+        let command = select_model_command(None, &action);
+        let mut output = Vec::new();
+        let outcome = execute(&controller, "host-1", &action, &command, true, &mut output).await;
+        assert_eq!(
+            outcome.exit, 3,
+            "an unknown target session must fail with the catalog load's not_found (exit 3), not stale_catalog: {outcome:?}"
+        );
+        let error = outcome.error.as_ref().expect("typed failure");
+        assert_eq!(error.code, "not_found", "{outcome:?}");
+        assert_ne!(error.code, "stale_catalog");
+        assert_eq!(
+            backend.catalog_loads(),
+            vec![("host-1".to_owned(), "missing-session".to_owned())],
+            "the CLI preloads the targeted session's catalog and surfaces its error"
+        );
+        assert!(
+            backend.select_calls().is_empty(),
+            "no model selection may be submitted for an unknown session"
         );
     }
 }

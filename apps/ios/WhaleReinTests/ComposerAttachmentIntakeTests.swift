@@ -155,6 +155,77 @@ final class ComposerAttachmentIntakeTests: XCTestCase {
         XCTAssertFalse(intake.isStaging)
     }
 
+    // MARK: - Files picker cancellation vs failure
+
+    func testCancelledFilesPickerShowsNoAttachmentError() async throws {
+        let intake = ComposerAttachmentIntake(staging: harness.staging(gate: EncoderGate()))
+
+        await intake.stageFileSelection(.failure(
+            NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
+        ))
+
+        XCTAssertNil(
+            intake.failure,
+            "dismissing the Files picker is a cancel, not an unreadable-file error"
+        )
+        XCTAssertFalse(intake.isStaging)
+        XCTAssertEqual(harness.stagedFileCount(), 0)
+    }
+
+    func testGenuineFilesPickerFailuresStillReportUnreadableFile() async throws {
+        let intake = ComposerAttachmentIntake(staging: harness.staging(gate: EncoderGate()))
+
+        await intake.stageFileSelection(.failure(
+            NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoPermissionError)
+        ))
+        XCTAssertEqual(
+            intake.failure,
+            .unreadableFile,
+            "a permission failure must still surface the unreadable-file alert"
+        )
+
+        intake.clearFailure()
+        await intake.stageFileSelection(.failure(
+            NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoSuchFileError)
+        ))
+        XCTAssertEqual(
+            intake.failure,
+            .unreadableFile,
+            "a missing picked file must still surface the unreadable-file alert"
+        )
+
+        intake.clearFailure()
+        await intake.stageFileSelection(.failure(
+            NSError(domain: "WhaleReinTests.UnknownPicker", code: 7)
+        ))
+        XCTAssertEqual(
+            intake.failure,
+            .unreadableFile,
+            "an unknown picker failure must keep the generic unreadable-file copy"
+        )
+        XCTAssertFalse(intake.isStaging)
+        XCTAssertEqual(harness.stagedFileCount(), 0)
+    }
+
+    func testSuccessfulFilesPickerStagesSelectedFileIntoDraft() async throws {
+        let intake = ComposerAttachmentIntake(staging: harness.staging(gate: EncoderGate()))
+        let sessionA = try await open("session-a")
+        wire(intake, scope: sessionA)
+        let source = harness.directory.appendingPathComponent("notes.txt")
+        try Data("hello from Files".utf8).write(to: source)
+
+        await intake.stageFileSelection(.success([source]))
+
+        XCTAssertNil(intake.failure, "a successful pick must not raise the attachment error")
+        let staged = await waitUntil {
+            (self.bridge.conversation?.draftLocalUploads.count ?? 0) == 1
+        }
+        XCTAssertTrue(staged, "a successful Files pick must still reach the Core draft")
+        XCTAssertEqual(bridge.conversation?.draftLocalUploads.first?.name, "notes.txt")
+        XCTAssertEqual(harness.stagedFileCount(), 1)
+        XCTAssertFalse(intake.isStaging)
+    }
+
     // MARK: - Production wiring
 
     /// Mirrors `ComposerView.onAppear`: capture Core's open conversation target

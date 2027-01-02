@@ -987,12 +987,22 @@ impl CliOutcome {
 pub fn error_action(code: &str) -> &'static str {
     match code {
         "invalid_configuration" => "fix_input",
+        // Core-local app-state codes have no wire row and must never inherit
+        // the generic `retry` fallback. No conversation can be opened across
+        // live one-shot `app` invocations (`not_open`), and a stale catalog or
+        // unknown scenario id is fixed by the caller, not by resending.
+        // `unknown_scenario` keeps its exit-9 unsupported band but uses
+        // `fix_input` like Core's error surface: the id is caller input and
+        // `whalerein app scenarios` lists the ids this build accepts. `upgrade`
+        // stays reserved for peer/protocol incompatibility.
+        "not_open" | "stale_catalog" | "unknown_scenario" => "fix_input",
         // Core-local action for the Cloud workspace device quota; the
         // protocol error table does not carry this Cloud-only code.
         "device_quota_exceeded" => "manage_devices",
         "removal_review_required" => "review_in_console",
         "cancelled" | "timeout" | "host_offline" | "unavailable" | "cache_error"
-        | "security_error" | "internal" | "operation_failed" => "retry",
+        | "security_error" | "internal" | "operation_failed" | "channel_mismatch"
+        | "internal_error" | "other" => "retry",
         "unknown" | "rejected" => "refresh",
         "revoked" | "not_paired" => "reauth",
         // Core-local re-authentication codes keep the exit-4 reauth action
@@ -1044,6 +1054,18 @@ fn lifecycle_reason_classification(reason_code: &str) -> (Option<&'static str>, 
 }
 
 pub fn core_error_outcome(command: &Command, error: whalerein_core::CoreError) -> CliOutcome {
+    core_error_outcome_for(command, error, None)
+}
+
+/// Core error projection with the resolved Host-qualified session target.
+///
+/// Recovery commands in history/download guidance must rerun against the same
+/// Host and the resolved session id, never the raw positional selector.
+pub(crate) fn core_error_outcome_for(
+    command: &Command,
+    error: whalerein_core::CoreError,
+    target: Option<&SessionKey>,
+) -> CliOutcome {
     let code = error.code().to_owned();
     let exit = error.exit_code();
     // Attachment failures name the preserved destination state and the exact
@@ -1054,7 +1076,7 @@ pub fn core_error_outcome(command: &Command, error: whalerein_core::CoreError) -
     // request.
     let message = match (code.as_str(), command) {
         (_, Command::SessionDownload { session, .. }) => {
-            download_failure_message(&detail, &code, session)
+            download_failure_message_for(&detail, &code, session, target)
         }
         ("authentication_required", _) => "Cloud sign-in must be refreshed. Run `whalerein login`.".into(),
         ("authorization_expired", _) => "The pairing authorization expired. Run `whalerein login` and recover the original operation.".into(),
@@ -1143,7 +1165,28 @@ pub fn core_error_outcome(command: &Command, error: whalerein_core::CoreError) -
             error
         ),
         ("unknown", Command::Model { .. }) => format!(
-            "{}; the selection may or may not have been applied — do not resend it; recover the command or run `whalerein session model get <session-id>` to confirm",
+            "{}; the selection may or may not have been applied — do not resend it; inspect `whalerein operation list` and recover the command with `whalerein operation recover <request-id>`, or run `whalerein session model get <session-id>` to confirm",
+            error
+        ),
+        ("unknown", Command::Interrupt { .. }) => format!(
+            "{}; the interrupt may or may not have stopped the session — do not resend it; inspect `whalerein operation list` and recover the command with `whalerein operation recover <request-id>` before retrying",
+            error
+        ),
+        ("unknown", Command::Approve { .. } | Command::Reject { .. }) => format!(
+            "{}; the approval decision may or may not have been applied — do not resend it; inspect `whalerein operation list`, recover the command with `whalerein operation recover <request-id>`, and re-read `whalerein session approval list <session-id>` to confirm",
+            error
+        ),
+        ("unknown", Command::Queue { .. }) => format!(
+            "{}; the queue change may or may not have been applied — do not resend it; inspect `whalerein operation list`, recover the command with `whalerein operation recover <request-id>`, then verify with `whalerein session queue list <session-id>`",
+            error
+        ),
+        ("unknown", Command::Recover { request }) => format!(
+            "{}; recovery may already have completed the original operation — do not resend the original command; inspect `whalerein operation list`, then retry `whalerein operation recover {}`",
+            error,
+            sanitize_field(request)
+        ),
+        ("unknown", _) => format!(
+            "{}; the outcome is unknown — do not resend it; inspect `whalerein operation list` and recover the command with `whalerein operation recover <request-id>`",
             error
         ),
         ("snapshot_required", Command::Questions { .. }) => format!(
@@ -1159,9 +1202,9 @@ pub fn core_error_outcome(command: &Command, error: whalerein_core::CoreError) -
                 ..
             },
         ) => format!(
-            "{}; the history continuation is stale, expired, or belongs to another session — restart traversal with `whalerein session history {} --cache` (without --continuation)",
+            "{}; the history continuation is stale, expired, or belongs to another session — restart traversal with `{} --cache` (without --continuation)",
             error,
-            shell_quote(session)
+            history_recovery_hint(target, session)
         ),
         (
             "snapshot_required" | "invalid_argument",
@@ -1171,9 +1214,9 @@ pub fn core_error_outcome(command: &Command, error: whalerein_core::CoreError) -
                 ..
             },
         ) => format!(
-            "{}; the history continuation is stale, expired, or belongs to another session — restart traversal with `whalerein session history {}` (without --continuation)",
+            "{}; the history continuation is stale, expired, or belongs to another session — restart traversal with `{}` (without --continuation)",
             error,
-            shell_quote(session)
+            history_recovery_hint(target, session)
         ),
         (
             "snapshot_required" | "invalid_argument" | "not_found",
@@ -1183,14 +1226,14 @@ pub fn core_error_outcome(command: &Command, error: whalerein_core::CoreError) -
                 ..
             },
         ) => format!(
-            "{}; the committed message reference is stale or unavailable — refresh history with `whalerein session history {}` and retry the exact read. Do not resend the message",
+            "{}; the committed message reference is stale or unavailable — refresh history with `{}` and retry the exact read. Do not resend the message",
             error,
-            shell_quote(session)
+            history_recovery_hint(target, session)
         ),
         ("snapshot_required", Command::History { session, .. }) => format!(
-            "{}; the content projection changed — re-run `whalerein session history {}` to start a new traversal",
+            "{}; the content projection changed — re-run `{}` to start a new traversal",
             error,
-            shell_quote(session)
+            history_recovery_hint(target, session)
         ),
         ("selection_required", _) => format!(
             "{}; several Agents are eligible. Run `whalerein agent list --host <host-id>`, then retry the same command with `--agent <agent-id>`",
@@ -1268,18 +1311,43 @@ pub fn core_error_outcome(command: &Command, error: whalerein_core::CoreError) -
         ),
         _ => error.to_string(),
     };
+    // A Core-produced uncertain result must use the CLI's `unknown` action
+    // (`refresh`: reconcile the retained operation instead of retrying it).
+    // Core's generic `UnknownResult.action()` is `retry`, which contradicts
+    // the do-not-resend guidance every uncertain envelope carries. Other codes
+    // keep Core's own action projection.
+    let action = if code == "unknown" {
+        error_action(&code)
+    } else {
+        error.action()
+    };
     CliOutcome {
         command: command.name().to_owned(),
         data: None,
         error: Some(CliError {
             code,
             message,
-            action: error.action().to_owned(),
+            action: action.to_owned(),
             diagnostic_id: None,
             layer: Some(error.source_layer().to_owned()),
         }),
         human: String::new(),
         exit,
+    }
+}
+
+/// Recovery command for reading a session's history again.
+///
+/// When dispatch resolved the target, rerun against that exact Host and the
+/// resolved session id; otherwise keep the raw positional form.
+fn history_recovery_hint(target: Option<&SessionKey>, session: &str) -> String {
+    match target {
+        Some(target) => format!(
+            "whalerein session history {} --host {}",
+            shell_quote(&target.session_id),
+            shell_quote(&target.host_id)
+        ),
+        None => format!("whalerein session history {}", shell_quote(session)),
     }
 }
 
@@ -1289,8 +1357,18 @@ pub fn core_error_outcome(command: &Command, error: whalerein_core::CoreError) -
 /// transfer from offset zero; integrity and interruption failures never resume
 /// a partial transfer. The history hint re-reads the attachment row that owns
 /// the opaque reference.
+#[cfg_attr(not(test), allow(dead_code))]
 fn download_failure_message(detail: &str, code: &str, session: &str) -> String {
-    let history = format!("`whalerein session history {}`", shell_quote(session));
+    download_failure_message_for(detail, code, session, None)
+}
+
+fn download_failure_message_for(
+    detail: &str,
+    code: &str,
+    session: &str,
+    target: Option<&SessionKey>,
+) -> String {
+    let history = format!("`{}`", history_recovery_hint(target, session));
     let name_rejected = detail.contains("file name") || detail.contains("filename");
     match code {
         "unsupported_capability" => format!(
@@ -2703,3 +2781,6 @@ mod history_output_tests;
 
 #[cfg(test)]
 mod coverage_tests;
+
+#[cfg(test)]
+mod error_action_tests;

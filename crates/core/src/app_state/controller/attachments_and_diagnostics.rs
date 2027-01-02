@@ -2,6 +2,56 @@
 
 use super::*;
 
+/// Upper bound on history pages read to re-seal one expired attachment handle.
+///
+/// The latest page alone misses attachments on older loaded pages, or ones
+/// pushed off the newest page by later traffic. The refresh walks newest to
+/// oldest by continuation and stops as soon as the page holding the target
+/// stable `cache_key` is read, so the common case still costs one read and a
+/// miss costs at most this many bounded pages (each itself bounded by Core's
+/// history page budget). It never re-reads all history without a bound.
+const MAX_EXPIRED_ATTACHMENT_REFRESH_PAGES: usize = 8;
+
+/// Whether a failed download may be retried once with a re-sealed handle.
+///
+/// A Hub-expired sealed handle is preserved by the Host/Source error paths as
+/// `ErrorCode::Expired`; Core's own relay-transfer expiry and Access errors
+/// surface as `CoreError::Api { code: Expired }`. Every boundary carrying the
+/// preserved code is accepted, not only `Api`.
+///
+/// An N-1 Hub (before #252) reported the same expired handle as a generic
+/// invalid-handle `not_found` error code. One bounded re-seal attempt is safe
+/// against that skew: the replacement handle comes from the same authorized
+/// history read, and the retry still passes the Host's open-authorization
+/// checks, so a genuinely invalid or deleted handle simply fails again. Only
+/// preserved wire `not_found` codes qualify; Core's local `NotFound` (for
+/// example a relay object 404) is not a stale-handle signal and is not retried.
+fn expired_attachment_handle_error(error: &CoreError) -> bool {
+    use whalerein_proto::ErrorCode as WireCode;
+    matches!(
+        error,
+        CoreError::Host {
+            code: Some(WireCode::Expired),
+            ..
+        } | CoreError::Source {
+            code: Some(WireCode::Expired),
+            ..
+        } | CoreError::Api {
+            code: Some(WireCode::Expired),
+            ..
+        } | CoreError::Host {
+            code: Some(WireCode::NotFound),
+            ..
+        } | CoreError::Source {
+            code: Some(WireCode::NotFound),
+            ..
+        } | CoreError::Api {
+            code: Some(WireCode::NotFound),
+            ..
+        }
+    )
+}
+
 impl AppController {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn begin_attachment_download(
@@ -708,21 +758,18 @@ impl AppController {
                 .backend
                 .download_attachment(request.clone(), sender.clone(), cancellation.clone())
                 .await;
-            if !cancellation.is_cancelled()
-                && matches!(
-                    &result,
-                    Err(crate::api::CoreError::Api {
-                        code: Some(whalerein_proto::ErrorCode::Expired),
-                        ..
-                    })
-                )
-            {
+            let expired_handle = matches!(
+                &result,
+                Err(error) if expired_attachment_handle_error(error)
+            );
+            if !cancellation.is_cancelled() && expired_handle {
                 if let Some(fresh_ref) = controller
                     .refresh_expired_attachment_ref(
                         &token,
                         &session,
                         &cache_key,
                         &request.reference,
+                        &cancellation,
                     )
                     .await
                 {
@@ -750,74 +797,126 @@ impl AppController {
         });
     }
 
-    /// Re-read the latest history page when a 30-minute sealed attachment
-    /// handle has expired, update all freshly sealed refs on that page, and
-    /// return the new handle for `cache_key` if it changed.
+    /// Re-seal attachment handles after a 30-minute sealed handle has expired,
+    /// locate the fresh handle for `cache_key`, update every freshly sealed ref
+    /// on the pages read, and return the new handle if it changed.
+    ///
+    /// The walk starts at the latest bounded history page and follows each
+    /// returned continuation toward older history for at most
+    /// [`MAX_EXPIRED_ATTACHMENT_REFRESH_PAGES`] pages. It stops as soon as the
+    /// page carrying the target stable key is read, or when the page is
+    /// complete / has no continuation, a continuation repeats, `load_history`
+    /// fails, or the download is cancelled. Once the target is found, older
+    /// pages are not fetched. Refs collected from every page already read are
+    /// committed even when the target is not found, so co-located occurrences
+    /// still receive their fresh handles.
+    ///
+    /// Legacy rows with an empty Host `cache_key` have no local stable content
+    /// identity: the store keys them by the occurrence ref itself, whereas a
+    /// refreshed occurrence arrives keyed by its new ref, so the rotated handle
+    /// cannot be correlated. Such rows stay report-only: only the latest page
+    /// is read so co-located refs still refresh, the walk does not scan older
+    /// pages, and the original error stays surfaced for the shell's retry
+    /// capsule (the wire/durable re-seal follow-up owns full legacy recovery).
     async fn refresh_expired_attachment_ref(
         &self,
         token: &ScopeToken,
         session: &SessionRef,
         cache_key: &str,
         expired_ref: &str,
+        cancellation: &Cancellation,
     ) -> Option<String> {
-        let page = self
-            .shared
-            .backend
-            .load_history(&session.key(), None)
-            .await
-            .ok()?;
+        // A legacy occurrence is addressed by its expired ref; a rotated ref
+        // can never match that synthetic key.
+        let legacy_identity = cache_key == expired_ref;
         let mut fresh = std::collections::HashMap::<String, String>::new();
-        for message in &page.messages {
-            for block in &message.blocks {
-                match block.content.as_ref() {
-                    Some(crate::conversation::content_block::Content::Attachment(attachment)) => {
-                        if !attachment.attachment_ref.is_empty() {
-                            let key = crate::app_state::stores::attachments::stable_attachment_key(
-                                &attachment.cache_key,
-                                &attachment.attachment_ref,
-                            );
-                            fresh.insert(key, attachment.attachment_ref.clone());
+        let mut seen_continuations = std::collections::HashSet::<String>::new();
+        let mut continuation: Option<String> = None;
+        for _ in 0..MAX_EXPIRED_ATTACHMENT_REFRESH_PAGES {
+            if cancellation.is_cancelled() {
+                break;
+            }
+            let Ok(page) = self
+                .shared
+                .backend
+                .load_history(&session.key(), continuation.take())
+                .await
+            else {
+                break;
+            };
+            for message in &page.messages {
+                for block in &message.blocks {
+                    match block.content.as_ref() {
+                        Some(crate::conversation::content_block::Content::Attachment(
+                            attachment,
+                        )) => {
+                            if !attachment.attachment_ref.is_empty() {
+                                let key =
+                                    crate::app_state::stores::attachments::stable_attachment_key(
+                                        &attachment.cache_key,
+                                        &attachment.attachment_ref,
+                                    );
+                                fresh.insert(key, attachment.attachment_ref.clone());
+                            }
                         }
-                    }
-                    Some(crate::conversation::content_block::Content::ToolActivity(tool)) => {
-                        for part in &tool.result {
-                            if let crate::conversation::ToolResultPart::Attachment(attachment) =
-                                part
-                            {
-                                if !attachment.attachment_ref.is_empty() {
-                                    let key =
-                                        crate::app_state::stores::attachments::stable_attachment_key(
+                        Some(crate::conversation::content_block::Content::ToolActivity(tool)) => {
+                            for part in &tool.result {
+                                if let crate::conversation::ToolResultPart::Attachment(attachment) =
+                                    part
+                                {
+                                    if !attachment.attachment_ref.is_empty() {
+                                        let key = crate::app_state::stores::attachments::stable_attachment_key(
                                             &attachment.cache_key,
                                             &attachment.attachment_ref,
                                         );
-                                    fresh.insert(key, attachment.attachment_ref.clone());
+                                        fresh.insert(key, attachment.attachment_ref.clone());
+                                    }
                                 }
                             }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
-        }
-        if fresh.is_empty() {
-            return None;
+            // Without a stable content key the refreshed occurrence is keyed by
+            // its new ref, which never equals the expired ref we hold: stop
+            // after the latest page and keep the row report-only.
+            if legacy_identity {
+                break;
+            }
+            // The target page is read: older pages cannot improve on it.
+            if fresh.contains_key(cache_key) {
+                break;
+            }
+            if page.complete {
+                break;
+            }
+            let Some(next) = page.continuation else {
+                break;
+            };
+            let next = next.to_string();
+            if !seen_continuations.insert(next.clone()) {
+                break;
+            }
+            continuation = Some(next);
         }
         let refreshed = fresh
             .get(cache_key)
             .filter(|candidate| candidate.as_str() != expired_ref)
             .cloned();
-        let fresh_for_commit = fresh;
-        let session_clone = session.clone();
-        self.shared.commit(token, |state| {
-            for (key, reference) in &fresh_for_commit {
-                state
-                    .attachments
-                    .remember_ref(&session_clone, key, reference);
-            }
-            if state.conversation.session() == Some(&session_clone) {
-                state.conversation.update_attachment_refs(&fresh_for_commit);
-            }
-        });
+        if !fresh.is_empty() {
+            let session_clone = session.clone();
+            self.shared.commit(token, |state| {
+                for (key, reference) in &fresh {
+                    state
+                        .attachments
+                        .remember_ref(&session_clone, key, reference);
+                }
+                if state.conversation.session() == Some(&session_clone) {
+                    state.conversation.update_attachment_refs(&fresh);
+                }
+            });
+        }
         refreshed
     }
 

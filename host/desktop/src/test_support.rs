@@ -14,6 +14,7 @@ use std::sync::Arc;
 use tauri::Manager;
 
 use crate::runtime::Runtime;
+use crate::runtime::ServiceSelection;
 use crate::service::{Mode, ServiceConfig, ServiceRuntime, StandaloneServerConfig};
 use crate::state::AppState;
 
@@ -121,6 +122,7 @@ impl MockApp {
             },
             account,
             enrolled: false,
+            config_error: None,
             error: None,
         });
     }
@@ -200,7 +202,15 @@ async fn start_runtime_with_authority(app: &MockApp, bind_authority: bool) -> Ar
         .expect("authority binding");
     }
     let identity = Arc::new(whalerein_hub::transport::crypto::HostIdentity::generate());
-    let runtime = Runtime::start_async(hub, identity, None, INSTALLATION, None).await;
+    // Mirror the persisted service selection the way `initialize_service`
+    // does: a Cloud account present at launch is validating/enrolling until
+    // its first sync settles.
+    let settings = app.state().service_settings();
+    let selection = match settings.mode.as_str() {
+        "cloud" => ServiceSelection::cloud(settings.account_email.is_some()),
+        _ => ServiceSelection::standalone(),
+    };
+    let runtime = Runtime::start_async(hub, identity, None, INSTALLATION, None, selection).await;
     app.state().set_runtime(Arc::clone(&runtime));
     runtime
 }
@@ -235,6 +245,7 @@ pub(crate) async fn enrolled_standalone_app() -> (MockApp, Arc<Runtime>) {
         },
         account: None,
         enrolled: false,
+        config_error: None,
         error: None,
     });
     let hub = whalerein_hub::Hub::open(whalerein_hub::HubConfig::new(app.state_dir().join("host")))
@@ -245,7 +256,15 @@ pub(crate) async fn enrolled_standalone_app() -> (MockApp, Arc<Runtime>) {
     )
     .expect("authority binding");
     let identity = Arc::new(whalerein_hub::transport::crypto::HostIdentity::generate());
-    let runtime = Runtime::start_async(hub, identity, None, INSTALLATION, Some(&profile)).await;
+    let runtime = Runtime::start_async(
+        hub,
+        identity,
+        None,
+        INSTALLATION,
+        Some(&profile),
+        ServiceSelection::standalone(),
+    )
+    .await;
     app.state().set_runtime(Arc::clone(&runtime));
     (app, runtime)
 }

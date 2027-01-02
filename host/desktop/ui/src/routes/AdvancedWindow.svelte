@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { Button, Input, Notice, toast } from '@whalerein/ui';
   import {
     bridge,
@@ -27,8 +27,12 @@
   let nameDraft = $state('');
   let nameDirty = $state(false);
   let renameError = $state<string | undefined>(undefined);
+  // The server binding the current rename failure belongs to. A successful
+  // switch/disconnect or a refresh that observes another binding clears it.
+  let renameErrorBinding: string | undefined;
   let enrollOpen = $state(false);
   let busy = $state(false);
+  let connectionHeading = $state<HTMLHeadingElement | null>(null);
   let currentRequest = 0;
   let destroyed = false;
 
@@ -42,6 +46,26 @@
   // characters), so explain why Save is disabled while the draft is invalid.
   const nameInvalid = $derived(nameDirty && normalizeDisplayName(nameDraft) === null);
 
+  function bindingKey(value: ServiceSettings | null): string {
+    if (!value) return 'unknown';
+    if (value.legacyStandaloneRelay) return 'legacy';
+    const server = value.standalone;
+    if (!server) return `${value.mode}:none`;
+    return [
+      value.mode,
+      server.accessOrigin,
+      server.hostId ?? '',
+      server.authorityId ?? '',
+      server.displayName ?? '',
+      server.caConfigured ? 'ca' : 'system'
+    ].join('\u0000');
+  }
+
+  function clearRenameError() {
+    renameError = undefined;
+    renameErrorBinding = undefined;
+  }
+
   async function refresh() {
     const request = ++currentRequest;
     const [service, runtime, endpoint] = await Promise.allSettled([
@@ -53,6 +77,9 @@
     if (service.status === 'fulfilled') {
       settings = service.value;
       if (!nameDirty) nameDraft = service.value.standalone?.displayName ?? '';
+      if (renameError !== undefined && renameErrorBinding !== bindingKey(service.value)) {
+        clearRenameError();
+      }
       error = '';
     } else {
       error = safeDetail(service.reason);
@@ -75,6 +102,7 @@
         return;
       await bridge.switchServiceMode(mode, settings.cloudEnvironment);
       nameDirty = false;
+      clearRenameError();
       await refresh();
       // A fresh Standalone profile has no server yet: offer enrollment right away.
       if (mode === 'standalone' && !settings?.standalone) enrollOpen = true;
@@ -90,17 +118,20 @@
     if (busy) return;
     const name = normalizeDisplayName(nameDraft);
     if (!name) {
-      renameError = 'Enter a display name of 120 characters or fewer.';
+      renameError = 'Enter a display name of 64 bytes or fewer.';
+      renameErrorBinding = bindingKey(settings);
       return;
     }
     busy = true;
-    renameError = undefined;
+    clearRenameError();
     try {
       await bridge.updateStandaloneDisplayName(name);
       nameDirty = false;
+      clearRenameError();
       await refresh();
     } catch (cause) {
       renameError = safeDetail(cause);
+      renameErrorBinding = bindingKey(settings);
     } finally {
       busy = false;
     }
@@ -120,6 +151,7 @@
         return;
       await bridge.disconnectStandaloneServer();
       nameDirty = false;
+      clearRenameError();
       await refresh();
     } catch (cause) {
       toast.error(safeDetail(cause));
@@ -130,6 +162,22 @@
 
   function openEnroll() {
     enrollOpen = true;
+  }
+
+  async function enrolled() {
+    // A completed enrollment is a new server binding; a rename failure from
+    // the previous one must not linger beside the fresh profile.
+    clearRenameError();
+    nameDirty = false;
+    await refresh();
+  }
+
+  async function retryRefresh() {
+    await refresh();
+    if (!error) {
+      await tick();
+      connectionHeading?.focus();
+    }
   }
 
   async function exportDiagnostics() {
@@ -176,13 +224,18 @@
   <div class="hub-content">
     {#if error}
       <Notice tone="danger" live>{error}</Notice>
-      {#if !settings}
-        <Button size="sm" variant="secondary" onclick={refresh}>Retry</Button>
-      {/if}
+      <Button size="sm" variant="secondary" onclick={retryRefresh}>Retry</Button>
     {/if}
     {#if settings}
       <section aria-labelledby="connection-heading">
-        <h2 id="connection-heading" class="group-heading">Connection</h2>
+        <h2
+          id="connection-heading"
+          class="group-heading"
+          tabindex="-1"
+          bind:this={connectionHeading}
+        >
+          Connection
+        </h2>
         <div class="inset-group">
           <div class="inset-row">
             <div class="row-copy">
@@ -253,7 +306,7 @@
                   <label for="display-name">Display name</label>
                   {#if renameError || nameInvalid}
                     <small id="rename-error" role="alert">
-                      {renameError || 'Enter a display name of 120 characters or fewer.'}
+                      {renameError || 'Enter a display name of 64 bytes or fewer.'}
                     </small>
                   {/if}
                 </div>
@@ -379,7 +432,7 @@
 <StandaloneEnrollModal
   bind:open={enrollOpen}
   defaultDisplayName={settings?.hostName ?? 'WhaleRein Hub'}
-  onEnrolled={refresh}
+  onEnrolled={enrolled}
 />
 
 <style>

@@ -225,6 +225,10 @@ func (s *Service) Reserve(ctx context.Context, req ReserveRequest) (reservation 
 	// An attachment object records the fence generation observed at reserve.
 	// A later Host fence for the same (host, scope) advances the counter past
 	// this value and makes the object unreadable without touching its bytes.
+	// The node-local store re-reads the generation atomically inside the
+	// reservation transaction (a concurrent retention or cap sweep may evict
+	// the row after this read); this read keeps non-store backends and the
+	// reservation input contract unchanged.
 	var fenceGeneration int64
 	if req.AttachmentScope != "" {
 		fenceGeneration, err = s.store.AttachmentFenceGeneration(ctx, req.HostID, req.AttachmentScope)

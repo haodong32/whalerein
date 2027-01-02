@@ -255,7 +255,7 @@ impl AccountApi {
             .send()
             .await
             .map_err(request_error)?;
-        expect_no_content(response).await
+        expect_no_content(response, PushWrite::Upsert).await
     }
 
     /// Clear the device push registration and any Live Activity binding.
@@ -273,7 +273,7 @@ impl AccountApi {
             .send()
             .await
             .map_err(request_error)?;
-        expect_no_content(response).await
+        expect_no_content(response, PushWrite::Delete).await
     }
 
     /// Bind the device's single focused Live Activity.
@@ -294,7 +294,7 @@ impl AccountApi {
             .send()
             .await
             .map_err(request_error)?;
-        expect_no_content(response).await
+        expect_no_content(response, PushWrite::Upsert).await
     }
 
     /// Unbind the device's Live Activity.
@@ -312,7 +312,7 @@ impl AccountApi {
             .send()
             .await
             .map_err(request_error)?;
-        expect_no_content(response).await
+        expect_no_content(response, PushWrite::Delete).await
     }
 
     fn device_endpoint(&self, device_id: &str, suffix: &str) -> Result<Url, AccountError> {
@@ -327,9 +327,23 @@ impl AccountApi {
     }
 }
 
+/// Which push write produced a response.
+///
+/// Only registration writes (`PUT`) treat an absent installation as a
+/// retryable registration race. Deletes are idempotent, so an absent
+/// installation already has the intended end state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PushWrite {
+    Upsert,
+    Delete,
+}
+
 /// Decode the documented `204 No Content` success and map every failure onto
 /// the shared account error taxonomy.
-async fn expect_no_content(response: reqwest::Response) -> Result<(), AccountError> {
+async fn expect_no_content(
+    response: reqwest::Response,
+    write: PushWrite,
+) -> Result<(), AccountError> {
     let status = response.status();
     if matches!(
         status,
@@ -356,8 +370,15 @@ async fn expect_no_content(response: reqwest::Response) -> Result<(), AccountErr
         Some("device_revoked") => AccountError::NotFound,
         // `device_not_found` / `client_not_found` can occur when push
         // registration races ahead of pairing committing the client row. Keep
-        // it retryable instead of permanently discarding push for this install.
-        Some("device_not_found" | "client_not_found") => AccountError::DeviceNotRegistered,
+        // that registration write retryable instead of permanently discarding
+        // push for this install. A DELETE against the absent row already has
+        // its intended end state (mirroring `revoke_session`'s
+        // `session_not_found` handling), so it settles as idempotent success
+        // and Core clears the pending clearing intent.
+        Some("device_not_found" | "client_not_found") => match write {
+            PushWrite::Upsert => AccountError::DeviceNotRegistered,
+            PushWrite::Delete => return Ok(()),
+        },
         _ if status == StatusCode::UPGRADE_REQUIRED => AccountError::Protocol,
         _ if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN => {
             AccountError::Unauthorized

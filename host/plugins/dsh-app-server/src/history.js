@@ -14,7 +14,9 @@
  * normalized RFC v1 history result fields.
  */
 
-import { createProjection, normalizeEvent, projectMessages } from './projector.js'
+import {
+  createProjection, jsonEncodedCharBytes, normalizeEvent, projectMessages,
+} from './projector.js'
 
 /** RFC projection id carried by `session.history` results (contract §2.4). */
 export const HISTORY_PROJECTION_ID = 'whalerein/app-server/v1'
@@ -23,9 +25,20 @@ const PROJECTED_CURSOR_PREFIX = 'dsh-projected:'
 const RETRY_SEED_PAGE_LIMIT = 200
 const RAW_BATCH_LIMIT = 200
 const MAX_RAW_BATCHES = 6
-const MAX_TURN_BATCHES = 64
+// A single dense turn with >12,800 raw events (for example ~6,500 tool calls)
+// is still representable after per-message compaction; allow a wider boundary
+// chase while keeping the raw-event scan bounded (128 * 200 = 25,600 events).
+const MAX_TURN_BATCHES = 128
 const MAX_TURN_CHASE_BYTES = 8 * 1024 * 1024
 const MIN_PAGE_BYTE_BUDGET = 4 * 1024
+// Serialized budget for one aggregated turn message. The page/frame budget is
+// 8 MiB - 16 KiB; keeping every folded message within 2 MiB leaves ample room
+// for the envelope and for pages that keep a few normal messages.
+export const MAX_AGGREGATE_MESSAGE_BYTES = 2 * 1024 * 1024
+const AGGREGATE_NOTICE_RESERVE_BYTES = 512
+const TOOL_OUTPUT_OMITTED_TEXT = 'Tool output omitted (truncated) to fit the history page budget'
+const CONTENT_OMITTED_TEXT = 'Earlier content omitted (truncated) to fit the history page budget'
+const OMITTED_TEXT_PREFIX = '[Earlier assistant text omitted to fit the history page budget]\n\n'
 
 /** Paging bounds the caller needs for native batch widening / turn chasing. */
 export const HISTORY_LIMITS = Object.freeze({
@@ -183,6 +196,226 @@ function createOpenTurn(seq, authored) {
   }
 }
 
+const serializedMessageBytes = message => Buffer.byteLength(JSON.stringify(message))
+
+/**
+ * Replace one tool activity's result text parts with a short marker, keeping
+ * its call metadata, attachments and source position. Returns `null` when the
+ * block has no replaceable text.
+ */
+function compactToolResultBlock(block) {
+  if (block === null || typeof block !== 'object' || block.type !== 'tool_activity'
+    || !Array.isArray(block.result)) return null
+  let changed = false
+  const result = block.result.map(part => {
+    if (part !== null && typeof part === 'object' && part.type === 'text'
+      && part.text !== TOOL_OUTPUT_OMITTED_TEXT) {
+      changed = true
+      return { type: 'text', text: TOOL_OUTPUT_OMITTED_TEXT }
+    }
+    return part
+  })
+  return changed ? { ...block, result } : null
+}
+
+function compactContentBlock(block) {
+  if (block === null || typeof block !== 'object') return null
+  if (block.type !== 'text' && block.type !== 'reasoning') return null
+  if (block.text === CONTENT_OMITTED_TEXT) return null
+  return { ...block, text: CONTENT_OMITTED_TEXT }
+}
+
+const jsonEncodedTextBytes = text => {
+  let bytes = 2
+  for (const character of text) bytes += jsonEncodedCharBytes(character)
+  return bytes
+}
+
+/**
+ * Bound the aggregated `text` fallback to `maxJsonBytes` JSON-encoded bytes,
+ * keeping the newest (tail) assistant text so the final answer survives when
+ * earlier assistant text has to be omitted. The prefix marker makes the cut
+ * explicit; `blocks` stays authoritative for the visible content order.
+ */
+function boundAggregateText(text, maxJsonBytes) {
+  if (maxJsonBytes < 2) return ''
+  const markerBytes = jsonEncodedTextBytes(OMITTED_TEXT_PREFIX)
+  const suffixBudget = maxJsonBytes - markerBytes
+  if (suffixBudget <= 0) {
+    // Extremely small budget: keep the marker prefix that fits.
+    let out = ''
+    let bytes = 2
+    for (const character of OMITTED_TEXT_PREFIX) {
+      const cost = jsonEncodedCharBytes(character)
+      if (bytes + cost > maxJsonBytes) break
+      out += character
+      bytes += cost
+    }
+    return out
+  }
+  // Keep the largest suffix whose JSON-encoded cost fits the remaining budget.
+  let used = 0
+  let index = text.length
+  while (index > 0) {
+    let step = 1
+    let character = text[index - 1]
+    const code = text.charCodeAt(index - 1)
+    if (index >= 2 && code >= 0xdc00 && code <= 0xdfff) {
+      const high = text.charCodeAt(index - 2)
+      if (high >= 0xd800 && high <= 0xdbff) {
+        step = 2
+        character = text.slice(index - 2, index)
+      }
+    }
+    const cost = jsonEncodedCharBytes(character)
+    if (used + cost > suffixBudget) break
+    used += cost
+    index -= step
+  }
+  return OMITTED_TEXT_PREFIX + text.slice(index)
+}
+
+function omissionSummary(counts) {
+  const parts = []
+  if (counts.toolResults > 0) {
+    parts.push(`${counts.toolResults} earlier tool output${counts.toolResults === 1 ? '' : 's'} omitted (truncated)`)
+  }
+  if (counts.contentBlocks > 0) {
+    parts.push(`${counts.contentBlocks} earlier content block${counts.contentBlocks === 1 ? '' : 's'} omitted (truncated)`)
+  }
+  if (counts.textTruncated) parts.push('earlier assistant text omitted (truncated)')
+  if (counts.droppedBlocks > 0) {
+    parts.push(`${counts.droppedBlocks} earlier block${counts.droppedBlocks === 1 ? '' : 's'} omitted (truncated)`)
+  }
+  return `${parts.join('; ')} to fit the history page budget`
+}
+
+/**
+ * Enforce a serialized per-message budget on one aggregated turn message.
+ *
+ * Normal turns below the budget are returned untouched. For an oversized turn,
+ * oldest `tool_activity.result` texts are compacted to a bounded marker first
+ * (newest tool activity and the final answer stay intact), then older text /
+ * reasoning blocks, then the duplicate `text` fallback from the front (keeping
+ * the final answer tail), and only as a last resort are oldest blocks dropped.
+ * An `omission` notice is appended whenever anything was omitted.
+ */
+function compactAggregateMessage(message, maxBytes = MAX_AGGREGATE_MESSAGE_BYTES) {
+  let bytes = serializedMessageBytes(message)
+  if (bytes <= maxBytes) return message
+  const blocks = Array.isArray(message.blocks) ? message.blocks : []
+  let blockBytes = blocks.map(block => serializedMessageBytes(block))
+  const counts = { toolResults: 0, contentBlocks: 0, droppedBlocks: 0, textTruncated: false }
+  const target = maxBytes - AGGREGATE_NOTICE_RESERVE_BYTES
+  // 1. Compact the oldest tool results until the message fits the target.
+  for (let index = 0; index < blocks.length && bytes > target; index += 1) {
+    const candidate = compactToolResultBlock(blocks[index])
+    if (candidate === null) continue
+    const oldBytes = blockBytes[index]
+    const newBytes = serializedMessageBytes(candidate)
+    if (newBytes >= oldBytes) continue
+    blocks[index] = candidate
+    blockBytes[index] = newBytes
+    bytes -= oldBytes - newBytes
+    counts.toolResults += 1
+  }
+  // 2. Compact the oldest non-tool text/reasoning blocks, preserving the
+  // newest assistant answer and tool activity.
+  const lastTextIndex = blocks.findLastIndex(block =>
+    block !== null && typeof block === 'object' && block.type === 'text')
+  for (let index = 0; index < blocks.length && bytes > target; index += 1) {
+    // The newest text block is the final answer: trim the duplicate `text`
+    // fallback from the front instead of replacing the answer block itself.
+    if (index === lastTextIndex) continue
+    const candidate = compactContentBlock(blocks[index])
+    if (candidate === null) continue
+    const oldBytes = blockBytes[index]
+    const newBytes = serializedMessageBytes(candidate)
+    if (newBytes >= oldBytes) continue
+    blocks[index] = candidate
+    blockBytes[index] = newBytes
+    bytes -= oldBytes - newBytes
+    counts.contentBlocks += 1
+  }
+  // 3. Bound the duplicate `text` fallback from the front, keeping the newest
+  // tail. Skip when emptying it could not close the gap; block compaction or
+  // drops handle that case without destroying the final answer text.
+  if (bytes > target && typeof message.text === 'string' && message.text !== '') {
+    const oldTextBytes = Buffer.byteLength(JSON.stringify(message.text))
+    const allowed = oldTextBytes - (bytes - target)
+    if (allowed >= 2) {
+      const bounded = boundAggregateText(message.text, allowed)
+      if (bounded !== message.text) {
+        message.text = bounded
+        bytes += Buffer.byteLength(JSON.stringify(bounded)) - oldTextBytes
+        counts.textTruncated = true
+      }
+    }
+  }
+  // 4. Last resort: the retained blocks' own metadata exceeds the target (for
+  // example tens of thousands of tiny tool rows). Drop the oldest blocks first;
+  // an explicit omission notice below records the loss.
+  if (bytes > target && blocks.length > 0) {
+    let remove = 0
+    let saved = 0
+    while (remove < blocks.length && bytes - saved > target) {
+      saved += blockBytes[remove] + (remove < blocks.length - 1 ? 1 : 0)
+      remove += 1
+    }
+    if (remove > 0) {
+      blocks.splice(0, remove)
+      counts.droppedBlocks += remove
+      bytes = serializedMessageBytes(message)
+    }
+    while (bytes > target && blocks.length > 0) {
+      blocks.shift()
+      counts.droppedBlocks += 1
+      bytes = serializedMessageBytes(message)
+    }
+  }
+  // Final safety: a huge text fallback with no blocks left to drop.
+  if (bytes > target && typeof message.text === 'string' && message.text !== '') {
+    const oldTextBytes = Buffer.byteLength(JSON.stringify(message.text))
+    const allowed = Math.max(2, oldTextBytes - (bytes - target))
+    const bounded = boundAggregateText(message.text, allowed)
+    if (bounded !== message.text) {
+      message.text = bounded
+      bytes += Buffer.byteLength(JSON.stringify(bounded)) - oldTextBytes
+      counts.textTruncated = true
+    }
+  }
+  if (counts.toolResults === 0 && counts.contentBlocks === 0
+    && counts.droppedBlocks === 0 && !counts.textTruncated) return message
+  // 5. Append the omission notice and keep the hard serialized budget exact.
+  message.blocks = blocks
+  const notice = {
+    type: 'notice',
+    category: 'omission',
+    state: 'completed',
+    summary: omissionSummary(counts),
+  }
+  blocks.push(notice)
+  bytes = serializedMessageBytes(message)
+  while (bytes > maxBytes) {
+    const victim = blocks.find(block => block !== notice)
+    if (victim === undefined) break
+    blocks.splice(blocks.indexOf(victim), 1)
+    counts.droppedBlocks += 1
+    notice.summary = omissionSummary(counts)
+    bytes = serializedMessageBytes(message)
+  }
+  if (bytes > maxBytes && typeof message.text === 'string' && message.text !== '') {
+    const oldTextBytes = Buffer.byteLength(JSON.stringify(message.text))
+    const allowed = Math.max(2, oldTextBytes - (bytes - maxBytes))
+    const bounded = boundAggregateText(message.text, allowed)
+    if (bounded !== message.text) {
+      message.text = bounded
+      bytes = serializedMessageBytes(message)
+    }
+  }
+  return message
+}
+
 function finishOpenTurn(turn) {
   const message = {
     message_id: turn.lastAssistantId ?? `turn-${turn.firstSeq}`,
@@ -191,7 +424,7 @@ function finishOpenTurn(turn) {
     text: turn.textParts.join('\n\n'),
   }
   if (turn.blocks.length > 0) message.blocks = turn.blocks
-  return { firstSeq: turn.firstSeq, lastSeq: turn.lastSeq, message }
+  return { firstSeq: turn.firstSeq, lastSeq: turn.lastSeq, message: compactAggregateMessage(message) }
 }
 
 function appendAssistantBlocks(turn, blocks) {

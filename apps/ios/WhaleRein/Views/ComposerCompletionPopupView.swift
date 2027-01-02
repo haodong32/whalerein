@@ -16,6 +16,13 @@ struct ComposerCompletionPopupView: View {
     let onFooterAction: (() -> Void)?
     let onDismiss: () -> Void
 
+    /// The trigger badge is a colored square around the scaled caption2 glyph.
+    /// Scale the frame and corner radius with the same text style so the glyph
+    /// never outgrows its background at accessibility sizes.
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .caption2) private var triggerBadgeSize: CGFloat = 17
+    @ScaledMetric(relativeTo: .caption2) private var triggerBadgeCornerRadius: CGFloat = 5
+
     var body: some View {
         VStack(spacing: 0) {
             header
@@ -35,14 +42,17 @@ struct ComposerCompletionPopupView: View {
             Text(verbatim: trigger.rawValue)
                 .font(.caption2.weight(.bold).monospaced())
                 .foregroundStyle(Color.accentColor)
-                .frame(width: 17, height: 17)
-                .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .frame(width: triggerBadgeSize, height: triggerBadgeSize)
+                .background(
+                    Color.accentColor.opacity(0.14),
+                    in: RoundedRectangle(cornerRadius: triggerBadgeCornerRadius, style: .continuous)
+                )
                 .accessibilityHidden(true)
 
             Text(verbatim: title)
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(.secondary)
-                .lineLimit(1)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
 
             if status.isLoading && !items.isEmpty {
                 ProgressView()

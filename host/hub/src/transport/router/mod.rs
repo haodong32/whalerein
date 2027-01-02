@@ -1202,6 +1202,10 @@ pub struct HostRouter {
     authority_public_key: Mutex<Option<[u8; 32]>>,
     session_authorities: Arc<Mutex<HashMap<String, whalerein_proto::ScopedAuthority>>>,
     cloud_route: Mutex<Option<CloudRoute>>,
+    /// Set only when this router is composed as the relay for an explicitly
+    /// selected Standalone service. A placeholder authority binding or a
+    /// Cloud-composed router never satisfies Standalone readiness.
+    standalone_selected: AtomicBool,
     route_challenge: String,
     outbox: Arc<Mutex<Option<Outbox>>>,
     /// Optional direct data-plane paths keyed by `(device_id, channel_id)`.
@@ -1286,8 +1290,11 @@ impl HealthProbe for RouterHealthProbe {
     }
 
     fn standalone_ready(&self) -> bool {
-        self.with_router(|router| router.hub.service_status().mode == Some(ServiceMode::Standalone))
-            .unwrap_or(false)
+        self.with_router(|router| {
+            router.is_standalone_selected()
+                && router.hub.service_status().mode == Some(ServiceMode::Standalone)
+        })
+        .unwrap_or(false)
     }
 
     fn snapshot(&self) -> RuntimeSnapshot {

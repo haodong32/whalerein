@@ -35,6 +35,10 @@
   let caFileName = $state('');
   let caError = $state('');
   let caFileInput: HTMLInputElement | undefined;
+  let caSection = $state<HTMLDivElement | null>(null);
+  let stepsSection = $state<HTMLElement | null>(null);
+  let stepsHeading = $state<HTMLHeadingElement | null>(null);
+  let requestErrorNotice = $state<HTMLDivElement | null>(null);
   let parsed = $state<EnrollUriInfo | null>(null);
   // The exact input the current `parsed` verdict belongs to. Derived state only
   // trusts the verdict while the field still holds that value, so a stale
@@ -48,6 +52,10 @@
   let codeInput = $state<HTMLInputElement | null>(null);
   let nameInput = $state<HTMLInputElement | null>(null);
   let parseSeq = 0;
+  // Latest-wins fence for the CA file read. Mode switches, removal, reset and
+  // a newer selection advance it so a slow `File.text()` cannot overwrite the
+  // visible input or leave a hidden CA active.
+  let caReadSeq = 0;
 
   const rawEnrollment = $derived(manual ? composeEnrollUri(accessUrl, token) : code);
   const enrollmentUri = $derived(rawEnrollment.trim());
@@ -133,9 +141,11 @@
     error = '';
     nameError = '';
     parseSeq += 1;
+    caReadSeq += 1;
   }
 
   function switchCaMode(mode: 'file' | 'paste') {
+    caReadSeq += 1;
     caMode = mode;
     caPem = '';
     caFileName = '';
@@ -144,34 +154,80 @@
 
   async function chooseCaFile() {
     if (caMode !== 'file') {
-      caMode = 'file';
-      caError = '';
+      // The pasted CA is hidden in file mode, so discard it rather than
+      // silently submitting it when no replacement file is selected.
+      switchCaMode('file');
       await tick();
     }
     caFileInput?.click();
   }
 
   function clearCa() {
+    caReadSeq += 1;
     caPem = '';
     caFileName = '';
     caError = '';
   }
 
+  // The dialog body is its own scroll container (the title and Close stay
+  // pinned). A result that lands below the fold must be brought into view
+  // deliberately, with focus moved to the element that explains what happened
+  // instead of leaving it on a now off-screen submit button.
+  async function settleDialogLayout() {
+    // The shared Dialog switches to its pinned-header/scroll-body layout one
+    // flush after content first overflows. Wait for that layout (or for a
+    // fitting dialog to stay in its base layout) before measuring/scrolling.
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      await tick();
+      const node = stepsSection ?? caSection ?? requestErrorNotice;
+      const dialog = node?.closest<HTMLElement>('.wr-dialog');
+      if (!dialog || dialog.classList.contains('wr-dialog--scroll')) return;
+    }
+  }
+
+  async function revealFailure() {
+    await settleDialogLayout();
+    if (!open || !result || succeeded) return;
+    stepsSection?.scrollIntoView({ block: 'start', inline: 'nearest' });
+    stepsHeading?.focus({ preventScroll: true });
+  }
+
+  async function revealRequestError() {
+    await settleDialogLayout();
+    if (!open || !error) return;
+    requestErrorNotice?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    requestErrorNotice?.focus({ preventScroll: true });
+  }
+
+  async function revealCaError() {
+    await settleDialogLayout();
+    if (!open) return;
+    caSection?.scrollIntoView({ block: 'start', inline: 'nearest' });
+    caSection?.querySelector<HTMLTextAreaElement>('textarea')?.focus({ preventScroll: true });
+  }
+
   async function readCaFile(event: Event) {
     const input = event.currentTarget as HTMLInputElement;
     const file = input.files?.[0];
+    // A new selection replaces whatever the file input previously held. Clear
+    // first so a cancelled, oversized, unreadable or invalid choice cannot
+    // leave an older CA active without any visible indicator.
+    const seq = ++caReadSeq;
     caError = '';
+    caPem = '';
+    caFileName = '';
     if (!file) {
-      clearCa();
+      input.value = '';
       return;
     }
     if (file.size > CA_PEM_LIMIT_BYTES) {
-      caError = 'The CA certificate file is larger than 256 KiB.';
+      if (seq === caReadSeq) caError = 'The CA certificate file is larger than 256 KiB.';
       input.value = '';
       return;
     }
     try {
       const text = await file.text();
+      if (seq !== caReadSeq || !open || caMode !== 'file') return;
       if (!validCaPem(text)) {
         caError = 'That file does not contain a PEM certificate.';
         input.value = '';
@@ -180,7 +236,9 @@
       caPem = text;
       caFileName = file.name;
     } catch {
-      caError = 'The CA certificate file could not be read.';
+      if (seq === caReadSeq && open && caMode === 'file') {
+        caError = 'The CA certificate file could not be read.';
+      }
     } finally {
       // Allow choosing the same file again after a failed import.
       input.value = '';
@@ -195,7 +253,7 @@
     caError = '';
     const name = normalizeDisplayName(displayName);
     if (!name) {
-      nameError = 'Enter a display name of 120 characters or fewer.';
+      nameError = 'Enter a display name of 64 bytes or fewer.';
       nameInput?.focus();
       return;
     }
@@ -204,6 +262,7 @@
     if (ca && !validCaPem(ca)) {
       caOpen = true;
       caError = 'The CA certificate must be PEM text that contains a certificate.';
+      await revealCaError();
       return;
     }
     busy = true;
@@ -217,12 +276,16 @@
       result = enrollment;
       if (enrollment.server) {
         await onEnrolled(enrollment.server);
-      } else if (enrollment.steps.some((step) => step.code === 'tls_untrusted')) {
-        // A rejected self-signed certificate is fixed by importing its CA.
-        caOpen = true;
+      } else {
+        if (enrollment.steps.some((step) => step.code === 'tls_untrusted')) {
+          // A rejected self-signed certificate is fixed by importing its CA.
+          caOpen = true;
+        }
+        await revealFailure();
       }
     } catch (cause) {
       error = safeDetail(cause);
+      await revealRequestError();
     } finally {
       busy = false;
     }
@@ -315,7 +378,7 @@
       </details>
     </div>
   {:else}
-    <form class="enroll-form" onsubmit={submit}>
+    <form class="enroll-form" class:enroll-form--compact={insecure} onsubmit={submit}>
       {#if manual}
         <div class="enroll-field">
           <label for="enroll-access-url">Server URL</label>
@@ -395,7 +458,7 @@
           </p>{/if}
       </div>
 
-      <div class="enroll-ca">
+      <div class="enroll-ca" bind:this={caSection}>
         <button
           type="button"
           class="enroll-ca-toggle"
@@ -458,11 +521,15 @@
         {/if}
       </div>
 
-      {#if error}<Notice tone="danger" live>{error}</Notice>{/if}
+      {#if error}
+        <div class="enroll-error-notice" bind:this={requestErrorNotice} tabindex="-1">
+          <Notice tone="danger" live>{error}</Notice>
+        </div>
+      {/if}
 
       {#if result && !succeeded}
-        <section class="enroll-steps" aria-label="Enrollment diagnostics">
-          <h3>Connection check</h3>
+        <section class="enroll-steps" aria-label="Enrollment diagnostics" bind:this={stepsSection}>
+          <h3 bind:this={stepsHeading} tabindex="-1">Connection check</h3>
           {#each steps as step (step.id)}
             <div class="enroll-step" data-step={step.id} data-status={step.status}>
               <div class="enroll-step-head">
@@ -498,6 +565,36 @@
   .enroll-success {
     display: grid;
     gap: 12px;
+  }
+  /* The insecure-HTTP warning adds a tall Notice. Tighten the vertical rhythm
+     only while it is shown so its primary action still fits the 520x580
+     window without scrolling; every other enrollment state keeps its
+     existing spacing. */
+  .enroll-form--compact {
+    gap: 8px;
+  }
+  .enroll-form--compact :global(.wr-notice) {
+    padding: 10px 14px;
+  }
+  .enroll-form--compact .enroll-ca {
+    padding: 8px 12px;
+  }
+  .enroll-steps,
+  .enroll-ca {
+    scroll-margin-block-start: 20px;
+  }
+  .enroll-steps h3:focus-visible {
+    outline: 2px solid var(--wr-primary);
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
+  .enroll-error-notice {
+    scroll-margin-block: 20px;
+  }
+  .enroll-error-notice:focus-visible {
+    outline: 2px solid var(--wr-primary);
+    outline-offset: 2px;
+    border-radius: 10px;
   }
   .enroll-success {
     justify-items: center;

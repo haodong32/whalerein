@@ -23,12 +23,20 @@ pub use crate::auth::SignInView;
 pub const CA_ENV: &str = "WHALEREIN_CLOUD_CA";
 /// Persisted selection file inside the app data directory.
 pub const SERVICE_FILE: &str = "service.json";
-/// Owner-only PEM file holding the self-hosted Access CA bundle.
+/// Legacy fixed name of the owner-only PEM file holding the self-hosted Access
+/// CA bundle. New bundles are written to unique generation files
+/// (`standalone-ca-<id>.pem`) so staging a rebind can never overwrite the bundle
+/// of the still-active profile; this fixed name is still recognised as durable
+/// Hub state and is removed once a rebind commits and no longer references it.
 pub const STANDALONE_CA_FILE: &str = "standalone-ca.pem";
+/// Prefix of a generation CA bundle file.
+const STANDALONE_CA_GENERATION_PREFIX: &str = "standalone-ca-";
+/// Suffix of a generation CA bundle file.
+const STANDALONE_CA_GENERATION_SUFFIX: &str = ".pem";
 /// Upper bound on the self-hosted CA bundle, matching the Core validation.
 pub const STANDALONE_CA_LIMIT: usize = 256 * 1024;
-/// Upper bound on the Hub display name the owner may type.
-pub const DISPLAY_NAME_LIMIT: usize = 120;
+/// Upper bound on the Hub display name in UTF-8 bytes, matching the wire budget.
+pub const DISPLAY_NAME_LIMIT: usize = ENROLL_DISPLAY_NAME_LIMIT;
 /// Wire byte budget for an enrollment `displayName` and the `HostReady`
 /// directory summary: Access caps enrollment at 64 bytes, HostReady truncates
 /// its directory name to 64 bytes, and Cloud enrollment accepts at most 64
@@ -221,7 +229,20 @@ pub fn load_config(data_dir: &Path) -> Result<Option<ServiceConfig>, String> {
     if !allow_environment_selection() {
         config.environment = CloudEnvironment::Production;
     }
+    if let Some(server) = config.standalone.as_mut() {
+        // Profiles persisted by older builds may carry a display name longer
+        // than the 64-byte wire budget, or a boundary space left by an earlier
+        // clamp. Canonicalize on load so local windows, the Host directory and
+        // the next save all report the same trimmed fixed point.
+        server.display_name = canonical_standalone_display_name(&server.display_name);
+    }
     Ok(Some(config))
+}
+
+/// Whether `name` is a generation CA bundle written by [`save_standalone_ca`].
+fn is_standalone_ca_generation(name: &str) -> bool {
+    name.starts_with(STANDALONE_CA_GENERATION_PREFIX)
+        && name.ends_with(STANDALONE_CA_GENERATION_SUFFIX)
 }
 
 /// Whether the state directory already holds durable Hub state besides the
@@ -234,7 +255,10 @@ fn directory_has_existing_state(data_dir: &Path) -> bool {
     entries.filter_map(Result::ok).any(|entry| {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        name == HOST_IDENTITY || name == STANDALONE_CA_FILE || name.starts_with("relay-credential-")
+        name == HOST_IDENTITY
+            || name == STANDALONE_CA_FILE
+            || is_standalone_ca_generation(&name)
+            || name.starts_with("relay-credential-")
     })
 }
 
@@ -330,8 +354,9 @@ pub fn enrollment_client(
 /// rejects more than 64 runes) and as the `HostReady` directory name (the
 /// relay summary truncates it to 64 bytes), so the raw hostname is clamped to
 /// that same 64-byte budget at its source. Every consumer then reports the
-/// same usable value that the remote peer accepts; owner-typed names keep the
-/// larger [`DISPLAY_NAME_LIMIT`] through [`normalize_display_name`].
+/// same usable value that the remote peer accepts. Owner-typed Standalone
+/// names are validated directly against [`DISPLAY_NAME_LIMIT`] (64 UTF-8 bytes)
+/// by [`normalize_display_name`].
 fn normalize_host_name(raw: &str) -> Option<String> {
     let name = raw.trim();
     if name.is_empty() || name.chars().any(char::is_control) {
@@ -421,9 +446,9 @@ pub fn normalize_display_name(value: &str) -> Result<String, String> {
     if name.is_empty() {
         return Err("Enter a display name.".to_string());
     }
-    if name.chars().count() > DISPLAY_NAME_LIMIT {
+    if name.len() > DISPLAY_NAME_LIMIT {
         return Err(format!(
-            "The display name must be at most {DISPLAY_NAME_LIMIT} characters."
+            "The display name must be at most {DISPLAY_NAME_LIMIT} bytes."
         ));
     }
     if name.chars().any(char::is_control) {
@@ -433,6 +458,12 @@ pub fn normalize_display_name(value: &str) -> Result<String, String> {
 }
 
 /// Clamp a Host name to the enrollment/directory wire budget (64 bytes).
+///
+/// `HostReady` trims the directory name before Access stores it, so trailing
+/// whitespace left when the clamp lands on a space is trimmed here as well.
+/// The result is therefore idempotent: clamping an already-clamped value
+/// returns it unchanged, and the enrollment request, persisted profile, local
+/// projection and peer directory are byte-identical.
 pub fn enroll_display_name(name: &str) -> String {
     let mut clamped = String::new();
     for character in name.chars() {
@@ -441,7 +472,31 @@ pub fn enroll_display_name(name: &str) -> String {
         }
         clamped.push(character);
     }
+    let trimmed = clamped.trim_end().len();
+    clamped.truncate(trimmed);
     clamped
+}
+
+/// Canonical display name of a Standalone Host: trimmed, whitespace-collapsed,
+/// free of control characters, and validated against the 64-byte UTF-8 wire
+/// budget ([`DISPLAY_NAME_LIMIT`]).
+///
+/// Owner input exceeding 64 UTF-8 bytes is rejected rather than silently
+/// truncated, so the Settings UI, persisted profile, enrollment request and
+/// `HostReady` directory always agree. Legacy over-budget profiles on disk are
+/// handled on load by [`canonical_standalone_display_name`].
+pub fn normalize_standalone_display_name(value: &str) -> Result<String, String> {
+    normalize_display_name(value)
+}
+
+/// Best-effort canonical form for projections and load-time migration.
+///
+/// Valid owner input is normalized and clamped exactly like an enrollment or
+/// rename. An already-persisted invalid value is at least clamped and
+/// boundary-trimmed so no projection can exceed the wire budget; this never
+/// fails.
+pub fn canonical_standalone_display_name(value: &str) -> String {
+    normalize_standalone_display_name(value).unwrap_or_else(|_| enroll_display_name(value))
 }
 
 /// Validate one CA PEM bundle before it is written to disk.
@@ -464,10 +519,29 @@ pub fn validate_ca_pem(value: &str) -> Result<(), String> {
 }
 
 /// Persist the validated CA bundle into the owner-only state directory.
+///
+/// Every save writes a fresh generation file (`standalone-ca-<id>.pem`) instead
+/// of overwriting the legacy fixed [`STANDALONE_CA_FILE`]. The file is fully
+/// written and synced before `service.json` starts naming it, so a rebind whose
+/// profile commit fails can clean up its staged bundle without ever touching
+/// the trust anchor of the profile that remains active.
 pub fn save_standalone_ca(data_dir: &Path, value: &str) -> Result<PathBuf, String> {
     validate_ca_pem(value)?;
-    let path = data_dir.join(STANDALONE_CA_FILE);
-    write_private_atomic(&path, value.as_bytes())?;
+    use rand::RngCore;
+    let mut nonce = [0u8; 8];
+    rand::rng().fill_bytes(&mut nonce);
+    let path = data_dir.join(format!(
+        "{STANDALONE_CA_GENERATION_PREFIX}{}{STANDALONE_CA_GENERATION_SUFFIX}",
+        hex::encode(nonce)
+    ));
+    if let Err(error) = write_private_atomic(&path, value.as_bytes()) {
+        // A post-rename parent-directory flush failure leaves the new
+        // generation file in place even though the save reports an error.
+        // `path` is a fresh random name no profile references yet, so remove
+        // it instead of orphaning an unreferenced trust bundle.
+        let _ = std::fs::remove_file(&path);
+        return Err(error);
+    }
     Ok(path)
 }
 
@@ -534,6 +608,16 @@ pub struct ServiceRuntime {
     pub configured: ServiceConfig,
     pub account: Option<crate::auth::Account>,
     pub enrolled: bool,
+    /// Durable configuration or startup damage (for example a corrupt or
+    /// missing `service.json`, an unusable state directory, or a relay profile
+    /// that cannot be composed at startup). It stays reported until the
+    /// configuration is validly saved or otherwise repaired; a successful
+    /// Cloud sync must never clear it.
+    pub config_error: Option<String>,
+    /// Transient operational failure from the latest Cloud sync or relay
+    /// operation (network outage, Keychain save refusal, enrollment failure,
+    /// reconnect error). Any successful authenticated refresh, save or
+    /// reconfigure is recovery and clears it.
     pub error: Option<String>,
 }
 
@@ -556,21 +640,21 @@ impl ServiceRuntime {
             legacy_standalone_relay: self.configured.legacy_standalone_relay().is_some(),
             standalone: standalone.map(|server| StandaloneServerInfo {
                 access_origin: server.access_origin.clone(),
-                display_name: server.display_name.clone(),
+                display_name: canonical_standalone_display_name(&server.display_name),
                 host_id: server.host_id.clone(),
                 authority_id: (!server.authority_id.is_empty())
                     .then(|| server.authority_id.clone()),
                 ca_configured: server.ca_configured(),
             }),
             host_name: standalone
-                .map(|server| server.display_name.clone())
+                .map(|server| canonical_standalone_display_name(&server.display_name))
                 .or_else(|| self.host_name.clone()),
             host_id: standalone.map(|server| server.host_id.clone()).or_else(|| {
                 (!self.installation_id.is_empty()).then(|| self.installation_id.clone())
             }),
             fingerprint: self.fingerprint.clone(),
             enrolled: self.enrolled,
-            error: self.error.clone(),
+            error: self.config_error.clone().or_else(|| self.error.clone()),
         }
     }
 }
@@ -718,17 +802,22 @@ fn sync_directory_handle(_directory: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Test seam: one entry per directory whose post-rename directory flush is
+/// currently forced to fail. Tracking a set (rather than a single slot) keeps
+/// parallel seam users independent: creating a second guard cannot overwrite
+/// another test's forced directory, and each guard's `Drop` removes only its
+/// own entry whether it leaves scope normally, early, or through a panic.
 #[cfg(test)]
-static FORCED_DIRECTORY_SYNC_FAILURE: std::sync::Mutex<Option<std::path::PathBuf>> =
-    std::sync::Mutex::new(None);
+static FORCED_DIRECTORY_SYNC_FAILURE: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
 fn directory_sync_failure_is_forced(directory: &Path) -> bool {
     FORCED_DIRECTORY_SYNC_FAILURE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_deref()
-        == Some(directory)
+        .iter()
+        .any(|forced| forced.as_path() == directory)
 }
 
 /// Test seam: force the post-rename directory flush to fail for one directory
@@ -739,9 +828,10 @@ struct ForcedDirectorySyncFailure(std::path::PathBuf);
 #[cfg(test)]
 impl ForcedDirectorySyncFailure {
     fn new(directory: &Path) -> Self {
-        *FORCED_DIRECTORY_SYNC_FAILURE
+        FORCED_DIRECTORY_SYNC_FAILURE
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(directory.to_path_buf());
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(directory.to_path_buf());
         Self(directory.to_path_buf())
     }
 }
@@ -752,8 +842,10 @@ impl Drop for ForcedDirectorySyncFailure {
         let mut forced = FORCED_DIRECTORY_SYNC_FAILURE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if forced.as_deref() == Some(self.0.as_path()) {
-            *forced = None;
+        // Remove one matching entry so nested guards for the same directory
+        // behave like a reference count; `Drop` also runs during panic unwind.
+        if let Some(position) = forced.iter().position(|entry| entry == &self.0) {
+            forced.swap_remove(position);
         }
     }
 }
@@ -1057,6 +1149,7 @@ OVHgG+hy6do2uQOy09l48IkmNlv6q9DNXDCkwYx9pPJmuAI3P9Mh7I5c0z4=
             },
             account: Some(crate::auth::test_account("owner@example.test")),
             enrolled: true,
+            config_error: None,
             error: Some("reconnecting".to_string()),
         };
         let settings = runtime.settings();
@@ -1294,7 +1387,7 @@ OVHgG+hy6do2uQOy09l48IkmNlv6q9DNXDCkwYx9pPJmuAI3P9Mh7I5c0z4=
         );
         assert_eq!(
             normalize_display_name(&"a".repeat(DISPLAY_NAME_LIMIT + 1)).unwrap_err(),
-            format!("The display name must be at most {DISPLAY_NAME_LIMIT} characters.")
+            format!("The display name must be at most {DISPLAY_NAME_LIMIT} bytes.")
         );
         assert!(normalize_display_name("bad\u{0007}name").is_err());
         assert_eq!(enroll_display_name("Lab Mac"), "Lab Mac");
@@ -1303,16 +1396,115 @@ OVHgG+hy6do2uQOy09l48IkmNlv6q9DNXDCkwYx9pPJmuAI3P9Mh7I5c0z4=
         let clamped = enroll_display_name(&wide);
         assert!(clamped.len() <= ENROLL_DISPLAY_NAME_LIMIT);
         assert!(wide.starts_with(&clamped));
+        // Owner input is validated directly against the 64-byte wire budget
+        // without silent truncation.
+        assert_eq!(
+            normalize_standalone_display_name("  Lab   Mac ").unwrap(),
+            "Lab Mac"
+        );
+        let long = "界".repeat(30);
+        assert_eq!(long.len(), 90);
+        assert_eq!(
+            normalize_display_name(&long).unwrap_err(),
+            format!("The display name must be at most {DISPLAY_NAME_LIMIT} bytes.")
+        );
+        assert_eq!(
+            normalize_standalone_display_name(&long).unwrap_err(),
+            format!("The display name must be at most {DISPLAY_NAME_LIMIT} bytes.")
+        );
+        let canonical = canonical_standalone_display_name(&long);
+        assert_eq!(canonical, enroll_display_name(&long));
+        assert_eq!(canonical.len(), 63);
+        assert!(canonical.len() <= ENROLL_DISPLAY_NAME_LIMIT);
+        assert_eq!(
+            normalize_standalone_display_name("   ").unwrap_err(),
+            "Enter a display name."
+        );
         assert_eq!(os_family(), os_family());
         assert!(!os_family().is_empty());
+    }
+
+    /// When the 64-byte clamp for OS hostnames or legacy persisted profiles
+    /// lands on an ASCII space, the clamped name must trim it once so repeated
+    /// canonicalization is idempotent and byte-identical to `HostReady`.
+    #[test]
+    fn standalone_boundary_space_canonical_name_is_idempotent() {
+        let boundary = format!("{} b", "a".repeat(63));
+        assert_eq!(boundary.len(), 65);
+        assert!(normalize_display_name(&boundary).is_err());
+        let expected = "a".repeat(63);
+        assert_eq!(
+            enroll_display_name(&boundary),
+            expected,
+            "the trailing space at byte 64 must be trimmed like HostReady trims the directory"
+        );
+        let canonical = canonical_standalone_display_name(&boundary);
+        assert_eq!(canonical, expected);
+        assert_eq!(canonical.len(), 63);
+        assert_eq!(canonical, canonical.trim());
+        assert_eq!(enroll_display_name(&canonical), canonical);
+        assert_eq!(
+            normalize_standalone_display_name(&canonical).unwrap(),
+            canonical,
+            "canonicalizing an already-canonical name must be a fixed point"
+        );
+
+        // The same boundary behind a multi-byte prefix: 21 × 界 = 63 bytes,
+        // then a space at byte 64 and `b` at byte 65.
+        let wide_boundary = format!("{} b", "界".repeat(21));
+        assert_eq!(wide_boundary.len(), 65);
+        let wide_expected = "界".repeat(21);
+        assert_eq!(
+            canonical_standalone_display_name(&wide_boundary),
+            wide_expected
+        );
+        assert_eq!(
+            normalize_standalone_display_name(&wide_expected).unwrap(),
+            wide_expected
+        );
+
+        // Short names, unicode and emoji behaviour is enforced in UTF-8 bytes.
+        assert_eq!(
+            normalize_standalone_display_name("  Lab   Mac ").unwrap(),
+            "Lab Mac"
+        );
+        assert_eq!(
+            normalize_standalone_display_name(&"界".repeat(21)).unwrap(),
+            "界".repeat(21)
+        );
+        assert!(normalize_standalone_display_name(&"界".repeat(22)).is_err());
+        assert_eq!(
+            normalize_standalone_display_name(&"😀".repeat(16)).unwrap(),
+            "😀".repeat(16)
+        );
+        assert!(normalize_standalone_display_name(&"😀".repeat(17)).is_err());
+        assert_eq!(
+            normalize_standalone_display_name("   ").unwrap_err(),
+            "Enter a display name."
+        );
+        assert_eq!(
+            normalize_standalone_display_name("bad\u{0007}name").unwrap_err(),
+            "The display name contains unsupported characters."
+        );
     }
 
     #[test]
     fn ca_bundles_are_validated_persisted_and_private() {
         let dir = tempfile::tempdir().unwrap();
         let path = save_standalone_ca(dir.path(), TEST_CA_PEM).unwrap();
-        assert_eq!(path, dir.path().join(STANDALONE_CA_FILE));
+        assert!(path.starts_with(dir.path()));
+        assert_ne!(
+            path,
+            dir.path().join(STANDALONE_CA_FILE),
+            "a new CA bundle must use its own generation file, not the legacy fixed name"
+        );
+        assert!(is_standalone_ca_generation(
+            path.file_name().unwrap().to_str().unwrap()
+        ));
         assert_eq!(std::fs::read(&path).unwrap(), TEST_CA_PEM.as_bytes());
+        let second = save_standalone_ca(dir.path(), TEST_CA_PEM).unwrap();
+        assert_ne!(second, path, "each save gets a distinct generation file");
+        assert_eq!(std::fs::read(&second).unwrap(), TEST_CA_PEM.as_bytes());
         assert!(validate_ca_pem(TEST_CA_PEM).is_ok());
         for (value, expected) in [
             ("   ", "The CA certificate is empty."),
@@ -1360,9 +1552,33 @@ OVHgG+hy6do2uQOy09l48IkmNlv6q9DNXDCkwYx9pPJmuAI3P9Mh7I5c0z4=
             "Could not read the configured self-hosted CA."
         );
         // An unreadable destination reports a display-safe error.
-        let blocked = tempfile::tempdir().unwrap();
-        std::fs::create_dir(blocked.path().join(STANDALONE_CA_FILE)).unwrap();
+        let blocked = tempfile::NamedTempFile::new().unwrap();
         assert!(save_standalone_ca(blocked.path(), TEST_CA_PEM).is_err());
+    }
+
+    /// a post-rename directory-flush failure reports a typed
+    /// save error but leaves the just-renamed generation file in place; the
+    /// failed save must remove that unreferenced bundle rather than orphaning it.
+    #[test]
+    fn standalone_ca_commit_failed_generation_flush_leaves_no_orphan() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let _forced = ForcedDirectorySyncFailure::new(dir.path());
+            let error = save_standalone_ca(dir.path(), TEST_CA_PEM).unwrap_err();
+            assert!(error.contains("could not be stored"), "{error}");
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "a failed generation CA save must remove the renamed bundle: {leftovers:?}"
+        );
+        // Once the directory flush can succeed, the same save works normally.
+        let path = save_standalone_ca(dir.path(), TEST_CA_PEM).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), TEST_CA_PEM.as_bytes());
     }
 
     #[test]
@@ -1410,6 +1626,26 @@ OVHgG+hy6do2uQOy09l48IkmNlv6q9DNXDCkwYx9pPJmuAI3P9Mh7I5c0z4=
             "{error}"
         );
 
+        // A generation CA bundle staged before a profile commit is durable
+        // state too, and the legacy fixed bundle name stays recognised.
+        let generation_only = tempfile::tempdir().unwrap();
+        let generation = save_standalone_ca(generation_only.path(), TEST_CA_PEM).unwrap();
+        assert!(is_standalone_ca_generation(
+            generation.file_name().unwrap().to_str().unwrap()
+        ));
+        let error = load_config(generation_only.path()).unwrap_err();
+        assert!(
+            error.contains("missing although this Hub has existing state"),
+            "{error}"
+        );
+        let legacy_ca = tempfile::tempdir().unwrap();
+        std::fs::write(legacy_ca.path().join(STANDALONE_CA_FILE), TEST_CA_PEM).unwrap();
+        let error = load_config(legacy_ca.path()).unwrap_err();
+        assert!(
+            error.contains("missing although this Hub has existing state"),
+            "{error}"
+        );
+
         let fresh = tempfile::tempdir().unwrap();
         assert_eq!(load_config(fresh.path()).unwrap(), None);
     }
@@ -1448,6 +1684,37 @@ OVHgG+hy6do2uQOy09l48IkmNlv6q9DNXDCkwYx9pPJmuAI3P9Mh7I5c0z4=
         // Without the injected failure the same save succeeds normally.
         save_config(dir.path(), &config).unwrap();
         assert_eq!(load_config(dir.path()).unwrap(), Some(config));
+    }
+
+    /// The forced-sync seam must track every forced directory independently so
+    /// parallel tests cannot overwrite each other's injection, and each guard
+    /// must release its directory on drop (including an early or unwinding drop).
+    #[test]
+    fn forced_directory_sync_failures_are_tracked_per_directory_and_released_on_drop() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let unrelated = tempfile::tempdir().unwrap();
+        let first_guard = ForcedDirectorySyncFailure::new(first.path());
+        let second_guard = ForcedDirectorySyncFailure::new(second.path());
+        assert!(
+            directory_sync_failure_is_forced(first.path()),
+            "creating a second guard must not overwrite the first forced directory"
+        );
+        assert!(directory_sync_failure_is_forced(second.path()));
+        assert!(!directory_sync_failure_is_forced(unrelated.path()));
+
+        drop(second_guard);
+        assert!(directory_sync_failure_is_forced(first.path()));
+        assert!(!directory_sync_failure_is_forced(second.path()));
+
+        drop(first_guard);
+        assert!(!directory_sync_failure_is_forced(first.path()));
+
+        // Releasing then re-forcing the same directory works cleanly.
+        let again = ForcedDirectorySyncFailure::new(first.path());
+        assert!(directory_sync_failure_is_forced(first.path()));
+        drop(again);
+        assert!(!directory_sync_failure_is_forced(first.path()));
     }
 
     #[test]

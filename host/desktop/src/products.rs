@@ -128,6 +128,17 @@ impl ProductExtension for DshProduct {
                 can_toggle: true,
                 detail: Some("Set up @whalerein/dsh-app-server for this profile."),
             },
+            // A live DSH process denied by the adapter engine is not an
+            // unsupported installation: it is a running profile whose health
+            // enrichment reports the exact state (`conflict`, `restart`,
+            // `update`, or `unhealthy`) and its detail. Keep the fallback
+            // neutral instead of claiming DSH cannot run here.
+            InstallState::Unsupported if live => SourceState {
+                status: SourceStatus::Unsupported,
+                remote_enabled: false,
+                can_toggle: false,
+                detail: None,
+            },
             InstallState::Unsupported => {
                 unsupported_state("This DSH installation is not supported.")
             }
@@ -259,6 +270,15 @@ impl ProductExtension for OpencodeProduct {
                 remote_enabled: false,
                 can_toggle: true,
                 detail: Some("Set up @whalerein/opencode-app-server for OpenCode."),
+            },
+            // Same rule as DSH: a live OpenCode process fenced because it
+            // still runs a stale plugin is described by its App Server health
+            // (`restart`/`unhealthy`), not as an unsupported installation.
+            InstallState::Unsupported if live => SourceState {
+                status: SourceStatus::Unsupported,
+                remote_enabled: false,
+                can_toggle: false,
+                detail: None,
             },
             InstallState::Unsupported => {
                 unsupported_state("This OpenCode installation is not supported.")
@@ -1002,6 +1022,267 @@ mod default_extension_tests {
                 live: true,
             },
         }
+    }
+
+    /// Minimal v1 DSH App Server peer for the source-view projection test.
+    #[cfg(unix)]
+    struct FakeDesktopDshPeer {
+        base: tempfile::TempDir,
+        home: std::path::PathBuf,
+        profile: std::path::PathBuf,
+        run: std::path::PathBuf,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    #[cfg(unix)]
+    impl Drop for FakeDesktopDshPeer {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    #[cfg(unix)]
+    async fn start_desktop_dsh_peer(server_version: &str) -> FakeDesktopDshPeer {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        const PROFILE_ID: &str = "11111111111111111111111111111111";
+        const INCARNATION: &str = "22222222222222222222222222222222";
+
+        let base = tempfile::Builder::new()
+            .prefix("wr-dsh-ui-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let home = base.path().join("home");
+        let profile = home.join("profiles").join("work");
+        std::fs::create_dir_all(&profile).unwrap();
+        let home = home.canonicalize().unwrap();
+        let profile = profile.canonicalize().unwrap();
+        let run = base.path().join("run");
+        std::fs::create_dir(&run).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = run.join("s.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let hello = serde_json::json!({
+            "protocol_version": 1,
+            "server_version": server_version,
+            "product": "dsh",
+            "display_name": "DSH",
+            "projection": "whalerein/app-server/v1",
+            "profile": "work",
+            "profile_id": PROFILE_ID,
+            "profile_dir": profile,
+            "home_dir": home,
+            "incarnation_id": INCARNATION,
+            "product_version": "0.3.0",
+            "capabilities": [
+                "session.list", "session.state", "session.send", "queue.read",
+                "queue.update", "session.create"
+            ],
+            "features": {
+                "live_text": false, "live_reasoning": false, "tool_activity": false,
+                "conversation_notices": false, "attachments": false
+            }
+        });
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let hello = hello.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = tokio::io::split(socket);
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let request: serde_json::Value = match serde_json::from_str(&line) {
+                            Ok(value) => value,
+                            Err(_) => break,
+                        };
+                        let method = request["method"].as_str().unwrap_or_default();
+                        let result = match method {
+                            "initialize" => hello.clone(),
+                            "ping" => {
+                                serde_json::json!({"ok": true, "incarnation_id": INCARNATION})
+                            }
+                            "session.list" => serde_json::json!({"items": [], "complete": true}),
+                            "session.state" => serde_json::json!({
+                                "state": {"active": true, "running": false, "phase": "idle"}
+                            }),
+                            _ => serde_json::json!({"ok": true}),
+                        };
+                        let frame = serde_json::json!({
+                            "jsonrpc": "2.0", "id": request["id"], "result": result
+                        });
+                        if writer
+                            .write_all(format!("{frame}\n").as_bytes())
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        FakeDesktopDshPeer {
+            base,
+            home,
+            profile,
+            run,
+            server,
+        }
+    }
+
+    /// Project desktop control rows exactly like `source_views_from_discovery`
+    /// does: build views from `Hub::discover()` output, then enrich each
+    /// product batch with its App Server health.
+    #[cfg(unix)]
+    async fn project_desktop_rows(
+        hub: &whalerein_hub::Hub,
+        products: &ProductRegistry,
+    ) -> Vec<SourceView> {
+        use whalerein_hub::DiscoveredSource;
+
+        let discovered: Vec<DiscoveredSource> = hub.discover().await.unwrap();
+        let mut rows = crate::commands::build_views_with(products, &discovered, &[], |_| None);
+        let mut batches: std::collections::BTreeMap<
+            &str,
+            Vec<(&DiscoveredSource, &mut SourceView)>,
+        > = std::collections::BTreeMap::new();
+        for row in &mut rows {
+            if let Some(source) = discovered
+                .iter()
+                .find(|source| products.owner_row_id(source) == row.id)
+            {
+                batches
+                    .entry(source.product_key.as_str())
+                    .or_default()
+                    .push((source, row));
+            }
+        }
+        for (product, mut batch) in batches {
+            if let Some(extension) = products.get(product) {
+                extension.enrich_rows(&mut batch).await;
+            }
+        }
+        rows
+    }
+
+    /// The desktop Settings rows consume only `Hub::discover()` + enrichment.
+    /// A live DSH process in `Conflict` (repairable) or post-repair `Restart`
+    /// must produce a row whose `app_server` carries that state and Repair
+    /// action, without claiming the live installation is unsupported.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn source_view_projects_live_dsh_conflict_and_restart_health() {
+        use sha2::{Digest, Sha256};
+        use whalerein_hub::{AuthorityId, Hub, HubConfig, ServiceMode};
+        use whalerein_hub_app_server::AppServerState;
+
+        const INCARNATION: &str = "22222222222222222222222222222222";
+
+        // The adapter is pinned to this temporary DSH home, so ambient DSH
+        // state on the developer machine cannot leak into the projection.
+        let peer = start_desktop_dsh_peer("0.1.0").await;
+        let profile_dir = peer.profile.clone();
+        let manifest_dir = profile_dir
+            .join("node_modules")
+            .join("@whalerein/dsh-app-server");
+        std::fs::create_dir_all(&manifest_dir).unwrap();
+        std::fs::write(
+            manifest_dir.join("package.json"),
+            r#"{"name":"@whalerein/dsh-app-server","version":"0.1.0","dshAppServerProtocol":1}"#,
+        )
+        .unwrap();
+        let legacy = profile_dir
+            .join("node_modules")
+            .join("@whalerein/hub-dsh-bridge");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(
+            legacy.join("package.json"),
+            r#"{"name":"@whalerein/hub-dsh-bridge"}"#,
+        )
+        .unwrap();
+
+        let cache = peer.base.path().join("cache");
+        let mut config = whalerein_hub_dsh::DshConfig::new(peer.base.path().join("bundle"))
+            .with_dsh_home(&peer.home);
+        config.bundle_cache = Some(cache.clone());
+        let adapter = Arc::new(
+            whalerein_hub_dsh::DshAdapter::with_runtime(config, Some(peer.run.clone())).unwrap(),
+        );
+        let state = tempfile::tempdir().unwrap();
+        let hub = Hub::open(HubConfig::new(state.path())).unwrap();
+        hub.set_authority(
+            AuthorityId::parse("cloud:acct:ws").unwrap(),
+            ServiceMode::Cloud,
+        )
+        .unwrap();
+        hub.register_adapter(adapter.clone()).unwrap();
+        let products = ProductRegistry::new();
+        products.set_dsh(Some(adapter.clone()));
+
+        // Live dual-plugin conflict: row visible with Conflict health/Repair.
+        let rows = project_desktop_rows(&hub, &products).await;
+        assert_eq!(
+            rows.len(),
+            1,
+            "live conflict row must reach Settings: {rows:?}"
+        );
+        let row = &rows[0];
+        assert_eq!(row.product, "dsh");
+        assert_eq!(row.agent_id, None);
+        let health = row
+            .app_server
+            .as_ref()
+            .expect("App Server health enrichment");
+        assert_eq!(health.state, AppServerState::Conflict, "{health:?}");
+        assert!(
+            health.repairable,
+            "Conflict must stay repairable: {health:?}"
+        );
+        assert!(
+            health
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("Both DSH plugins")),
+            "{health:?}"
+        );
+        assert_eq!(
+            row.detail, None,
+            "a live conflict row must not claim the installation is unsupported: {row:?}"
+        );
+        assert!(!row.can_toggle);
+        for row in &rows {
+            assert!(!row.status.eq("unsupported") || row.app_server.is_some());
+        }
+
+        // Post-repair: legacy package removed, old incarnation fenced.
+        std::fs::remove_dir_all(&legacy).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        let digest = Sha256::digest(profile_dir.as_os_str().as_encoded_bytes());
+        let marker = cache.join(format!("restart-{}", hex::encode(digest)));
+        std::fs::write(&marker, INCARNATION).unwrap();
+        let rows = project_desktop_rows(&hub, &products).await;
+        assert_eq!(
+            rows.len(),
+            1,
+            "live restart row must reach Settings: {rows:?}"
+        );
+        let row = &rows[0];
+        let health = row
+            .app_server
+            .as_ref()
+            .expect("App Server health enrichment");
+        assert_eq!(health.state, AppServerState::Restart, "{health:?}");
+        assert!(!health.repairable);
+        assert_eq!(
+            row.detail, None,
+            "a live post-repair Restart row must not claim the installation is unsupported: {row:?}"
+        );
+        assert_eq!(row.status, "unsupported");
     }
 
     #[tokio::test]

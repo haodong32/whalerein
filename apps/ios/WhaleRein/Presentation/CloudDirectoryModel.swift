@@ -57,6 +57,9 @@ final class CloudDirectoryModel {
     /// Presentation-only fence for device-list reads: a slower pre-revoke list
     /// must not replace the post-revoke one.
     private var devicesFence: UInt64 = 0
+    /// Presentation-only fence for directory reads: a slower older read must
+    /// not clear a newer read's failure, stop its spinner, or land again.
+    private var directoryFence: UInt64 = 0
 
     /// Bind the parent after both objects exist.
     func attach(owner: CloudSignInModel) {
@@ -75,8 +78,16 @@ final class CloudDirectoryModel {
         return owner.projection.directoryFresh ? .empty : .loading
     }
 
+    /// The directory banner reads the local dispatch error, or Core's retained
+    /// directory-scoped failure when rows are still visible but stale. That
+    /// keeps the banner and the paired-root switcher feedback on one failure.
     var errorKey: L10nKey? {
-        owner?.errorCode.map { $0.errorKey }
+        guard let owner else { return nil }
+        if let errorCode = owner.errorCode { return errorCode.errorKey }
+        // With no retained rows the unavailable surface already renders Core's
+        // failure; the banner is only for stale rows that stay actionable-less.
+        guard !owner.projection.directory.isEmpty else { return nil }
+        return owner.coreFailure(for: .directory)?.errorKey
     }
 
     /// Core decides whether the visible rows may be acted on.
@@ -158,17 +169,23 @@ final class CloudDirectoryModel {
     /// (`applyShellDirectory`) never routes on its own.
     func loadDirectory(allowAutoRoute: Bool = false) async {
         guard let owner, !owner.isSigningOut, owner.projection.phase == .signedIn else { return }
+        directoryFence &+= 1
+        let fence = directoryFence
         isRefreshing = true
-        defer { isRefreshing = false }
         do {
             try await owner.bridge.cloudHosts()
-            guard owner.stillCurrent() else { return }
+            // A newer read owns the spinner, error and landing decision. Core
+            // already drops a superseded commit; never let the older call's
+            // success clear the newer outcome or land a second time.
+            guard owner.stillCurrent(), directoryFence == fence else { return }
+            isRefreshing = false
             if owner.reconcileAccountReset() { return }
             owner.errorCode = nil
             guard allowAutoRoute, owner.projection.phase == .signedIn else { return }
             await land()
         } catch {
-            guard owner.stillCurrent() else { return }
+            guard owner.stillCurrent(), directoryFence == fence else { return }
+            isRefreshing = false
             if owner.reconcileAccountReset() { return }
             guard owner.projection.phase == .signedIn else { return }
             let code = CloudSignInModel.code(for: error)

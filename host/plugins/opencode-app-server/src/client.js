@@ -9,7 +9,11 @@
 
 import { ERROR, rpcError } from '@whalerein/app-server-kit'
 
-const MAX_SESSION_PAGES = 20
+// Hard safety bound for a single native `session.list` crawl. Ordinary
+// inventories may legitimately span more than a handful of pages; hitting the
+// bound is reported as an incomplete inventory instead of silently claiming
+// that the collected rows are the whole workspace.
+const MAX_SESSION_PAGES = 200
 
 const STATUS_MESSAGES = Object.freeze({
   [ERROR.NOT_FOUND]: 'not_found',
@@ -61,6 +65,12 @@ function unwrapData(payload) {
   return []
 }
 
+function unwrapListStrict(payload) {
+  if (Array.isArray(payload)) return payload
+  if (payload && typeof payload === 'object' && Array.isArray(payload.data)) return payload.data
+  return null
+}
+
 function unwrapObject(payload) {
   if (payload && typeof payload === 'object' && Object.hasOwn(payload, 'data') && payload.data && typeof payload.data === 'object') {
     return payload.data
@@ -88,27 +98,41 @@ export function createClient(ctx, directory) {
     return value
   }
 
-  async function sessionList() {
+  /**
+   * Crawl native `session.list` pages.
+   *
+   * Returns `{ items, complete }`; `complete` is false only when the safety
+   * page bound stopped the crawl while native pages still remained.
+   */
+  async function sessionListInventory() {
     const fn = requireMethod(ctx.session?.list, 'session.list')
     const items = []
     let cursor
     for (let page = 0; page < MAX_SESSION_PAGES; page += 1) {
       const payload = await call(() => fn.call(ctx.session, cursor ? { cursor } : undefined))
-      if (Array.isArray(payload)) return payload
+      if (Array.isArray(payload)) return { items: [...items, ...payload], complete: true }
       const data = Array.isArray(payload?.data) ? payload.data : []
       items.push(...data)
       const next = typeof payload?.cursor?.next === 'string' && payload.cursor.next.length > 0
         ? payload.cursor.next
         : undefined
-      if (!next || next === cursor) break
+      if (!next) return { items, complete: true }
+      // A repeated cursor cannot be advanced, so the crawl stopped before the
+      // native inventory was exhausted.
+      if (next === cursor) return { items, complete: false }
       cursor = next
     }
-    return items
+    return { items, complete: false }
+  }
+
+  async function sessionList() {
+    return (await sessionListInventory()).items
   }
 
   return {
     directory,
     sessionList,
+    sessionListInventory,
     sessionGet: sessionId => call(async () => unwrapObject(
       await requireMethod(ctx.session?.get, 'session.get').call(ctx.session, { sessionID: sessionId }),
     )),
@@ -127,15 +151,23 @@ export function createClient(ctx, directory) {
       .call(ctx.session, { sessionID: sessionId, model })),
     sessionSwitchAgent: (sessionId, agent) => call(() => requireMethod(ctx.session?.switchAgent, 'session.switchAgent')
       .call(ctx.session, { sessionID: sessionId, agent })),
-    permissionList: sessionId => call(async () => unwrapData(
-      await requireMethod(ctx.permission?.list, 'permission.list').call(ctx.permission, { sessionID: sessionId }),
-    )),
+    permissionList: sessionId => call(async () => {
+      const payload = await requireMethod(ctx.permission?.list, 'permission.list').call(ctx.permission, { sessionID: sessionId })
+      const list = unwrapListStrict(payload)
+      // A malformed snapshot is a failed read, not an authoritative empty list:
+      // callers use it to retire held approvals.
+      if (list === null) throw new Error('Malformed permission.list response')
+      return list
+    }),
     permissionReply: (sessionId, requestId, decision) => call(() => requireMethod(ctx.permission?.reply, 'permission.reply')
       .call(ctx.permission, { sessionID: sessionId, requestID: requestId, decision })),
     formList: sessionId => call(async () => {
       const formApi = ctx.session?.form ?? ctx.form
       if (typeof formApi?.list !== 'function') return []
-      return unwrapData(await formApi.list({ sessionID: sessionId }))
+      const list = unwrapListStrict(await formApi.list({ sessionID: sessionId }))
+      // A malformed snapshot must not retire open forms during hydration.
+      if (list === null) throw new Error('Malformed session.form.list response')
+      return list
     }),
     formReply: (sessionId, formId, answer) => call(() => {
       const formApi = ctx.session?.form ?? ctx.form

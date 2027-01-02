@@ -72,16 +72,32 @@ export function createApprovals({ client, arbiter, now = Date.now } = {}) {
       entry.resolveLocal?.('cancelled')
       return null
     }
-    void pending.then(outcome => settle(approval.approval_id, outcome)).catch(() => {
+    entry.settled = pending.then(outcome => settle(approval.approval_id, outcome)).catch(() => {
       held.delete(approval.approval_id)
     })
     return approval
   }
 
-  /** Seed any already-pending permissions for a session from `permission.list`. */
+  /**
+   * Reconcile a session's held approvals with the native `permission.list`
+   * snapshot: add permissions discovered natively and retire held entries the
+   * native list no longer contains (resolved by another native UI or before
+   * the event stream was attached).
+   *
+   * Only entries held before the native read is issued are eligible for
+   * retirement. A `permission.asked` event that arrives while the list call is
+   * in flight is not part of the snapshot and must survive; a failed or
+   * malformed native read never retires anything.
+   */
   async function hydrate(sessionId) {
     if (typeof client.permissionList !== 'function' || typeof sessionId !== 'string' || sessionId.length === 0) {
       return 0
+    }
+    const before = new Map()
+    for (const [nativeId, entry] of held) {
+      if (entry.sessionId === sessionId && entry.locallyAnswered !== true && entry.remoteWon !== true) {
+        before.set(nativeId, entry)
+      }
     }
     let items
     try {
@@ -91,9 +107,28 @@ export function createApprovals({ client, arbiter, now = Date.now } = {}) {
     }
     if (!Array.isArray(items)) return 0
     let added = 0
+    const activeIds = new Set()
     for (const item of items) {
+      const approvalId = typeof item?.id === 'string' && item.id.length > 0 ? item.id : undefined
+      if (approvalId) activeIds.add(approvalId)
       if (asked(item)) added += 1
     }
+    const retired = []
+    for (const [nativeId, snapshotEntry] of before) {
+      if (activeIds.has(nativeId)) continue
+      // The entry must still be the exact one observed before the await: an
+      // entry replaced or retired concurrently already has newer state.
+      if (held.get(nativeId) !== snapshotEntry) continue
+      if (snapshotEntry.locallyAnswered === true || snapshotEntry.remoteWon === true) continue
+      // Resolve the arbiter locally as a cancellation; the permission is gone
+      // natively, so no `permission.reply` is posted.
+      snapshotEntry.locallyAnswered = true
+      snapshotEntry.resolveLocal?.('cancelled')
+      if (snapshotEntry.settled) retired.push(snapshotEntry.settled)
+    }
+    // Wait until the arbiter has actually released retired entries so callers
+    // observe a consistent pending inventory as soon as hydrate resolves.
+    if (retired.length > 0) await Promise.allSettled(retired)
     return added
   }
 
@@ -127,6 +162,13 @@ export function createApprovals({ client, arbiter, now = Date.now } = {}) {
     return arbiter.hasPending(sessionId)
   }
 
+  /** Session IDs that currently have a held approval (for gap reconciliation). */
+  function pendingSessions() {
+    const sessions = new Set()
+    for (const entry of held.values()) sessions.add(entry.sessionId)
+    return sessions
+  }
+
   function close() {
     for (const entry of held.values()) entry.resolveLocal?.('cancelled')
     held.clear()
@@ -153,6 +195,7 @@ export function createApprovals({ client, arbiter, now = Date.now } = {}) {
     replied,
     closeSession,
     hasPending,
+    pendingSessions,
     decide,
     close,
     methods,

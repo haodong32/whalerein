@@ -89,8 +89,24 @@ test('bounds image reads, file handles and lifetime even across clients', async 
   const { handle } = await methods['attachment.open'](open(image), b)
   assert.equal((await methods['attachment.pull']({ handle, offset: 0, max_bytes: BYTES.length }, b)).length, 4 * MB)
   await assert.rejects(methods['attachment.pull']({ handle, offset: -1 }, b), { code: ERROR.INVALID_PARAMS })
-  for (let count = 0; count < 3; count++) await methods['attachment.open'](open(file), b)
+  for (let count = 0; count < 15; count++) await methods['attachment.open'](open(file), b)
   await assert.rejects(methods['attachment.open'](open(file), b), { code: ERROR.LIMIT_EXCEEDED })
+  // Finishing an open handle makes it eligible for eviction so a busy Host can
+  // open another attachment without waiting for TTL expiry.
+  const finished = await methods['attachment.open'](open(file), a)
+  let off = 0
+  while (off < BYTES.length) {
+    const chunk = await methods['attachment.pull']({ handle: finished.handle, offset: off, max_bytes: 4 * MB }, a)
+    off += chunk.length
+    if (chunk.final) break
+  }
+  for (let count = 0; count < 15; count++) await methods['attachment.open'](open(file), a)
+  const replacement = await methods['attachment.open'](open(file), a)
+  assert.ok(replacement.handle)
+  await assert.rejects(methods['attachment.pull']({ handle: finished.handle, offset: 0 }, a), {
+    code: ERROR.NOT_FOUND,
+  })
+  for (const cleanup of a.cleanups) await cleanup()
   await delay(115)
   await assert.rejects(methods['attachment.pull']({ handle, offset: 0 }, b), { code: ERROR.NOT_FOUND })
   await assert.rejects(methods['attachment.open'](open('invalid json'), b), { code: ERROR.INVALID_PARAMS })
@@ -136,5 +152,63 @@ test('a concurrent pull cannot return an in-flight chunk beyond the requested ma
   gate.resolve()
   assert.equal((await first).length, 32)
   await second
+  await methods['attachment.close']({ handle }, client)
+})
+
+test('concurrent pulls at a different offset reject invalid params without corrupting the transfer', async () => {
+  const methods = createAttachments(service)
+  const client = consumer()
+  const { handle, size } = await methods['attachment.open'](open(image), client)
+  // Buffered/image pulls complete synchronously, so the next offset is already
+  // current while the in-flight marker stays set until the microtask settles.
+  // Pipelined pulls for that next offset must be rejected instead of receiving
+  // the chunk that just completed.
+  const first = methods['attachment.pull']({ handle, offset: 0, max_bytes: MB }, client)
+  const nextOffset = methods['attachment.pull']({ handle, offset: MB, max_bytes: MB }, client)
+  const smallerBound = methods['attachment.pull']({ handle, offset: MB, max_bytes: 4 }, client)
+  const settled = await Promise.allSettled([first, nextOffset, smallerBound])
+  assert.equal(settled[0].status, 'fulfilled')
+  assert.equal(settled[0].value.offset, 0)
+  assert.equal(settled[0].value.length, MB)
+  assert.equal(settled[1].status, 'rejected', 'a pull for the next offset must not resolve with another chunk')
+  assert.equal(settled[1].reason.code, ERROR.INVALID_PARAMS)
+  assert.equal(settled[2].status, 'rejected', 'a smaller max_bytes must not mask the offset mismatch')
+  assert.equal(settled[2].reason.code, ERROR.INVALID_PARAMS)
+  // Rejections must not close, advance or otherwise poison the transfer.
+  const next = await methods['attachment.pull']({ handle, offset: MB, max_bytes: MB }, client)
+  assert.equal(next.offset, MB)
+  assert.equal(next.length, MB)
+  assert.ok(size > 2 * MB)
+  await methods['attachment.close']({ handle }, client)
+})
+
+test('concurrent replay at the in-flight offset shares the in-flight chunk and keeps the suffix readable', async () => {
+  const gate = Promise.withResolvers()
+  const data = Buffer.alloc(96, 7)
+  const methods = createAttachments({
+    readImage: async () => ({ data }),
+    async *readFileStream() {
+      yield data.subarray(0, 8)
+      await gate.promise
+      yield data.subarray(8, 48)
+      yield data.subarray(48)
+    },
+  })
+  const client = consumer()
+  const { handle } = await methods['attachment.open'](open({ ...file, bytes: data.length }), client)
+  const first = methods['attachment.pull']({ handle, offset: 0, max_bytes: 32 }, client)
+  const replay = methods['attachment.pull']({ handle, offset: 0, max_bytes: 64 }, client)
+  const tooSmall = assert.rejects(methods['attachment.pull']({ handle, offset: 0, max_bytes: 4 }, client), {
+    code: ERROR.GUARD_MISMATCH, message: 'max_bytes is smaller than the chunk being read',
+  })
+  gate.resolve()
+  const [chunk, repeated] = await Promise.all([first, replay])
+  assert.equal(chunk.offset, 0)
+  assert.equal(chunk.length, 32)
+  assert.deepEqual(repeated, chunk)
+  await tooSmall
+  const next = await methods['attachment.pull']({ handle, offset: 32, max_bytes: 32 }, client)
+  assert.equal(next.offset, 32)
+  assert.equal(next.length, 32)
   await methods['attachment.close']({ handle }, client)
 })

@@ -406,11 +406,35 @@ pub(crate) fn mark_needs_restart(
 /// runtime snapshot.
 pub(crate) async fn source_views(state: &AppState) -> Result<Vec<SourceView>, CommandError> {
     let hub = state.hub()?;
-    let products = state.products();
     let discovered = hub.discover().await?;
     let catalog = hub.owner_catalog()?;
-    cache_sources(state, &discovered);
-    let mut rows = build_views_with(products, &discovered, &catalog, |source| {
+    source_views_from_discovery(state, &hub, &discovered, &catalog).await
+}
+
+/// `source_views` reusing an owner catalog already projected by the caller.
+///
+/// The tray projects one catalog per tick and shares it with the keep-awake
+/// contract, the owner snapshot and these control rows. Discovery still runs
+/// here; the App Server adapter reuses the handshakes from that same pass for
+/// row enrichment instead of probing every live socket again.
+pub(crate) async fn source_views_with_catalog(
+    state: &AppState,
+    catalog: &[CatalogInstance],
+) -> Result<Vec<SourceView>, CommandError> {
+    let hub = state.hub()?;
+    let discovered = hub.discover().await?;
+    source_views_from_discovery(state, &hub, &discovered, catalog).await
+}
+
+async fn source_views_from_discovery(
+    state: &AppState,
+    hub: &whalerein_hub::Hub,
+    discovered: &[whalerein_hub::DiscoveredSource],
+    catalog: &[CatalogInstance],
+) -> Result<Vec<SourceView>, CommandError> {
+    let products = state.products();
+    cache_sources(state, discovered);
+    let mut rows = build_views_with(products, discovered, catalog, |source| {
         hub.agent_for_source(source)
     });
     let mut batches = BTreeMap::<&str, Vec<_>>::new();

@@ -215,6 +215,10 @@ enum DraftPersistTarget {
     /// A `ClearDraft` that arrived after the conversation closed: clear only
     /// the text row while preserving whatever attachment metadata is on disk.
     ClearTextPreservingAttachments,
+    /// A `SaveDraft` for a session that is not open in this controller and has
+    /// no recorded document to build on: replace only the persisted text while
+    /// preserving the attachment metadata already stored on disk.
+    TextPreservingAttachments(String),
 }
 
 /// Latest draft write intent for one session.
@@ -1851,6 +1855,12 @@ impl AppController {
                 let (session, generation) = self.session_scope()?;
                 self.shared
                     .update_conversation(generation, &session, |conv| {
+                        // Dismiss is a newer composer intent than any in-flight
+                        // `@` probe for this popup; its late answer must not
+                        // recreate the popup.
+                        self.shared
+                            .composer_input_seq
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         conv.dismiss_completion();
                     });
                 Ok(())

@@ -96,12 +96,34 @@ interface HubMockControl {
   holdNextOwnerSnapshot(fail?: boolean): void;
   releaseOwnerSnapshot(): void;
   /**
+   * Hold the next `list_sources` read open at its captured response, so a test
+   * can prove a newer refresh does not start a second overlapping discovery
+   * chain while one is pending and that the latest result wins after release.
+   */
+  holdNextListSources(): void;
+  releaseListSources(): void;
+  /**
+   * Hold the next `service_settings` read open until released, then resolve it
+   * or reject it when `fail` is set. This gives Advanced/Settings tests an
+   * explicit in-flight and settlement signal instead of a real-time sleep.
+   */
+  holdNextServiceSettings(fail?: boolean): void;
+  releaseServiceSettings(): void;
+  /** Change the Host name returned by later `service_settings` reads (fixture only). */
+  setServiceHostName(name: string): void;
+  /**
    * Hold the next window-close response open so the window stays mounted while
    * the close is in flight; release it to dispatch the closed event or reject
    * it when `fail` is set.
    */
   holdNextWindowClose(fail?: boolean): void;
   releaseWindowClose(): void;
+  /**
+   * The exact CA PEM handed to the most recent `enroll_standalone_server` call,
+   * or `null` when none was submitted. Kept out of `calls` so the call log
+   * still never records CA contents; fixture-only verification accessor.
+   */
+  lastEnrollCaPem(): string | null;
   resetCalls(): void;
 }
 
@@ -115,7 +137,13 @@ declare global {
 }
 
 type BridgeHoldKind =
-  'parse-enroll' | 'enroll' | 'pairing-status' | 'owner-snapshot' | 'window-close';
+  | 'parse-enroll'
+  | 'enroll'
+  | 'pairing-status'
+  | 'owner-snapshot'
+  | 'list-sources'
+  | 'service-settings'
+  | 'window-close';
 
 interface BridgeHold {
   promise: Promise<void>;
@@ -339,6 +367,7 @@ export function createMockBridge(): HubBridge {
   };
   let enrollOutcome: EnrollOutcome = 'ok';
   let rejectNextEnroll = false;
+  let lastEnrollCaPemValue: string | null = null;
   let displayNameFailure = false;
   let disconnectFailure = false;
 
@@ -356,6 +385,8 @@ export function createMockBridge(): HubBridge {
     enroll: { pending: null, release: null },
     'pairing-status': { pending: null, release: null },
     'owner-snapshot': { pending: null, release: null },
+    'list-sources': { pending: null, release: null },
+    'service-settings': { pending: null, release: null },
     'window-close': { pending: null, release: null }
   };
 
@@ -573,7 +604,9 @@ export function createMockBridge(): HubBridge {
       record('owner_snapshot');
       ensureRuntimeAvailable();
       ensureNetwork();
+      if (runtimeFailure) throw new HubBridgeError('Runtime snapshot unavailable.');
       const response = projectOwnerSnapshot({
+        runtime: snapshotWire(),
         clients,
         paired_devices: [
           ...ownerClients.map((client) => ({
@@ -622,6 +655,12 @@ export function createMockBridge(): HubBridge {
     },
     async serviceSettings() {
       record('service_settings');
+      // Capture a hold before the simulated IPC latency so a test that arms the
+      // hold and triggers the read in one page turn observes a real in-flight
+      // request; releasing with `fail` rejects it explicitly.
+      if (await waitForHold('service-settings')) {
+        throw new HubBridgeError('The service settings could not be read.');
+      }
       await wait();
       ensureNetwork();
       return cloneService();
@@ -687,7 +726,10 @@ export function createMockBridge(): HubBridge {
       return info;
     },
     async enrollStandaloneServer(input) {
-      // Same rule as the parser: never record the enroll URI or CA contents.
+      // Same rule as the parser: never record the enroll URI or CA contents in
+      // `calls`. The separate fixture-only `lastEnrollCaPem()` accessor lets a
+      // test assert the exact submitted CA payload without leaking it there.
+      lastEnrollCaPemValue = input.caPem ?? null;
       record('enroll_standalone_server', {
         displayName: input.displayName,
         hasCa: Boolean(input.caPem?.trim())
@@ -722,8 +764,7 @@ export function createMockBridge(): HubBridge {
           server: null
         });
       }
-      const displayName =
-        Array.from(input.displayName.trim()).slice(0, 120).join('') || 'WhaleRein Hub';
+      const displayName = input.displayName.trim() || 'WhaleRein Hub';
       const steps = enrollStepWire(enrollOutcome, parsed.accessOrigin);
       // Model the three-step network check taking a while: the outcome is
       // already decided, but the window has not received it yet.
@@ -758,7 +799,7 @@ export function createMockBridge(): HubBridge {
       if (!trimmed) throw new HubBridgeError('Enter a display name.');
       if (!service.standalone)
         throw new HubBridgeError('No self-hosted server is connected to this Hub.');
-      const displayName = Array.from(trimmed).slice(0, 120).join('');
+      const displayName = trimmed;
       service.standalone = { ...service.standalone, displayName };
       service.hostName = displayName;
       notify();
@@ -842,7 +883,20 @@ export function createMockBridge(): HubBridge {
       record('list_sources');
       ensureRuntimeAvailable();
       if (discoveryFailure) throw new HubBridgeError('Agent discovery failed');
-      return respondWithSource(() => cloneControls());
+      // Capture the response at request time so a held read can be delivered
+      // after a newer state change, proving which result the UI applies.
+      const response = cloneControls();
+      if (sourceHoldRemaining > 0) {
+        sourceHoldRemaining -= 1;
+        await new Promise((resolve) => setTimeout(resolve, sourceHoldDelayMs));
+        ensureNetwork();
+        await waitForHold('list-sources');
+        return response;
+      }
+      await wait();
+      ensureNetwork();
+      await waitForHold('list-sources');
+      return response;
     },
     async applyDshAppServer(id) {
       return applyAppServer(
@@ -1130,14 +1184,33 @@ export function createMockBridge(): HubBridge {
     releaseOwnerSnapshot() {
       releaseHeld('owner-snapshot');
     },
+    holdNextListSources() {
+      holdNext('list-sources');
+    },
+    releaseListSources() {
+      releaseHeld('list-sources');
+    },
+    holdNextServiceSettings(fail = false) {
+      holdNext('service-settings', fail);
+    },
+    releaseServiceSettings() {
+      releaseHeld('service-settings');
+    },
+    setServiceHostName(name) {
+      service.hostName = name;
+    },
     holdNextWindowClose(fail = false) {
       holdNext('window-close', fail);
     },
     releaseWindowClose() {
       releaseHeld('window-close');
     },
+    lastEnrollCaPem() {
+      return lastEnrollCaPemValue;
+    },
     resetCalls() {
       calls.length = 0;
+      lastEnrollCaPemValue = null;
     }
   };
 

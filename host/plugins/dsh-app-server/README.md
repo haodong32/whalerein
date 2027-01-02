@@ -91,8 +91,20 @@ Behavior that is easy to get wrong:
 - **History.** Pages are bounded to 500 messages and the 8 MiB frame budget;
   cursors are opaque and projected pages pin a cut. The adapter-only
   `max_bytes` parameter trims a backward page (absent/0 means no byte trim) and
-  is not a client capability. A page that cannot be represented is `-32015`;
-  a read that cannot advance is `-32012`. Forward repair (`after_seq` /
+  is not a client capability. Projected content is bounded per message so an
+  accepted prompt stays representable: each user/assistant `text` fallback is
+  bounded and shares a 2 MiB serialized content budget with its `blocks` (per
+  text block 128 KiB; once content no longer fits, blocks stop being added and
+  an explicit truncation notice is appended), while queue snapshots stay
+  complete. A folded assistant turn is bounded to a 2 MiB serialized aggregate:
+  for an oversized turn the oldest `tool_activity.result` texts are compacted
+  first, then older content blocks and the duplicate `text` fallback from the
+  front (keeping the final answer tail), preserving the newest tool activity
+  and final answer; an `omission` notice summarizes what was omitted. Normal
+  dense turns below that budget are unchanged. A page that cannot be
+  represented (for example several maximal messages in an untrimmed page, or a
+  turn beyond the bounded raw-event chase) is still `-32015`; a read that
+  cannot advance is `-32012`. Forward repair (`after_seq` /
   `cursor:"history-start"`) pages over **projected messages**, not raw event
   positions: every incomplete page advances, an empty or fully folded tail
   completes without a self-cursor, and at most `limit` messages are returned.
@@ -100,19 +112,29 @@ Behavior that is easy to get wrong:
   at one native seq) the page may split the notices and continue with the
   source-owned opaque cursor `dsh-forward:<head>:<seq>:<cumulative-already-emitted>`
   (the emitted count accumulates across every page of that event);
-  plain event boundaries keep the `seq:<n>` continuation. A single message
-  that cannot fit the frame budget is still `-32015`.
+  plain event boundaries keep the `seq:<n>` continuation.
 - **Wait state.** `session.wait_state` and the `state` inside `session.wait`
   report `{active,running,queue_available,pending_input}` and include the
-  approvals/questions this plugin brokers, not just native pending input.
+  approvals/questions this plugin brokers, not just native pending input —
+  including an answerable durable `continued` question while the agent is
+  idle. `session.wait` normalizes `reason` to `input-required` whenever the
+  returned `pending_input` is non-empty, even if the native wait reported
+  `idle` or `timeout`; otherwise `idle`/`timeout` are preserved.
 - **Reply evidence.** `session.message_reply` reports `committed`, `pending`,
   `uncertain` or `input_required`. It pages back past the newest event window
   until the exact submitted prompt is observed (or history ends), then walks
   the stream chronologically from that page; a short session still reads one
   page, and the scan is bounded at 512 pages (102,400 events) as a fail-closed
   safety valve that reports `uncertain` if exhausted. `pending` means the
-  submission was observed and is not committed yet in a running session; an
-  id the source never observed (or an incomplete scan) is `uncertain`, never
+  submission was observed and is not committed yet in a running session, or
+  that its exact `rpcId` is still admitted in the native queue snapshot
+  (queued for the next turn or steered into the next step, matching the
+  durable `agent/inbox/spliced` admission) before DSH appends the durable
+  `user/message`. A queued/steered submission waiting on native or
+  broker-owned approval/question input is `input_required`. An id the source
+  never observed, a queue occurrence that was withdrawn without a durable
+  claim, an already-claimed submission in a stopped session, or an incomplete
+  scan without matching queued admission evidence is `uncertain`, never
   `pending`. Its `projection_id` is the source projection
   `whalerein/dsh/v1` (the handshake/history projection stays
   `whalerein/app-server/v1`), and a committed `source_locator` looks like

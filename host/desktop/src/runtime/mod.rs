@@ -63,11 +63,51 @@ fn install_logging(hub: &Hub) {
 
 pub(crate) use transport::resolve_host_id;
 
+/// The explicitly selected Host service, independent of the Hub's
+/// local-state authority binding (which uses a Standalone placeholder while
+/// Cloud validates or is signed out).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SelectedService {
+    Cloud,
+    Standalone,
+}
+
+/// Selected service plus whether a Cloud validation/enrollment is in flight.
+///
+/// With no composed relay, a selected Cloud service reports `Connecting` while
+/// `cloud_pending` and `Stopped` once the outcome is known; `Disabled` is
+/// reserved for a Hub that never selected Cloud. A selected Standalone service
+/// likewise reports Cloud `Disabled`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ServiceSelection {
+    service: Option<SelectedService>,
+    cloud_pending: bool,
+}
+
+impl ServiceSelection {
+    pub(crate) fn cloud(pending: bool) -> Self {
+        Self {
+            service: Some(SelectedService::Cloud),
+            cloud_pending: pending,
+        }
+    }
+
+    pub(crate) fn standalone() -> Self {
+        Self {
+            service: Some(SelectedService::Standalone),
+            cloud_pending: false,
+        }
+    }
+}
+
 /// Process-wide runtime. Construct it once during app setup.
 pub(crate) struct Runtime {
     hub: Arc<Hub>,
     installation_id: Mutex<String>,
     relay: Mutex<Relay>,
+    /// Explicit service selection for status projection and readiness.
+    /// Authority bindings on the Hub are not a reliable selection signal.
+    selection: Mutex<ServiceSelection>,
     transition: tokio::sync::Mutex<()>,
     stopped: AtomicBool,
     identity: Arc<HostIdentity>,
@@ -85,7 +125,6 @@ struct Relay {
     shutdown: Option<watch::Sender<bool>>,
     task: Option<tokio::task::JoinHandle<()>>,
     rejected: Arc<AtomicBool>,
-    cloud_selected: bool,
 }
 
 impl Relay {
@@ -111,6 +150,7 @@ impl Runtime {
         cloud: Option<RelayCredential>,
         installation_id: &str,
         standalone: Option<&StandaloneServerConfig>,
+        selection: ServiceSelection,
     ) -> Arc<Self> {
         // One subscriber owns stderr and the daily file for the process
         // lifetime. It must be installed before the runtime emits anything.
@@ -121,6 +161,7 @@ impl Runtime {
             cloud,
             installation_id,
             standalone,
+            selection,
         ));
         logging::info(LogFields::new("runtime", "started"), "Hub runtime started");
         runtime
@@ -133,6 +174,7 @@ impl Runtime {
         cloud: Option<RelayCredential>,
         installation_id: &str,
         standalone: Option<&StandaloneServerConfig>,
+        selection: ServiceSelection,
     ) -> Arc<Self> {
         let diagnostics = Arc::new(Diagnostics::new());
         let metrics = Arc::new(HubMetrics::new());
@@ -141,10 +183,20 @@ impl Runtime {
             Arc::clone(&diagnostics),
             Arc::clone(&metrics),
         );
+        // A composed relay proves which service is selected. Only an idle
+        // start (no relay parameters) needs the caller's explicit selection.
+        let selection = if cloud.is_some() {
+            ServiceSelection::cloud(false)
+        } else if standalone.is_some() {
+            ServiceSelection::standalone()
+        } else {
+            selection
+        };
         let runtime = Arc::new(Self {
             hub,
             installation_id: Mutex::new(installation_id.to_string()),
             relay: Mutex::new(Relay::default()),
+            selection: Mutex::new(selection),
             transition: tokio::sync::Mutex::new(()),
             stopped: AtomicBool::new(false),
             identity,
@@ -273,7 +325,6 @@ impl Runtime {
             shutdown: transport.shutdown,
             task,
             rejected,
-            cloud_selected: cloud.is_some(),
         };
         if let Some(error) = transport.error {
             self.record_error(
@@ -320,6 +371,15 @@ impl Runtime {
             ),
         };
         let authority = authority.map_err(|error| error.to_string())?;
+        // A composed relay names the selected service. An idle reconfigure
+        // (`None, None`) leaves the explicit selection to its caller: sign-out
+        // and session expiry keep Cloud selected, Standalone disconnect keeps
+        // Standalone selected, and a mode switch sets its target explicitly.
+        let selection = match (cloud.is_some(), standalone.is_some()) {
+            (true, _) => Some(ServiceSelection::cloud(false)),
+            (false, true) => Some(ServiceSelection::standalone()),
+            (false, false) => None,
+        };
         let _transition = self.transition.lock().await;
         let mut old = {
             let mut relay = self
@@ -348,6 +408,9 @@ impl Runtime {
         self.hub
             .set_authority(authority, mode)
             .map_err(|error| error.to_string())?;
+        if let Some(selection) = selection {
+            self.select_service(selection);
+        }
         self.wake_supervisor();
         self.start_relay(cloud, standalone, installation_id)
     }
@@ -426,8 +489,48 @@ impl Runtime {
         self.hub
             .set_authority(authority, ServiceMode::Cloud)
             .map_err(|error| error.to_string())?;
+        self.select_service(ServiceSelection::cloud(false));
         self.wake_supervisor();
         self.install_relay(transport, Some(credential), installation_id)
+    }
+
+    /// Replace the explicit service selection used for status and readiness.
+    pub(crate) fn select_service(&self, selection: ServiceSelection) {
+        *self
+            .selection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = selection;
+    }
+
+    /// The explicitly selected service, or `None` when only an authority was
+    /// bound and no selection was recorded.
+    pub(crate) fn selected_service(&self) -> Option<SelectedService> {
+        self.selection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .service
+    }
+
+    /// Mark an authenticated Cloud validation/enrollment as in flight so a
+    /// signed-in launch or post-login trace reports `Connecting`, not
+    /// `Disabled` or `Stopped`, until the outcome is known.
+    pub(crate) fn mark_cloud_pending(&self) {
+        self.select_service(ServiceSelection::cloud(true));
+    }
+
+    /// Record that the in-flight Cloud operation settled. Cloud stays the
+    /// selected service; without a relay it now reports `Stopped` (signed out,
+    /// expired, or failed) rather than a pending connection. Returns whether
+    /// the projected selection changed.
+    pub(crate) fn finish_cloud_sync(&self) -> bool {
+        let mut selection = self
+            .selection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let settled = ServiceSelection::cloud(false);
+        let changed = *selection != settled;
+        *selection = settled;
+        changed
     }
 
     pub(crate) fn installation_id(&self) -> String {
@@ -461,7 +564,11 @@ impl Runtime {
             .router
             .clone();
         if let Some(router) = router {
-            router.set_host_directory(display_name, os_family);
+            // Never publish more than the 64-byte directory budget, even if a
+            // caller still carries a longer owner-typed name. Boundary
+            // whitespace is trimmed here like HostReady does, so the stored
+            // directory value is already the value peers receive.
+            router.set_host_directory(crate::service::enroll_display_name(display_name), os_family);
         }
     }
 
@@ -539,25 +646,49 @@ impl Runtime {
     }
 
     pub(crate) fn snapshot(&self) -> RuntimeSnapshot {
+        self.snapshot_with_catalog(None)
+    }
+
+    /// Build the canonical status surface, reusing an owner catalog already
+    /// projected for this read when the caller built one. `None` keeps the
+    /// standalone projection used by the `runtime_snapshot` command and
+    /// diagnostics.
+    pub(crate) fn snapshot_with_catalog(
+        &self,
+        catalog: Option<&[CatalogInstance]>,
+    ) -> RuntimeSnapshot {
         let service = self.hub.service_status();
-        let (router, selected) = {
-            let relay = self
-                .relay
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (relay.router.clone(), relay.cloud_selected)
-        };
+        let router = self
+            .relay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .router
+            .clone();
+        let selection = *self
+            .selection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cloud = match router.as_ref() {
             Some(router) => router.cloud_status(),
             None => {
-                // No relay router means the transport could not be composed. A
-                // Hub that selected Cloud must report Stopped (the UI maps that
-                // to Error), never Disabled: Disabled is reserved for a Hub
-                // that never selected Cloud at all.
-                let cloud_selected = selected || service.mode == Some(ServiceMode::Cloud);
+                // No relay router means the transport could not be composed yet.
+                // A Hub that selected Cloud reports Connecting while the
+                // initial/in-flight validation is pending and Stopped once its
+                // outcome is known; never Disabled, which is reserved for a Hub
+                // that never selected Cloud at all. The placeholder Standalone
+                // authority used for local state must not mask that selection.
+                let cloud_selected = match selection.service {
+                    Some(SelectedService::Cloud) => true,
+                    Some(SelectedService::Standalone) => false,
+                    None => service.mode == Some(ServiceMode::Cloud),
+                };
                 CloudStatus {
                     state: if cloud_selected {
-                        CloudState::Stopped
+                        if selection.cloud_pending {
+                            CloudState::Connecting
+                        } else {
+                            CloudState::Stopped
+                        }
                     } else {
                         CloudState::Disabled
                     },
@@ -580,16 +711,23 @@ impl Runtime {
             .unwrap_or_default();
         let channel_counts = channel_counts_by_source(&channels);
         let watch_counts = watch_counts_by_source(&watches);
-        let mut sources: Vec<SourceStatus> = self
-            .hub
-            .owner_catalog()
-            .map(|catalog| {
-                catalog
-                    .into_iter()
-                    .map(|instance| source_status(instance, &channel_counts, &watch_counts))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut sources: Vec<SourceStatus> = match catalog {
+            Some(catalog) => catalog
+                .iter()
+                .cloned()
+                .map(|instance| source_status(instance, &channel_counts, &watch_counts))
+                .collect(),
+            None => self
+                .hub
+                .owner_catalog()
+                .map(|catalog| {
+                    catalog
+                        .into_iter()
+                        .map(|instance| source_status(instance, &channel_counts, &watch_counts))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
         if let Some(host) = host_source_status(&channels, &watches) {
             sources.push(host);
         }
@@ -692,6 +830,10 @@ struct RuntimeProbe {
 
 impl HealthProbe for RuntimeProbe {
     fn store_writable(&self) -> bool {
+        // `Hub::is_closed` is the Hub's local store/state probe: it proves the
+        // single-writer SQLite state is still open without opening a second
+        // connection on every readiness scrape. It cannot detect a full disk or
+        // a read-only filesystem; a real write probe is not available from Hub.
         self.runtime
             .upgrade()
             .is_some_and(|runtime| !runtime.hub.is_closed())
@@ -707,7 +849,16 @@ impl HealthProbe for RuntimeProbe {
 
     fn standalone_ready(&self) -> bool {
         self.runtime.upgrade().is_some_and(|runtime| {
-            runtime.hub.service_status().mode == Some(ServiceMode::Standalone)
+            // Readiness means this Hub can accept work for an explicitly
+            // selected Standalone service through a composed relay. The
+            // placeholder Standalone authority bound for local state on a
+            // signed-out Cloud Hub, or a profile whose relay composition
+            // failed, has no such relay and is not ready.
+            runtime.selected_service() == Some(SelectedService::Standalone)
+                && runtime.router().is_ok_and(|router| {
+                    router.is_standalone_selected()
+                        && runtime.hub().service_status().mode == Some(ServiceMode::Standalone)
+                })
         })
     }
 
@@ -976,6 +1127,7 @@ mod tests {
             None,
             "runtime-test",
             None,
+            ServiceSelection::standalone(),
         )
         .await
     }
@@ -994,6 +1146,7 @@ mod tests {
             Some(test_credential(relay)),
             "runtime-test",
             None,
+            ServiceSelection::cloud(false),
         )
         .await
     }
@@ -1376,6 +1529,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn readiness_rejects_a_fresh_signed_out_cloud_selection() {
+        let app = crate::test_support::MockApp::new();
+        app.configure(crate::service::Mode::Cloud, None);
+        let runtime = crate::test_support::start_runtime(&app).await;
+        let address = runtime
+            .diagnostics_addr()
+            .expect("the diagnostics listener starts");
+
+        // A fresh Cloud install is signed out and has no composed relay. The
+        // placeholder local authority must not be reported as a ready
+        // Standalone service.
+        let (status, body) = fetch(
+            address,
+            "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains("\"status\":\"not_ready\""), "{body}");
+        assert!(body.contains("\"cloud_ready\":false"), "{body}");
+        assert!(body.contains("\"standalone_ready\":false"), "{body}");
+
+        runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn readiness_rejects_a_failed_standalone_relay_composition() {
+        let app = crate::test_support::MockApp::new();
+        let mut profile = crate::test_support::standalone_profile("wss://relay.example.test/v1/ws");
+        // A secure Standalone profile whose configured CA bundle is missing
+        // cannot compose its relay router.
+        profile.ca_pem_path = Some(app.state_dir().join("missing-standalone-ca.pem"));
+        let hub = Hub::open(HubConfig::new(app.state_dir().join("host"))).unwrap();
+        hub.set_authority(
+            AuthorityId::standalone(&profile.authority_id).unwrap(),
+            ServiceMode::Standalone,
+        )
+        .unwrap();
+        let runtime = Runtime::start_async(
+            hub,
+            Arc::new(HostIdentity::generate()),
+            None,
+            crate::test_support::INSTALLATION,
+            Some(&profile),
+            ServiceSelection::standalone(),
+        )
+        .await;
+        assert!(
+            runtime.router().is_err(),
+            "the missing CA must prevent relay composition"
+        );
+        let address = runtime
+            .diagnostics_addr()
+            .expect("the diagnostics listener starts");
+
+        let (status, body) = fetch(
+            address,
+            "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains("\"status\":\"not_ready\""), "{body}");
+        assert!(body.contains("\"cloud_ready\":false"), "{body}");
+        assert!(body.contains("\"standalone_ready\":false"), "{body}");
+
+        runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn readiness_accepts_a_healthy_enrolled_standalone_relay() {
+        let (app, runtime) = crate::test_support::enrolled_standalone_app().await;
+        assert!(
+            runtime.router().is_ok(),
+            "the enrolled Standalone profile composes a relay router"
+        );
+        let address = runtime
+            .diagnostics_addr()
+            .expect("the diagnostics listener starts");
+
+        let (status, body) = fetch(
+            address,
+            "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"status\":\"ready\""), "{body}");
+        assert!(body.contains("\"cloud_ready\":false"), "{body}");
+        assert!(body.contains("\"standalone_ready\":true"), "{body}");
+
+        app.state().shutdown();
+    }
+
+    #[tokio::test]
     async fn cloud_transport_configuration_failure_is_not_reported_as_disabled() {
         let state = TempState::new();
         let hub = Hub::open(HubConfig::new(state.path().join("host"))).unwrap();
@@ -1398,6 +1643,7 @@ mod tests {
             Some(credential),
             "runtime-test",
             None,
+            ServiceSelection::cloud(false),
         )
         .await;
 
@@ -1594,6 +1840,7 @@ mod tests {
             None,
             "runtime-test",
             None,
+            ServiceSelection::standalone(),
         )
         .await;
         std::env::remove_var("WHALEREIN_HUB_METRICS_ADDR");
@@ -1710,6 +1957,7 @@ mod tests {
             None,
             "runtime-test",
             None,
+            ServiceSelection::cloud(false),
         )
         .await;
         runtime.record_error(
@@ -1947,7 +2195,15 @@ mod tests {
             ServiceMode::Cloud,
         )
         .unwrap();
-        Runtime::start_async(hub, identity, Some(credential), "runtime-test", None).await
+        Runtime::start_async(
+            hub,
+            identity,
+            Some(credential),
+            "runtime-test",
+            None,
+            ServiceSelection::cloud(false),
+        )
+        .await
     }
 
     #[tokio::test]

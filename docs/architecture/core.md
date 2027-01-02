@@ -223,12 +223,20 @@ is still current. A superseded round trip never settles the newer intent, but
 it may have landed on Cloud after the newer request; settling it re-arms the
 current alert or Live Activity leg and re-sends the newest desired state before
 returning. A timeout, unavailable/5xx or 401/expiry keeps the leg pending for
-retry; a definitive 404 or invalid-input rejection drops the desired state; a
-protocol error records `last_error_code` and stops retrying until a new intent.
-Retries run on foreground resume, connectivity recovery and after sign-in or
-revocation reconciliation, never as a network wait inside the platform
-callback. Invalid input (a missing or non-hex device token, malformed bundle id,
-route key or activity token) is rejected before anything is stored.
+retry. A `404` is split by its problem code and the push method:
+`device_revoked` is a definitive rejection that drops the desired state. For a
+`PUT` registration write, `device_not_found` and `client_not_found` are the
+retryable registration race (the push write can arrive before pairing commits
+the client row), so they keep the leg pending and record
+`device_not_registered` until a later retry converges. For a `DELETE` clearing
+intent, those same codes mean the installation is already absent: the delete is
+idempotent success and settles the pending clearing intent. Invalid-input
+rejections also drop the desired state; a protocol error records
+`last_error_code` and stops retrying until a new intent. Retries run on
+foreground resume, connectivity recovery and after sign-in or revocation
+reconciliation, never as a network wait inside the platform callback. Invalid
+input (a missing or non-hex device token, malformed bundle id, route key or
+activity token) is rejected before anything is stored.
 
 Every push write entry point is strictly idempotent: the comparison against the
 journal and the write share the `account.lock` critical section, so re-asserting

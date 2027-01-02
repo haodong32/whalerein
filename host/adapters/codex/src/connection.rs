@@ -64,6 +64,12 @@ const DEFAULT_HISTORY_LIMIT: usize = 50;
 /// instead of widening this window.
 const BASELINE_SNAPSHOT_MESSAGES: usize = MAX_HISTORY_LIMIT;
 const TOOL_START_CURSOR_PREFIX: &str = "tool-start:";
+/// Byte budget for projected `commandExecution` output. It matches the other
+/// 8 KiB tool-result projections (`fileChange`, MCP and dynamic tools): one
+/// live history batch carries both the row fallback and the tool result, so a
+/// multi-megabyte `aggregatedOutput` cannot be forwarded verbatim or the event
+/// would exceed the relay frame bound and recycle the connection.
+const MAX_COMMAND_OUTPUT_BYTES: usize = 8 * 1024;
 
 pub(crate) struct ConnectionConfig {
     pub approval_ttl: Duration,
@@ -89,11 +95,17 @@ struct ThreadMeta {
     resumed: bool,
 }
 
+const MAX_ACTIVE_TURN_ITEMS: usize = 256;
+
 struct State {
     threads: Mutex<HashMap<String, ThreadMeta>>,
     /// Threads created through this exact connection in a shared store.
     created: std::sync::RwLock<HashSet<String>>,
     seen_items: Mutex<HashSet<String>>,
+    /// Completed items emitted during each thread's currently active turn so a
+    /// watch joining mid-turn can replay them in order without missing the
+    /// prompt or earlier tool rows.
+    active_turn_items: Mutex<HashMap<String, Vec<SourceEvent>>>,
     approvals: ApprovalRegistry,
     questions: QuestionRegistry,
     events: broadcast::Sender<SourceEvent>,
@@ -139,6 +151,7 @@ impl CodexConnection {
             threads: Mutex::new(HashMap::new()),
             created: std::sync::RwLock::new(HashSet::new()),
             seen_items: Mutex::new(HashSet::new()),
+            active_turn_items: Mutex::new(HashMap::new()),
             approvals: ApprovalRegistry::default(),
             questions: QuestionRegistry::default(),
             events,
@@ -488,6 +501,11 @@ impl CodexConnection {
                 if let Ok(params) =
                     serde_json::from_value::<TurnNotificationParams>(notification.params)
                 {
+                    self.state
+                        .active_turn_items
+                        .lock()
+                        .await
+                        .remove(&params.thread_id);
                     self.cache_active_turn(&params.thread_id, &params.turn.id)
                         .await;
                     self.publish(SourceEvent::RunPhaseChanged {
@@ -516,6 +534,11 @@ impl CodexConnection {
                         },
                     });
                     self.emit_turn_items(&params.thread_id, &params.turn).await;
+                    self.state
+                        .active_turn_items
+                        .lock()
+                        .await
+                        .remove(&params.thread_id);
                     self.publish(SourceEvent::RunPhaseChanged {
                         session: NativeSessionId(params.thread_id.clone()),
                         running: false,
@@ -593,16 +616,25 @@ impl CodexConnection {
             notification::ERROR => {
                 let params = serde_json::from_value::<ErrorNotificationParams>(notification.params)
                     .unwrap_or_default();
-                if params
+                let thread = params
                     .thread_id
                     .as_deref()
-                    .is_some_and(|thread| !thread.is_empty())
-                {
+                    .filter(|thread| !thread.is_empty());
+                if params.will_retry {
+                    // `willRetry: true` is a transient error that the native
+                    // turn retries by itself. Committing a Failed/Omission
+                    // notice here would leave a permanent "lost output" row
+                    // inside a turn that later succeeds; the authoritative
+                    // outcome still arrives through `turn/completed`.
+                    return;
+                }
+                if let Some(thread) = thread {
+                    let summary = error_notice_summary(params.detail());
                     self.publish_notice(
-                        params.thread_id.as_deref(),
+                        Some(thread),
                         crate::NoticeCategory::Omission,
                         crate::NoticeState::Failed,
-                        "Codex reported an error",
+                        &summary,
                     );
                 } else {
                     self.publish(SourceEvent::Gap {
@@ -689,12 +721,20 @@ impl CodexConnection {
                 message.origin_attempt = turn.filter(|turn| !turn.is_empty()).map(str::to_owned);
             }
             let cursor = shared_history::item_cursor(&message);
-            self.publish(SourceEvent::HistoryBatch {
+            let event = SourceEvent::HistoryBatch {
                 session: NativeSessionId(thread.to_string()),
                 from: None,
                 messages: vec![message],
                 cursor,
-            });
+            };
+            if turn.is_some_and(|turn| !turn.is_empty()) {
+                let mut active = self.state.active_turn_items.lock().await;
+                let items = active.entry(thread.to_string()).or_default();
+                if items.len() < MAX_ACTIVE_TURN_ITEMS {
+                    items.push(event.clone());
+                }
+            }
+            self.publish(event);
         }
     }
 
@@ -971,6 +1011,43 @@ impl CodexConnection {
         self.resume_thread(thread).await.map(|_| ())
     }
 
+    /// Read one history window without resuming the thread.
+    ///
+    /// `max_bytes` is the caller's response byte budget (`0` = unbounded).
+    /// Backward pages keep the newest rows that fit the documented 4/5 budget
+    /// and stop before the next older row, returning a `codex-before:` cursor
+    /// as the continuation so every trimmed row stays reachable. Forward and
+    /// repair reads stay unbudgeted.
+    async fn read_history_window(
+        &self,
+        session: &NativeSessionId,
+        cursor: Option<HistoryCursor>,
+        cut: Option<HistoryCursor>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<HistoryPage, AdapterError> {
+        // Reading inventory history never resumes the thread: `thread/resume`
+        // loads (and advertises) the thread as this client's own writer, which
+        // would race a Codex Desktop or CLI session over the same profile.
+        // `thread/turns/list` reads persisted turns without taking it over.
+        let limit = if limit == 0 {
+            DEFAULT_HISTORY_LIMIT
+        } else {
+            limit
+        }
+        .clamp(1, MAX_HISTORY_LIMIT);
+        let mut window = shared_history::Window::try_new(cursor.as_ref(), cut, limit, max_bytes)?;
+        if window.is_empty_cut() {
+            window.mark_empty_cut();
+        } else {
+            self.scan_read_write(session, |message| window.push(message))
+                .await?;
+        }
+        window
+            .finish()
+            .ok_or_else(|| AdapterError::Protocol("Codex history position no longer exists".into()))
+    }
+
     /// Pin the watch baseline and collect the message ids that snapshot covers.
     ///
     /// The event receiver is subscribed before the baseline snapshot so live
@@ -1147,26 +1224,20 @@ impl crate::AgentConnection for CodexConnection {
         cut: Option<HistoryCursor>,
         limit: usize,
     ) -> Result<HistoryPage, AdapterError> {
-        // Reading inventory history never resumes the thread: `thread/resume`
-        // loads (and advertises) the thread as this client's own writer, which
-        // would race a Codex Desktop or CLI session over the same profile.
-        // `thread/turns/list` reads persisted turns without taking it over.
-        let limit = if limit == 0 {
-            DEFAULT_HISTORY_LIMIT
-        } else {
-            limit
-        }
-        .clamp(1, MAX_HISTORY_LIMIT);
-        let mut window = shared_history::Window::try_new(cursor.as_ref(), cut, limit)?;
-        if window.is_empty_cut() {
-            window.mark_empty_cut();
-        } else {
-            self.scan_read_write(session, |message| window.push(message))
-                .await?;
-        }
-        window
-            .finish()
-            .ok_or_else(|| AdapterError::Protocol("Codex history position no longer exists".into()))
+        self.read_history_window(session, cursor, cut, limit, 0)
+            .await
+    }
+
+    async fn read_history_budgeted(
+        &self,
+        session: &NativeSessionId,
+        cursor: Option<HistoryCursor>,
+        cut: Option<HistoryCursor>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<HistoryPage, AdapterError> {
+        self.read_history_window(session, cursor, cut, limit, max_bytes)
+            .await
     }
 
     async fn read_state(&self, session: &NativeSessionId) -> Result<RuntimeState, AdapterError> {
@@ -1263,11 +1334,46 @@ impl crate::AgentConnection for CodexConnection {
         // thread still returns Ok(None) and keeps its empty baseline.
         self.resume_thread(&session.0).await?;
         let (baseline, baseline_ids) = self.watch_baseline(session, &receiver).await?;
+        let pending_turn_items = if interests.conversation {
+            self.state
+                .active_turn_items
+                .lock()
+                .await
+                .get(&session.0)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let mut cursor = baseline.clone();
+        let mut delivered_ids = baseline_ids;
         let (sender, events) = mpsc::channel(256);
         let session = session.clone();
         let rpc = Arc::clone(&self.rpc);
         tokio::spawn(async move {
+            // Replay completed items already emitted in the active turn before
+            // this watch subscribed, keeping cursor chaining and id dedupe.
+            for mut event in pending_turn_items {
+                if let SourceEvent::HistoryBatch {
+                    from,
+                    cursor: ref next,
+                    ref messages,
+                    ..
+                } = &mut event
+                {
+                    if *next == cursor || history_batch_in_baseline(next, &delivered_ids) {
+                        continue;
+                    }
+                    *from = Some(cursor.clone());
+                    cursor = next.clone();
+                    for message in messages {
+                        delivered_ids.insert(message.message_id.clone());
+                    }
+                }
+                if sender.send(event).await.is_err() {
+                    return;
+                }
+            }
             loop {
                 let event = tokio::select! {
                     event = receiver.recv() => event,
@@ -1287,20 +1393,22 @@ impl crate::AgentConnection for CodexConnection {
                         if let SourceEvent::HistoryBatch {
                             from,
                             cursor: ref next,
+                            ref messages,
                             ..
                         } = &mut event
                         {
                             // Drop the duplicate of the batch that is already
                             // current (`next == cursor`) and batches whose item
-                            // the baseline snapshot provably covers. The latter
-                            // is an id-membership test because the pinned
-                            // protocol has no orderable sequence; see
-                            // `BASELINE_SNAPSHOT_MESSAGES` for the residual.
-                            if *next == cursor || history_batch_in_baseline(next, &baseline_ids) {
+                            // the baseline snapshot or active-turn replay already
+                            // delivered.
+                            if *next == cursor || history_batch_in_baseline(next, &delivered_ids) {
                                 continue;
                             }
                             *from = Some(cursor.clone());
                             cursor = next.clone();
+                            for message in messages {
+                                delivered_ids.insert(message.message_id.clone());
+                            }
                         }
                         if sender.send(event).await.is_err() {
                             break;
@@ -1527,6 +1635,7 @@ impl crate::AgentConnection for CodexConnection {
                 result,
                 receipt,
                 batch_id,
+                member_ids,
             }) => {
                 let outcome = self
                     .write_resolution(ResolveAction::Write {
@@ -1537,6 +1646,17 @@ impl crate::AgentConnection for CodexConnection {
                     .await;
                 let written = matches!(outcome, ExecutionOutcome::Confirmed(_));
                 self.state.questions.finish_batch(&batch_id, written).await;
+                if written {
+                    // The native `serverRequest/resolved` notification arrives
+                    // after the batch left the pending registry and settles
+                    // nothing, so a confirmed answer must announce every
+                    // member itself (like `cancel_question_batch`). The
+                    // registry's pending/settling fences make native and
+                    // adapter publication mutually exclusive.
+                    for native_id in member_ids {
+                        self.publish(SourceEvent::QuestionResolved { native_id });
+                    }
+                }
                 Ok(outcome)
             }
             Ok(QuestionResolveAction::Deferred { receipt }) => {
@@ -1981,6 +2101,15 @@ impl crate::AgentConnection for CodexConnection {
                     .approvals
                     .finish(&request.native_id, written)
                     .await;
+                if written {
+                    // A native `serverRequest/resolved` for a Hub-decided
+                    // approval arrives after `finish` moved the entry out of
+                    // the pending set, so publish the confirmed resolution for
+                    // watchers here instead of relying on that notification.
+                    self.publish(SourceEvent::ApprovalResolved {
+                        native_id: request.native_id.clone(),
+                    });
+                }
                 Ok(outcome)
             }
             Err(outcome) => Ok(outcome),
@@ -2006,6 +2135,7 @@ impl crate::AgentConnection for CodexConnection {
                 result,
                 receipt,
                 batch_id,
+                member_ids,
             }) => {
                 let outcome = self
                     .write_resolution(ResolveAction::Write {
@@ -2016,6 +2146,11 @@ impl crate::AgentConnection for CodexConnection {
                     .await;
                 let written = matches!(outcome, ExecutionOutcome::Confirmed(_));
                 self.state.questions.finish_batch(&batch_id, written).await;
+                if written {
+                    for native_id in member_ids {
+                        self.publish(SourceEvent::QuestionResolved { native_id });
+                    }
+                }
                 Ok(outcome)
             }
             Err(outcome) => Ok(outcome),
@@ -2266,10 +2401,16 @@ fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
             aggregated_output,
             status,
         } => {
-            let text = aggregated_output
-                .clone()
+            // Command output is the one routinely unbounded tool payload (build
+            // logs, `cat`, dependency installs). Bound the row fallback and the
+            // ToolActivity result with the shared truncation-marker projection
+            // so one live HistoryBatch stays far below the wire frame limit and
+            // the output keeps an explicit `…` marker when it was cut.
+            let raw = aggregated_output
+                .as_deref()
                 .filter(|output| !output.is_empty())
-                .unwrap_or_else(|| command.clone());
+                .unwrap_or(command.as_str());
+            let text = bound_tool_text(raw, MAX_COMMAND_OUTPUT_BYTES);
             Some(HistoryMessage {
                 origin_attempt: None,
                 authored_at_unix_ms: 0,
@@ -2944,6 +3085,55 @@ fn bound_tool_text(text: &str, max_bytes: usize) -> String {
     format!("{}…", &text[..end])
 }
 
+/// Maximum bytes of native error detail carried by a terminal Codex notice.
+const MAX_ERROR_NOTICE_DETAIL_BYTES: usize = 480;
+/// Maximum bytes of a terminal Codex error notice summary.
+const MAX_ERROR_NOTICE_BYTES: usize = 512;
+
+/// Human-readable summary for a terminal (non-retryable) native `error`.
+///
+/// The native message is sanitized to one line and bounded so a huge or
+/// control-laden provider error cannot bloat the committed notice row.
+fn error_notice_summary(detail: Option<&str>) -> String {
+    let detail = detail.map(sanitize_notice_detail).unwrap_or_default();
+    if detail.is_empty() {
+        return "Codex reported an error".into();
+    }
+    bound_tool_text(
+        &format!("Codex reported an error: {detail}"),
+        MAX_ERROR_NOTICE_BYTES,
+    )
+}
+
+/// Collapse whitespace and control characters into single spaces and cut the
+/// text at a UTF-8 boundary, appending the shared `…` truncation marker when
+/// the detail had to be cut.
+fn sanitize_notice_detail(raw: &str) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    let mut truncated = false;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        let extra = usize::from(pending_space);
+        if out.len() + extra + ch.len_utf8() > MAX_ERROR_NOTICE_DETAIL_BYTES {
+            truncated = true;
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+        }
+        pending_space = false;
+        out.push(ch);
+    }
+    if truncated {
+        out.push('…');
+    }
+    out
+}
+
 fn thread_title(thread: &NativeThread) -> String {
     match &thread.name {
         Some(name) if !name.is_empty() => truncate_title(name),
@@ -3511,6 +3701,68 @@ mod tests {
         assert!(tool_started_activity(&NativeItem::Other).is_none());
     }
 
+    /// Command output is the one unbounded tool result in the projection.
+    /// Both the row fallback and the ToolActivity result must use the bounded
+    /// tool-text projection so a multi-megabyte `aggregatedOutput` cannot turn
+    /// one live HistoryBatch into an unencodable relay frame.
+    #[test]
+    fn command_execution_output_projection_is_bounded() {
+        let huge = format!("HEAD{}TAIL", "x".repeat(1_200_000));
+        let item = NativeItem::CommandExecution {
+            id: "c-huge".into(),
+            command: "cat build.log".into(),
+            aggregated_output: Some(huge),
+            status: CommandExecutionStatus::Completed,
+        };
+        let message = item_to_message(&item).expect("command message");
+        let bound = 8 * 1024 + '…'.len_utf8();
+        assert!(
+            message.text.len() <= bound,
+            "command text must be bounded, got {} bytes",
+            message.text.len()
+        );
+        assert!(message.text.starts_with("HEAD"));
+        assert!(message.text.ends_with('…'));
+        assert!(!message.text.contains("TAIL"));
+        let whalerein_hub::HistoryBlock::ToolActivity(activity) = &message.blocks[0] else {
+            panic!("expected ToolActivity");
+        };
+        let whalerein_hub::ToolResultPart::Text { text } = &activity.result[0] else {
+            panic!("expected the command result text");
+        };
+        assert_eq!(text, &message.text);
+        assert!(serde_json::to_vec(&message).unwrap().len() < 64 * 1024);
+
+        // The command fallback (no captured output) is bounded the same way.
+        let fallback = NativeItem::CommandExecution {
+            id: "c-command".into(),
+            command: format!("bash -c '{}'", "y".repeat(1_200_000)),
+            aggregated_output: None,
+            status: CommandExecutionStatus::Completed,
+        };
+        let fallback = item_to_message(&fallback).expect("command message");
+        assert!(fallback.text.len() <= bound);
+        assert!(fallback.text.starts_with("bash -c '"));
+        assert!(fallback.text.ends_with('…'));
+
+        // Normal output stays byte-identical.
+        let small = NativeItem::CommandExecution {
+            id: "c-small".into(),
+            command: "printf ok".into(),
+            aggregated_output: Some("ok".into()),
+            status: CommandExecutionStatus::Completed,
+        };
+        let small = item_to_message(&small).expect("command message");
+        assert_eq!(small.text, "ok");
+        let whalerein_hub::HistoryBlock::ToolActivity(activity) = &small.blocks[0] else {
+            panic!("expected ToolActivity");
+        };
+        let whalerein_hub::ToolResultPart::Text { text } = &activity.result[0] else {
+            panic!("expected the command result text");
+        };
+        assert_eq!(text, "ok");
+    }
+
     #[test]
     fn titles_prefer_the_native_name_and_truncate_to_one_line() {
         let thread = crate::protocol::NativeThread {
@@ -3540,7 +3792,7 @@ mod tests {
 
     #[test]
     fn history_window_reports_the_attested_cut_and_message_roles() {
-        let mut window = shared_history::Window::try_new(None, None, 10).unwrap();
+        let mut window = shared_history::Window::try_new(None, None, 10, 0).unwrap();
         let turn = crate::protocol::NativeTurn {
             id: "t".into(),
             items: vec![
@@ -3570,7 +3822,7 @@ mod tests {
         assert_eq!(history.messages.len(), 1);
         assert_eq!(history.messages[0].role, "user");
 
-        let empty = shared_history::Window::try_new(None, None, 10)
+        let empty = shared_history::Window::try_new(None, None, 10, 0)
             .unwrap()
             .finish()
             .unwrap();

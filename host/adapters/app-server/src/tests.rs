@@ -7,6 +7,8 @@
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -317,6 +319,8 @@ struct TestHome {
     home: PathBuf,
     profile: PathBuf,
     bundle: PathBuf,
+    /// Accepted fixture connections: one per live socket probe/handshake.
+    handshakes: Arc<AtomicUsize>,
 }
 
 impl TestHome {
@@ -375,7 +379,13 @@ impl TestHome {
             home,
             profile,
             bundle,
+            handshakes: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Accepted fixture socket connections so far.
+    fn handshakes(&self) -> usize {
+        self.handshakes.load(Ordering::SeqCst)
     }
 
     fn config(&self) -> AppServerConfig {
@@ -579,8 +589,10 @@ exit /b %errorlevel%
             .expect("fixture incarnation")
             .to_owned();
         let mut listener = self.listen(&incarnation);
+        let handshakes = Arc::clone(&self.handshakes);
         tokio::spawn(async move {
             while let Some(socket) = listener.accept().await {
+                handshakes.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(serve_client(socket, hello.clone()));
             }
         })
@@ -1571,6 +1583,78 @@ async fn socket_rpc_round_trip_and_mutation_fences() {
     server.abort();
 }
 
+/// An abrupt peer/process close ends the adapter watch stream without
+/// fabricating a `SessionWithdrawn`: the Hub transport owns the interruption
+/// policy and turns the stream end into a non-terminal `Reset` so Core
+/// reconnects. Only an explicit source withdrawal may mark a session deleted.
+#[tokio::test]
+async fn watch_stream_ends_without_withdrawal_when_peer_closes_abruptly() {
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&row).await.unwrap().connection;
+    // The fixture scopes its watch notifications to session `session`.
+    let session = NativeSessionId("session".into());
+    let mut watch = connection
+        .watch(
+            &session,
+            Interests {
+                conversation: true,
+                questions: false,
+                approvals: false,
+            },
+        )
+        .await
+        .unwrap();
+    let mut history = false;
+    let mut gap = false;
+    // Normal notifications first: the fixture streams a history batch and a gap.
+    for _ in 0..2 {
+        let event = tokio::time::timeout(Duration::from_secs(1), watch.events.recv())
+            .await
+            .unwrap()
+            .expect("watch closed before the fixture notifications");
+        match event {
+            SourceEvent::HistoryBatch { .. } => history = true,
+            SourceEvent::Gap { .. } => gap = true,
+            SourceEvent::SessionWithdrawn { .. } => {
+                panic!("adapter fabricated a withdrawal before the peer closed")
+            }
+            other => panic!("unexpected event before close: {other:?}"),
+        }
+    }
+    assert!(history && gap);
+    // The peer breaks the connection without any `session.withdrawn` frame.
+    let lost = connection
+        .execute(NativeCommand::Send {
+            request_id: "disconnect".into(),
+            session,
+            input: TurnInput::Text("fixture".into()),
+        })
+        .await
+        .unwrap();
+    assert!(lost.is_unknown());
+    let mut remaining = Vec::new();
+    loop {
+        let next = tokio::time::timeout(Duration::from_secs(2), watch.events.recv())
+            .await
+            .expect("watch stream must end after an abrupt peer close");
+        match next {
+            None => break,
+            Some(event) => remaining.push(event),
+        }
+    }
+    assert!(
+        !remaining
+            .iter()
+            .any(|event| matches!(event, SourceEvent::SessionWithdrawn { .. })),
+        "abrupt peer close must not be reported as a withdrawal: {remaining:?}"
+    );
+    assert!(!connection.probe_live().await);
+    server.abort();
+}
+
 /// Every RFC v1 watch notification decodes into the matching source event, a
 /// malformed frame becomes a scoped gap, and another watch's frames are ignored.
 #[tokio::test]
@@ -1896,6 +1980,45 @@ async fn discovery_ignores_stale_endpoints_and_reports_two_incarnations() {
 }
 
 #[tokio::test]
+async fn list_enrichment_reuses_the_discovery_handshake() {
+    let home = TestHome::new();
+    home.package_installed();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+
+    let rows = adapter.discover().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        home.handshakes(),
+        1,
+        "discovery probes each live socket once"
+    );
+
+    // This is the exact pair `source_views` performs: discover() to build the
+    // rows, then `app_server_healths` to enrich their App Server state.
+    let health = adapter.app_server_healths(&[&rows[0]]).await.unwrap();
+    assert_eq!(
+        health[0].as_ref().map(|item| item.state),
+        Some(AppServerState::Ready)
+    );
+    assert_eq!(
+        home.handshakes(),
+        1,
+        "list enrichment must reuse the discovery handshake instead of probing again"
+    );
+
+    // The cached discovery result is single-use: a later health read still
+    // re-probes so readiness cannot go stale.
+    let refreshed = adapter.app_server_healths(&[&rows[0]]).await.unwrap();
+    assert_eq!(
+        refreshed[0].as_ref().map(|item| item.state),
+        Some(AppServerState::Ready)
+    );
+    assert_eq!(home.handshakes(), 2, "a later health read probes freshly");
+    server.abort();
+}
+
+#[tokio::test]
 async fn discovery_fails_closed_on_previous_plugin() {
     let home = TestHome::new();
     let adapter = home.adapter();
@@ -2095,6 +2218,165 @@ exit /b %errorlevel%
     );
     assert!(reloaded.attach(&clean).await.is_ok());
     new.abort();
+}
+
+/// DSH/package-manager health must compare the plugin the live process
+/// actually runs (`server_version`) with the bundled package version, exactly
+/// like the single-file health path: a stale running plugin is never `Ready`
+/// and never attachable. A non-legacy update repair must also fence the old
+/// incarnation so it cannot be re-attached until a new current incarnation
+/// appears.
+#[tokio::test]
+async fn live_package_health_compares_running_plugin_version_and_fences_attach() {
+    let home = TestHome::new();
+    let spec = test_spec();
+    let bundled = (spec.bundle_version)();
+    let manifest = home
+        .profile
+        .join("node_modules")
+        .join(spec.plugin_package)
+        .join("package.json");
+    let write_manifest = |version: &str| {
+        std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        std::fs::write(
+            &manifest,
+            format!(
+                r#"{{"name":"{}","version":"{version}","{}":1}}"#,
+                spec.plugin_package, spec.plugin_protocol_key
+            ),
+        )
+        .unwrap();
+    };
+
+    // Stale installed manifest + stale running plugin -> Update (repairable),
+    // and the stale incarnation is not attachable.
+    write_manifest("0.0.1");
+    let mut stale_hello = home.hello(INCARNATION);
+    stale_hello["server_version"] = json!("0.0.1");
+    let stale_server = home.serve_with_hello(stale_hello);
+    let adapter = home.adapter();
+    let rows = adapter.discover().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let health = adapter.app_server_health(&rows[0]).await.unwrap();
+    assert_eq!(
+        health.state,
+        AppServerState::Update,
+        "stale installed+running plugin must report Update: {health:?}"
+    );
+    assert!(health.repairable);
+    assert_eq!(health.installed_version.as_deref(), Some("0.0.1"));
+    assert_eq!(health.running_version.as_deref(), Some("0.0.1"));
+    assert!(
+        health
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains(bundled)),
+        "update detail must name the bundled version: {health:?}"
+    );
+    assert!(
+        adapter.attach(&rows[0]).await.is_err(),
+        "a stale running plugin must not be attachable"
+    );
+
+    // Installed plugin current, but the live process still runs the old
+    // plugin -> Restart (not repairable), and attach stays refused.
+    write_manifest(bundled);
+    let health = adapter.app_server_health(&rows[0]).await.unwrap();
+    assert_eq!(
+        health.state,
+        AppServerState::Restart,
+        "current install with stale running plugin must report Restart: {health:?}"
+    );
+    assert!(!health.repairable);
+    assert_eq!(health.installed_version.as_deref(), Some(bundled));
+    assert_eq!(health.running_version.as_deref(), Some("0.0.1"));
+    assert!(
+        health
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("Restart")),
+        "restart detail must tell the owner to restart: {health:?}"
+    );
+    assert!(
+        adapter.attach(&rows[0]).await.is_err(),
+        "an old incarnation predating the current install must not attach"
+    );
+    stale_server.abort();
+    let _ = stale_server.await;
+    let _ = std::fs::remove_file(home.endpoint_path(INCARNATION));
+
+    // A current plugin process is Ready and attachable.
+    let current_server = home.serve(INCARNATION);
+    let rows = adapter.discover().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].install, whalerein_hub::InstallState::Installed);
+    let health = adapter.app_server_health(&rows[0]).await.unwrap();
+    assert_eq!(health.state, AppServerState::Ready, "{health:?}");
+    assert!(!health.repairable);
+    assert_eq!(health.installed_version.as_deref(), Some(bundled));
+    assert_eq!(health.running_version.as_deref(), Some(bundled));
+    assert!(adapter.attach(&rows[0]).await.is_ok());
+    current_server.abort();
+    let _ = current_server.await;
+    let _ = std::fs::remove_file(home.endpoint_path(INCARNATION));
+
+    // Non-legacy update repair: stale installed manifest + stale running
+    // process. Repair installs the current bundle and fences the old
+    // incarnation; until a new current incarnation appears it stays Restart
+    // and unattachable.
+    write_manifest("0.0.1");
+    let mut stale_hello = home.hello(INCARNATION);
+    stale_hello["server_version"] = json!("0.0.1");
+    let old_server = home.serve_with_hello(stale_hello);
+    let adapter = home.installer_adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    assert_eq!(
+        adapter.app_server_health(&row).await.unwrap().state,
+        AppServerState::Update
+    );
+    let restart_required = adapter.apply_bundled_app_server(&row).await.unwrap();
+    assert!(restart_required, "repair must require a DSH restart");
+    let marker_dir = home.home.join("cache");
+    let marked = std::fs::read_dir(&marker_dir)
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("restart-"))
+        })
+        .any(|entry| {
+            std::fs::read_to_string(entry.path())
+                .unwrap_or_default()
+                .lines()
+                .any(|line| line == INCARNATION)
+        });
+    assert!(
+        marked,
+        "a live non-legacy update repair must fence the old incarnation"
+    );
+    let reloaded = home.installer_adapter();
+    let stale = reloaded.discover().await.unwrap().remove(0);
+    assert_eq!(
+        reloaded.app_server_health(&stale).await.unwrap().state,
+        AppServerState::Restart
+    );
+    assert!(
+        reloaded.attach(&stale).await.is_err(),
+        "the old incarnation must not attach after a non-legacy update repair"
+    );
+    old_server.abort();
+    let _ = old_server.await;
+    let _ = std::fs::remove_file(home.endpoint_path(INCARNATION));
+    let new_server = home.serve(SECOND);
+    let clean = reloaded.discover().await.unwrap().remove(0);
+    assert_eq!(
+        reloaded.app_server_health(&clean).await.unwrap().state,
+        AppServerState::Ready
+    );
+    assert!(reloaded.attach(&clean).await.is_ok());
+    new_server.abort();
 }
 
 #[tokio::test]
@@ -2952,6 +3234,226 @@ async fn malformed_attachment_results_cannot_escape_handle_and_chunk_bounds() {
             Err(AdapterError::AttachmentRejected(_))
         ));
     }
+    server.abort();
+}
+
+/// `attachment.open` allocates one of the plugin's four connection-scoped
+/// handles as soon as it succeeds. Any metadata the adapter rejects after the
+/// open reply (invalid, expired, oversized, malformed or missing fields, or a
+/// full local table) must hand the plugin handle back with `attachment.close`
+/// instead of leaking it until its TTL.
+#[tokio::test]
+async fn open_attachment_releases_plugin_handles_when_post_open_metadata_is_rejected() {
+    use std::collections::HashSet;
+    use std::sync::{Arc as Shared, Mutex as Lock};
+
+    const FAR_FUTURE: i64 = 9_999_999_999_999;
+    let home = TestHome::new();
+    let mut listener = home.listen(INCARNATION);
+    let hello = home.hello(INCARNATION);
+    let opens = Shared::new(Lock::new(Vec::<String>::new()));
+    let closes = Shared::new(Lock::new(Vec::<(String, bool)>::new()));
+    let active = Shared::new(Lock::new(HashSet::<String>::new()));
+    let server_opens = Shared::clone(&opens);
+    let server_closes = Shared::clone(&closes);
+    let server_active = Shared::clone(&active);
+    let server = tokio::spawn(async move {
+        while let Some(socket) = listener.accept().await {
+            let hello = hello.clone();
+            let opens = Shared::clone(&server_opens);
+            let closes = Shared::clone(&server_closes);
+            let active = Shared::clone(&server_active);
+            tokio::spawn(async move {
+                let (reader, mut writer) = tokio::io::split(socket);
+                let mut lines = BufReader::new(reader).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    let method = request["method"].as_str().unwrap();
+                    let params = &request["params"];
+                    let result = match method {
+                        "initialize" => hello.clone(),
+                        "ping" => json!({"ok": true, "incarnation_id": INCARNATION}),
+                        "attachment.open" => {
+                            let name = params["attachment_ref"]["name"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned();
+                            let metadata =
+                                |handle: &str, max_chunk_bytes: Value, expires_at_unix_ms: i64| {
+                                    json!({
+                                        "handle": handle,
+                                        "media_type": "application/octet-stream",
+                                        "name": name,
+                                        "size": 5,
+                                        "max_chunk_bytes": max_chunk_bytes,
+                                        "expires_at_unix_ms": expires_at_unix_ms,
+                                    })
+                                };
+                            let response = match name.as_str() {
+                                "expired" => metadata("h-expired", json!(3), 1),
+                                "zero-chunk" => metadata("h-zero", json!(0), FAR_FUTURE),
+                                // Malformed plugin payload: the handle is still
+                                // present and must be released by the adapter.
+                                "missing-fields" => json!({"handle": "h-missing"}),
+                                "bad-chunk-type" => {
+                                    metadata("h-bad-type", json!("many"), FAR_FUTURE)
+                                }
+                                // No usable handle exists to close.
+                                "empty-handle" => metadata("", json!(3), FAR_FUTURE),
+                                "missing-handle" => {
+                                    let mut value = metadata("placeholder", json!(3), FAR_FUTURE);
+                                    value.as_object_mut().unwrap().remove("handle");
+                                    value
+                                }
+                                other if other.starts_with("valid-") => {
+                                    metadata(&format!("h-{other}"), json!(3), FAR_FUTURE)
+                                }
+                                other => panic!("unexpected attachment fixture {other}"),
+                            };
+                            if let Some(handle) = response["handle"].as_str() {
+                                if !handle.is_empty() {
+                                    opens.lock().unwrap().push(handle.to_owned());
+                                    active.lock().unwrap().insert(handle.to_owned());
+                                }
+                            }
+                            response
+                        }
+                        "attachment.close" => {
+                            let handle = params["handle"].as_str().unwrap_or_default().to_owned();
+                            let cancel = params["cancel"].as_bool().unwrap_or(false);
+                            active.lock().unwrap().remove(&handle);
+                            closes.lock().unwrap().push((handle, cancel));
+                            json!({"ok": true})
+                        }
+                        other => panic!("unexpected attachment fixture method {other}"),
+                    };
+                    send(
+                        &mut writer,
+                        json!({"jsonrpc": "2.0", "id": request["id"], "result": result}),
+                    )
+                    .await;
+                }
+            });
+        }
+    });
+    let adapter = home.adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&row).await.unwrap().connection;
+    let session = NativeSessionId("session".into());
+    let reference = |name: &str| NativeAttachmentRef {
+        attachment_id: "sha256:fixture".into(),
+        media_type: "application/octet-stream".into(),
+        width: None,
+        height: None,
+        bytes: Some(5),
+        name: Some(name.into()),
+    };
+    let closed = |handle: &str| -> Vec<(String, bool)> {
+        closes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(closed, _)| closed == handle)
+            .cloned()
+            .collect()
+    };
+
+    for (name, handle) in [
+        ("expired", "h-expired"),
+        ("zero-chunk", "h-zero"),
+        ("missing-fields", "h-missing"),
+        ("bad-chunk-type", "h-bad-type"),
+    ] {
+        assert!(
+            matches!(
+                connection.open_attachment(&session, &reference(name)).await,
+                Err(AdapterError::Protocol(_))
+            ),
+            "{name} metadata must be rejected"
+        );
+        let released = closed(handle);
+        assert_eq!(
+            released.len(),
+            1,
+            "{name}: the just-opened handle {handle} must be closed exactly once (opens: {opens:?}, closes: {closes:?})",
+            opens = opens.lock().unwrap(),
+            closes = closes.lock().unwrap(),
+        );
+        assert!(released[0].1, "{name}: cleanup close must cancel the read");
+        assert!(
+            active.lock().unwrap().is_empty(),
+            "{name}: the plugin handle table must not retain a rejected attachment"
+        );
+    }
+
+    // Without a usable handle in the reply there is nothing the adapter can
+    // name in `attachment.close`; it must still reject the malformed result.
+    for name in ["empty-handle", "missing-handle"] {
+        assert!(
+            matches!(
+                connection.open_attachment(&session, &reference(name)).await,
+                Err(AdapterError::Protocol(_))
+            ),
+            "{name} result must be rejected"
+        );
+    }
+    assert!(active.lock().unwrap().is_empty());
+    assert!(
+        closes
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(handle, _)| !handle.is_empty()),
+        "the adapter must not send attachment.close without a handle"
+    );
+
+    // A successful open hands the handle to the caller and is not closed early.
+    let mut opened = Vec::new();
+    for index in 0..64 {
+        let name = format!("valid-{index}");
+        let attachment = connection
+            .open_attachment(&session, &reference(&name))
+            .await
+            .unwrap();
+        let handle = format!("h-{name}");
+        assert_eq!(attachment.native_handle, handle);
+        assert!(
+            closed(&handle).is_empty(),
+            "a handle handed to the caller must stay open until it is closed"
+        );
+        opened.push(handle);
+        assert_eq!(active.lock().unwrap().len(), index + 1);
+    }
+
+    // A 65th open exceeds the adapter's local table: the newly opened plugin
+    // handle must be returned, leaving the 64 accepted handles untouched.
+    assert!(
+        matches!(
+            connection
+                .open_attachment(&session, &reference("valid-64"))
+                .await,
+            Err(AdapterError::Protocol(_))
+        ),
+        "a handle beyond the local table cap must be rejected"
+    );
+    let rejected = closed("h-valid-64");
+    assert_eq!(
+        rejected.len(),
+        1,
+        "the over-cap handle must be closed exactly once"
+    );
+    assert!(rejected[0].1, "over-cap cleanup must cancel the read");
+    assert_eq!(active.lock().unwrap().len(), 64);
+    assert!(!active.lock().unwrap().contains("h-valid-64"));
+
+    for handle in &opened {
+        connection.close_attachment(handle, false).await.unwrap();
+        assert_eq!(closed(handle).len(), 1);
+    }
+    assert!(
+        active.lock().unwrap().is_empty(),
+        "every plugin handle must be released"
+    );
     server.abort();
 }
 
@@ -4006,4 +4508,196 @@ async fn file_copy_live_health_covers_ready_update_restart_and_unhealthy() {
     assert!(adapter.attach(&rows[0]).await.is_err());
     server.abort();
     let _ = std::fs::remove_file(&path);
+}
+
+// ---------------------------------------------------------------------------
+// Plugin-manager command deadline and cancellation
+// ---------------------------------------------------------------------------
+
+/// Script that hangs on its first invocation (marking `<marker>`), leaving a
+/// shell plus a background `sleep` child holding the stdout/stderr pipes, and
+/// exits successfully on every later invocation. The pid files let the test
+/// prove both processes were terminated instead of orphaned.
+#[cfg(unix)]
+fn plugin_hang_script(home: &TestHome, marker: &Path, pidfile: &Path, childfile: &Path) -> PathBuf {
+    home.plugin_script(
+        &format!(
+            "#!/bin/sh\nset -eu\nif [ ! -f '{marker}' ]; then\n  : > '{marker}'\n  echo $$ > '{pidfile}'\n  sleep 12 &\n  echo $! > '{childfile}'\n  wait\nfi\nexit 0\n",
+            marker = marker.display(),
+            pidfile = pidfile.display(),
+            childfile = childfile.display(),
+        ),
+        "@echo off\r\nexit /b 0\r\n",
+    )
+}
+
+#[cfg(unix)]
+fn test_pid_alive(pid: i32) -> bool {
+    rustix::process::Pid::from_raw(pid)
+        .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
+}
+
+/// Best-effort cleanup so a red assertion never leaks `sleep 60` children.
+#[cfg(unix)]
+struct HangPids {
+    pidfiles: Vec<PathBuf>,
+    seen: Vec<i32>,
+}
+
+#[cfg(unix)]
+impl HangPids {
+    fn new(pidfiles: Vec<PathBuf>) -> Self {
+        Self {
+            pidfiles,
+            seen: Vec::new(),
+        }
+    }
+
+    async fn collect(&mut self, expected: usize) -> Vec<i32> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let pids: Vec<i32> = self
+                .pidfiles
+                .iter()
+                .filter_map(|path| std::fs::read_to_string(path).ok())
+                .filter_map(|text| text.trim().parse::<i32>().ok())
+                .collect();
+            if pids.len() >= expected {
+                for pid in &pids {
+                    if !self.seen.contains(pid) {
+                        self.seen.push(*pid);
+                    }
+                }
+                return pids;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the hanging fixture never recorded its pids: {pids:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn expect_dead(&self, pids: &[i32]) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let alive: Vec<i32> = pids
+                .iter()
+                .copied()
+                .filter(|pid| test_pid_alive(*pid))
+                .collect();
+            if alive.is_empty() {
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("plugin-manager child processes were not terminated: {alive:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for HangPids {
+    fn drop(&mut self) {
+        for pid in &self.seen {
+            if let Some(pid) = rustix::process::Pid::from_raw(*pid) {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            }
+        }
+    }
+}
+
+/// A hung plugin-manager command (here a fake `product_bin` that sleeps while
+/// holding its pipes) must fail within the configured deadline, terminate the
+/// whole child process group, and release the installation lock so the next
+/// operation is not rejected as "in progress".
+#[cfg(unix)]
+#[tokio::test]
+async fn hanging_plugin_manager_command_times_out_kills_child_and_releases_install_lock() {
+    use crate::InstallOutcome;
+    use std::time::Instant;
+
+    let home = TestHome::new();
+    let marker = home.home.join("hung-once");
+    let pidfile = home.home.join("hung-shell.pid");
+    let childfile = home.home.join("hung-child.pid");
+    let script = plugin_hang_script(&home, &marker, &pidfile, &childfile);
+    let mut pids = HangPids::new(vec![pidfile.clone(), childfile.clone()]);
+    let config = home
+        .config()
+        .with_product_bin(script.to_str().unwrap())
+        .with_command_timeout(Duration::from_secs(1));
+    let adapter = AppServerAdapter::with_runtime(config, Some(home.run.clone())).unwrap();
+
+    let started = Instant::now();
+    let outcome = tokio::time::timeout(Duration::from_secs(3), adapter.install_plugin("work"))
+        .await
+        .expect("install_plugin must return a bounded failure instead of hanging");
+    let elapsed = started.elapsed();
+    match outcome {
+        InstallOutcome::Failed { detail } => {
+            assert!(
+                detail.contains("timed out"),
+                "timeout failure should name the deadline: {detail}"
+            );
+        }
+        other => panic!("expected a timed-out Failed outcome, got {other:?}"),
+    }
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "hung plugin command must fail near the deadline, took {elapsed:?}"
+    );
+
+    let recorded = pids.collect(2).await;
+    pids.expect_dead(&recorded).await;
+
+    // The lock guard must be released once the timed-out install returns: a
+    // second operation takes the lock and runs (the script's second invocation
+    // exits immediately) instead of waiting forever or reporting "in progress".
+    let second = tokio::time::timeout(Duration::from_secs(1), adapter.uninstall_plugin("work"))
+        .await
+        .expect("a second plugin operation must not be blocked by a released install lock");
+    assert!(
+        second.is_ok(),
+        "second plugin operation after a timed-out install failed: {second:?}"
+    );
+}
+
+/// Dropping/cancelling the install future (for example a cancelled Settings
+/// command) must terminate the plugin-manager child and its descendants and
+/// release the installation lock instead of leaving an orphan mutating the
+/// profile.
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelled_install_terminates_plugin_manager_child_and_releases_lock() {
+    let home = TestHome::new();
+    let marker = home.home.join("hung-once");
+    let pidfile = home.home.join("hung-shell.pid");
+    let childfile = home.home.join("hung-child.pid");
+    let script = plugin_hang_script(&home, &marker, &pidfile, &childfile);
+    let mut pids = HangPids::new(vec![pidfile.clone(), childfile.clone()]);
+    let config = home
+        .config()
+        .with_product_bin(script.to_str().unwrap())
+        .with_command_timeout(Duration::from_secs(120));
+    let adapter = Arc::new(AppServerAdapter::with_runtime(config, Some(home.run.clone())).unwrap());
+
+    let task_adapter = Arc::clone(&adapter);
+    let task = tokio::spawn(async move { task_adapter.install_plugin("work").await });
+    let recorded = pids.collect(2).await;
+    // The command is now running (shell + sleep child). Cancel the caller.
+    task.abort();
+    let joined = task.await;
+    assert!(joined.is_err(), "the install task was cancelled");
+
+    pids.expect_dead(&recorded).await;
+
+    let second = tokio::time::timeout(Duration::from_secs(1), adapter.uninstall_plugin("work"))
+        .await
+        .expect("cancelling an install must release the install lock");
+    assert!(
+        second.is_ok(),
+        "plugin operation after cancellation failed: {second:?}"
+    );
 }

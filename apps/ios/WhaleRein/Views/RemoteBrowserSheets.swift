@@ -10,6 +10,7 @@ import SwiftUI
 struct RemoteBrowserContentView: View {
     let bridge: AppStateBridge
     var allowEmptyConfirm: Bool = false
+    var isApplying: Bool = false
     var onApplyOfflinePath: ((String) -> Void)? = nil
     let onConfirm: () -> Void
     let onCancel: (() -> Void)?
@@ -28,6 +29,7 @@ struct RemoteBrowserContentView: View {
                 isRefreshing: browser.isRefreshing,
                 loadMoreErrorKey: browser.loadMoreErrorKey,
                 allowEmptyConfirm: allowEmptyConfirm,
+                isApplying: isApplying,
                 searchText: Binding(
                     get: { bridge.remoteBrowserPresentation?.searchQuery ?? "" },
                     set: { bridge.searchRemoteBrowser($0) }
@@ -44,7 +46,7 @@ struct RemoteBrowserContentView: View {
                 onNavigatePath: { bridge.navigateRemoteBrowser(to: $0) },
                 onApplyOfflinePath: onApplyOfflinePath,
                 onCreateFolder: browser.canCreateFolder
-                    ? { bridge.createRemoteFolder(named: $0) }
+                    ? { await bridge.createRemoteFolder(named: $0) }
                     : nil,
                 onRefresh: { await bridge.refreshRemoteBrowser() },
                 onLoadMore: { bridge.loadMoreRemoteBrowser() },
@@ -68,38 +70,36 @@ struct RemoteBrowserSheetView: View {
     var seedFromDraftCards: Bool = false
 
     @Environment(\.dismiss) private var dismiss
-    @State private var didConfirm = false
-    @State private var hadInitialSelection = false
+    @State private var sheet = RemoteBrowserSheetModel()
 
     var body: some View {
         NavigationStack {
             RemoteBrowserContentView(
                 bridge: bridge,
-                allowEmptyConfirm: hadInitialSelection,
+                allowEmptyConfirm: sheet.allowsEmptyConfirm,
+                isApplying: sheet.disablesConfirm,
                 onConfirm: {
-                    didConfirm = true
-                    Task {
-                        await bridge.applyRemoteBrowserSelection()
-                        dismiss()
-                    }
+                    sheet.confirm(
+                        apply: { await bridge.applyRemoteBrowserSelection() },
+                        dismiss: { dismiss() }
+                    )
                 },
                 onCancel: {
-                    didConfirm = true
+                    sheet.markResolved()
                     bridge.closeRemoteBrowser()
                     dismiss()
                 }
             )
         }
         .onAppear {
-            let seedPaths = RemoteBrowserSeed.paths(
+            sheet.prepare(
                 draftRemotePaths: bridge.conversation?.draftRemoteRefs.map(\.fullPath) ?? [],
                 mode: mode,
                 seedFromDraftCards: seedFromDraftCards
             )
-            hadInitialSelection = RemoteBrowserSeed.allowsEmptyConfirm(seedPaths: seedPaths)
         }
         .onDisappear {
-            if !didConfirm {
+            if sheet.closesBrowserOnDisappear {
                 bridge.closeRemoteBrowser()
             }
         }
@@ -115,27 +115,29 @@ struct SessionCreateRemoteBrowserView: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var didOpen = false
-    @State private var didConfirm = false
+    @State private var sheet = RemoteBrowserSheetModel()
 
     var body: some View {
         RemoteBrowserContentView(
             bridge: bridge,
+            isApplying: sheet.disablesConfirm,
             onApplyOfflinePath: { path in
-                didConfirm = true
+                sheet.markResolved()
                 bridge.closeRemoteBrowser()
                 onApply(path)
                 dismiss()
             },
             onConfirm: {
-                didConfirm = true
                 let applied = bridge.remoteBrowserPresentation?.currentPath
-                Task {
-                    await bridge.applyRemoteBrowserSelection()
-                    if let applied, !applied.isEmpty {
-                        onApply(applied)
-                    }
-                    dismiss()
-                }
+                sheet.confirm(
+                    apply: {
+                        await bridge.applyRemoteBrowserSelection()
+                        if let applied, !applied.isEmpty {
+                            onApply(applied)
+                        }
+                    },
+                    dismiss: { dismiss() }
+                )
             },
             onCancel: nil
         )
@@ -149,7 +151,7 @@ struct SessionCreateRemoteBrowserView: View {
             )
         }
         .onDisappear {
-            if !didConfirm {
+            if sheet.closesBrowserOnDisappear {
                 bridge.closeRemoteBrowser()
             }
         }

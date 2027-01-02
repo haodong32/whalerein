@@ -7,8 +7,9 @@ import { ERROR, rpcError } from './constants.js'
 import { createActivityWatches } from './activity-watches.js'
 import { createCommandCatalog } from './commands.js'
 import {
-  HistoryCursorError, HistoryTooLargeError, aggregateTurns, buildHistoryPage, byteBudgetFor, encodeProjectedCursor,
-  estimatedMessageBytes, parseProjectedCursor, startsOnTurnBoundary, unresolvedRetryTurns,
+  HISTORY_LIMITS, HistoryCursorError, HistoryTooLargeError, aggregateTurns, buildHistoryPage, byteBudgetFor,
+  encodeProjectedCursor, estimatedMessageBytes, parseProjectedCursor, startsOnTurnBoundary,
+  unresolvedRetryTurns,
 } from './history.js'
 import { observeLifecycle } from './lifecycle.js'
 import { createProjection, observeEvent, replyEvidence, replySubmissionMatches } from './projector.js'
@@ -27,11 +28,9 @@ const PROBE_TIMEOUT_MS = 5_000
 // must start on a turn boundary so the older page cannot re-project half of a
 // turn under a different message id; the chase bounds keep a pathological turn
 // from growing memory without bound.
-const RETRY_SEED_PAGE_LIMIT = 200
-const RAW_BATCH_LIMIT = 200
-const MAX_RAW_BATCHES = 6
-const MAX_TURN_BATCHES = 64
-const MAX_TURN_CHASE_BYTES = 8 * 1024 * 1024
+const {
+  RETRY_SEED_PAGE_LIMIT, RAW_BATCH_LIMIT, MAX_RAW_BATCHES, MAX_TURN_BATCHES, MAX_TURN_CHASE_BYTES,
+} = HISTORY_LIMITS
 // Reply correlation pages back until the exact submission is found. The bound
 // is a fail-closed safety valve against unbounded/looping native readers; if
 // it is exhausted without observing the submission the answer is `uncertain`,
@@ -575,10 +574,16 @@ export function createSessions(ctx, {
 
   async function pendingInputKinds(sessionId, state, signal) {
     const kinds = waitInputKinds(state)
-    if (state?.running !== true) return kinds
     // The App Server can own a pending approval or an open question without the
-    // native local wait state reporting it.
-    if (hasPendingApproval(sessionId) && !kinds.includes('approval')) kinds.push('approval')
+    // native local wait state reporting it. A durable `continued` question is
+    // still answerable while its agent is idle, so the broker checks must not
+    // depend on `running`; each check is best-effort and cannot fail the wait or
+    // mutation it describes.
+    try {
+      if (await hasPendingApproval(sessionId) && !kinds.includes('approval')) kinds.push('approval')
+    } catch {
+      // A pending-input read must not fail the mutation it describes.
+    }
     try {
       if (await questions.hasPendingConfirmation(sessionId, signal) && !kinds.includes('question')) {
         kinds.push('question')
@@ -778,8 +783,11 @@ export function createSessions(ctx, {
       }
     }
 
+    // Small `limit` values still need full raw batches to chase a dense turn
+    // back to its turn boundary; the raw batch never exceeds the page limit
+    // when that limit is already larger than the default batch.
     const rawLimit = projectionWindows
-      ? Math.min(limit * 4, Math.max(RAW_BATCH_LIMIT, limit))
+      ? Math.min(Math.max(limit * 4, RAW_BATCH_LIMIT), Math.max(RAW_BATCH_LIMIT, limit))
       : limit
     const first = readNativePage(await controller.events({
       address, throughSeq: cut, beforeSeq, maxMessages: rawLimit,
@@ -911,9 +919,18 @@ export function createSessions(ctx, {
     // The observation lets the evidence report a stopped session as uncertain
     // and an open turn waiting on this submission as input_required.
     const state = await nativeState(sessionId, client.signal)
+    // An accepted prompt that DSH has durably spliced into the agent inbox
+    // (queued for the next turn or steered into the next step) appears in the
+    // native queue snapshot by its exact submission id before DSH appends the
+    // durable `user/message`. That queue occurrence is exact evidence of an
+    // admitted, not-yet-committed submission.
+    const queued = Array.isArray(state?.queue)
+      && state.queue.some(item => item !== null && typeof item === 'object'
+        && typeof item.rpcId === 'string' && item.rpcId === submitted)
     const evidence = replyEvidence(events, submitted, {
       running: state?.running === true,
       pendingInput: await pendingInputKinds(sessionId, state, client.signal),
+      queued,
     })
     if (evidence?.state === 'committed') {
       return {
@@ -1032,13 +1049,17 @@ export function createSessions(ctx, {
       // The RFC normalizes the observed wait state wherever it appears, and the
       // App Server broker owns approval/question input the native local wait
       // state cannot report.
+      const pendingInput = await pendingInputKinds(sessionId, value.state, client.signal)
       return {
         ...value,
+        // Actionable pending input (native or broker-owned) is the normalized
+        // wait reason even when the native wait returned idle or timeout.
+        ...(pendingInput.length > 0 ? { reason: 'input-required' } : {}),
         state: {
           active: value.state.active === true,
           running: value.state.running === true,
           queue_available: Array.isArray(value.state.queue),
-          pending_input: await pendingInputKinds(sessionId, value.state, client.signal),
+          pending_input: pendingInput,
         },
       }
     } finally {

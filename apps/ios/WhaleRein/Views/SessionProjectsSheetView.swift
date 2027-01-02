@@ -14,6 +14,7 @@ struct SessionProjectsSheetView: View {
     let onCreateInWorkspace: (WorkspaceSummaryView) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var filterText = ""
 
     var body: some View {
@@ -105,17 +106,18 @@ struct SessionProjectsSheetView: View {
         let isSelected = selectedCwd == workspace.cwd
         let isPinned = pinnedCwds.contains(workspace.cwd)
         let isActive = workspace.activeCount > 0
+        let isAccessibility = dynamicTypeSize.isAccessibilitySize
         let countLabel = String.localizedStringWithFormat(
             NSLocalizedString(L10nKey.sessionsProjectCount.rawValue, comment: ""),
             Int64(workspace.sessionCount)
         )
 
-        return HStack(spacing: 4) {
+        return HStack(alignment: isAccessibility ? .top : .center, spacing: 4) {
             Button {
                 onSelectCwd(isSelected ? nil : workspace.cwd)
                 dismiss()
             } label: {
-                HStack(spacing: 10) {
+                HStack(alignment: isAccessibility ? .top : .center, spacing: 10) {
                     Image(systemName: isActive ? "folder.fill" : "folder")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
@@ -128,48 +130,20 @@ struct SessionProjectsSheetView: View {
                         )
                         .accessibilityHidden(true)
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 5) {
-                            Text(verbatim: workspace.name)
-                                .font(.body.weight(.medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.8)
-                            if isSelected {
-                                Image(systemName: "checkmark")
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(Color.accentColor)
-                                    .accessibilityHidden(true)
-                            }
-                            if workspace.activeCount > 0 {
-                                Text(verbatim: String.localizedStringWithFormat(
-                                    NSLocalizedString(L10nKey.sessionsProjectsActiveCount.rawValue, comment: ""),
-                                    Int64(workspace.activeCount)
-                                ))
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(Color.accentColor)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.accentColor.opacity(0.12), in: Capsule())
-                                .fixedSize()
-                            }
-                            Spacer(minLength: 6)
-                            Text(verbatim: countLabel)
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .fixedSize()
-                        }
-                        // One truncation layer over the full cwd: the row owns
-                        // the only middle ellipsis, and the count moved to the
-                        // title line so the parent folder keeps its width.
-                        Text(verbatim: WorkspaceAppearance.projectsPathLabel(workspace.cwd))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                            .truncationMode(.middle)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                    if isAccessibility {
+                        accessibilityTitleBlock(
+                            workspace,
+                            isSelected: isSelected,
+                            isActive: isActive,
+                            countLabel: countLabel
+                        )
+                    } else {
+                        regularTitleBlock(
+                            workspace,
+                            isSelected: isSelected,
+                            isActive: isActive,
+                            countLabel: countLabel
+                        )
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -215,5 +189,103 @@ struct SessionProjectsSheetView: View {
         }
         .listRowBackground(isSelected ? Color.accentColor.opacity(0.08) : Color(.secondarySystemGroupedBackground))
         .accessibilityIdentifier("projectsSheet.row.\(workspace.cwd)")
+    }
+
+    /// Default-size title line: the name, selection check and active capsule
+    /// share one line with the count, which keeps the rows compact.
+    private func regularTitleBlock(
+        _ workspace: WorkspaceSummaryView,
+        isSelected: Bool,
+        isActive: Bool,
+        countLabel: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 5) {
+                Text(verbatim: workspace.name)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Color.accentColor)
+                        .accessibilityHidden(true)
+                }
+                if isActive {
+                    activeCountCapsule(workspace)
+                }
+                Spacer(minLength: 6)
+                Text(verbatim: countLabel)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            // One truncation layer over the full cwd: the row owns the only
+            // middle ellipsis, and the count moved to the title line so the
+            // parent folder keeps its width.
+            pathLabel(workspace)
+        }
+    }
+
+    /// Accessibility-size title block: the name gets the full text column and
+    /// wraps instead of competing with fixed badges and the trailing 44pt
+    /// controls. Selection, active state and the session count move below it.
+    private func accessibilityTitleBlock(
+        _ workspace: WorkspaceSummaryView,
+        isSelected: Bool,
+        isActive: Bool,
+        countLabel: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: workspace.name)
+                .font(.body.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
+            if isSelected || isActive {
+                HStack(spacing: 6) {
+                    if isSelected {
+                        Image(systemName: "checkmark")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Color.accentColor)
+                            .accessibilityHidden(true)
+                    }
+                    if isActive {
+                        activeCountCapsule(workspace)
+                    }
+                }
+            }
+            Text(verbatim: countLabel)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            pathLabel(workspace)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func activeCountCapsule(_ workspace: WorkspaceSummaryView) -> some View {
+        Text(verbatim: String.localizedStringWithFormat(
+            NSLocalizedString(L10nKey.sessionsProjectsActiveCount.rawValue, comment: ""),
+            Int64(workspace.activeCount)
+        ))
+        .font(.caption2.weight(.semibold))
+        .foregroundStyle(Color.accentColor)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Color.accentColor.opacity(0.12), in: Capsule())
+        .fixedSize()
+    }
+
+    private func pathLabel(_ workspace: WorkspaceSummaryView) -> some View {
+        Text(verbatim: WorkspaceAppearance.projectsPathLabel(workspace.cwd))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .truncationMode(.middle)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

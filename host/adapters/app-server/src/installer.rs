@@ -5,10 +5,13 @@
 //! staging/command/verification state machine.
 
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
+use tokio::io::AsyncReadExt as _;
 
 use crate::paths::{profile_dir, valid_profile_name};
 use crate::spec::{FileInstallSpec, InstallStrategy, ProductSpec};
@@ -38,14 +41,104 @@ pub trait CommandRunner: Send + Sync {
     ) -> Result<CommandOutput, String>;
 }
 
-/// Runs App Server CLI as a child process with App Server home exported.
+/// Build the managed child command for one plugin-manager invocation.
+///
+/// The child gets its own process group on Unix so a timeout or a cancelled
+/// caller can terminate the whole tree (package-manager wrappers commonly
+/// spawn grandchildren that inherit the captured pipes). `kill_on_drop` is the
+/// final safety net for the direct child if the waiting future is dropped.
+fn plugin_command(
+    program: &str,
+    args: &[String],
+    home: &Path,
+    spec: &'static ProductSpec,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(program);
+    if let Some(directory) = Path::new(program).parent().filter(|p| p.is_absolute()) {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        if let Ok(path) = std::env::join_paths(
+            std::iter::once(directory.to_path_buf()).chain(std::env::split_paths(&path)),
+        ) {
+            command.env("PATH", path);
+        }
+    }
+    command
+        .args(args)
+        .env(spec.executable_env, home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    command
+}
+
+/// Kills the whole process group rooted at `pid` (the child spawned with
+/// `process_group(0)` has its own pid as the group id).
+#[cfg(unix)]
+fn kill_plugin_process_group(pid: u32) {
+    let Some(pgid) = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        return;
+    };
+    let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+}
+
+/// Owns the child's process group for the duration of the command. Dropping
+/// the waiting future (cancellation) kills the group; a normal completion
+/// disarms the guard so surviving background output is not touched.
+struct ProcessGroupGuard {
+    #[cfg(unix)]
+    pgid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    fn new(child: &tokio::process::Child) -> Self {
+        #[cfg(unix)]
+        {
+            Self { pgid: child.id() }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = child;
+            Self {}
+        }
+    }
+
+    fn disarm(&mut self) {
+        #[cfg(unix)]
+        {
+            self.pgid = None;
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            kill_plugin_process_group(pgid);
+        }
+    }
+}
+
+/// Runs App Server CLI as a bounded child process with App Server home
+/// exported.
+///
+/// A plugin-manager command that exceeds its deadline is killed together with
+/// its descendants and reported as a failure, so a wedged package manager can
+/// never leave the Settings action or the installation lock stuck forever.
 pub struct ProcessRunner {
     spec: &'static ProductSpec,
+    timeout: Duration,
 }
 
 impl ProcessRunner {
-    pub fn new(spec: &'static ProductSpec) -> Self {
-        Self { spec }
+    pub fn new(spec: &'static ProductSpec, timeout: Duration) -> Self {
+        Self { spec, timeout }
     }
 }
 
@@ -57,42 +150,86 @@ impl CommandRunner for ProcessRunner {
         args: &[String],
         home: &Path,
     ) -> Result<CommandOutput, String> {
-        let program = program.to_string();
-        let args = args.to_vec();
-        let home = home.to_path_buf();
         let spec = self.spec;
         let display = spec.display_name;
-        tokio::task::spawn_blocking(move || {
-            let mut command = std::process::Command::new(&program);
-            if let Some(directory) = Path::new(&program).parent().filter(|p| p.is_absolute()) {
-                let path = std::env::var_os("PATH").unwrap_or_default();
-                if let Ok(path) = std::env::join_paths(
-                    std::iter::once(directory.to_path_buf()).chain(std::env::split_paths(&path)),
-                ) {
-                    command.env("PATH", path);
+        let timeout = self.timeout;
+        let mut child = match plugin_command(program, args, home, spec).spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                #[cfg(windows)]
+                {
+                    if program == spec.executable && error.kind() == std::io::ErrorKind::NotFound {
+                        plugin_command(&format!("{}.cmd", spec.executable), args, home, spec)
+                            .spawn()
+                            .map_err(|_| {
+                                format!("{display} could not be started for plugin setup")
+                            })?
+                    } else {
+                        return Err(format!("{display} could not be started for plugin setup"));
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = error;
+                    return Err(format!("{display} could not be started for plugin setup"));
                 }
             }
-            let output = command.args(&args).env(spec.executable_env, &home).output();
-            #[cfg(windows)]
-            let output = output.or_else(|error| {
-                if program == spec.executable && error.kind() == std::io::ErrorKind::NotFound {
-                    return std::process::Command::new(format!("{}.cmd", spec.executable))
-                        .args(&args)
-                        .env(spec.executable_env, &home)
-                        .output();
+        };
+        let mut group = ProcessGroupGuard::new(&child);
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        // Read both pipes concurrently with waiting so a chatty command cannot
+        // block on a full pipe, and a descendant holding a pipe open keeps the
+        // command inside its deadline instead of hanging the installer.
+        let wait_and_read = async {
+            let wait = child.wait();
+            let read_stdout = async {
+                if let Some(mut pipe) = stdout_pipe.take() {
+                    let _ = pipe.read_to_end(&mut stdout).await;
                 }
-                Err(error)
-            });
-            let output =
-                output.map_err(|_| format!("{display} could not be started for plugin setup"))?;
-            Ok(CommandOutput {
-                success: output.status.success(),
-                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            })
-        })
-        .await
-        .map_err(|_| "plugin command task failed".to_string())?
+            };
+            let read_stderr = async {
+                if let Some(mut pipe) = stderr_pipe.take() {
+                    let _ = pipe.read_to_end(&mut stderr).await;
+                }
+            };
+            let (status, _, _) = tokio::join!(wait, read_stdout, read_stderr);
+            status
+        };
+        match tokio::time::timeout(timeout, wait_and_read).await {
+            Ok(Ok(status)) => {
+                group.disarm();
+                Ok(CommandOutput {
+                    success: status.success(),
+                    stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                })
+            }
+            Ok(Err(_)) => {
+                // Waiting failed unexpectedly; make sure no descendant
+                // outlives the failed command.
+                drop(group);
+                Err(format!("{display} could not be started for plugin setup"))
+            }
+            Err(_) => {
+                // Deadline reached (or a descendant kept the pipes open):
+                // terminate the whole group, reap the direct child, and report
+                // a bounded failure. Dropping `group` sends SIGKILL to the
+                // process group; `child.wait()` reaps the direct child.
+                drop(group);
+                // Unix: the group kill above already signalled the direct
+                // child. Elsewhere (and as a belt-and-braces measure) ask the
+                // child handle itself to terminate, then reap it.
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                Err(format!(
+                    "{display} plugin setup timed out after {} seconds and was stopped.",
+                    timeout.as_secs_f32()
+                ))
+            }
+        }
     }
 }
 

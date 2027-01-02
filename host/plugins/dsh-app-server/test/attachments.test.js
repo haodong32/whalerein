@@ -89,7 +89,7 @@ test('bounds image reads, file handles and lifetime even across clients', async 
   const { handle } = await methods['attachment.open'](open(image), b)
   assert.equal((await methods['attachment.pull']({ handle, offset: 0, max_bytes: BYTES.length }, b)).length, 4 * MB)
   await assert.rejects(methods['attachment.pull']({ handle, offset: -1 }, b), { code: ERROR.INVALID_PARAMS })
-  for (let count = 0; count < 3; count++) await methods['attachment.open'](open(file), b)
+  for (let count = 0; count < 15; count++) await methods['attachment.open'](open(file), b)
   await assert.rejects(methods['attachment.open'](open(file), b), { code: ERROR.LIMIT_EXCEEDED })
   await delay(115)
   await assert.rejects(methods['attachment.pull']({ handle, offset: 0 }, b), { code: ERROR.NOT_FOUND })

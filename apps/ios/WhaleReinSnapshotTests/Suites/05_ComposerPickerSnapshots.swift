@@ -251,6 +251,31 @@ final class Composer05PickerCompletionSnapshots: XCTestCase {
         )
     }
 
+    func test_completion_slashCommandsAndSkills_largeFont() {
+        assertSnapshotView(
+            ComposerSnapshotFixtures.surface(
+                ComposerCompletionPopupView(
+                    trigger: .slash,
+                    title: "Commands & Skills",
+                    query: "",
+                    items: PickerUIShowcaseData.slashCatalog,
+                    offlineMessage: nil,
+                    footerActionTitle: nil,
+                    onSelect: { _ in },
+                    onFooterAction: nil,
+                    onDismiss: {}
+                ),
+                padding: 14
+            ),
+            bucket: .composerControls,
+            kind: .component,
+            component: "composer-completion-popup",
+            state: "slash-commands-and-skills",
+            variant: .largeFont,
+            canvas: CGSize(width: 393, height: 640)
+        )
+    }
+
     func test_completion_atRemoteFiles() {
         assertSnapshotView(
             ComposerSnapshotFixtures.surface(
@@ -297,6 +322,31 @@ final class Composer05PickerCompletionSnapshots: XCTestCase {
             state: "at-remote-files",
             variant: .dark,
             canvas: canvas
+        )
+    }
+
+    func test_completion_atRemoteFiles_largeFont() {
+        assertSnapshotView(
+            ComposerSnapshotFixtures.surface(
+                ComposerCompletionPopupView(
+                    trigger: .at,
+                    title: "MacBook Pro · Workspace",
+                    query: "comp",
+                    items: remoteCompletionItems,
+                    offlineMessage: nil,
+                    footerActionTitle: "Browse MacBook Pro…",
+                    onSelect: { _ in },
+                    onFooterAction: {},
+                    onDismiss: {}
+                ),
+                padding: 14
+            ),
+            bucket: .composerControls,
+            kind: .component,
+            component: "composer-completion-popup",
+            state: "at-remote-files",
+            variant: .largeFont,
+            canvas: CGSize(width: 393, height: 550)
         )
     }
 
@@ -406,7 +456,7 @@ private struct RemoteBrowserSnapshotHost: View {
                 selectedPaths: $selectedPaths,
                 onSelectAnchor: { _ in },
                 onNavigatePath: { _ in },
-                onCreateFolder: mode == .singleDirectory ? { _ in } : nil,
+                onCreateFolder: mode == .singleDirectory ? { _ in nil } : nil,
                 onConfirm: {},
                 onCancel: mode == .multiSelectReference ? {} : nil
             )

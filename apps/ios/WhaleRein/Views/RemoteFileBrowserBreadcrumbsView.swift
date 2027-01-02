@@ -14,9 +14,9 @@ struct RemoteFileBrowserBreadcrumbsView: View {
     @Binding var showHiddenFiles: Bool
     @Binding var showsManualPath: Bool
     @Binding var manualPathDraft: String
-    @Binding var showsNewFolder: Bool
+    let folderCreation: RemoteFolderCreationModel
+    let canCreateFolder: Bool
     let onNavigatePath: (String) -> Void
-    let onCreateFolder: ((String) -> Void)?
     let onDismissKeyboard: () -> Void
 
     var body: some View {
@@ -110,11 +110,11 @@ struct RemoteFileBrowserBreadcrumbsView: View {
                     systemImage: "arrow.right.doc.on.clipboard"
                 )
             }
-            if onCreateFolder != nil && selectedAnchor != .recent {
+            if canCreateFolder && selectedAnchor != .recent {
                 Button {
                     onDismissKeyboard()
                     withAnimation(.snappy(duration: 0.2)) {
-                        showsNewFolder.toggle()
+                        folderCreation.toggleRow()
                     }
                 } label: {
                     Label(
@@ -122,6 +122,7 @@ struct RemoteFileBrowserBreadcrumbsView: View {
                         systemImage: "folder.badge.plus"
                     )
                 }
+                .disabled(folderCreation.isCreating)
             }
             if selectedAnchor != .recent {
                 Divider()

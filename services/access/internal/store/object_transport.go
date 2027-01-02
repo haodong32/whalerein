@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -15,9 +16,9 @@ const (
 	ObjectBackendS3   = "s3"
 )
 
-// ErrObjectBackendMismatch reports a requested backend change while durable
-// object state from another backend still exists. The operator must drain or
-// expire those objects and restart before switching.
+// ErrObjectBackendMismatch reports a requested backend or destination change
+// while durable object state from another binding still exists. The operator
+// must drain or expire those objects and restart before switching.
 var ErrObjectBackendMismatch = errors.New("object transport backend cannot change with retained objects")
 
 // ObjectTransportBinding is the persisted backend binding of this node.
@@ -56,6 +57,14 @@ func (s *Store) BindObjectTransport(ctx context.Context, backend, destination st
 	if backend != ObjectBackendHTTP && backend != ObjectBackendS3 {
 		return fmt.Errorf("object backend %q is not supported", backend)
 	}
+	// The access-http destination is the payload root_dir, and the payload
+	// service resolves every file path through filepath.Clean(RootDir). Compare
+	// and persist the same canonical spelling so adding or removing a trailing
+	// slash (or redundant separators) is not mistaken for a destination change.
+	// S3 destinations are opaque joined strings and stay byte-exact.
+	if backend == ObjectBackendHTTP {
+		destination = filepath.Clean(destination)
+	}
 	tx, err := s.poolBegin(ctx)
 	if err != nil {
 		return err
@@ -75,13 +84,22 @@ func (s *Store) BindObjectTransport(ctx context.Context, backend, destination st
 	case err == nil && current != backend && retained > 0:
 		return fmt.Errorf("%w: %d retained objects", ErrObjectBackendMismatch, retained)
 	}
-	// The destination is part of the binding: switching a bucket or endpoint
-	// while an S3 attempt is live would orphan that multipart upload.
-	if err == nil && current == ObjectBackendS3 {
+	// The destination is part of the binding for every backend: switching an
+	// S3 bucket or endpoint while an attempt is live would orphan that
+	// multipart upload, and changing the access-http root_dir while objects are
+	// retained would strand their ciphertext under a directory that reads and
+	// cleanup no longer consult.
+	if err == nil && retained > 0 {
 		_ = tx.QueryRow(ctx,
 			`SELECT value FROM app_settings WHERE key = 'object.destination'`).Scan(&currentDestination)
-		if currentDestination != destination && retained > 0 {
-			return fmt.Errorf("%w: retained S3 destination", ErrObjectBackendMismatch)
+		comparable := currentDestination
+		if current == ObjectBackendHTTP {
+			// Rows persisted before canonicalization may still hold a raw
+			// spelling of the same directory.
+			comparable = filepath.Clean(comparable)
+		}
+		if comparable != destination {
+			return fmt.Errorf("%w: retained %s destination", ErrObjectBackendMismatch, current)
 		}
 	}
 	if _, err := tx.Exec(ctx,

@@ -245,6 +245,7 @@ func (s *Store) ListAuthorizedHosts(ctx context.Context, deviceID string) ([]Hos
 				  SELECT 1 FROM grant_authority g
 				  WHERE g.host_id = e.host_id AND g.device_id = s.device_id AND NOT g.active
 			  )
+			  AND `+sessionDeviceRevocationFenceSQL+`
 		)
 		ORDER BY h.host_id`, deviceID)
 	if err != nil {
@@ -504,6 +505,9 @@ func (s *Store) RevokeDeviceGrants(ctx context.Context, deviceID string, at time
 }
 
 func revokeDeviceGrants(ctx context.Context, begin func(context.Context) (pgx.Tx, error), deviceID string, at time.Time) ([]string, bool, error) {
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
 	tx, err := begin(ctx)
 	if err != nil {
 		return nil, false, fmt.Errorf("begin revoke device: %w", err)
@@ -514,15 +518,38 @@ func revokeDeviceGrants(ctx context.Context, begin func(context.Context) (pgx.Tx
 	if _, err := tx.Exec(ctx, `SELECT ?1 /* pg_advisory_xact_lock */`, deviceID); err != nil {
 		return nil, false, err
 	}
-	var lockedID string
-	if err := tx.QueryRow(ctx, `SELECT device_id FROM devices WHERE device_id=?1`, deviceID).Scan(&lockedID); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, false, nil
-		}
+	// A migrated session-only Device has no local devices row, but its live
+	// managed session authorizes it on this node. Recognize either shape as an
+	// existing Device so the route can revoke it (and repeated revocation stays
+	// idempotent once the durable row below exists).
+	var exists bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM devices WHERE device_id=?1)
+		    OR EXISTS(SELECT 1 FROM device_sessions
+		              WHERE device_id=?1 AND NOT revoked AND expires_at > ?2)`,
+		deviceID, at).Scan(&exists); err != nil {
 		return nil, false, fmt.Errorf("check device: %w", err)
 	}
+	if !exists {
+		return nil, false, nil
+	}
 
-	if _, err := tx.Exec(ctx, `UPDATE devices SET revocation_generation=revocation_generation+1 WHERE device_id=?1`, deviceID); err != nil {
+	// Materialize or advance the durable device fence. A session-only Device
+	// gets a devices row on its first global revocation so the fence survives
+	// the session tombstone and later session fallback cannot re-admit the
+	// Device without a new active grant. An existing row keeps its fingerprint.
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO devices (device_id, public_key_fingerprint, revocation_generation)
+		VALUES (?1, '', 1)
+		ON CONFLICT (device_id) DO UPDATE
+			SET revocation_generation = devices.revocation_generation + 1`, deviceID); err != nil {
+		return nil, true, err
+	}
+	// Global revocation terminates every managed App session of this Device in
+	// the same transaction. A managed session is the fallback authority for a
+	// migrated pair with no local grants row; leaving it live kept the Device
+	// authorized after DELETE. Sibling devices are untouched.
+	if _, err := tx.Exec(ctx, `UPDATE device_sessions SET revoked=1 WHERE device_id=?1 AND NOT revoked`, deviceID); err != nil {
 		return nil, true, err
 	}
 	rows, err := tx.Query(ctx, `
@@ -871,7 +898,7 @@ type AdmissionGrant struct {
 // an active workspace-matched Device Session authorizes the Host unless
 // explicitly revoked.
 func (s *Store) AdmissionGrantFor(ctx context.Context, hostID, deviceID string) (AdmissionGrant, error) {
-	row := s.db.QueryRow(ctx, `
+	row := s.poolQueryRow(ctx, `
 		SELECT g.host_id, g.device_id, g.active, g.grant_generation,
 		       g.revocation_generation, d.revocation_generation, g.enrollment_generation
 		FROM grant_authority g JOIN devices d ON d.device_id = g.device_id
@@ -883,7 +910,7 @@ func (s *Store) AdmissionGrantFor(ctx context.Context, hostID, deviceID string) 
 	if !errors.Is(err, ErrNotFound) {
 		return AdmissionGrant{}, err
 	}
-	wsRow := s.db.QueryRow(ctx, `
+	wsRow := s.poolQueryRow(ctx, `
 		SELECT e.host_id, s.device_id, 1, 1, 0, 0, e.generation
 		FROM external_enrollments e
 		JOIN device_sessions s ON s.workspace_id = e.workspace_id
@@ -894,18 +921,37 @@ func (s *Store) AdmissionGrantFor(ctx context.Context, hostID, deviceID string) 
 			  SELECT 1 FROM external_device_revocations r
 			  WHERE r.host_id = e.host_id AND r.device_id = s.device_id AND (r.generation = 0 OR r.generation = e.generation)
 		  )
+		  AND `+sessionDeviceRevocationFenceSQL+`
 		LIMIT 1`, hostID, deviceID)
 	return scanAdmissionGrant(wsRow)
 }
 
 // ListAdmissionGrants reads every grant revision for startup and periodic
-// reconciliation. Rows are ordered for deterministic tests.
+// reconciliation, including live session-only fallback rows that
+// AdmissionGrantFor authorizes when no local grant row exists. Rows are ordered
+// for deterministic tests.
 func (s *Store) ListAdmissionGrants(ctx context.Context) ([]AdmissionGrant, error) {
-	rows, err := s.db.Query(ctx, `
+	rows, err := s.poolQuery(ctx, `
 		SELECT g.host_id, g.device_id, g.active, g.grant_generation,
 		       g.revocation_generation, d.revocation_generation, g.enrollment_generation
 		FROM grant_authority g JOIN devices d ON d.device_id = g.device_id
-		ORDER BY g.host_id, g.device_id`)
+		UNION
+		SELECT e.host_id, s.device_id, 1, 1, 0, 0, e.generation
+		FROM external_enrollments e
+		JOIN device_sessions s ON s.workspace_id = e.workspace_id
+		WHERE e.state = 'enrollment_ready' AND e.disabled_at IS NULL
+		  AND NOT s.revoked AND s.expires_at > (unixepoch()*1000)
+		  AND NOT EXISTS (
+			  SELECT 1 FROM grants g JOIN devices d ON d.device_id = g.device_id
+			  WHERE g.host_id = e.host_id AND g.device_id = s.device_id
+		  )
+		  AND NOT EXISTS (
+			  SELECT 1 FROM external_device_revocations r
+			  WHERE r.host_id = e.host_id AND r.device_id = s.device_id
+			    AND (r.generation = 0 OR r.generation = e.generation)
+		  )
+		  AND `+sessionDeviceRevocationFenceSQL+`
+		ORDER BY 1, 2`)
 	if err != nil {
 		return nil, fmt.Errorf("list admission grants: %w", err)
 	}
@@ -934,15 +980,35 @@ func scanAdmissionGrant(row interface{ Scan(...any) error }) (AdmissionGrant, er
 	return grant, nil
 }
 
-// ListHostGrants reads every grant revision for one Host. Host WebSocket policy
-// projection uses it to authorize direct device-scoped previews.
+// ListHostGrants reads every grant revision for one Host, including live
+// session-only fallback rows, with the same authority and revocation rules as
+// AdmissionGrantFor. Host WebSocket policy projection uses it to authorize
+// direct device-scoped previews, and ReconcileHost uses it to warm the grant
+// cache.
 func (s *Store) ListHostGrants(ctx context.Context, hostID string) ([]AdmissionGrant, error) {
-	rows, err := s.db.Query(ctx, `
+	rows, err := s.poolQuery(ctx, `
 		SELECT g.host_id, g.device_id, g.active, g.grant_generation,
 		       g.revocation_generation, d.revocation_generation, g.enrollment_generation
 		FROM grant_authority g JOIN devices d ON d.device_id = g.device_id
 		WHERE g.host_id = ?1
-		ORDER BY g.device_id`, hostID)
+		UNION
+		SELECT e.host_id, s.device_id, 1, 1, 0, 0, e.generation
+		FROM external_enrollments e
+		JOIN device_sessions s ON s.workspace_id = e.workspace_id
+		WHERE e.host_id = ?1
+		  AND e.state = 'enrollment_ready' AND e.disabled_at IS NULL
+		  AND NOT s.revoked AND s.expires_at > (unixepoch()*1000)
+		  AND NOT EXISTS (
+			  SELECT 1 FROM grants g JOIN devices d ON d.device_id = g.device_id
+			  WHERE g.host_id = e.host_id AND g.device_id = s.device_id
+		  )
+		  AND NOT EXISTS (
+			  SELECT 1 FROM external_device_revocations r
+			  WHERE r.host_id = e.host_id AND r.device_id = s.device_id
+			    AND (r.generation = 0 OR r.generation = e.generation)
+		  )
+		  AND `+sessionDeviceRevocationFenceSQL+`
+		ORDER BY 2`, hostID)
 	if err != nil {
 		return nil, fmt.Errorf("list host grants: %w", err)
 	}
@@ -964,7 +1030,7 @@ func (s *Store) ListHostGrants(ctx context.Context, hostID string) ([]AdmissionG
 // ListDeviceGrants reads every grant revision for one device. Relay policy
 // projection uses it when a device connects.
 func (s *Store) ListDeviceGrants(ctx context.Context, deviceID string) ([]AdmissionGrant, error) {
-	rows, err := s.db.Query(ctx, `
+	rows, err := s.poolQuery(ctx, `
 		SELECT g.host_id, g.device_id, g.active, g.grant_generation,
 		       g.revocation_generation, d.revocation_generation, g.enrollment_generation
 		FROM grant_authority g JOIN devices d ON d.device_id = g.device_id

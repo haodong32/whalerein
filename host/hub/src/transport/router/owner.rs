@@ -9,7 +9,7 @@ use super::{
     HostRouter, OnlineStatus, RuntimeSnapshot,
 };
 use crate::store::presence::{device_metadata, StandaloneClaim};
-use crate::{HubError, HubResult, PublicKeyRef, ServiceMode};
+use crate::{CatalogInstance, HubError, HubResult, PublicKeyRef, ServiceMode};
 
 /// Local owner view. This type is never returned from a remote runtime request.
 #[derive(Default, Serialize)]
@@ -60,6 +60,20 @@ pub struct OwnerPairingRequest {
 
 impl HostRouter {
     pub fn owner_snapshot(&self, runtime: RuntimeSnapshot) -> OwnerSnapshot {
+        self.owner_snapshot_with_catalog(runtime, None)
+    }
+
+    /// Owner view that reuses an owner catalog already projected for this read.
+    ///
+    /// The owner projection only needs each Agent's public id and label. A
+    /// caller that built the catalog for the same read (the tray shares one
+    /// across the keep-awake contract, runtime snapshot and source rows) passes
+    /// it here instead of triggering another full catalog projection.
+    pub fn owner_snapshot_with_catalog(
+        &self,
+        runtime: RuntimeSnapshot,
+        catalog: Option<&[CatalogInstance]>,
+    ) -> OwnerSnapshot {
         self.sync_channel_authority();
         let mut snapshot = OwnerSnapshot {
             runtime,
@@ -78,13 +92,19 @@ impl HostRouter {
             .into_iter()
             .map(|row| (row.device_id.clone(), row))
             .collect();
-        let agents: HashMap<_, _> = self
-            .hub
-            .owner_catalog()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|agent| (agent.public_id, agent.label))
-            .collect();
+        let agents: HashMap<_, _> = match catalog {
+            Some(catalog) => catalog
+                .iter()
+                .map(|agent| (agent.public_id.clone(), agent.label.clone()))
+                .collect(),
+            None => self
+                .hub
+                .owner_catalog()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|agent| (agent.public_id, agent.label))
+                .collect(),
+        };
         snapshot.paired_devices = metadata
             .values()
             .map(|device| {

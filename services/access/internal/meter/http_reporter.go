@@ -198,6 +198,28 @@ func (r *HTTPReporter) ReportUsage(ctx context.Context, samples []UsageSample) e
 	return r.send(ctx, pending, true)
 }
 
+// FlushPending implements PendingUsageFlusher. It settles a batch persisted by
+// this or an earlier process under its original identity without requiring
+// fresh samples. No request is sent when the durable outbox is empty. A
+// Central failure keeps the pending record for the next idle tick; a terminal
+// all-dropped outcome advances the sequence and clears it before returning
+// ErrUsageTerminal; a committed-but-lost response is replayed as a duplicate
+// and cleared without booking more bytes.
+func (r *HTTPReporter) FlushPending(ctx context.Context) (bool, error) {
+	r.reportMu.Lock()
+	defer r.reportMu.Unlock()
+	if err := r.loadPending(ctx); err != nil {
+		return false, err
+	}
+	if r.pending == nil {
+		return false, nil
+	}
+	if err := r.send(ctx, *r.pending, r.pendingOwned); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // send posts one frozen batch under its claimed identity. It advances the
 // durable sequence and clears the durable pending batch only after Central
 // accepted the report.

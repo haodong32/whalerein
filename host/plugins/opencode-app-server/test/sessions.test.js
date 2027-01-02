@@ -67,6 +67,41 @@ test('session.state and session.wait_state reflect running state and hydrated pe
   await server.close()
 })
 
+test('wait_state, session.list, and message_reply retire approvals resolved natively without a reply event', async () => {
+  const { fake, server } = await createHarness()
+  addSession(fake, 'ses_1', [
+    userRow('msg_u1', 'hi'),
+    assistantRow('msg_a1', { finish: undefined, time: { created: 2 } }),
+  ], { busy: 50 })
+  fake.state.permissions.set('ses_1', [{
+    id: 'per_1',
+    sessionID: 'ses_1',
+    action: 'bash',
+    resources: ['echo hi'],
+    source: { type: 'tool', messageID: 'msg_a1', id: 'call_1' },
+  }])
+
+  const waiting = await server.methods['session.wait_state']({ session_id: 'ses_1' })
+  assert.deepEqual(waiting.state.pending_input, ['approval'])
+  assert.equal((await server.methods['session.list']({})).items.find(item => item.session_id === 'ses_1').needs_confirmation, true)
+  assert.deepEqual(
+    await server.methods['session.message_reply']({ session_id: 'ses_1', submitted_message_id: 'msg_u1' }),
+    { state: 'input_required', kinds: ['approval'] },
+  )
+
+  // The native UI resolves the permission without a permission.replied event.
+  fake.state.permissions.set('ses_1', [])
+  const settled = await server.methods['session.wait_state']({ session_id: 'ses_1' })
+  assert.deepEqual(settled.state.pending_input, [])
+  assert.equal((await server.methods['session.list']({})).items.find(item => item.session_id === 'ses_1').needs_confirmation, false)
+  assert.deepEqual(server.methods['approval.list']({ session_id: 'ses_1' }).items, [])
+  assert.deepEqual(
+    await server.methods['session.message_reply']({ session_id: 'ses_1', submitted_message_id: 'msg_u1' }),
+    { state: 'pending' },
+  )
+  await server.close()
+})
+
 test('session.history normalizes v2 context messages and drops internal plumbing', async () => {
   const { fake, server } = await createHarness()
   addSession(fake, 'ses_1', [
@@ -433,6 +468,74 @@ test('session.send validates content/mode/expected_turn, calls ctx.session.promp
   await server.close()
 })
 
+test('session.cancel fences expected_turn against the running turn without interrupting a newer turn', async () => {
+  const { fake, server } = await createHarness()
+  addSession(fake, 'ses_1', [
+    userRow('msg_u7', 'turn seven'),
+    assistantRow('msg_t7', { finish: 'stop' }),
+    userRow('msg_u8', 'turn eight'),
+    assistantRow('msg_t8', { finish: undefined, time: { created: 3 } }),
+  ], { busy: 10 })
+
+  await assert.rejects(
+    server.methods['session.cancel']({ session_id: 'ses_1', expected_turn: 'msg_t7' }),
+    error => error.code === ERROR.GUARD_MISMATCH,
+  )
+  await assert.rejects(
+    server.methods['session.cancel']({ session_id: 'ses_1', expected_turn: 'msg_missing' }),
+    error => error.code === ERROR.GUARD_MISMATCH,
+  )
+  for (const invalid of ['', 8, null]) {
+    await assert.rejects(
+      server.methods['session.cancel']({ session_id: 'ses_1', expected_turn: invalid }),
+      error => error.code === ERROR.INVALID_PARAMS,
+    )
+  }
+  // Rejected fences never reach the native interrupt.
+  assert.deepEqual(fake.state.interruptCalls, [])
+
+  assert.deepEqual(
+    await server.methods['session.cancel']({ session_id: 'ses_1', expected_turn: 'msg_t8' }),
+    { outcome: 'accepted' },
+  )
+  assert.deepEqual(fake.state.interruptCalls, ['ses_1'])
+
+  // Absent expected_turn keeps the existing unconditional cancel behavior.
+  assert.deepEqual(await server.methods['session.cancel']({ session_id: 'ses_1' }), { outcome: 'accepted' })
+  assert.deepEqual(fake.state.interruptCalls, ['ses_1', 'ses_1'])
+  await server.close()
+})
+
+test('session.cancel with expected_turn follows the live attempt and fails closed when idle', async () => {
+  const { fake, server, event } = await createHarness()
+  addSession(fake, 'ses_live', [userRow('msg_u7', 'turn seven'), assistantRow('msg_t7', { finish: 'stop' })])
+  await event('session.execution.started', { sessionID: 'ses_live' })
+  await event('session.step.started', { sessionID: 'ses_live', assistantMessageID: 'msg_t8' })
+
+  // The completed previous turn is not the live target.
+  await assert.rejects(
+    server.methods['session.cancel']({ session_id: 'ses_live', expected_turn: 'msg_t7' }),
+    error => error.code === ERROR.GUARD_MISMATCH,
+  )
+  assert.deepEqual(fake.state.interruptCalls, [])
+  assert.deepEqual(
+    await server.methods['session.cancel']({ session_id: 'ses_live', expected_turn: 'msg_t8' }),
+    { outcome: 'accepted' },
+  )
+  assert.deepEqual(fake.state.interruptCalls, ['ses_live'])
+
+  addSession(fake, 'ses_idle', [userRow('msg_u1', 'question'), assistantRow('msg_a1', { text: 'answer' })])
+  await assert.rejects(
+    server.methods['session.cancel']({ session_id: 'ses_idle', expected_turn: 'msg_a1' }),
+    error => error.code === ERROR.GUARD_MISMATCH,
+  )
+  assert.deepEqual(fake.state.interruptCalls, ['ses_live'])
+  // Absent expected_turn still interrupts natively even when no turn is running.
+  assert.deepEqual(await server.methods['session.cancel']({ session_id: 'ses_idle' }), { outcome: 'accepted' })
+  assert.deepEqual(fake.state.interruptCalls, ['ses_live', 'ses_idle'])
+  await server.close()
+})
+
 test('session.message_reply reports committed, input_required, pending, and uncertain states', async () => {
   const { fake, server } = await createHarness()
   addSession(fake, 'ses_1', [
@@ -499,6 +602,40 @@ test('handles permission, failure/interrupt, deletion, and model catalog invalid
   await event('provider.updated', {})
   await event('session.deleted', { sessionID: 'ses_1' })
   await event('unknown.event', { foo: 'bar' })
+  await server.close()
+})
+
+test('early stop and failure turns emit live.ended with a non-empty attempt', async () => {
+  const { fake, server, client, event } = await createHarness()
+  addSession(fake, 'ses_1', [])
+  server.methods['session.watch_activity']({}, client)
+  await server.methods['session.watch']({ session_id: 'ses_1' }, client)
+
+  // User stops immediately after send: no assistant message or delta exists.
+  await event('session.execution.started', { sessionID: 'ses_1' })
+  await event('session.execution.interrupted', { sessionID: 'ses_1', reason: 'user' })
+  const interrupted = client.take('live.ended')
+  assert.equal(interrupted.length, 1)
+  assert.equal(interrupted[0].session_id, 'ses_1')
+  assert.equal(interrupted[0].committed, false)
+  assert.equal(typeof interrupted[0].attempt, 'string')
+  assert.ok(interrupted[0].attempt.length > 0, 'interrupted live.ended must carry an attempt')
+
+  // Early model failure before any assistant attempt was streamed.
+  await event('session.execution.started', { sessionID: 'ses_1' })
+  await event('session.execution.failed', { sessionID: 'ses_1', error: { message: 'boom' } })
+  const failed = client.take('live.ended')
+  assert.equal(failed.length, 1)
+  assert.equal(failed[0].committed, false)
+  assert.equal(typeof failed[0].attempt, 'string')
+  assert.ok(failed[0].attempt.length > 0, 'failed live.ended must carry an attempt')
+  assert.notEqual(failed[0].attempt, interrupted[0].attempt)
+
+  // The authoritative turn end still follows the previous turn boundary.
+  const phases = client.notifications
+    .filter(entry => entry.method === 'run_phase')
+    .map(entry => entry.params.running)
+  assert.deepEqual(phases, [true, false, true, false])
   await server.close()
 })
 

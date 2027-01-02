@@ -58,7 +58,7 @@ struct PickerCreateDirShowcaseView: View {
         }
     }
 
-    private func createFolder(_ name: String) {
+    private func createFolder(_ name: String) async -> String? {
         let full = browsePath + "/" + name
         let created = RemoteBrowserEntry(
             name: name,
@@ -69,6 +69,7 @@ struct PickerCreateDirShowcaseView: View {
         remoteTree[browsePath, default: []].insert(created, at: 0)
         remoteTree[full] = []
         browsePath = full
+        return nil
     }
 }
 #endif

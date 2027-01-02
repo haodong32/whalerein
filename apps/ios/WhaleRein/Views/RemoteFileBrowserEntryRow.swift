@@ -17,9 +17,20 @@ struct RemoteFileBrowserEntryRow: View {
 
     private var isDirectory: Bool { entry.kind == .directory }
 
+    /// Pure label/trait/chevron projection for this row's mode, kind and
+    /// selection. The view only applies these values to the controls.
+    private var rowAccessibility: RemoteBrowserRowAccessibility {
+        RemoteBrowserRowAccessibility(
+            mode: mode,
+            kind: entry.kind,
+            name: entry.name,
+            isSelected: isSelected
+        )
+    }
+
     var body: some View {
         Group {
-            if mode == .multiSelectReference && isDirectory {
+            if rowAccessibility.usesSeparateSelectionControl {
                 HStack(spacing: 6) {
                     selectionButton
                         .buttonStyle(.borderless)
@@ -48,7 +59,7 @@ struct RemoteFileBrowserEntryRow: View {
                 .disabled(!isDirectory && mode == .singleDirectory)
                 .opacity(rowOpacity)
                 .accessibilityAddTraits(
-                    mode == .multiSelectReference && isSelected ? .isSelected : []
+                    rowAccessibility.announcesSelected ? .isSelected : []
                 )
             }
         }
@@ -101,6 +112,7 @@ struct RemoteFileBrowserEntryRow: View {
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.tertiary)
+                    .accessibilityHidden(rowAccessibility.hidesDecorativeChevron)
             }
         }
         .padding(.vertical, 11)
@@ -125,10 +137,7 @@ struct RemoteFileBrowserEntryRow: View {
             selectionIndicator
                 .contentShape(Rectangle())
         }
-        .accessibilityLabel(
-            isSelected
-                ? String(format: L10nKey.remoteBrowserDeselect.string, entry.name)
-                : String(format: L10nKey.remoteBrowserSelectEntry.string, entry.name)
-        )
+        .accessibilityLabel(rowAccessibility.selectionLabel ?? entry.name)
+        .accessibilityAddTraits(rowAccessibility.announcesSelected ? .isSelected : [])
     }
 }

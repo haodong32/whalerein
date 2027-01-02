@@ -203,12 +203,38 @@ impl Core {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let local = crate::account::native::AccountClient::local_session_and_regional(
+        let local = match crate::account::native::AccountClient::local_session_and_regional(
             instance,
             &self.options.secrets,
             &identity.device_id,
-        )?
-        .ok_or(CoreError::AuthenticationRequired)?;
+        )? {
+            Some(local) => local,
+            None => {
+                // A cached `expires` that passed is not proof that Cloud ended
+                // the session: sliding renewal may have extended it through a
+                // native call that does not return the new expiry. Attempt one
+                // authoritative `/me` recovery before failing closed at the
+                // transport boundary (ADR 0002); a 401 there discards the row.
+                if crate::account::native::AccountClient::local_session_state(
+                    instance,
+                    &self.options.secrets,
+                )?
+                .is_stale()
+                {
+                    if let Ok(client) = self.account_client(false).await {
+                        let _ = client.status().await;
+                    }
+                }
+                match crate::account::native::AccountClient::local_session_and_regional(
+                    instance,
+                    &self.options.secrets,
+                    &identity.device_id,
+                )? {
+                    Some(local) => local,
+                    None => return Err(CoreError::AuthenticationRequired),
+                }
+            }
+        };
         // Resolve the permit for the configured origin. A permit cached for a
         // different origin is not a hit: the keyed cache turns that into a
         // lookup miss instead of a comparison every caller must repeat.

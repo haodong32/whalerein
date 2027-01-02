@@ -13,6 +13,17 @@ async fn next_live_outbound(live: &super::super::LiveLane) -> super::super::Outb
     }
 }
 
+async fn next_published_event(
+    published: &mut tokio::sync::mpsc::Receiver<super::super::Outbound>,
+) -> whalerein_proto::EventEnvelope {
+    take_envelope(
+        tokio::time::timeout(Duration::from_secs(2), published.recv())
+            .await
+            .expect("watch task must publish an outbound event")
+            .unwrap(),
+    )
+}
+
 /// A source's definite watch-start rejection must reach the device with its
 /// wire class instead of collapsing into an internal/uncertain failure. Core
 /// ends a watch on not_found/unsupported/unauthorized/forbidden/
@@ -899,6 +910,217 @@ async fn watch_events_are_sealed_for_the_device_channel() {
     assert_eq!(closed.reason, "session_deleted");
 }
 
+/// A single event whose sealed envelope exceeds the 1 MiB WsFrame bound must
+/// never reach the transport writer: `Frame::encode` would fail and the writer
+/// would recycle the whole relay connection (dropping every device watch). The
+/// watch task replaces only such oversized events with a small Reset so the
+/// client resynchronizes through bounded history reads; valid events are
+/// emitted unchanged.
+#[tokio::test]
+async fn oversized_watch_events_reset_instead_of_recycling_the_transport() {
+    use chacha20poly1305::aead::{Aead, Payload as AeadPayload};
+    use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+
+    let (hub, _router, _device) = fixture().await;
+    let channel = Arc::new(crate::transport::crypto::SecureChannel::new(
+        "channel-1",
+        ChannelKeys::from_split(([1u8; 32], [2u8; 32])),
+    ));
+    let session = crate::PublicSessionId::from_hex("0123456789abcdef0123456789abcdef").unwrap();
+    let key = whalerein_proto::SessionKey {
+        host_id: "host-1".into(),
+        session_id: session.as_str().to_string(),
+    };
+    let registry = Arc::new(crate::runtime::channel::ChannelRegistry::new());
+    let now = crate::util::now_unix_ms();
+    registry
+        .install(
+            crate::runtime::channel::ChannelInstall {
+                channel_id: "channel-1".into(),
+                device: PHONE.into(),
+                grant_id: "grant-1".into(),
+                secure: Arc::clone(&channel),
+                catalog_changed_events: false,
+            },
+            now,
+        )
+        .unwrap();
+    let (cancel, cancel_rx) = tokio::sync::oneshot::channel();
+    registry
+        .install_watch(
+            "watch-1".into(),
+            "channel-1",
+            PHONE,
+            session.as_str(),
+            now,
+            whalerein_proto::RunPhase::Idle as i32,
+            cancel,
+        )
+        .unwrap();
+    let watched_registry = Arc::clone(&registry);
+    let (sender, mut published) = tokio::sync::mpsc::channel(512);
+    let live_lane = Arc::new(super::super::LiveLane::new(
+        super::super::LIVE_OUTBOUND_CAPACITY,
+    ));
+    let (events, receiver) = tokio::sync::mpsc::channel(4);
+    tokio::spawn(super::super::run_watch(
+        receiver,
+        cancel_rx,
+        super::super::WatchContext {
+            #[cfg(feature = "test-support")]
+            fixture_watch_drops: Arc::default(),
+            hub,
+            device: crate::DeviceId::parse(PHONE).unwrap(),
+            registry,
+            outbox: super::super::Outbox {
+                sender,
+                live: Arc::clone(&live_lane),
+                overflow: Arc::new(super::super::OverflowSignal::new()),
+                direct: None,
+            },
+            channel: Arc::clone(&channel),
+            host_id: "host-1".into(),
+            device_id: PHONE.into(),
+            watch_id: "watch-1".into(),
+            session: key.clone(),
+            public_session: session.clone(),
+            identity: HostIdentity::generate(),
+            authority: "authority".into(),
+            instance: "instance".into(),
+            session_authorities: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        },
+    ));
+    let decrypt = |envelope: &whalerein_proto::EventEnvelope| {
+        let aad = crate::transport::crypto::event_aad(&crate::transport::crypto::EventAad {
+            host_id: "host-1",
+            device_id: PHONE,
+            channel_id: "channel-1",
+            created_at_unix_ms: envelope.created_at_unix_ms,
+        });
+        let cipher = ChaCha20Poly1305::new_from_slice(&[2u8; 32]).unwrap();
+        let plaintext = cipher
+            .decrypt(
+                Nonce::from_slice(&envelope.nonce),
+                AeadPayload {
+                    msg: &envelope.ciphertext,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        whalerein_proto::EventPayload::decode(plaintext.as_slice()).unwrap()
+    };
+    // One HistoryBatch carrying a >1 MiB assistant message cannot be framed.
+    events
+        .send(crate::RoutedEvent::HistoryBatch {
+            session: session.clone(),
+            from: None,
+            messages: vec![crate::HistoryMessage {
+                origin_attempt: None,
+                authored_at_unix_ms: 0,
+                message_id: "m-huge".into(),
+                delivery_id: None,
+                role: "assistant".into(),
+                text: "z".repeat(1_200_000),
+                blocks: Vec::new(),
+            }],
+            cursor: crate::HistoryCursor("cursor-huge".into()),
+        })
+        .await
+        .unwrap();
+    let envelope = next_published_event(&mut published).await;
+    let encoded_len = envelope.encode_to_vec().len();
+    assert!(
+        encoded_len < (1 << 20),
+        "an oversized history event must never be handed to the writer: envelope is {encoded_len} bytes"
+    );
+    let payload = decrypt(&envelope);
+    let update = payload.update.expect("reset update");
+    assert_eq!(update.watch_id, "watch-1");
+    assert_eq!(update.session.as_ref().unwrap(), &key);
+    let whalerein_proto::session_update::Payload::Reset(reset) = update.payload.unwrap() else {
+        panic!("an unencodable history event must become a Reset, not a History batch");
+    };
+    assert_eq!(reset.reason, "source event exceeds the transport budget");
+    // The watch cursor still reflects the source head so the client lease can
+    // repair; the Reset tells Core to reload through bounded history reads.
+    assert_eq!(
+        watched_registry.watch_history_head("watch-1").as_deref(),
+        Some("cursor-huge")
+    );
+
+    // The same guard applies to an unencodable live preview: it is replaced
+    // by a reliable Reset instead of being put on the live lane.
+    events
+        .send(crate::RoutedEvent::Live {
+            session: session.clone(),
+            attempt: "attempt-huge".into(),
+            update: crate::LiveUpdate::Delta {
+                block_id: "block-huge".into(),
+                kind: crate::LiveBlockKind::Text,
+                text: "d".repeat(1_200_000),
+            },
+        })
+        .await
+        .unwrap();
+    let envelope = next_published_event(&mut published).await;
+    assert!(
+        envelope.encode_to_vec().len() < (1 << 20),
+        "an oversized live preview must not reach the live writer either"
+    );
+    let payload = decrypt(&envelope);
+    let whalerein_proto::session_update::Payload::Reset(live_reset) =
+        payload.update.unwrap().payload.unwrap()
+    else {
+        panic!("an unencodable live preview must become a Reset");
+    };
+    assert_eq!(
+        live_reset.reason,
+        "source event exceeds the transport budget"
+    );
+    assert!(
+        live_lane.pop().is_none(),
+        "the oversized live preview must not be queued on the live lane"
+    );
+
+    // Valid events below the bound still travel unchanged.
+    events
+        .send(crate::RoutedEvent::HistoryBatch {
+            session: session.clone(),
+            from: None,
+            messages: vec![crate::HistoryMessage {
+                origin_attempt: None,
+                authored_at_unix_ms: 0,
+                message_id: "m-small".into(),
+                delivery_id: None,
+                role: "assistant".into(),
+                text: "after guard".into(),
+                blocks: Vec::new(),
+            }],
+            cursor: crate::HistoryCursor("cursor-2".into()),
+        })
+        .await
+        .unwrap();
+    let envelope = next_published_event(&mut published).await;
+    let payload = decrypt(&envelope);
+    let whalerein_proto::session_update::Payload::History(batch) =
+        payload.update.unwrap().payload.unwrap()
+    else {
+        panic!("a valid history event must still be delivered as History");
+    };
+    assert_eq!(batch.to_cursor, "cursor-2");
+    let message = batch.changes[0].message.as_ref().unwrap();
+    let whalerein_proto::content_block::Content::Text(text) =
+        message.blocks[0].content.as_ref().unwrap()
+    else {
+        panic!("history text block");
+    };
+    assert_eq!(text.text, "after guard");
+    assert_eq!(
+        watched_registry.watch_history_head("watch-1").as_deref(),
+        Some("cursor-2")
+    );
+}
+
 #[tokio::test]
 async fn version_checks_follow_the_active_watch() {
     let (hub, router, mut device) = fixture().await;
@@ -1614,5 +1836,379 @@ async fn permit_wait_revalidates_target_after_uncheck_and_does_not_open_watch() 
             crate::HubError::NotChecked | crate::HubError::StaleTarget
         ),
         "expected NotChecked or StaleTarget after uncheck during permit wait, got {err:?}"
+    );
+}
+
+/// A source `Gap` can swallow the `RunPhaseChanged` that ended a turn. The open
+/// watch still emitted its `Reset`, but `CheckVersions` reports the registry's
+/// stored `(revision, run_phase)` pair as authoritative; without a bounded
+/// resample after the gap the device lease would keep reporting Running until
+/// the next turn boundary or a full reattach.
+#[tokio::test]
+async fn source_gap_resamples_run_phase_for_open_watch() {
+    let (hub, router, mut device, _outbox) = fixture_with_outbox().await;
+    let adapter = attach_spec(
+        &hub,
+        shared_spec("reg-gap-phase").with_runtime_phase("running"),
+    )
+    .await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let watch_id = open_watch(&router, &mut device, "q-gap-phase-watch", &session).await;
+    let running = version_check(&router, &mut device, "q-gap-phase-before", &session).await;
+    assert_eq!(running.watch_id, watch_id);
+    assert_eq!(
+        (running.revision, running.run_phase),
+        (0, whalerein_proto::RunPhase::Running as i32),
+        "the watch opens with the adapter's running phase"
+    );
+
+    // The turn ended, but the transition frame was lost in a source gap: the
+    // adapter runtime phase is authoritative and no RunPhaseChanged arrives.
+    assert!(adapter.set_runtime_phase("reg-gap-phase", "idle"));
+    assert_eq!(
+        adapter.emit(
+            "reg-gap-phase",
+            crate::SourceEvent::Gap {
+                scope: "native-1".into(),
+                reason: "overflow".into(),
+            },
+        ),
+        1
+    );
+
+    let mut after = version_check(&router, &mut device, "q-gap-phase-after-0", &session).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+    let mut attempts = 1;
+    while (after.revision, after.run_phase) != (1, whalerein_proto::RunPhase::Idle as i32)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        after = version_check(
+            &router,
+            &mut device,
+            &format!("q-gap-phase-after-{attempts}"),
+            &session,
+        )
+        .await;
+        attempts += 1;
+    }
+    assert_eq!(
+        (after.revision, after.run_phase),
+        (1, whalerein_proto::RunPhase::Idle as i32),
+        "a gap must resample the authoritative run phase and publish corrected State"
+    );
+}
+
+/// `HistoryReset` hides the same read-only phase transitions as a `Gap`; the
+/// reverse direction (Idle -> Running) must also be resampled so a running
+/// turn does not stay presented as Idle after a projection reset.
+#[tokio::test]
+async fn source_history_reset_resamples_run_phase_for_open_watch() {
+    let (hub, router, mut device, _outbox) = fixture_with_outbox().await;
+    let adapter = attach_spec(
+        &hub,
+        shared_spec("reg-reset-phase").with_runtime_phase("idle"),
+    )
+    .await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let watch_id = open_watch(&router, &mut device, "q-reset-phase-watch", &session).await;
+    let idle = version_check(&router, &mut device, "q-reset-phase-before", &session).await;
+    assert_eq!(idle.watch_id, watch_id);
+    assert_eq!(
+        (idle.revision, idle.run_phase),
+        (0, whalerein_proto::RunPhase::Idle as i32),
+        "the watch opens with the adapter's idle phase"
+    );
+
+    assert!(adapter.set_runtime_phase("reg-reset-phase", "running"));
+    assert_eq!(
+        adapter.emit(
+            "reg-reset-phase",
+            crate::SourceEvent::HistoryReset {
+                session: crate::NativeSessionId("native-1".into()),
+                reason: "projection reset".into(),
+            },
+        ),
+        1
+    );
+
+    let mut after = version_check(&router, &mut device, "q-reset-phase-after-0", &session).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+    let mut attempts = 1;
+    while (after.revision, after.run_phase) != (1, whalerein_proto::RunPhase::Running as i32)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        after = version_check(
+            &router,
+            &mut device,
+            &format!("q-reset-phase-after-{attempts}"),
+            &session,
+        )
+        .await;
+        attempts += 1;
+    }
+    assert_eq!(
+        (after.revision, after.run_phase),
+        (1, whalerein_proto::RunPhase::Running as i32),
+        "a history reset must resample the authoritative run phase and publish corrected State"
+    );
+}
+
+/// A source watch stream that ends without an explicit `SessionWithdrawn`
+/// (the owning DSH/OpenCode/Codex process exited, the adapter connection
+/// dropped, or a source watcher was lost) is a transport interruption, not a
+/// deletion. The device must receive a `Reset` so Core resynchronizes and keeps
+/// watching; only an explicit `RoutedEvent::SessionWithdrawn` may emit the
+/// terminal `watch_closed` that Core maps to `SessionDeleted`.
+#[tokio::test]
+async fn source_stream_end_resets_instead_of_terminal_watch_close() {
+    use chacha20poly1305::aead::{Aead, Payload as AeadPayload};
+    use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+
+    let (hub, _router, _device) = fixture().await;
+    let channel = Arc::new(crate::transport::crypto::SecureChannel::new(
+        "channel-1",
+        ChannelKeys::from_split(([1u8; 32], [2u8; 32])),
+    ));
+    let session = crate::PublicSessionId::from_hex("0123456789abcdef0123456789abcdef").unwrap();
+    let key = whalerein_proto::SessionKey {
+        host_id: "host-1".into(),
+        session_id: session.as_str().to_string(),
+    };
+    let registry = Arc::new(crate::runtime::channel::ChannelRegistry::new());
+    let now = crate::util::now_unix_ms();
+    registry
+        .install(
+            crate::runtime::channel::ChannelInstall {
+                channel_id: "channel-1".into(),
+                device: PHONE.into(),
+                grant_id: "grant-1".into(),
+                secure: Arc::clone(&channel),
+                catalog_changed_events: false,
+            },
+            now,
+        )
+        .unwrap();
+    let (cancel, cancel_rx) = tokio::sync::oneshot::channel();
+    registry
+        .install_watch(
+            "watch-1".into(),
+            "channel-1",
+            PHONE,
+            session.as_str(),
+            now,
+            whalerein_proto::RunPhase::Running as i32,
+            cancel,
+        )
+        .unwrap();
+    let (sender, mut published) = tokio::sync::mpsc::channel(512);
+    let live_lane = Arc::new(super::super::LiveLane::new(
+        super::super::LIVE_OUTBOUND_CAPACITY,
+    ));
+    let (events, receiver) = tokio::sync::mpsc::channel(4);
+    tokio::spawn(super::super::run_watch(
+        receiver,
+        cancel_rx,
+        super::super::WatchContext {
+            #[cfg(feature = "test-support")]
+            fixture_watch_drops: Arc::default(),
+            hub,
+            device: crate::DeviceId::parse(PHONE).unwrap(),
+            registry,
+            outbox: super::super::Outbox {
+                sender,
+                live: Arc::clone(&live_lane),
+                overflow: Arc::new(super::super::OverflowSignal::new()),
+                direct: None,
+            },
+            channel: Arc::clone(&channel),
+            host_id: "host-1".into(),
+            device_id: PHONE.into(),
+            watch_id: "watch-1".into(),
+            session: key.clone(),
+            public_session: session.clone(),
+            identity: HostIdentity::generate(),
+            authority: "authority".into(),
+            instance: "instance".into(),
+            session_authorities: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        },
+    ));
+
+    // One normal committed update, then the source stream ends abruptly
+    // without any explicit withdrawal (process exit / connection drop).
+    events
+        .send(crate::RoutedEvent::HistoryReset {
+            session: session.clone(),
+            reason: "projection changed".into(),
+        })
+        .await
+        .unwrap();
+    let envelope = take_envelope(
+        tokio::time::timeout(Duration::from_secs(2), published.recv())
+            .await
+            .expect("reset before stream end")
+            .unwrap(),
+    );
+    let payload = {
+        let aad = crate::transport::crypto::event_aad(&crate::transport::crypto::EventAad {
+            host_id: "host-1",
+            device_id: PHONE,
+            channel_id: "channel-1",
+            created_at_unix_ms: envelope.created_at_unix_ms,
+        });
+        let cipher = ChaCha20Poly1305::new_from_slice(&[2u8; 32]).unwrap();
+        let plaintext = cipher
+            .decrypt(
+                Nonce::from_slice(&envelope.nonce),
+                AeadPayload {
+                    msg: &envelope.ciphertext,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        whalerein_proto::EventPayload::decode(plaintext.as_slice()).unwrap()
+    };
+    assert!(payload.watch_closed.is_none());
+    assert!(matches!(
+        payload.update.unwrap().payload.unwrap(),
+        whalerein_proto::session_update::Payload::Reset(_)
+    ));
+
+    drop(events);
+    let envelope = take_envelope(
+        tokio::time::timeout(Duration::from_secs(2), published.recv())
+            .await
+            .expect("a source stream end must notify the watching device")
+            .unwrap(),
+    );
+    let payload = {
+        let aad = crate::transport::crypto::event_aad(&crate::transport::crypto::EventAad {
+            host_id: "host-1",
+            device_id: PHONE,
+            channel_id: "channel-1",
+            created_at_unix_ms: envelope.created_at_unix_ms,
+        });
+        let cipher = ChaCha20Poly1305::new_from_slice(&[2u8; 32]).unwrap();
+        let plaintext = cipher
+            .decrypt(
+                Nonce::from_slice(&envelope.nonce),
+                AeadPayload {
+                    msg: &envelope.ciphertext,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        whalerein_proto::EventPayload::decode(plaintext.as_slice()).unwrap()
+    };
+    assert!(
+        payload.watch_closed.is_none(),
+        "a source stream end is not proof of deletion: {:?}",
+        payload.watch_closed
+    );
+    let update = payload.update.expect("stream end must emit a Reset update");
+    assert_eq!(update.watch_id, "watch-1");
+    let whalerein_proto::session_update::Payload::Reset(reset) = update.payload.unwrap() else {
+        panic!("source stream end must emit Reset so Core reconnects");
+    };
+    assert_eq!(reset.reason, "source_watch_ended");
+    // The task ends after the Reset: no duplicate terminal close follows.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), published.recv())
+            .await
+            .map(|event| event.is_none())
+            .unwrap_or(true),
+        "no further event after the terminal Reset"
+    );
+}
+
+/// An explicit unwatch / local shutdown cancels the watch task silently: no
+/// Reset and no terminal close may be emitted for a watch the device dropped.
+#[tokio::test]
+async fn cancelled_watch_task_emits_no_reset_or_close() {
+    let (hub, _router, _device) = fixture().await;
+    let channel = Arc::new(crate::transport::crypto::SecureChannel::new(
+        "channel-1",
+        ChannelKeys::from_split(([1u8; 32], [2u8; 32])),
+    ));
+    let session = crate::PublicSessionId::from_hex("0123456789abcdef0123456789abcdef").unwrap();
+    let key = whalerein_proto::SessionKey {
+        host_id: "host-1".into(),
+        session_id: session.as_str().to_string(),
+    };
+    let registry = Arc::new(crate::runtime::channel::ChannelRegistry::new());
+    let now = crate::util::now_unix_ms();
+    registry
+        .install(
+            crate::runtime::channel::ChannelInstall {
+                channel_id: "channel-1".into(),
+                device: PHONE.into(),
+                grant_id: "grant-1".into(),
+                secure: Arc::clone(&channel),
+                catalog_changed_events: false,
+            },
+            now,
+        )
+        .unwrap();
+    let (cancel, cancel_rx) = tokio::sync::oneshot::channel();
+    registry
+        .install_watch(
+            "watch-1".into(),
+            "channel-1",
+            PHONE,
+            session.as_str(),
+            now,
+            whalerein_proto::RunPhase::Idle as i32,
+            cancel,
+        )
+        .unwrap();
+    let (sender, mut published) = tokio::sync::mpsc::channel(512);
+    let live_lane = Arc::new(super::super::LiveLane::new(
+        super::super::LIVE_OUTBOUND_CAPACITY,
+    ));
+    let (_events, receiver) = tokio::sync::mpsc::channel::<crate::RoutedEvent>(4);
+    let hub_registry = Arc::clone(&registry);
+    let task = tokio::spawn(super::super::run_watch(
+        receiver,
+        cancel_rx,
+        super::super::WatchContext {
+            #[cfg(feature = "test-support")]
+            fixture_watch_drops: Arc::default(),
+            hub,
+            device: crate::DeviceId::parse(PHONE).unwrap(),
+            registry,
+            outbox: super::super::Outbox {
+                sender,
+                live: Arc::clone(&live_lane),
+                overflow: Arc::new(super::super::OverflowSignal::new()),
+                direct: None,
+            },
+            channel: Arc::clone(&channel),
+            host_id: "host-1".into(),
+            device_id: PHONE.into(),
+            watch_id: "watch-1".into(),
+            session: key,
+            public_session: session,
+            identity: HostIdentity::generate(),
+            authority: "authority".into(),
+            instance: "instance".into(),
+            session_authorities: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        },
+    ));
+    // Dropping/cancelling the installed watch (explicit unwatch, channel
+    // close, or local shutdown) sends the task's cancel signal.
+    assert!(hub_registry.remove_watch("watch-1", None));
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("cancelled watch task must stop")
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), published.recv())
+            .await
+            .map(|event| event.is_none())
+            .unwrap_or(true),
+        "a cancelled watch must not emit Reset or a terminal close"
     );
 }

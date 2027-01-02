@@ -236,7 +236,9 @@ struct StandalonePairingFlowView: View {
                     get: { model.invitationText },
                     set: { model.updateInvitation($0) }
                 ),
-                isBusy: model.isBusy,
+                // Continue must not re-enable as a no-op while the fingerprint
+                // confirmation or the paired state owns the screen.
+                isBusy: model.isBusy || model.prompt != nil || model.isCompleted,
                 onSubmit: { Task { await model.submit() } },
                 onPaste: { model.updateInvitation(PlatformPasteboard.string ?? "") },
                 onClose: { model.hideDrawer() }

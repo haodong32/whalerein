@@ -243,6 +243,20 @@ runtime fallback, mixed-mode object, or automatic retry through the other
 backend. SQLite remains authoritative for authorization, reservation, quota,
 publication, completion, abort and cleanup in both modes.
 
+The persisted object destination is part of that binding. For `access-http`,
+`storage.root_dir` is compared after `filepath.Clean` (the payload service's
+path canonicalization): equivalent spellings such as a trailing slash,
+duplicate separators, or `.`/`..` segments that clean to the same absolute
+directory are accepted while reserved, ready or pending-cleanup objects exist,
+and the persisted binding is rewritten to the canonical cleaned path. A
+different directory, a backend switch, or an S3 destination change (S3
+destinations remain byte-exact) fails startup with
+`object transport binding: ... retained access-http destination` (or retained
+`s3` destination); draining or deleting the retained objects (or a planned
+migration) is required before the new destination is accepted. The binding is
+not rewritten on refusal. Symlink aliases are not resolved by `filepath.Clean`
+and are treated as a different destination.
+
 | Mode | Transfer | Local payload volume |
 |---|---|---|
 | `access-http` | Access accepts one authorized `PUT`, streams ciphertext in one authorized `GET`, and owns `POST .../finish` and `DELETE`. | Required when `storage.enabled` is true. |
@@ -408,6 +422,20 @@ live drops if preview latency matters; they never indicate control loss. No
 metric label contains a host, device, request, topic, object path or content
 identity.
 
+Public control admission is bounded separately from transport flow control:
+pairing, revocation, attachment fence, Standalone enrollment, session proof,
+authority relay, enrollment/credential replacement and enrollment proof status
+share one node-wide pool of 32 slots with at most 8 held by one resolved client
+address. Exhaustion returns `429 rate_limited` with reason `admission_limit`
+and `Retry-After: 1` (an HTTP/1.x rejection also closes the connection). The
+resolved address is the TCP peer in a direct deployment, or the single-valued
+`X-Whalerein-Client-IP` header only from peers listed in
+`http.client_address.trusted_proxies`; the ingress must overwrite that header.
+A wrong `trusted_proxies` list or a trusted peer that omits the header
+collapses clients into one fail-closed 8-slot bucket, so clients behind shared
+NAT or an ingress share that budget. See
+[docs/deploy.md](../docs/deploy.md#public-control-admission).
+
 Validate the static deployment inputs with `./repo check` and the affected
 Access checks. The reviewed change is a fresh deployment: there is no
 PostgreSQL data import, dual backend or adjacent-version schema migration. A
@@ -486,7 +514,11 @@ is a drain operation, not a live toggle:
    and the Host running until in-flight reservations, uploads, reads and
    cleanup retries reach a terminal state.
 2. Confirm no object row is live or pending cleanup. A configured backend that
-   differs from the persisted binding is rejected while any such row exists.
+   differs from the persisted binding is rejected while any such row exists;
+   the destination is part of that binding, so for `access-http` a genuinely
+   different `storage.root_dir` is rejected too. Equivalent spelling changes
+   (for example a trailing slash) are accepted after `filepath.Clean` and
+   persist the canonical path; symlink aliases remain treated as different.
 3. Take a coordinated SQLite backup and record any unresolved operation
    identities.
 4. Stop Access, change `storage.backend` and its backend-specific settings, and

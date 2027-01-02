@@ -512,3 +512,217 @@ fn connection_alias_and_hooks_are_usable() {
     let failure: fn(&str, &str) -> String = DSH_SPEC.install_hooks.command_failure;
     assert!(failure("", "x").starts_with("DSH could not install the App Server"));
 }
+
+/// A minimal v1 App Server peer for the live-runtime journeys. It answers the
+/// initialize handshake and the read methods discovery/health use, reporting
+/// the plugin package version it runs as `server_version`.
+#[cfg(unix)]
+struct FakeDshPeer {
+    base: tempfile::TempDir,
+    home: PathBuf,
+    profile: PathBuf,
+    run: PathBuf,
+    server: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+impl Drop for FakeDshPeer {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+#[cfg(unix)]
+async fn start_dsh_peer(server_version: &str) -> FakeDshPeer {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    const PROFILE_ID: &str = "11111111111111111111111111111111";
+    const INCARNATION: &str = "22222222222222222222222222222222";
+
+    let base = tempfile::Builder::new()
+        .prefix("wr-dsh-hub-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let home = base.path().join("home");
+    let profile = home.join("profiles").join("work");
+    std::fs::create_dir_all(&profile).unwrap();
+    let home = home.canonicalize().unwrap();
+    let profile = profile.canonicalize().unwrap();
+    let run = base.path().join("run");
+    std::fs::create_dir(&run).unwrap();
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = run.join("s.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let hello = serde_json::json!({
+        "protocol_version": 1,
+        "server_version": server_version,
+        "product": "dsh",
+        "display_name": "DSH",
+        "projection": DSH_SPEC.projection,
+        "profile": "work",
+        "profile_id": PROFILE_ID,
+        "profile_dir": profile,
+        "home_dir": home,
+        "incarnation_id": INCARNATION,
+        "product_version": "0.3.0",
+        "capabilities": [
+            "session.list", "session.state", "session.send", "queue.read",
+            "queue.update", "session.create"
+        ],
+        "features": {
+            "live_text": false, "live_reasoning": false, "tool_activity": false,
+            "conversation_notices": false, "attachments": false
+        }
+    });
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            let hello = hello.clone();
+            tokio::spawn(async move {
+                let (reader, mut writer) = tokio::io::split(socket);
+                let mut lines = BufReader::new(reader).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let request: serde_json::Value = match serde_json::from_str(&line) {
+                        Ok(value) => value,
+                        Err(_) => break,
+                    };
+                    let method = request["method"].as_str().unwrap_or_default();
+                    let result = match method {
+                        "initialize" => hello.clone(),
+                        "ping" => serde_json::json!({"ok": true, "incarnation_id": INCARNATION}),
+                        "session.list" => serde_json::json!({"items": [], "complete": true}),
+                        "session.state" => serde_json::json!({
+                            "state": {"active": true, "running": false, "phase": "idle"}
+                        }),
+                        _ => serde_json::json!({"ok": true}),
+                    };
+                    let frame = serde_json::json!({
+                        "jsonrpc": "2.0", "id": request["id"], "result": result
+                    });
+                    if writer
+                        .write_all(format!("{frame}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    FakeDshPeer {
+        base,
+        home,
+        profile,
+        run,
+        server,
+    }
+}
+
+/// A live DSH process in plugin `Conflict` or post-repair `Restart` must stay
+/// visible through `Hub::discover` so Settings can project its health and the
+/// Repair/Restart state. Before the fix the adapter reported the live row but
+/// `Hub::discover` dropped every `Unsupported` candidate, hiding the running
+/// profile; a stopped peer must not leave a live ghost row behind.
+#[cfg(unix)]
+#[tokio::test]
+async fn hub_discover_keeps_live_dsh_conflict_and_restart_rows() {
+    use sha2::{Digest, Sha256};
+    use whalerein_hub::{AuthorityId, Hub, HubConfig, ServiceMode};
+    use whalerein_hub_app_server::AppServerState;
+
+    const INCARNATION: &str = "22222222222222222222222222222222";
+
+    let root = tempfile::tempdir().unwrap();
+    let _guard = EnvGuard::isolated(&root.path().join("env-home"));
+    let peer = start_dsh_peer((DSH_SPEC.bundle_version)()).await;
+    write_compatible_install(&peer.profile);
+    let legacy = peer
+        .profile
+        .join("node_modules")
+        .join(DSH_SPEC.legacy_packages[0]);
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(
+        legacy.join("package.json"),
+        format!(r#"{{"name":"{}"}}"#, DSH_SPEC.legacy_packages[0]),
+    )
+    .unwrap();
+    let cache = peer.base.path().join("cache");
+    let mut config = DshConfig::new(peer.base.path().join("bundle")).with_dsh_home(&peer.home);
+    config.bundle_cache = Some(cache.clone());
+    let adapter = std::sync::Arc::new(
+        DshAdapter::with_runtime(config.clone(), Some(peer.run.clone())).unwrap(),
+    );
+    let state = tempfile::tempdir().unwrap();
+    let hub = Hub::open(HubConfig::new(state.path())).unwrap();
+    hub.set_authority(
+        AuthorityId::parse("cloud:acct:ws").unwrap(),
+        ServiceMode::Cloud,
+    )
+    .unwrap();
+    hub.register_adapter(adapter.clone()).unwrap();
+
+    // Both plugins installed, new plugin live -> Conflict is repairable and
+    // the live row reaches discovery, but it cannot be attached yet.
+    let found = hub.discover().await.unwrap();
+    assert_eq!(
+        found.len(),
+        1,
+        "a live DSH conflict row must reach Hub::discover: {found:?}"
+    );
+    assert_eq!(found[0].candidate.product, "dsh");
+    assert!(found[0].candidate.live);
+    let health = adapter
+        .app_server_health(&found[0].candidate)
+        .await
+        .unwrap();
+    assert_eq!(health.state, AppServerState::Conflict, "{health:?}");
+    assert!(health.repairable);
+    assert_eq!(
+        health.detail.as_deref(),
+        Some("Both DSH plugins are installed. Repair this profile and restart DSH.")
+    );
+    assert!(
+        hub.attach(&found[0]).await.is_err(),
+        "a conflict row is visible for repair but must not attach"
+    );
+
+    // Post-repair: the legacy package is gone and the old incarnation is
+    // fenced by the restart marker. The live row must still reach discovery
+    // with Restart health and stay unattachable until DSH restarts.
+    std::fs::remove_dir_all(&legacy).unwrap();
+    std::fs::create_dir_all(&cache).unwrap();
+    let digest = Sha256::digest(peer.profile.as_os_str().as_encoded_bytes());
+    let marker = cache.join(format!("restart-{}", hex::encode(digest)));
+    std::fs::write(&marker, INCARNATION).unwrap();
+    let found = hub.discover().await.unwrap();
+    assert_eq!(
+        found.len(),
+        1,
+        "a live post-repair Restart row must reach Hub::discover: {found:?}"
+    );
+    assert!(found[0].candidate.live);
+    let health = adapter
+        .app_server_health(&found[0].candidate)
+        .await
+        .unwrap();
+    assert_eq!(health.state, AppServerState::Restart, "{health:?}");
+    assert!(
+        hub.attach(&found[0]).await.is_err(),
+        "a fenced old incarnation must not attach"
+    );
+
+    // Once the peer is really gone no live ghost row may remain.
+    peer.server.abort();
+    let _ = std::fs::remove_file(peer.run.join("s.sock"));
+    let found = hub.discover().await.unwrap();
+    assert!(
+        found.iter().all(|source| !source.candidate.live),
+        "a stopped DSH peer must not leave a live row behind: {found:?}"
+    );
+}

@@ -243,6 +243,33 @@ pub(crate) struct LocalCloudSession {
     pub regional: Option<RegionalSession>,
 }
 
+/// Local classification of the retained Cloud App session, read without any
+/// network call.
+pub(crate) enum LocalSessionState {
+    /// No usable retained row exists for this profile.
+    Absent,
+    /// A retained row with a proof key whose cached expiry is still ahead.
+    Valid(SignedInAccount),
+    /// A retained row whose cached expiry passed. Cloud may have slid the
+    /// server-side expiry without this client observing the new value, so an
+    /// authoritative `/me` read may still recover it.
+    Stale,
+}
+
+impl LocalSessionState {
+    pub(crate) fn is_valid(&self) -> bool {
+        matches!(self, Self::Valid(_))
+    }
+
+    pub(crate) fn is_stale(&self) -> bool {
+        matches!(self, Self::Stale)
+    }
+
+    pub(crate) fn is_absent(&self) -> bool {
+        matches!(self, Self::Absent)
+    }
+}
+
 /// Upper bound on the permits cached per Cloud session. A client only talks to
 /// a couple of regional Access origins at once; the bound stops a stale route
 /// list or a misbehaving authority from growing the SecretStore value without
@@ -594,20 +621,46 @@ impl AccountClient {
         instance: &Instance,
         secrets: &Arc<dyn SecretStore>,
     ) -> CoreResult<Option<SignedInAccount>> {
+        Ok(match Self::local_session_state(instance, secrets)? {
+            LocalSessionState::Valid(account) => Some(account),
+            LocalSessionState::Absent | LocalSessionState::Stale => None,
+        })
+    }
+
+    /// Classify the locally retained App session without any network call.
+    ///
+    /// The `Valid`/`Absent` outcomes keep the exact historical `local_status`
+    /// semantics. A proof-bearing row whose cached `expires` passed is reported
+    /// as `Stale` only when it still belongs to this profile; authoritative
+    /// callers may then attempt one `/me` recovery instead of failing closed.
+    pub(crate) fn local_session_state(
+        instance: &Instance,
+        secrets: &Arc<dyn SecretStore>,
+    ) -> CoreResult<LocalSessionState> {
         let Some(manifest) = instance.manifest()? else {
-            return Ok(None);
+            return Ok(LocalSessionState::Absent);
         };
         let Some(session) = load_state(secrets)?.active else {
-            return Ok(None);
+            return Ok(LocalSessionState::Absent);
         };
-        if session.expires <= unix_now() || session.proof_key.is_empty() {
-            return Ok(None);
+        if session.proof_key.is_empty() {
+            return Ok(LocalSessionState::Absent);
         }
         let account = session.verified.clone();
-        if manifest.account.as_ref() != Some(&account.scope()) {
+        let bound = manifest.account.as_ref() == Some(&account.scope());
+        if session.expires <= unix_now() {
+            // A stale foreign-scope row stays invisible exactly like the old
+            // local read; it is not eligible for a recovery attempt.
+            return Ok(if bound {
+                LocalSessionState::Stale
+            } else {
+                LocalSessionState::Absent
+            });
+        }
+        if !bound {
             return Err(CoreError::Unauthorized);
         }
-        Ok(Some(account))
+        Ok(LocalSessionState::Valid(account))
     }
 
     pub(crate) fn local_session_id(
@@ -1976,6 +2029,9 @@ async fn decode_scoped<T: DeserializeOwned>(response: Response) -> CoreResult<T>
             CoreError::Conflict("the operation belongs to a different pairing intent".into())
         }
         Some("host_ineligible") => CoreError::Conflict("Host is not eligible for pairing".into()),
+        Some("enrollment_paused") => {
+            CoreError::Conflict("new enrollment is currently paused".into())
+        }
         Some("device_quota_exceeded") => CoreError::DeviceQuotaExceeded,
         // Native Host-removal target refusals. None can be resolved by
         // repeating the request: the Host's enrollment or regional target must

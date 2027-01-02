@@ -164,6 +164,43 @@ enum ComposerPickerPresentation {
     }
 }
 
+/// Pure VoiceOver projection of one remote-browser row.
+///
+/// Files use one row button whose `.isSelected` trait applies in multi-select
+/// mode. Directories in multi-select mode split into a selection button
+/// (localized Select/Deselect label plus `.isSelected` when selected) and a
+/// separate navigate button. The decorative navigation chevron is hidden in
+/// every mode and entry kind.
+struct RemoteBrowserRowAccessibility: Equatable, Sendable {
+    /// Whether selection and navigation render as two separate controls
+    /// (multi-select directory rows only).
+    let usesSeparateSelectionControl: Bool
+    /// Localized label of the selection-toggling control. Non-nil only for the
+    /// separate multi-select directory selection button; file rows and
+    /// single-directory rows use their row content as the label.
+    let selectionLabel: String?
+    /// Whether the selection-toggling control (or the single file row button)
+    /// exposes the `.isSelected` VoiceOver trait for the current selection.
+    let announcesSelected: Bool
+    /// Whether the decorative directory chevron is hidden from VoiceOver.
+    let hidesDecorativeChevron: Bool
+
+    init(mode: RemoteBrowserMode, kind: RemoteEntryKind, name: String, isSelected: Bool) {
+        let isDirectory = kind == .directory
+        let isMultiSelect = mode == .multiSelectReference
+        usesSeparateSelectionControl = isMultiSelect && isDirectory
+        if usesSeparateSelectionControl {
+            selectionLabel = isSelected
+                ? String(format: L10nKey.remoteBrowserDeselect.string, name)
+                : String(format: L10nKey.remoteBrowserSelectEntry.string, name)
+        } else {
+            selectionLabel = nil
+        }
+        announcesSelected = isMultiSelect && isSelected
+        hidesDecorativeChevron = true
+    }
+}
+
 /// Core-independent kind of one completion row, used by presentation helpers.
 enum AppCompletionItemKindPresentation: Equatable {
     case command

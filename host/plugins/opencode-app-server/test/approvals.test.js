@@ -111,3 +111,86 @@ test('rejects invalid constructor dependencies and handles hydrate failure grace
   approvals.close()
   assert.equal(typeof ERROR.NOT_FOUND, 'number')
 })
+
+test('hydrate retires held approvals absent from a successful native permission.list snapshot', async () => {
+  const fake = createFakeOpenCode()
+  const client = createClient(fake.ctx, '/tmp/oc')
+  const arbiter = createApprovalArbiter({ ttlMs: 60_000 })
+  const approvals = createApprovals({ client, arbiter })
+  fake.state.permissions.set('ses_1', [makePermission({ id: 'per_1' })])
+
+  assert.ok(approvals.asked(makePermission({ id: 'per_1' })))
+  assert.equal(approvals.hasPending('ses_1'), true)
+  assert.equal(approvals.methods['approval.list']({ session_id: 'ses_1' }).items.length, 1)
+
+  // The native UI resolves the permission without a delivered permission.replied event.
+  fake.state.permissions.set('ses_1', [])
+  assert.equal(await approvals.hydrate('ses_1'), 0)
+  assert.equal(approvals.hasPending('ses_1'), false)
+  assert.deepEqual(approvals.methods['approval.list']({ session_id: 'ses_1' }).items, [])
+  await tick()
+  assert.deepEqual(fake.state.replyCalls, [], 'retiring a natively resolved approval must not post a native reply')
+  approvals.close()
+})
+
+test('hydrate keeps held approvals when the native permission.list snapshot fails or is malformed', async () => {
+  let mode = 'throw'
+  const fake = createFakeOpenCode()
+  const client = createClient({
+    permission: {
+      async list() {
+        if (mode === 'throw') throw new Error('permission list offline')
+        return { data: 'not-an-array' }
+      },
+      async reply() {},
+    },
+  }, '/tmp/oc')
+  const arbiter = createApprovalArbiter({ ttlMs: 60_000 })
+  const approvals = createApprovals({ client, arbiter })
+  approvals.asked(makePermission({ id: 'per_keep' }))
+
+  assert.equal(await approvals.hydrate('ses_1'), 0)
+  assert.equal(approvals.hasPending('ses_1'), true)
+  assert.deepEqual(approvals.methods['approval.list']({ session_id: 'ses_1' }).items.map(item => item.approval_id), ['per_keep'])
+
+  mode = 'malformed'
+  assert.equal(await approvals.hydrate('ses_1'), 0)
+  assert.equal(approvals.hasPending('ses_1'), true)
+  assert.deepEqual(approvals.methods['approval.list']({ session_id: 'ses_1' }).items.map(item => item.approval_id), ['per_keep'])
+  await tick()
+  assert.deepEqual(fake.state.replyCalls, [])
+  approvals.close()
+})
+
+test('hydrate retires only the pre-await snapshot and preserves an approval asked while permission.list is in flight', async () => {
+  let markStarted
+  let releaseList
+  const started = new Promise(resolve => { markStarted = resolve })
+  const gate = new Promise(resolve => { releaseList = resolve })
+  const client = {
+    async permissionList() {
+      markStarted()
+      await gate
+      // Snapshot was taken before per_2 was asked natively and while per_1 was
+      // already gone natively.
+      return []
+    },
+    async permissionReply() {},
+  }
+  const arbiter = createApprovalArbiter({ ttlMs: 60_000 })
+  const approvals = createApprovals({ client, arbiter })
+  const first = approvals.asked(makePermission({ id: 'per_1' }))
+  assert.ok(first)
+
+  const hydrating = approvals.hydrate('ses_1')
+  await started
+  const concurrent = approvals.asked(makePermission({ id: 'per_2' }))
+  assert.ok(concurrent)
+  releaseList()
+  await hydrating
+
+  const ids = approvals.methods['approval.list']({ session_id: 'ses_1' }).items.map(item => item.approval_id)
+  assert.deepEqual(ids, ['per_2'], 'stale pre-await approval retires while the concurrent event is preserved')
+  assert.equal(approvals.hasPending('ses_1'), true)
+  approvals.close()
+})

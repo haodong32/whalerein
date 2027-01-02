@@ -21,9 +21,11 @@
 //! Privacy: this module never logs. A staged name or path is user content, so
 //! only counts are reported to the caller.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use crate::StagedFile;
 
@@ -39,13 +41,53 @@ pub const DEFAULT_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_STAGED_NAME_BYTES: usize = 120;
 const MAX_PRESERVED_EXT_BYTES: usize = 16;
 
+/// Content-addressed UUID used as the staged file name prefix, derived from a
+/// full SHA-256 plaintext digest. `None` when the digest is not 32 bytes.
+fn content_uuid_from_digest(digest: &[u8]) -> Option<uuid::Uuid> {
+    let digest: [u8; 32] = digest.try_into().ok()?;
+    let mut content = [0u8; 16];
+    content.copy_from_slice(&digest[..16]);
+    Some(uuid::Uuid::from_bytes(content))
+}
+
 /// Content-addressed UUID used as the staged file name prefix.
 fn content_uuid(bytes: &[u8]) -> uuid::Uuid {
     use sha2::Digest as _;
     let digest = sha2::Sha256::digest(bytes);
-    let mut content = [0u8; 16];
-    content.copy_from_slice(&digest[..16]);
-    uuid::Uuid::from_bytes(content)
+    content_uuid_from_digest(&digest).expect("SHA-256 digest is 32 bytes")
+}
+
+/// Deterministic staged file name and sanitized display name shared by
+/// `stage_bytes` and `preview_staged_file`.
+fn staged_file_name(uuid: uuid::Uuid, name: &str) -> (String, String) {
+    let display_name = sanitize_name(name);
+    (format!("{}-{display_name}", uuid.simple()), display_name)
+}
+
+/// Reconstruct the exact `StagedFile` metadata `stage_bytes` would produce for
+/// one already-digested plaintext, without creating directories or writing
+/// bytes.
+///
+/// Used only to prove the legacy N-1 journal digest of an attachment send
+/// before resolution fetches anything from the relay. The path, display name
+/// and media type rules are shared with `stage_bytes`, so a preview always
+/// names the same file a real staging run would.
+pub(crate) fn preview_staged_file(
+    hub_data: &Path,
+    session_id: &str,
+    name: &str,
+    media_type: &str,
+    plaintext_sha256: &[u8],
+) -> Option<StagedFile> {
+    let session = validate_session_segment(session_id).ok()?;
+    let uuid = content_uuid_from_digest(plaintext_sha256)?;
+    let (file_name, display_name) = staged_file_name(uuid, name);
+    let path = staging_root(hub_data).join(session).join(&file_name);
+    Some(StagedFile {
+        path: path.to_string_lossy().into_owned(),
+        media_type: sanitize_media_type(media_type),
+        name: display_name,
+    })
 }
 
 /// Root of every staged attachment for one Hub data directory.
@@ -64,16 +106,28 @@ pub fn stage_bytes(
     media_type: &str,
     bytes: &[u8],
 ) -> io::Result<StagedFile> {
+    stage_bytes_with_creation(hub_data, session_id, name, media_type, bytes)
+        .map(|(staged, _)| staged)
+}
+
+/// Stage one file and report whether this call created the content-addressed
+/// path (`create_new` succeeded) instead of rewriting an existing staged file.
+fn stage_bytes_with_creation(
+    hub_data: &Path,
+    session_id: &str,
+    name: &str,
+    media_type: &str,
+    bytes: &[u8],
+) -> io::Result<(StagedFile, bool)> {
     let session = validate_session_segment(session_id)?;
     ensure_private_directory(&staging_root(hub_data))?;
     let session_dir = staging_root(hub_data).join(session);
     ensure_private_directory(&session_dir)?;
-    let display_name = sanitize_name(name);
     // The UUID is derived from the content, not the clock: a retry of the same
     // SendMessage must produce the same staged path because the path is part of
     // the durable operation digest. Two identical files may share one path;
     // they are byte-identical, so nothing is lost.
-    let file_name = format!("{}-{display_name}", content_uuid(bytes).simple());
+    let (file_name, display_name) = staged_file_name(content_uuid(bytes), name);
     let path = session_dir.join(&file_name);
     let mut options = fs::File::options();
     options.create_new(true).write(true);
@@ -84,8 +138,8 @@ pub fn stage_bytes(
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    let mut file = match options.open(&path) {
-        Ok(file) => file,
+    let (mut file, created) = match options.open(&path) {
+        Ok(file) => (file, true),
         // A retried send resolves the same content to the same path. Rewrite
         // the existing regular file instead of failing the retry; a symlink or
         // any other file type is refused so staging never follows or clobbers
@@ -98,18 +152,158 @@ pub fn stage_bytes(
                     "staged path is not a regular file",
                 ));
             }
-            fs::File::options().write(true).truncate(true).open(&path)?
+            (
+                fs::File::options().write(true).truncate(true).open(&path)?,
+                false,
+            )
         }
         Err(error) => return Err(error),
     };
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    Ok(StagedFile {
-        path: path.to_string_lossy().into_owned(),
-        media_type: sanitize_media_type(media_type),
-        name: display_name,
-    })
+    Ok((
+        StagedFile {
+            path: path.to_string_lossy().into_owned(),
+            media_type: sanitize_media_type(media_type),
+            name: display_name,
+        },
+        created,
+    ))
+}
+
+/// In-flight ownership of one content-addressed staged path.
+#[derive(Default)]
+struct StagedPathOwners {
+    /// Resolutions that staged this path and have not committed or failed yet.
+    active: usize,
+    /// At least one resolution that staged this path was accepted/dispatched.
+    committed: bool,
+    /// The file already existed before any tracked resolution staged it (an
+    /// earlier successful send, possibly from a previous Host process).
+    preexisting: bool,
+}
+
+fn staged_path_owners() -> &'static Mutex<HashMap<PathBuf, StagedPathOwners>> {
+    static OWNERS: OnceLock<Mutex<HashMap<PathBuf, StagedPathOwners>>> = OnceLock::new();
+    OWNERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lock_staged_path_owners() -> std::sync::MutexGuard<'static, HashMap<PathBuf, StagedPathOwners>> {
+    staged_path_owners()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Test support: number of active (not yet committed or failed) owners of one
+/// staged path, or `None` when no ownership is registered for it. This is only
+/// observable inside the crate's tests so the router-level concurrency tests
+/// can prove two resolutions actually share one staged path instead of
+/// inferring it from the single-owner behavior.
+#[cfg(test)]
+pub(crate) fn staged_path_active_owners(path: &Path) -> Option<usize> {
+    lock_staged_path_owners()
+        .get(path)
+        .map(|entry| entry.active)
+}
+
+/// Ownership lease for one staged file produced by [`stage_bytes_owned`].
+///
+/// A resolution holds one lease per staged file: committing it records that a
+/// send was accepted and now owns the file; dropping it releases the
+/// resolution's ownership, removing the file only when no other in-flight or
+/// committed owner shares the content-addressed path. This makes cleanup safe
+/// for two overlapping sends of identical bytes/name: a failed resolution can
+/// never delete the staged file of a concurrent successful send.
+pub(crate) struct StagedFileLease {
+    path: PathBuf,
+    released: bool,
+}
+
+impl StagedFileLease {
+    /// The send was accepted: keep the staged file for the Agent even if
+    /// another resolution of the same path fails later.
+    pub(crate) fn commit(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let mut owners = lock_staged_path_owners();
+        if let Some(entry) = owners.get_mut(&self.path) {
+            entry.committed = true;
+            entry.active = entry.active.saturating_sub(1);
+            if entry.active == 0 {
+                // The successful delivery owns the file until the session
+                // staging TTL / conversation deletion sweeps it.
+                owners.remove(&self.path);
+            }
+        }
+    }
+}
+
+impl Drop for StagedFileLease {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let remove = {
+            let mut owners = lock_staged_path_owners();
+            match owners.get_mut(&self.path) {
+                Some(entry) => {
+                    entry.active = entry.active.saturating_sub(1);
+                    if entry.active == 0 {
+                        let remove = !entry.committed && !entry.preexisting;
+                        owners.remove(&self.path);
+                        remove
+                    } else {
+                        false
+                    }
+                }
+                None => false,
+            }
+        };
+        if remove {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Stage one decrypted or inline file and register shared ownership of its
+/// content-addressed path. The caller must commit the returned lease when its
+/// send is accepted; dropping it on failure cleans up only files that no
+/// concurrent or earlier successful send still owns.
+pub(crate) fn stage_bytes_owned(
+    hub_data: &Path,
+    session_id: &str,
+    name: &str,
+    media_type: &str,
+    bytes: &[u8],
+) -> io::Result<(StagedFile, StagedFileLease)> {
+    let (staged, created) =
+        stage_bytes_with_creation(hub_data, session_id, name, media_type, bytes)?;
+    let path = PathBuf::from(&staged.path);
+    let lease = {
+        let mut owners = lock_staged_path_owners();
+        let entry = owners
+            .entry(path.clone())
+            .or_insert_with(|| StagedPathOwners {
+                active: 0,
+                committed: false,
+                preexisting: !created,
+            });
+        // If this call created the file, it is not pre-existing even when a
+        // concurrent non-creator registered the path first.
+        if created {
+            entry.preexisting = false;
+        }
+        entry.active += 1;
+        StagedFileLease {
+            path,
+            released: false,
+        }
+    };
+    Ok((staged, lease))
 }
 
 /// Remove one session's staged files. Returns the number of files removed.
@@ -556,5 +750,228 @@ mod tests {
         fs::write(root.join(SESSION), b"file").unwrap();
         assert!(stage_bytes(data.path(), SESSION, "a.txt", "text/plain", b"x").is_err());
         assert_eq!(fs::read(root.join(SESSION)).unwrap(), b"file");
+    }
+
+    // -----------------------------------------------------------------------
+    // direct multi-owner ownership semantics of `STAGED_PATH_OWNERS`.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn bp135_two_failing_owners_remove_the_shared_file_only_on_the_last_release() {
+        let data = hub_data();
+        let (first, first_lease) =
+            stage_bytes_owned(data.path(), SESSION, "shared.txt", "text/plain", b"same").unwrap();
+        let (second, second_lease) =
+            stage_bytes_owned(data.path(), SESSION, "shared.txt", "text/plain", b"same").unwrap();
+        assert_eq!(first.path, second.path);
+        let path = PathBuf::from(&first.path);
+        assert_eq!(
+            staged_path_active_owners(&path),
+            Some(2),
+            "both resolutions must be registered as active owners of the shared path"
+        );
+
+        // First failing owner releases: one owner is still active, so the file
+        // the other resolution staged must remain.
+        drop(first_lease);
+        assert!(
+            path.exists(),
+            "the first failing owner must not remove a file another owner still holds"
+        );
+        assert_eq!(staged_path_active_owners(&path), Some(1));
+        assert_eq!(fs::read(&path).unwrap(), b"same");
+
+        // Last failing owner releases: no owner committed and the path was
+        // created by this process, so the file is cleaned up.
+        drop(second_lease);
+        assert!(
+            !path.exists(),
+            "the shared staged file must be removed once the last failing owner releases"
+        );
+        assert_eq!(staged_path_active_owners(&path), None);
+    }
+
+    #[test]
+    fn bp135_a_committed_owner_keeps_the_shared_file_after_a_failing_owner_releases() {
+        for commit_first in [true, false] {
+            let data = hub_data();
+            let (first, first_lease) =
+                stage_bytes_owned(data.path(), SESSION, "shared.txt", "text/plain", b"same")
+                    .unwrap();
+            let (second, mut second_lease) =
+                stage_bytes_owned(data.path(), SESSION, "shared.txt", "text/plain", b"same")
+                    .unwrap();
+            assert_eq!(first.path, second.path);
+            let path = PathBuf::from(&first.path);
+            assert_eq!(staged_path_active_owners(&path), Some(2));
+
+            if commit_first {
+                // Accepted owner commits while the failing owner still holds a
+                // lease, then the failing owner releases.
+                second_lease.commit();
+                assert_eq!(
+                    staged_path_active_owners(&path),
+                    Some(1),
+                    "commit releases only the committing owner's lease"
+                );
+                drop(first_lease);
+            } else {
+                // Failing owner releases first: the committed flag is not set
+                // yet, but the other owner is still active.
+                drop(first_lease);
+                assert!(path.exists());
+                assert_eq!(staged_path_active_owners(&path), Some(1));
+                second_lease.commit();
+            }
+
+            assert!(
+                path.exists(),
+                "a committed owner must keep the shared staged file (commit_first={commit_first})"
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"same");
+            assert_eq!(
+                staged_path_active_owners(&path),
+                None,
+                "a committed path leaves the in-flight ownership registry"
+            );
+        }
+    }
+
+    #[test]
+    fn bp135_a_preexisting_orphan_survives_a_failed_owned_staging_and_leaves_no_registry_entry() {
+        let data = hub_data();
+        // A file this process did not create: either an earlier Host process's
+        // crash leftover or a previous successful send already swept from the
+        // registry. A failing duplicate must not delete it.
+        let earlier = stage_bytes(
+            data.path(),
+            SESSION,
+            "orphan.txt",
+            "text/plain",
+            b"from before",
+        )
+        .unwrap();
+        let (again, lease) = stage_bytes_owned(
+            data.path(),
+            SESSION,
+            "orphan.txt",
+            "text/plain",
+            b"from before",
+        )
+        .unwrap();
+        assert_eq!(again.path, earlier.path);
+        let path = PathBuf::from(&earlier.path);
+        assert_eq!(staged_path_active_owners(&path), Some(1));
+
+        drop(lease);
+        assert!(
+            path.exists(),
+            "a pre-existing staged file must be left to the TTL/session sweeps"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"from before");
+        assert_eq!(
+            staged_path_active_owners(&path),
+            None,
+            "the failing resolution's registry entry is released even though the file stays"
+        );
+    }
+
+    #[test]
+    fn bp135_a_creator_clears_a_preexisting_mark_registered_by_a_racing_non_creator() {
+        let data = hub_data();
+        let bytes = b"raced creation";
+        let expected = staging_root(data.path()).join(SESSION).join(format!(
+            "{}-{}",
+            content_uuid(bytes).simple(),
+            sanitize_name("race.txt")
+        ));
+        // Simulate the interleaving where a non-creator (which lost
+        // `create_new`) registers the path as pre-existing before the creator
+        // records its ownership.
+        let non_creator = {
+            let mut owners = lock_staged_path_owners();
+            owners.insert(
+                expected.clone(),
+                StagedPathOwners {
+                    active: 1,
+                    committed: false,
+                    preexisting: true,
+                },
+            );
+            StagedFileLease {
+                path: expected.clone(),
+                released: false,
+            }
+        };
+        let (staged, creator) =
+            stage_bytes_owned(data.path(), SESSION, "race.txt", "text/plain", bytes).unwrap();
+        assert_eq!(Path::new(&staged.path), expected.as_path());
+        assert_eq!(staged_path_active_owners(&expected), Some(2));
+
+        // The non-creator fails first: marked pre-existing, so it leaves the
+        // file while the creator's ownership remains.
+        drop(non_creator);
+        assert!(expected.exists());
+        assert_eq!(staged_path_active_owners(&expected), Some(1));
+        // The creator fails last: the creator cleared the pre-existing mark
+        // when it registered, so no owner remains and the file is removed.
+        drop(creator);
+        assert!(
+            !expected.exists(),
+            "a path created by this process must be cleaned up when its last owner fails"
+        );
+        assert_eq!(staged_path_active_owners(&expected), None);
+    }
+
+    #[test]
+    fn bp135_concurrent_owners_share_one_path_and_cleanup_waits_for_the_last_release() {
+        for iteration in 0..16 {
+            let data = hub_data();
+            let bytes = b"concurrently staged identical bytes";
+            let name = format!("concurrent-{iteration}.txt");
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                for _ in 0..2 {
+                    let sender = sender.clone();
+                    let data_path = data.path();
+                    let name = name.as_str();
+                    scope.spawn(move || {
+                        // Both threads enter `stage_bytes_owned` together so
+                        // `create_new` vs `AlreadyExists` really races.
+                        let staged =
+                            stage_bytes_owned(data_path, SESSION, name, "text/plain", bytes)
+                                .unwrap();
+                        sender.send(staged).unwrap();
+                    });
+                }
+            });
+            drop(sender);
+            let (first, first_lease) = receiver.recv().unwrap();
+            let (second, second_lease) = receiver.recv().unwrap();
+            assert_eq!(
+                first.path, second.path,
+                "identical bytes/name must share one content-addressed staged path"
+            );
+            let path = PathBuf::from(&first.path);
+            assert_eq!(
+                staged_path_active_owners(&path),
+                Some(2),
+                "iteration {iteration}: both concurrent resolutions must be registered owners"
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+
+            drop(first_lease);
+            assert!(
+                path.exists(),
+                "iteration {iteration}: the first failing owner must leave the file for the other"
+            );
+            assert_eq!(staged_path_active_owners(&path), Some(1));
+            drop(second_lease);
+            assert!(
+                !path.exists(),
+                "iteration {iteration}: the last failing owner must remove the shared file"
+            );
+            assert_eq!(staged_path_active_owners(&path), None);
+        }
     }
 }

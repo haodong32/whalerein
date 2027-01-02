@@ -105,6 +105,10 @@ struct LocalizationTests {
         }
         #expect(value(.diagnosticsLastFailure, in: en).contains("%@"))
         #expect(value(.diagnosticsLastFailure, in: zh).contains("%@"))
+        // The inline-image manual-download label reuses this sized format with
+        // the size-less verb when the Host reports no byte count.
+        #expect(value(.conversationImageDownload, in: en).contains("%@"))
+        #expect(value(.conversationImageDownload, in: zh).contains("%@"))
     }
 
     @Test("Host connection labels are localized and terminal codes are actionable")

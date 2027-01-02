@@ -254,17 +254,20 @@ func (r *revokeRows) Err() error {
 
 type revokeDeviceTx struct {
 	pgx.Tx
-	t     *testing.T
-	fail  string
-	steps []string
+	t      *testing.T
+	fail   string
+	exists bool
+	steps  []string
 }
 
 func (tx *revokeDeviceTx) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	step := "credentials"
 	if strings.Contains(sql, "pg_advisory_xact_lock") {
 		step = "lock"
-	} else if strings.Contains(sql, "UPDATE devices") {
+	} else if strings.Contains(sql, "INSERT INTO devices") {
 		step = "generation"
+	} else if strings.Contains(sql, "UPDATE device_sessions") {
+		step = "sessions"
 	} else if strings.Contains(sql, "UPDATE grants") {
 		step = "grants"
 	}
@@ -281,18 +284,18 @@ func (tx *revokeDeviceTx) Exec(_ context.Context, sql string, args ...any) (pgco
 	}
 	return pgconn.NewCommandTag("UPDATE 1"), nil
 }
-func (tx *revokeDeviceTx) QueryRow(_ context.Context, _ string, args ...any) pgx.Row {
-	tx.steps = append(tx.steps, "device")
-	if len(args) != 1 || args[0] != "device" {
-		tx.t.Fatal("wrong device scope")
+func (tx *revokeDeviceTx) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
+	if !strings.Contains(sql, "SELECT EXISTS") {
+		tx.t.Fatal("unexpected device query")
 	}
-	if tx.fail == "missing" {
-		return revokeTestRow{err: pgx.ErrNoRows}
+	tx.steps = append(tx.steps, "exists")
+	if len(args) != 2 || args[0] != "device" {
+		tx.t.Fatal("wrong existence scope")
 	}
-	if tx.fail == "device" {
+	if tx.fail == "exists" {
 		return revokeTestRow{err: errFenceTest}
 	}
-	return revokeTestRow{value: "device"}
+	return revokeTestRow{value: tx.exists}
 }
 func (tx *revokeDeviceTx) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
 	tx.steps = append(tx.steps, "grants")
@@ -322,19 +325,20 @@ func TestRevokeDeviceFencesAllGrantsAndCredentialsInOneTransaction(t *testing.T)
 		want       error
 		steps      []string
 	}{
-		{"success", "", true, nil, []string{"lock", "device", "generation", "grants", "grants", "credentials", "commit", "rollback"}},
-		{"missing device", "missing", false, nil, []string{"lock", "device", "rollback"}},
+		{"success", "", true, nil, []string{"lock", "exists", "generation", "sessions", "grants", "grants", "credentials", "commit", "rollback"}},
+		{"missing device", "", false, nil, []string{"lock", "exists", "rollback"}},
 		{"lock failure", "lock", false, errFenceTest, []string{"lock", "rollback"}},
-		{"device read failure", "device", false, errFenceTest, []string{"lock", "device", "rollback"}},
-		{"generation failure", "generation", true, errFenceTest, []string{"lock", "device", "generation", "rollback"}},
-		{"grant failure", "grants", true, errFenceTest, []string{"lock", "device", "generation", "grants", "rollback"}},
-		{"scan failure", "scan", true, errFenceTest, []string{"lock", "device", "generation", "grants", "rollback"}},
-		{"rows failure", "rows", true, errFenceTest, []string{"lock", "device", "generation", "grants", "rollback"}},
-		{"credential failure", "credentials", true, errFenceTest, []string{"lock", "device", "generation", "grants", "grants", "credentials", "rollback"}},
-		{"commit failure", "commit", true, errFenceTest, []string{"lock", "device", "generation", "grants", "grants", "credentials", "commit", "rollback"}},
+		{"existence read failure", "exists", false, errFenceTest, []string{"lock", "exists", "rollback"}},
+		{"generation failure", "generation", true, errFenceTest, []string{"lock", "exists", "generation", "rollback"}},
+		{"session revoke failure", "sessions", true, errFenceTest, []string{"lock", "exists", "generation", "sessions", "rollback"}},
+		{"grant failure", "grants", true, errFenceTest, []string{"lock", "exists", "generation", "sessions", "grants", "rollback"}},
+		{"scan failure", "scan", true, errFenceTest, []string{"lock", "exists", "generation", "sessions", "grants", "rollback"}},
+		{"rows failure", "rows", true, errFenceTest, []string{"lock", "exists", "generation", "sessions", "grants", "rollback"}},
+		{"credential failure", "credentials", true, errFenceTest, []string{"lock", "exists", "generation", "sessions", "grants", "grants", "credentials", "rollback"}},
+		{"commit failure", "commit", true, errFenceTest, []string{"lock", "exists", "generation", "sessions", "grants", "grants", "credentials", "commit", "rollback"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tx := &revokeDeviceTx{t: t, fail: tc.fail}
+			tx := &revokeDeviceTx{t: t, fail: tc.fail, exists: tc.exists}
 			hosts, exists, err := revokeDeviceGrants(context.Background(), func(context.Context) (pgx.Tx, error) { return tx, nil }, "device", time.Time{})
 			if exists != tc.exists || !errors.Is(err, tc.want) || !reflect.DeepEqual(tx.steps, tc.steps) {
 				t.Fatalf("exists=%v error=%v steps=%v", exists, err, tx.steps)

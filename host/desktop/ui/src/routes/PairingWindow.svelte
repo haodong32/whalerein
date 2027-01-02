@@ -13,15 +13,22 @@
   import PairingQr from '../components/PairingQr.svelte';
 
   type Phase = 'loading' | 'waiting' | 'paired' | 'expired' | 'error' | 'idle';
+  // Why a start attempt failed decides both the remediation copy and the
+  // actions: retrying is only offered when the Hub can plausibly succeed.
+  type StartFailure = 'settings' | 'local-service' | 'retry';
 
   // How long the success state stays on screen before the window closes itself.
   const AUTO_CLOSE_MS = 1200;
+  // Automatic close is retried after a failed native round trip, but only a
+  // bounded number of times; after that the owner gets explicit controls.
+  const AUTO_CLOSE_MAX_ATTEMPTS = 3;
   const COPIED_FEEDBACK_MS = 1600;
 
   let phase = $state<Phase>('loading');
   let pairing = $state<PairingInfo | null>(null);
   let statusDetail = $state<string | null>(null);
   let errorText = $state('');
+  let startFailure = $state<StartFailure | null>(null);
   let now = $state(Date.now());
   let copied = $state(false);
   let service = $state<ServiceSettings | null>(null);
@@ -29,6 +36,11 @@
   let clockTimer: ReturnType<typeof setInterval> | null = null;
   let autoCloseTimer: ReturnType<typeof setTimeout> | null = null;
   let copiedTimer: ReturnType<typeof setTimeout> | null = null;
+  let autoCloseAttempts = 0;
+  let autoCloseFailed = $state(false);
+  let autoCloseRetrying = $state(false);
+  // Identifies the latest service projection read triggered by a state event.
+  let serviceSync = 0;
   // Epoch of the status read currently in flight. A read from an earlier
   // invitation still owns its own result, but must never block or clear the
   // polling state of a newer invitation.
@@ -93,11 +105,25 @@
   // The success view is terminal: the window closes itself unless the owner
   // chooses to pair another device first (which cancels this timer).
   function scheduleAutoClose() {
-    if (autoCloseTimer !== null) return;
+    if (autoCloseTimer !== null || autoCloseAttempts >= AUTO_CLOSE_MAX_ATTEMPTS) return;
     autoCloseTimer = setTimeout(() => {
       autoCloseTimer = null;
-      void closeWindowOnly();
+      void runAutoClose();
     }, AUTO_CLOSE_MS);
+  }
+
+  async function runAutoClose() {
+    if (closingNow || phase !== 'paired') return;
+    autoCloseAttempts += 1;
+    const closed = await closeWindowOnly();
+    if (closed || phase !== 'paired') return;
+    autoCloseFailed = true;
+    if (autoCloseAttempts < AUTO_CLOSE_MAX_ATTEMPTS) {
+      autoCloseRetrying = true;
+      scheduleAutoClose();
+    } else {
+      autoCloseRetrying = false;
+    }
   }
 
   // The backend no longer tracks the pending invitation. Drop the local copy
@@ -113,9 +139,15 @@
     now = Date.now();
     statusDetail = next.detail;
     if (next.state === 'paired') {
+      const enteringPaired = phase !== 'paired';
       phase = 'paired';
       stopPolling();
-      scheduleAutoClose();
+      if (enteringPaired) {
+        autoCloseAttempts = 0;
+        autoCloseFailed = false;
+        autoCloseRetrying = false;
+        scheduleAutoClose();
+      }
     } else if (next.state === 'expired') {
       phase = 'expired';
       stopPolling();
@@ -210,15 +242,50 @@
     }, 1000);
   }
 
+  // Pick the remediation from the Hub's actual settings state, not from a
+  // generic assumption. A fresh read also notices a server connected while
+  // this window was open, or a local service that stopped answering.
+  async function classifyStartFailure(detail: string): Promise<StartFailure> {
+    let settings: ServiceSettings | null = null;
+    try {
+      settings = await bridge.serviceSettings();
+      service = settings;
+    } catch {
+      settings = null;
+    }
+    if (!settings) return 'local-service';
+    if (/could not reach its local service|local service did not answer/i.test(detail)) {
+      return 'local-service';
+    }
+    if (settings.legacyStandaloneRelay) return 'settings';
+    // Unbound Hub, lost selection, unreadable configuration or Cloud mode all
+    // need the settings surface before pairing can ever start.
+    if (settings.mode !== 'standalone' || settings.error || !settings.standalone) {
+      return 'settings';
+    }
+    if (
+      /requires standalone mode|not connected to a self-hosted server|connect a self-hosted server before pairing/i.test(
+        detail
+      )
+    ) {
+      return 'settings';
+    }
+    return 'retry';
+  }
+
   async function begin() {
     clearAutoClose();
     invalidateInvitation();
     const epoch = statusEpoch;
     closingNow = false;
+    autoCloseAttempts = 0;
+    autoCloseFailed = false;
+    autoCloseRetrying = false;
     phase = 'loading';
     pairing = null;
     statusDetail = null;
     errorText = '';
+    startFailure = null;
     copied = false;
     try {
       const info = await bridge.beginStandalonePairing();
@@ -229,7 +296,11 @@
       // A newer invitation or a terminal status owns the window now; a failed
       // begin must not overwrite it with an error.
       if (closingNow || epoch !== statusEpoch || !isStartingOrWaiting()) return;
-      errorText = safeDetail(error);
+      const detail = safeDetail(error);
+      const kind = await classifyStartFailure(detail);
+      if (closingNow || epoch !== statusEpoch || !isStartingOrWaiting()) return;
+      errorText = detail;
+      startFailure = kind;
       phase = 'error';
       stopPolling();
       return;
@@ -256,8 +327,8 @@
 
   // Close without touching the invitation: the paired outcome already consumed
   // it, and the native window close invalidates anything left on the backend.
-  async function closeWindowOnly() {
-    if (closingNow) return;
+  async function closeWindowOnly(): Promise<boolean> {
+    if (closingNow) return false;
     // A close is terminal for this window: stop every poll and advance every
     // epoch before awaiting the native round trip, so a timer tick or queued
     // state event that lands meanwhile can neither read nor apply state.
@@ -265,12 +336,25 @@
     closingNow = true;
     try {
       await bridge.closeWindow('pairing');
+      return true;
     } catch (error) {
       // The window is still open; resume the waiting view from a clean epoch.
       closingNow = false;
       if (isPollingPhase()) startPolling();
+      if (phase === 'paired') autoCloseFailed = true;
       toast.error('The window could not close', { description: safeDetail(error) });
+      return false;
     }
+  }
+
+  // Explicit Close/Try again from the paired view. Keep the failure controls
+  // mounted while this attempt is in flight so focus is not dropped if the
+  // native close rejects again.
+  function closePairedWindow() {
+    if (closingNow) return;
+    clearAutoClose();
+    autoCloseRetrying = false;
+    void closeWindowOnly();
   }
 
   // Closing (Close button or Escape) always cancels the invitation: the
@@ -309,7 +393,10 @@
   }
 
   async function pairAnother() {
+    if (closingNow) return;
     clearAutoClose();
+    autoCloseFailed = false;
+    autoCloseRetrying = false;
     await begin();
   }
 
@@ -318,6 +405,7 @@
     event.preventDefault();
     if (phase === 'paired') {
       clearAutoClose();
+      autoCloseRetrying = false;
       void closeWindowOnly();
     } else {
       void closeAndCancel();
@@ -329,6 +417,44 @@
       await bridge.openAdvancedWindow();
     } catch (error) {
       toast.error(safeDetail(error));
+    }
+  }
+
+  function serviceHealthyForPairing(value: ServiceSettings): boolean {
+    return (
+      value.mode === 'standalone' &&
+      !value.legacyStandaloneRelay &&
+      !value.error &&
+      value.standalone !== null
+    );
+  }
+
+  // A state event can mean Advanced just re-enrolled or rebound the server in
+  // its own window. Re-read the service projection outside live polling so a
+  // legacy notice or settings start failure can recover in place instead of
+  // freezing the old diagnosis and its CTA-only actions.
+  async function syncServiceFromState() {
+    if (closingNow) return;
+    const request = ++serviceSync;
+    let next: ServiceSettings;
+    try {
+      next = await bridge.serviceSettings();
+    } catch {
+      return;
+    }
+    if (closingNow || request !== serviceSync) return;
+    service = next;
+    if (
+      phase === 'error' &&
+      !pairing &&
+      startFailure === 'settings' &&
+      serviceHealthyForPairing(next)
+    ) {
+      // The remediation this window pointed at succeeded. Clear the stale
+      // failure and mint a fresh invitation for the now-usable server.
+      startFailure = null;
+      errorText = '';
+      void begin();
     }
   }
 
@@ -351,11 +477,18 @@
     let destroyed = false;
     void bridge
       .onStateChanged(() => {
+        if (closingNow) return;
         // A committed approval is terminal and outlives the invitation
         // deadline, so an expired window still follows a later paired status.
         // A state event that lands while a status read is in flight must queue
         // one re-read even if the window is still in its first `begin` read.
-        if (!closingNow && (isPollingPhase() || pollingEpoch !== null)) void pollStatus();
+        if (isPollingPhase() || pollingEpoch !== null) {
+          void pollStatus();
+        } else if (phase === 'error' || (legacy && !pairing)) {
+          // Legacy and start-failure views are not polling; refresh their
+          // service projection from the state change instead.
+          void syncServiceFromState();
+        }
       })
       .then((stop) => {
         if (destroyed) stop();
@@ -461,7 +594,31 @@
             </span>
             <h2 class="pairing-title">{pairedHeading}</h2>
             {#if pairedDetail}<p class="pairing-subtle">{pairedDetail}</p>{/if}
-            <Button variant="secondary" size="sm" onclick={pairAnother}>Pair another</Button>
+            {#if autoCloseFailed}
+              <p class="pairing-subtle" role="status">
+                {autoCloseRetrying
+                  ? 'The window could not close. Trying again…'
+                  : 'The window could not close. Close it or try again.'}
+              </p>
+            {/if}
+            <div class="pairing-actions">
+              {#if autoCloseFailed}
+                <Button size="sm" disabled={closingNow} onclick={closePairedWindow}>
+                  Try again
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={closingNow}
+                  onclick={closePairedWindow}
+                >
+                  Close
+                </Button>
+              {/if}
+              <Button variant="secondary" size="sm" disabled={closingNow} onclick={pairAnother}>
+                Pair another
+              </Button>
+            </div>
           </div>
         </section>
       {:else}
@@ -474,9 +631,17 @@
           {#if phase === 'error' && !pairing}
             <Notice tone="danger" title="Standalone pairing couldn't start" live>
               <p>{errorText}</p>
-              <p class="pairing-remediation">
-                Connect this Hub to a self-hosted server in Settings, then create a new invitation.
-              </p>
+              {#if startFailure === 'local-service'}
+                <p class="pairing-remediation">
+                  WhaleRein Hub's local service did not answer. Check that WhaleRein Hub is running
+                  on this computer, then try again.
+                </p>
+              {:else if startFailure === 'retry'}
+                <p class="pairing-remediation">
+                  The pairing request did not complete. Check that the self-hosted server is
+                  reachable, then try again.
+                </p>
+              {/if}
             </Notice>
           {:else if phase === 'error'}
             <Notice tone="danger" title="Pairing stopped" live>
@@ -495,7 +660,11 @@
             </Notice>
           {/if}
           <div class="pairing-actions">
-            <Button disabled={closingNow} onclick={begin}>Try again</Button>
+            {#if phase === 'error' && !pairing && startFailure === 'settings'}
+              <Button disabled={closingNow} onclick={openAdvanced}>Open Advanced settings</Button>
+            {:else}
+              <Button disabled={closingNow} onclick={begin}>Try again</Button>
+            {/if}
             <Button variant="secondary" disabled={closingNow} onclick={closeAndCancel}>
               Close
             </Button>

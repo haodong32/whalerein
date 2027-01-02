@@ -25,10 +25,35 @@ func (s *Service) RevokeDevice(ctx context.Context, deviceID string) error {
 		return ErrBadRequest
 	}
 	at := s.now()
+	// Fence every realtime admission before reading authority or writing
+	// durable state. Besides covering the commit window, this blocks warm
+	// cache population for a Host that becomes authorized while the
+	// session-only Host snapshot below is being read.
+	s.admission.DenyDevice(deviceID)
+	defer s.admission.CompleteDeviceRevoke(deviceID)
 	grants, err := s.store.ListDeviceGrants(ctx, deviceID)
 	if err != nil {
 		return fmt.Errorf("revoke device: %w", mapStoreError(err))
 	}
+	// Collect every Host currently authorized for this Device before the
+	// durable revoke, including session-only fallback Hosts that have no local
+	// grant row. Their warm admission entries are not covered by the
+	// grant-scoped freeze below, so they are explicitly denied after commit.
+	authorizedHosts, err := s.store.ListAuthorizedHosts(ctx, deviceID)
+	if err != nil {
+		return fmt.Errorf("revoke device: %w", mapStoreError(err))
+	}
+	grantHosts := make(map[string]bool, len(grants))
+	for _, grant := range grants {
+		grantHosts[grant.HostID] = true
+	}
+	sessionOnlyHosts := make([]string, 0)
+	for _, host := range authorizedHosts {
+		if host.HostID != "" && !grantHosts[host.HostID] {
+			sessionOnlyHosts = append(sessionOnlyHosts, host.HostID)
+		}
+	}
+	sort.Strings(sessionOnlyHosts)
 	scope := store.RevocationScope{DeviceID: deviceID, DeviceWide: true}
 	for _, grant := range grants {
 		if !grant.Active {
@@ -52,9 +77,6 @@ func (s *Service) RevokeDevice(ctx context.Context, deviceID string) error {
 			DeviceRevocationGeneration: grant.DeviceRevocationGeneration,
 		})
 	}
-	// Fence every realtime admission before the durable write.
-	s.admission.DenyDevice(deviceID)
-	defer s.admission.CompleteDeviceRevoke(deviceID)
 	hostIDs, exists, err := s.store.RevokeDeviceGrants(ctx, deviceID, at)
 	if err != nil {
 		return fmt.Errorf("revoke device: %w", mapStoreError(err))
@@ -98,6 +120,13 @@ func (s *Service) RevokeDevice(ctx context.Context, deviceID string) error {
 		scopedHosts[hostID] = true
 	}
 	for hostID := range scopedHosts {
+		s.admission.Deny(hostID, deviceID)
+	}
+	// Session-only Hosts have no frozen grant scope, so no grant-scoped Deny
+	// above covers them. Install a durable-in-cache scoped denial that survives
+	// CompleteDeviceRevoke; a later confirmed repair on one Host clears only
+	// that Host's key through Allow.
+	for _, hostID := range sessionOnlyHosts {
 		s.admission.Deny(hostID, deviceID)
 	}
 	sort.Slice(scope.Grants, func(i, j int) bool { return scope.Grants[i].HostID < scope.Grants[j].HostID })

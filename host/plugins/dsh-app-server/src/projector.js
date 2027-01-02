@@ -41,6 +41,12 @@ const CONTEXT_LABEL = new Map([
 
 const HISTORY_CONTENT_BLOCK_BYTES = 128 * 1024
 const TOOL_RESULT_BYTES = 4 * 1024
+// Serialized budget for one projected message's content: the bounded `blocks`
+// plus the `text` display fallback. Keeping it far below PAGE_BUDGET (8 MiB -
+// 16 KiB) guarantees an accepted prompt or assistant message stays
+// representable in history pages and live `history.batch` frames, with room
+// for the transport envelope and JSON escaping.
+const HISTORY_MESSAGE_CONTENT_BYTES = 2 * 1024 * 1024
 const MAX_ATTACHMENT_MEDIA_TYPE_BYTES = 128
 const MAX_ATTACHMENT_NAME_CHARS = 128
 const MAX_NATIVE_ATTACHMENT_NAME_BYTES = 255
@@ -292,6 +298,55 @@ const truncatedToolOutputNotice = () => noticeBlock(
   'Tool output truncated to the history page budget',
 )
 
+const contentTruncatedNotice = () => noticeBlock(
+  'unsupported_content',
+  'completed',
+  'Content truncated to the history page budget',
+)
+
+const serializedBytes = value => Buffer.byteLength(JSON.stringify(value))
+
+/**
+ * JSON-encoded UTF-8 cost of one code point, excluding surrounding quotes.
+ * Quotes, backslashes/control characters and lone surrogates expand under
+ * `JSON.stringify`, so raw text length alone cannot bound the wire bytes.
+ */
+export function jsonEncodedCharBytes(character) {
+  const code = character.codePointAt(0)
+  if (code < 0x20) {
+    return code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d
+      ? 2
+      : 6
+  }
+  if (code === 0x22 || code === 0x5c) return 2
+  if (code > 0xffff) return 4
+  if (code >= 0xd800 && code <= 0xdfff) return 6
+  return code <= 0x7f ? 1 : code <= 0x7ff ? 2 : 3
+}
+
+/**
+ * Bound the `text` fallback to `maxJsonBytes` JSON-encoded bytes including its
+ * quotes. Normal content is returned verbatim; oversized content keeps its
+ * leading prefix while `blocks` carries the authoritative truncated view.
+ */
+function boundedContentText(content, maxJsonBytes) {
+  if (!Array.isArray(content) || maxJsonBytes < 2) return ''
+  let text = ''
+  let bytes = 2
+  outer: for (const block of content) {
+    if (asString(get(block, 'type')) !== 'text') continue
+    const value = asString(get(block, 'text'))
+    if (value === undefined) continue
+    for (const character of value) {
+      const cost = jsonEncodedCharBytes(character)
+      if (bytes + cost > maxJsonBytes) break outer
+      text += character
+      bytes += cost
+    }
+  }
+  return text
+}
+
 /**
  * Bound one display prompt field and strip control characters. The caller's
  * remaining prompt budget is consumed only for emitted bytes.
@@ -381,65 +436,86 @@ function questionPromptsFromToolCall(name, rawArgs) {
   return prompts
 }
 
-function decodeContentBlocks(content, maxBytes) {
+function projectContentBlock(block, maxBytes, state) {
+  const type = asString(get(block, 'type'))
+  if (type === 'text' || type === 'reasoning') {
+    const text = asString(get(block, 'text'))
+    if (text === undefined) return null
+    return { type, text: boundText(text, maxBytes, state) }
+  }
+  if (type === 'image' || type === 'file') {
+    return attachmentBlock(block)
+  }
+  if (type === 'tool-call') {
+    const callId = asString(get(block, 'id'))
+    if (callId === undefined) return null
+    const name = asString(get(block, 'name')) ?? 'Tool'
+    const args = firstPresent(block, 'arguments')
+    const rawArgs = args.present ? args.value : get(block, 'input')
+    return toolActivityBlock({
+      call_id: callId,
+      name,
+      summary: summarizeToolArguments(name, rawArgs),
+      stages: ['preparation'],
+      result: [],
+      outcome: 'unspecified',
+      questions: questionPromptsFromToolCall(name, rawArgs),
+    })
+  }
+  const kind = type ?? 'unknown'
+  return noticeBlock(
+    'unsupported_content',
+    'completed',
+    `Unsupported content block: ${kind}`,
+  )
+}
+
+/**
+ * Decode source content into bounded history blocks.
+ *
+ * `maxBytes` bounds each text/reasoning block. When `totalBytes` is given the
+ * serialized blocks array is bounded as a whole: blocks are added in source
+ * order until the next one would exceed the budget (which reserves room for the
+ * truncation notice), then decoding stops and the notice is appended. A `null`
+ * `totalBytes` keeps complete queue snapshots untruncated.
+ */
+function decodeContentBlocks(content, maxBytes, totalBytes = null) {
   if (!Array.isArray(content)) return []
   const state = { truncated: false }
   const blocks = []
+  let usedBytes = 0
+  const notice = totalBytes === null ? null : contentTruncatedNotice()
+  // `- 2` leaves room for the `text` fallback's JSON quotes; the notice block
+  // plus its separating comma is reserved so appending it can never overflow.
+  const available = totalBytes === null
+    ? Number.POSITIVE_INFINITY
+    : totalBytes - 2 - serializedBytes(notice) - 1
   for (const block of content) {
-    const type = asString(get(block, 'type'))
-    if (type === 'text' || type === 'reasoning') {
-      const text = asString(get(block, 'text'))
-      if (text === undefined) continue
-      blocks.push({ type, text: boundText(text, maxBytes, state) })
-      continue
+    const projected = projectContentBlock(block, maxBytes, state)
+    if (projected === null) continue
+    const cost = serializedBytes(projected)
+    const separator = blocks.length > 0 ? 1 : 0
+    if (totalBytes !== null && usedBytes + separator + cost > available) {
+      // Stop adding blocks beyond the per-message budget; the appended notice
+      // keeps the omission visible rather than silently cutting content.
+      state.truncated = true
+      break
     }
-    if (type === 'image' || type === 'file') {
-      const attachment = attachmentBlock(block)
-      if (attachment !== null) blocks.push(attachment)
-      continue
-    }
-    if (type === 'tool-call') {
-      const callId = asString(get(block, 'id'))
-      if (callId === undefined) continue
-      const name = asString(get(block, 'name')) ?? 'Tool'
-      const args = firstPresent(block, 'arguments')
-      const rawArgs = args.present ? args.value : get(block, 'input')
-      blocks.push(toolActivityBlock({
-        call_id: callId,
-        name,
-        summary: summarizeToolArguments(name, rawArgs),
-        stages: ['preparation'],
-        result: [],
-        outcome: 'unspecified',
-        questions: questionPromptsFromToolCall(name, rawArgs),
-      }))
-      continue
-    }
-    const kind = type ?? 'unknown'
-    blocks.push(noticeBlock(
-      'unsupported_content',
-      'completed',
-      `Unsupported content block: ${kind}`,
-    ))
+    blocks.push(projected)
+    usedBytes += separator + cost
   }
-  if (state.truncated) {
-    blocks.push(noticeBlock(
-      'unsupported_content',
-      'completed',
-      'Content truncated to the history page budget',
-    ))
-  }
+  if (state.truncated) blocks.push(contentTruncatedNotice())
   return blocks
 }
 
-/** History-page content blocks: each text block is bounded to 128 KiB. */
+/** History-page content blocks: 128 KiB per text block and a bounded total. */
 export function contentBlocks(content) {
-  return decodeContentBlocks(content, HISTORY_CONTENT_BLOCK_BYTES)
+  return decodeContentBlocks(content, HISTORY_CONTENT_BLOCK_BYTES, HISTORY_MESSAGE_CONTENT_BYTES)
 }
 
 /** Queue-read content blocks: complete snapshots are never truncated here. */
 export function queueContentBlocks(content) {
-  return decodeContentBlocks(content, null)
+  return decodeContentBlocks(content, null, null)
 }
 
 // ---------------------------------------------------------------------------
@@ -467,6 +543,18 @@ function noticeMessage(event, category, state, summary, text = '') {
     text,
     blocks: [noticeBlock(category, state, summary)],
   })
+}
+
+/**
+ * Project one user/assistant content array within the per-message content
+ * budget. `blocks` is authoritative; `text` is a bounded display fallback that
+ * only keeps what fits beside the serialized blocks.
+ */
+function messageContent(content) {
+  const blocks = contentBlocks(content)
+  const blocksBytes = blocks.length > 0 ? serializedBytes(blocks) : 0
+  const text = boundedContentText(content, Math.max(2, HISTORY_MESSAGE_CONTENT_BYTES - blocksBytes))
+  return { text, blocks }
 }
 
 const nativeErrorPresent = data => firstPresent(data, 'error').present
@@ -516,8 +604,7 @@ function projectOne(event) {
       const id = submissionId ?? nativeId
       if (!hasOwn(data, 'content')) return null
       const content = data.content
-      const text = contentText(content)
-      const blocks = contentBlocks(content)
+      const { text, blocks } = messageContent(content)
       if (isBlank(text) && blocks.length === 0) return null
       // DSH keeps the collapsed native identity but still reports the source
       // submission id so clients can reconcile their optimistic item.
@@ -536,8 +623,7 @@ function projectOne(event) {
       if (id === undefined) return null
       if (!hasOwn(nativeMessage, 'content')) return null
       const content = nativeMessage.content
-      const text = contentText(content)
-      const blocks = contentBlocks(content)
+      const { text, blocks } = messageContent(content)
       const interrupted = assistantMessageInterrupted(data)
       if (isBlank(text) && blocks.length === 0 && !interrupted) return null
       return message({ id, role: 'assistant', authored: authoredAt(event), text, blocks })
@@ -1408,12 +1494,21 @@ function scanReply(events, submitted) {
 function replyObservation(scan, observation) {
   if (scan.state === 'settled') return scan.evidence
   if (observation === undefined || observation === null) return { state: 'pending' }
+  const pending = Array.isArray(observation.pendingInput) ? observation.pendingInput : []
+  // A durable inbox admission listed in the native queue by the exact
+  // submission id is exact evidence that the source observed the submission
+  // and has not committed it yet, even before a `user/message` exists. The
+  // queue occurrence is removed when the prompt is claimed or withdrawn.
+  if (scan.state === 'unobserved' && observation.queued === true) {
+    return pending.length > 0
+      ? { state: 'input_required', kinds: [...pending] }
+      : { state: 'pending' }
+  }
   if (observation.running !== true) return { state: 'uncertain' }
   // `pending` means the source observed this submission and it has not
   // committed yet. An id we have not observed is not pending, even while the
   // session runs: the evidence cannot bind it to an open turn.
   if (scan.state !== 'awaiting') return { state: 'uncertain' }
-  const pending = Array.isArray(observation.pendingInput) ? observation.pendingInput : []
   if (pending.length > 0) {
     return { state: 'input_required', kinds: [...pending] }
   }
@@ -1446,10 +1541,12 @@ export function createReplyScanner() {
  *
  * Without `observation` the evidence is `committed`, `uncertain` (settled but
  * ambiguous) or `pending` (unsettled / unobserved). With
- * `observation = {running, pendingInput}` it returns `pending` only for an
- * observed, unsettled submission in a running session, `uncertain` for a
- * stopped session or an unobserved id, and `input_required` when the observed
- * open turn waits on the submission.
+ * `observation = {running, pendingInput, queued}` it returns `pending` for an
+ * observed, unsettled submission in a running session or for an unobserved id
+ * whose exact submission occurrence is still admitted in the native queue,
+ * `uncertain` for a stopped session or an unobserved id without queue
+ * evidence, and `input_required` when actionable pending input blocks the
+ * observed submission.
  */
 export function replyEvidence(events, submitted, observation) {
   const scanner = createReplyScanner()

@@ -196,6 +196,12 @@ final class ScriptedCloud {
     var hostsGateEnabled = false
     private(set) var hostsRequestCount = 0
     var hostsError: Error?
+    /// BP-137 test-only departure from Core's faithful fence: when set, a
+    /// superseded `cloudHosts()` read that fails resumes by throwing to the
+    /// shell without mutating Core's projection, so the model's own catch
+    /// fence is the only protection. Default false keeps superseded reads
+    /// settling as `Ok` like Core's controller.
+    var hostsThrowsStaleFailures = false
     private var projectedError: AppError?
     private var projectedErrorScope: CloudErrorScope?
     private(set) var connectHostIds: [String] = []
@@ -234,7 +240,9 @@ final class ScriptedCloud {
     private var authCompleteContinuation: CheckedContinuation<Void, Error>?
     private var authCompleteStartedContinuation: CheckedContinuation<Void, Never>?
     private var pendingAuthCompleteRelease: Result<Void, Error>?
-    private var hostsContinuations: [CheckedContinuation<Void, Error>] = []
+    /// Directory read epoch, mirroring Core's `directory_read` OpFence.
+    private var hostsEpoch = 0
+    private var hostsContinuations: [(epoch: Int, continuation: CheckedContinuation<Void, Error>)] = []
     private var hostsStartedWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
     private var signOutContinuation: CheckedContinuation<Void, Error>?
     private var pendingSignOut: Result<Void, Error>?
@@ -612,6 +620,8 @@ final class ScriptedCloud {
 
     func cloudHosts() async throws {
         hostsRequestCount += 1
+        hostsEpoch += 1
+        let epoch = hostsEpoch
         let started = hostsStartedWaiters.filter { $0.0 <= hostsRequestCount }
         hostsStartedWaiters.removeAll { $0.0 <= hostsRequestCount }
         for (_, waiter) in started {
@@ -619,7 +629,7 @@ final class ScriptedCloud {
         }
         if hostsGateEnabled {
             try await withCheckedThrowingContinuation { continuation in
-                hostsContinuations.append(continuation)
+                hostsContinuations.append((epoch: epoch, continuation: continuation))
             }
             return
         }
@@ -653,14 +663,51 @@ final class ScriptedCloud {
         with result: Result<[CloudDirectoryHostEntry], Error>
     ) {
         guard hostsContinuations.indices.contains(index) else { return }
-        let continuation = hostsContinuations.remove(at: index)
+        let entry = hostsContinuations.remove(at: index)
+        // Mirror Core's directory read fence: only the latest read updates the
+        // retained directory, freshness or scoped failure. A superseded read's
+        // commit is skipped, and the controller settles it as `Ok` without
+        // touching the projection.
+        guard entry.epoch == hostsEpoch else {
+            if hostsThrowsStaleFailures, case .failure(let error) = result {
+                // stale failures thrown past Core's projection mutation
+                // reach the shell's catch path, exercising its fence without
+                // touching the newer read's projection.
+                entry.continuation.resume(throwing: error)
+            } else {
+                entry.continuation.resume()
+            }
+            return
+        }
         switch result {
         case .success(let entries):
             hosts = entries
             directoryFresh = true
-            continuation.resume()
+            projectedError = nil
+            projectedErrorScope = nil
+            entry.continuation.resume()
         case .failure(let error):
-            continuation.resume(throwing: error)
+            if coreWouldSignOut(error) {
+                signOutLocally()
+            } else {
+                directoryFresh = false
+                projectedError = AppError(code: error.coreErrorCode, retryable: false)
+                projectedErrorScope = .directory
+            }
+            entry.continuation.resume(throwing: error)
+        }
+    }
+
+    /// Seed the projection Core publishes after a directory failure recorded
+    /// outside a model-dispatched read (for example a pushed projection that
+    /// retains the scoped failure): rows stay visible but stale.
+    func recordDirectoryFailure(_ error: Error) {
+        if coreWouldSignOut(error) {
+            signOutLocally()
+        } else {
+            directoryFresh = false
+            projectedError = AppError(code: error.coreErrorCode, retryable: false)
+            projectedErrorScope = .directory
         }
     }
 

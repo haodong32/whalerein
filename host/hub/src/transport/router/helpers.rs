@@ -452,6 +452,24 @@ pub(crate) fn history_blocks(
         .collect()
 }
 
+/// Trim one history page to the caller's byte budget.
+///
+/// The Hub applies this fallback to an adapter page that is still over budget.
+/// The cut starts at the oldest content, never at the newest answer: a message
+/// is compacted only when that actually shrinks the page. The trim set is
+/// chosen globally rather than greedily per row: rows that individually save
+/// at least the floor are preferred, redundant older rows are restored
+/// whenever later rows still cover the overage (so a small older prompt stays
+/// intact while a newer heavy row absorbs the cut), and rows below the floor
+/// are trimmed only as a collective last resort when no floor-sized set can
+/// fit. Within the chosen set, rows are relaxed newest-first to the least
+/// aggressive variant that still meets the target, so the newest content keeps
+/// as much as possible. Rows keep their message ids and are never dropped (only
+/// their blocks change), so the page's cursors and continuation token stay
+/// valid; a trimmed row always ends with the explicit truncation marker and is
+/// never blank. Returns true only when the batch cannot be made to fit even as
+/// marked rows; the caller then reports the page as too large instead of
+/// silently dropping a committed message.
 pub(crate) fn fit_history_page(page: &mut whalerein_proto::HistoryPage, max_bytes: usize) -> bool {
     let Some(batch) = page.batch.as_mut() else {
         return false;
@@ -459,45 +477,215 @@ pub(crate) fn fit_history_page(page: &mut whalerein_proto::HistoryPage, max_byte
     if max_bytes == 0 || batch.encoded_len() <= max_bytes {
         return false;
     }
-    let mut truncated = false;
-    while batch.encoded_len() > max_bytes {
-        let Some(change) = batch.changes.last_mut() else {
-            break;
+    let marker = || whalerein_proto::ContentBlock {
+        block_id: "truncated".into(),
+        content: Some(whalerein_proto::content_block::Content::Text(
+            whalerein_proto::TextContent {
+                text: "Content truncated to the history page budget".into(),
+            },
+        )),
+    };
+    let original_total = batch.encoded_len();
+    let target = original_total - max_bytes;
+    // Do not sacrifice a row when compacting it saves only a handful of bytes:
+    // a small prompt is cheaper intact than as a marker, and a newer heavy row
+    // will absorb the cut. The floor still lets very small budgets trim rows
+    // that genuinely shed bytes. Rows below the floor are considered only by
+    // the collective fallback below.
+    let minimum_saving = (max_bytes / 32).clamp(2, 1024);
+    let rows = history_trim_candidates(batch, &marker, original_total);
+    // Pass 1: only rows whose trim meaningfully shrinks the page (at or above
+    // the floor) may absorb the cut. Within that set, redundant older rows are
+    // restored whenever later rows still cover the overage.
+    if let Some(chosen) =
+        choose_history_trim_variants(&rows, target, |row| row.max_saving() >= minimum_saving)
+    {
+        apply_history_trim_variants(batch, &rows, &chosen);
+        return false;
+    }
+    // Pass 2: rows below the floor may be trimmed when only their combined
+    // reduction fits the page. The same oldest-first selection/restoration
+    // applies, so sub-floor rows are used only as far as the target needs.
+    if let Some(chosen) = choose_history_trim_variants(&rows, target, |_| true) {
+        apply_history_trim_variants(batch, &rows, &chosen);
+        return false;
+    }
+    // Even the most aggressive trims cannot fit. Commit marker-only variants
+    // for every row that shrinks so the caller still fails closed on size; the
+    // marker itself must fit, otherwise the client cannot tell the retained
+    // content was bounded. Rows are never dropped or left with zero blocks.
+    let minimal: Vec<(usize, usize)> = rows
+        .iter()
+        .enumerate()
+        .map(|(row_index, row)| (row_index, row.variants.len() - 1))
+        .collect();
+    apply_history_trim_variants(batch, &rows, &minimal);
+    batch.encoded_len() > max_bytes
+}
+
+struct HistoryTrimVariant {
+    blocks: Vec<whalerein_proto::ContentBlock>,
+    /// Bytes this variant removes from the whole batch compared with the
+    /// original row (additive across rows because every change is an
+    /// independent length-delimited element).
+    saving: usize,
+}
+
+struct HistoryTrimRow {
+    change_index: usize,
+    /// Candidate variants ordered from least aggressive (keeps the most
+    /// original blocks) to most aggressive (marker only), with strictly
+    /// increasing savings.
+    variants: Vec<HistoryTrimVariant>,
+}
+
+impl HistoryTrimRow {
+    fn max_saving(&self) -> usize {
+        self.variants.last().map_or(0, |variant| variant.saving)
+    }
+}
+
+/// Measure every shrinking trim variant of every trimmable row, restoring the
+/// batch to its original blocks before returning.
+fn history_trim_candidates(
+    batch: &mut whalerein_proto::HistoryBatch,
+    marker: &impl Fn() -> whalerein_proto::ContentBlock,
+    original_total: usize,
+) -> Vec<HistoryTrimRow> {
+    let mut rows = Vec::new();
+    for change_index in 0..batch.changes.len() {
+        let Some(message) = batch.changes[change_index].message.as_ref() else {
+            continue;
         };
-        if change.message.is_none() {
-            batch.changes.pop();
+        if message.blocks.is_empty() {
             continue;
         }
-        let message = change.message.as_mut().expect("checked above");
-        if message.blocks.len() > 1 {
-            message.blocks.pop();
-            truncated = true;
-        } else if !message.blocks.is_empty() {
-            message.blocks.clear();
-            truncated = true;
-        } else {
-            // Dropping this change would lose a committed message. The caller
-            // must report the page as too large instead.
-            return true;
-        }
-    }
-    if truncated {
-        if let Some(change) = batch.changes.last_mut() {
-            if let Some(message) = change.message.as_mut() {
-                message.blocks.push(whalerein_proto::ContentBlock {
-                    block_id: "truncated".into(),
-                    content: Some(whalerein_proto::content_block::Content::Text(
-                        whalerein_proto::TextContent {
-                            text: "Content truncated to the history page budget".into(),
-                        },
-                    )),
+        let original_blocks = message.blocks.clone();
+        let block_count = original_blocks.len();
+        let mut variants = Vec::new();
+        // Try the least aggressive trim first: keep the newest original blocks
+        // and replace the trimmed tail with the marker; the last candidate
+        // replaces the whole block list with the marker alone. Only variants
+        // that actually shrink the page are useful.
+        for kept in (0..block_count).rev() {
+            let mut blocks = original_blocks[..kept].to_vec();
+            blocks.push(marker());
+            batch.changes[change_index]
+                .message
+                .as_mut()
+                .expect("message checked above")
+                .blocks = blocks.clone();
+            let total = batch.encoded_len();
+            if total < original_total {
+                variants.push(HistoryTrimVariant {
+                    blocks,
+                    saving: original_total - total,
                 });
             }
         }
+        batch.changes[change_index]
+            .message
+            .as_mut()
+            .expect("message checked above")
+            .blocks = original_blocks;
+        if !variants.is_empty() {
+            rows.push(HistoryTrimRow {
+                change_index,
+                variants,
+            });
+        }
     }
-    // The marker itself must fit; without it the client cannot tell that the
-    // retained content was bounded, so report the page as too large instead.
-    batch.encoded_len() > max_bytes
+    rows
+}
+
+/// Choose the rows to trim and one variant per row so their combined saving
+/// covers `target`, considering only rows accepted by `allow_row`.
+///
+/// The newest selected row is the earliest row whose prefix of eligible rows
+/// can cover the target, so no newer row is ever touched unnecessarily. Older
+/// redundant rows are then removed newest-first, which leaves the cut on the
+/// oldest rows that are actually needed and restores small older rows whenever
+/// later rows can absorb the overage. Finally variants are relaxed
+/// newest-first to the least aggressive choice that still covers the target.
+fn choose_history_trim_variants(
+    rows: &[HistoryTrimRow],
+    target: usize,
+    allow_row: impl Fn(&HistoryTrimRow) -> bool,
+) -> Option<Vec<(usize, usize)>> {
+    let mut cumulative = 0usize;
+    let mut prefix_end = None;
+    for (row_index, row) in rows.iter().enumerate() {
+        if !allow_row(row) {
+            continue;
+        }
+        cumulative = cumulative.saturating_add(row.max_saving());
+        if cumulative >= target {
+            prefix_end = Some(row_index);
+            break;
+        }
+    }
+    let end = prefix_end?;
+    let mut selected: Vec<usize> = (0..=end)
+        .filter(|&row_index| allow_row(&rows[row_index]))
+        .collect();
+    let mut total: usize = selected
+        .iter()
+        .map(|&row_index| rows[row_index].max_saving())
+        .sum();
+    // Drop redundant rows newest-first: the last selected row is required by
+    // construction, and older rows survive only when later rows cannot cover
+    // the target without them.
+    for position in (0..selected.len()).rev() {
+        let row_index = selected[position];
+        let saving = rows[row_index].max_saving();
+        if total.saturating_sub(saving) >= target {
+            total -= saving;
+            selected.remove(position);
+        }
+    }
+    let mut chosen: Vec<(usize, usize)> = selected
+        .iter()
+        .map(|&row_index| (row_index, rows[row_index].variants.len() - 1))
+        .collect();
+    let mut savings = total;
+    // Relax newest rows first to the least aggressive variant that still keeps
+    // the aggregate reduction at or above the target. Older rows keep the
+    // deeper cut so newer content stays as complete as possible.
+    for position in (0..chosen.len()).rev() {
+        let (row_index, current_variant) = chosen[position];
+        let current_saving = rows[row_index].variants[current_variant].saving;
+        let mut best_variant = current_variant;
+        for (candidate, variant) in rows[row_index]
+            .variants
+            .iter()
+            .enumerate()
+            .take(current_variant)
+        {
+            if savings - current_saving + variant.saving >= target {
+                best_variant = candidate;
+                break;
+            }
+        }
+        savings = savings - current_saving + rows[row_index].variants[best_variant].saving;
+        chosen[position] = (row_index, best_variant);
+    }
+    Some(chosen)
+}
+
+fn apply_history_trim_variants(
+    batch: &mut whalerein_proto::HistoryBatch,
+    rows: &[HistoryTrimRow],
+    chosen: &[(usize, usize)],
+) {
+    for &(row_index, variant_index) in chosen {
+        let row = &rows[row_index];
+        let blocks = row.variants[variant_index].blocks.clone();
+        batch.changes[row.change_index]
+            .message
+            .as_mut()
+            .expect("trimmable row has a message")
+            .blocks = blocks;
+    }
 }
 
 pub(crate) fn event_batch(
@@ -704,6 +892,15 @@ pub(crate) fn session_proof_canonical(
 pub(crate) const LIVE_DELTA_COALESCE_WINDOW: std::time::Duration =
     std::time::Duration::from_millis(40);
 pub(crate) const LIVE_DELTA_MAX_BYTES: usize = 4096;
+/// Headroom reserved for the AEAD tag/nonce, the `EventEnvelope` fields, the
+/// outer `WsFrame` header and its channel name. An encoded `EventPayload` at
+/// or below `MAX_FRAME - EVENT_FRAME_HEADROOM` always encodes into one frame.
+const EVENT_FRAME_HEADROOM: usize = 16 * 1024;
+/// Largest encoded `EventPayload` the watch task seals and hands to the
+/// writer. A larger event would make `Frame::encode` fail, recycling the relay
+/// connection and dropping every device watch, so it is replaced by a Reset.
+pub(crate) const MAX_EVENT_PAYLOAD_BYTES: usize =
+    crate::transport::ws::MAX_FRAME - EVENT_FRAME_HEADROOM;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CoalescedLiveDelta {
@@ -822,6 +1019,31 @@ pub(crate) async fn run_watch(
     let mut live_seq = 0u64;
     let mut coalescer = LiveDeltaCoalescer::default();
     let emit = |payload: whalerein_proto::EventPayload, live: bool| {
+        // Defensive frame guard: an event above the transport budget would
+        // make the writer's `Frame::encode` fail and recycle the whole relay
+        // connection, dropping every active device watch. Replace only such
+        // oversized events with a small Reset so the client resynchronizes
+        // through bounded history reads; valid events below the bound are
+        // emitted unchanged.
+        let oversized = payload.encoded_len() > MAX_EVENT_PAYLOAD_BYTES;
+        let live = live && !oversized;
+        let payload = if oversized {
+            whalerein_proto::EventPayload {
+                update: Some(whalerein_proto::SessionUpdate {
+                    watch_id: watch_id.clone(),
+                    session: Some(session.clone()),
+                    payload: Some(whalerein_proto::session_update::Payload::Reset(
+                        whalerein_proto::HistoryReset {
+                            reason: "source event exceeds the transport budget".into(),
+                        },
+                    )),
+                }),
+                watch_closed: None,
+                catalog_changed: None,
+            }
+        } else {
+            payload
+        };
         let created_at = crate::util::now_unix_ms();
         let aad = crate::transport::crypto::EventAad {
             host_id: &host_id,
@@ -1126,6 +1348,62 @@ pub(crate) async fn run_watch(
                         }, false) {
                             return;
                         }
+                        // A source gap or projection reset can hide a
+                        // `RunPhaseChanged` frame (for example the turn-end
+                        // transition). `CheckVersions` answers from the
+                        // registry's stored pair and never samples the adapter,
+                        // so resample the authoritative phase once after the
+                        // Reset; on an unreadable adapter keep the previous
+                        // phase instead of fabricating Idle. The read is
+                        // bounded inside `session_run_phase`.
+                        if let Ok(running) =
+                            hub.session_run_phase(&device, &public_session).await
+                        {
+                            let run_phase = if running {
+                                whalerein_proto::RunPhase::Running as i32
+                            } else {
+                                whalerein_proto::RunPhase::Idle as i32
+                            };
+                            let Some((_, stored_phase)) =
+                                registry.watch_state_snapshot(&watch_id)
+                            else {
+                                // The watch was released while the phase was
+                                // being resampled; nothing is listening.
+                                continue;
+                            };
+                            if stored_phase != run_phase {
+                                let history_head = registry
+                                    .watch_history_head(&watch_id)
+                                    .unwrap_or_else(|| "history-start".into());
+                                let Some(revision) =
+                                    registry.advance_watch_state(&watch_id, run_phase)
+                                else {
+                                    continue;
+                                };
+                                let update = whalerein_proto::SessionUpdate {
+                                    watch_id: watch_id.clone(),
+                                    session: Some(session.clone()),
+                                    payload: Some(whalerein_proto::session_update::Payload::State(
+                                        whalerein_proto::SessionState {
+                                            session: Some(session.clone()),
+                                            live_epoch: live_epoch.clone(),
+                                            revision,
+                                            history_head,
+                                            run_phase,
+                                            questions: None,
+                                            projection_id: super::WATCH_PROJECTION.into(),
+                                        },
+                                    )),
+                                };
+                                if !emit(whalerein_proto::EventPayload {
+                                    update: Some(update),
+                                    watch_closed: None,
+                                    catalog_changed: None,
+                                }, false) {
+                                    return;
+                                }
+                            }
+                        }
                     }
                     Some(crate::RoutedEvent::SessionWithdrawn { .. }) => {
                         // The session ended, so its staged authority is dead
@@ -1146,13 +1424,28 @@ pub(crate) async fn run_watch(
                         return;
                     }
                     None => {
+                        // The source watch stream ended without an explicit
+                        // `SessionWithdrawn` (the owning product process exited
+                        // or restarted, its adapter connection dropped, or a
+                        // watcher was lost). That is a transport/source
+                        // interruption, not proof the session was deleted:
+                        // emit a Reset so the device resynchronizes and
+                        // reconnects instead of mapping the end to a terminal,
+                        // non-reconnectable `SessionDeleted`. Only the explicit
+                        // `SessionWithdrawn` arm above may send a terminal
+                        // `watch_closed`.
+                        let update = whalerein_proto::SessionUpdate {
+                            watch_id: watch_id.clone(),
+                            session: Some(session.clone()),
+                            payload: Some(whalerein_proto::session_update::Payload::Reset(
+                                whalerein_proto::HistoryReset {
+                                    reason: "source_watch_ended".into(),
+                                },
+                            )),
+                        };
                         let _ = emit(whalerein_proto::EventPayload {
-                            update: None,
-                            watch_closed: Some(whalerein_proto::WatchClosed {
-                                watch_id: watch_id.clone(),
-                                session: Some(session.clone()),
-                                reason: "session_withdrawn".into(),
-                            }),
+                            update: Some(update),
+                            watch_closed: None,
                             catalog_changed: None,
                         }, false);
                         return;

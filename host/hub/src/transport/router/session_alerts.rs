@@ -1187,7 +1187,17 @@ async fn run_activity_stream_monitor(
                             None => {
                                 question_batch_cache.clear();
                                 for state in tracked.values_mut() {
-                                    if state.tracker.has_pending_attention() {
+                                    // An idle instance may have entered this
+                                    // refresh only because a cached normalized
+                                    // zero reached its revalidation deadline.
+                                    // Clearing the cache also drops that
+                                    // deadline, so keep an explicit retry
+                                    // obligation for every tracked session
+                                    // instead of only the ones already known
+                                    // to be pending. The next tick then reads
+                                    // the authoritative unscoped inventory
+                                    // once and clears the obligation.
+                                    if !state.needs_baseline {
                                         state.refresh_due = true;
                                     }
                                 }
@@ -1389,8 +1399,20 @@ async fn run_activity_stream_monitor(
                             None => {
                                 question_batch_cache.clear();
                                 for state in tracked.values_mut() {
-                                    if !state.needs_baseline && state.tracker.has_pending_attention()
-                                    {
+                                    // This failed read may have been the only
+                                    // reason the tick ran: a cached normalized
+                                    // zero reaching its revalidation deadline,
+                                    // or a retry of an earlier failed refresh.
+                                    // The cache (and with it every zero
+                                    // deadline) is now cleared, so remember
+                                    // the unconfirmed inventory for every
+                                    // tracked session. Otherwise a quiet
+                                    // zero-only instance would fail the tick
+                                    // gate forever and miss an admission-only
+                                    // flip to answerable. The next tick retries
+                                    // from the authoritative unscoped
+                                    // inventory and clears each obligation.
+                                    if !state.needs_baseline {
                                         state.refresh_due = true;
                                     }
                                 }

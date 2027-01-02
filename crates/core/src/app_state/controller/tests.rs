@@ -6034,6 +6034,25 @@ struct BarrierBackend {
     session_page_calls: std::sync::atomic::AtomicUsize,
     /// Cursor received by each page request, in call order.
     session_page_cursors: std::sync::Mutex<Vec<Option<String>>>,
+    /// Number of page requests that reached their completion point, including
+    /// failures. Lets a test hold the agent catalog while the page is already
+    /// back from the backend.
+    session_page_completed: std::sync::atomic::AtomicUsize,
+    /// Scripted page responses, consumed in call order before the fixed
+    /// `sessions`/`session_more` fixtures.
+    session_page_script: std::sync::Mutex<std::collections::VecDeque<crate::api::SessionList>>,
+    session_agents_calls: std::sync::atomic::AtomicUsize,
+    session_agents_entered: Option<Arc<tokio::sync::Notify>>,
+    session_agents_release: Option<Arc<tokio::sync::Notify>>,
+    /// Hold this zero-based `load_session_agents` call at the agent barrier.
+    session_agents_hold_call: Option<usize>,
+    /// Scripted `load_session_agents` results, consumed in call order.
+    session_agents_script: std::sync::Mutex<
+        std::collections::VecDeque<crate::api::CoreResult<Vec<crate::api::SourceInstance>>>,
+    >,
+    /// Ordered `page_start:N` / `page_done:N` / `agents_start:N` /
+    /// `agents_done:N` events for call-order assertions.
+    session_events: Arc<std::sync::Mutex<Vec<String>>>,
     describe_entered: Option<Arc<tokio::sync::Notify>>,
     describe_release: Option<Arc<tokio::sync::Notify>>,
     describe: Option<crate::app_state::backend::AttachmentDescriptor>,
@@ -6107,6 +6126,24 @@ struct BarrierBackend {
     history_release: Arc<tokio::sync::Notify>,
     /// Number of older-history reads that reached the backend gate.
     history_calls: std::sync::atomic::AtomicUsize,
+    /// Scripted history pages served in call order for attachment-refresh
+    /// tests. `None` keeps the original gated stale-page fake.
+    history_script: Option<
+        std::sync::Mutex<
+            std::collections::VecDeque<crate::api::CoreResult<crate::history::HistoryPage>>,
+        >,
+    >,
+    /// Continuation each `load_history` call carried, in call order.
+    history_continuations: std::sync::Mutex<Vec<Option<String>>>,
+    /// when set, each barrier-held `load_history` call waits on its own
+    /// release gate keyed by the requested continuation, and the returned page
+    /// echoes that continuation in its message id/text/next cursor. Off by
+    /// default so existing tests keep the original fixed stale page and gate.
+    history_pages_by_continuation: bool,
+    /// Release gates for `history_pages_by_continuation`, keyed by the exact
+    /// requested continuation (`None` for the newest window).
+    history_continuation_releases:
+        std::sync::Mutex<std::collections::HashMap<Option<String>, Arc<tokio::sync::Notify>>>,
     /// Cached baseline returned by `load_cached_history`; `None` models a
     /// cold cache miss.
     cached_history: std::sync::Mutex<Option<Vec<crate::conversation::ConversationMessage>>>,
@@ -6150,6 +6187,18 @@ struct BarrierBackend {
     queue_results: std::sync::Mutex<
         std::collections::VecDeque<crate::api::CoreResult<crate::api::PendingQueue>>,
     >,
+    /// Mutable Host-truth queue for reconcile tests (BP-132). When set,
+    /// `load_queue` returns this snapshot instead of `queue_results`, and
+    /// `mutate_queue` applies the action to it when `queue_mutate_applies` is
+    /// set before returning its scripted outcome.
+    host_queue: Option<Arc<std::sync::Mutex<crate::api::PendingQueue>>>,
+    queue_mutate_applies: bool,
+    queue_mutate_results: std::sync::Mutex<
+        std::collections::VecDeque<crate::api::CoreResult<crate::api::CommandHandle>>,
+    >,
+    /// Which zero-based `load_queue` call the queue barrier holds; `None`
+    /// holds call 0, preserving the original single-gate behavior.
+    queue_hold_call: Option<usize>,
     queue_calls: std::sync::atomic::AtomicUsize,
     /// Gates one queue mutation so a test can observe the optimistic
     /// projection while the Host round trip is still in flight.
@@ -6173,6 +6222,17 @@ struct BarrierBackend {
     attachment_cache_records: std::sync::Mutex<Vec<crate::app_state::backend::CachedAttachment>>,
     attachment_cache_budget: Option<u64>,
     download_calls: std::sync::atomic::AtomicUsize,
+    /// Scripted `download_attachment` outcomes consumed in call order. `None`
+    /// keeps the original releasing fake; `Some` returns each outcome without
+    /// waiting on `download_release` or `download_gates`.
+    download_script: Option<
+        std::sync::Mutex<
+            std::collections::VecDeque<crate::api::CoreResult<crate::api::DownloadOutcome>>,
+        >,
+    >,
+    /// Occurrence reference each `download_attachment` call was asked to fetch,
+    /// in call order.
+    download_references: std::sync::Mutex<Vec<String>>,
     /// Gates the first `remote_fs_capabilities` call so a test can interleave
     /// two composer updates.
     caps_entered: Option<Arc<tokio::sync::Notify>>,
@@ -6288,6 +6348,25 @@ fn paired_host_shell(host_id: &str) -> crate::app_state::backend::ShellStatus {
 }
 
 impl BarrierBackend {
+    /// release gate for one barrier-held `load_history` call. Gates are
+    /// created on demand so a test may release a continuation before the
+    /// backend call reaches its await point (Notify stores one permit).
+    fn history_continuation_gate(&self, continuation: Option<&str>) -> Arc<tokio::sync::Notify> {
+        self.history_continuation_releases
+            .lock()
+            .expect("history continuation gates")
+            .entry(continuation.map(str::to_owned))
+            .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
+            .clone()
+    }
+
+    /// release exactly the barrier-held older-page read whose request
+    /// carried `continuation`, leaving every other continuation gated.
+    fn release_history_continuation(&self, continuation: &str) {
+        self.history_continuation_gate(Some(continuation))
+            .notify_one();
+    }
+
     fn take_cloud_failure(&self) -> Option<crate::api::CoreError> {
         self.cloud_failure.lock().expect("cloud failure").take()
     }
@@ -6309,6 +6388,14 @@ impl BarrierBackend {
             session_page_hold_cursor: None,
             session_page_calls: std::sync::atomic::AtomicUsize::new(0),
             session_page_cursors: std::sync::Mutex::new(Vec::new()),
+            session_page_completed: std::sync::atomic::AtomicUsize::new(0),
+            session_page_script: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            session_agents_calls: std::sync::atomic::AtomicUsize::new(0),
+            session_agents_entered: None,
+            session_agents_release: None,
+            session_agents_hold_call: None,
+            session_agents_script: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            session_events: Arc::new(std::sync::Mutex::new(Vec::new())),
             describe_entered: None,
             describe_release: None,
             describe: None,
@@ -6365,6 +6452,10 @@ impl BarrierBackend {
             history_entered: Arc::new(tokio::sync::Notify::new()),
             history_release: Arc::new(tokio::sync::Notify::new()),
             history_calls: std::sync::atomic::AtomicUsize::new(0),
+            history_script: None,
+            history_continuations: std::sync::Mutex::new(Vec::new()),
+            history_pages_by_continuation: false,
+            history_continuation_releases: std::sync::Mutex::new(std::collections::HashMap::new()),
             cached_history: std::sync::Mutex::new(None),
             send_entered: Arc::new(tokio::sync::Notify::new()),
             send_release: Arc::new(tokio::sync::Notify::new()),
@@ -6393,6 +6484,10 @@ impl BarrierBackend {
             queue_entered: None,
             queue_release: None,
             queue_results: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            host_queue: None,
+            queue_mutate_applies: false,
+            queue_mutate_results: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            queue_hold_call: None,
             queue_calls: std::sync::atomic::AtomicUsize::new(0),
             mutate_entered: None,
             mutate_release: None,
@@ -6407,6 +6502,8 @@ impl BarrierBackend {
             attachment_cache_records: std::sync::Mutex::new(Vec::new()),
             attachment_cache_budget: None,
             download_calls: std::sync::atomic::AtomicUsize::new(0),
+            download_script: None,
+            download_references: std::sync::Mutex::new(Vec::new()),
             caps_entered: None,
             caps_release: None,
             caps_calls: std::sync::atomic::AtomicUsize::new(0),
@@ -6704,11 +6801,18 @@ impl CoreBackend for BarrierBackend {
             .lock()
             .expect("session page cwds")
             .push(_request.cwd.clone());
-        let list = if _request.cursor.is_some() {
-            self.session_more.clone().or_else(|| self.sessions.clone())
-        } else {
-            self.sessions.clone()
-        };
+        let scripted = self
+            .session_page_script
+            .lock()
+            .expect("session page script")
+            .pop_front();
+        let list = scripted.or_else(|| {
+            if _request.cursor.is_some() {
+                self.session_more.clone().or_else(|| self.sessions.clone())
+            } else {
+                self.sessions.clone()
+            }
+        });
         let offline = self.session_page_offline;
         let page_error =
             (self.session_page_snapshot_required && _request.cursor.is_some()).then(|| {
@@ -6721,25 +6825,79 @@ impl CoreBackend for BarrierBackend {
             .session_page_hold_cursor
             .as_deref()
             .is_none_or(|cursor| _request.cursor.as_deref() == Some(cursor));
-        self.session_page_calls
+        let call = self
+            .session_page_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.session_events
+            .lock()
+            .expect("session events")
+            .push(format!("page_start:{call}"));
+        let events = Arc::clone(&self.session_events);
         Box::pin(async move {
-            if offline {
-                return Err(crate::api::CoreError::HostOffline);
+            let outcome = async {
+                if offline {
+                    return Err(crate::api::CoreError::HostOffline);
+                }
+                if hold {
+                    if let (Some(entered), Some(release)) =
+                        (&self.sessions_entered, &self.sessions_release)
+                    {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                }
+                if let Some(error) = page_error {
+                    return Err(error);
+                }
+                list.map(Ok)
+                    .unwrap_or_else(|| Err(crate::api::CoreError::Unsupported))
             }
+            .await;
+            self.session_page_completed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            events
+                .lock()
+                .expect("session events")
+                .push(format!("page_done:{call}"));
+            outcome
+        })
+    }
+    fn load_session_agents(
+        &self,
+        _host_id: &str,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<Vec<crate::api::SourceInstance>>,
+    > {
+        let call = self
+            .session_agents_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.session_events
+            .lock()
+            .expect("session events")
+            .push(format!("agents_start:{call}"));
+        let hold = self.session_agents_hold_call == Some(call);
+        let entered = self.session_agents_entered.clone();
+        let release = self.session_agents_release.clone();
+        let outcome = self
+            .session_agents_script
+            .lock()
+            .expect("session agents script")
+            .pop_front()
+            .unwrap_or_else(|| Ok(Vec::new()));
+        let events = Arc::clone(&self.session_events);
+        Box::pin(async move {
             if hold {
-                if let (Some(entered), Some(release)) =
-                    (&self.sessions_entered, &self.sessions_release)
-                {
+                if let (Some(entered), Some(release)) = (entered, release) {
                     entered.notify_one();
                     release.notified().await;
                 }
             }
-            if let Some(error) = page_error {
-                return Err(error);
-            }
-            list.map(Ok)
-                .unwrap_or_else(|| Err(crate::api::CoreError::Unsupported))
+            events
+                .lock()
+                .expect("session events")
+                .push(format!("agents_done:{call}"));
+            outcome
         })
     }
     fn cached_sessions(
@@ -7161,7 +7319,15 @@ impl CoreBackend for BarrierBackend {
         '_,
         crate::api::CoreResult<Option<crate::api::SessionCapabilities>>,
     > {
-        Box::pin(async { Ok(None) })
+        let entered = self.last_session_entered.clone();
+        let release = self.last_session_release.clone();
+        Box::pin(async move {
+            if let (Some(entered), Some(release)) = (entered, release) {
+                entered.notify_one();
+                release.notified().await;
+            }
+            Ok(None)
+        })
     }
     fn load_session_details(
         &self,
@@ -7516,35 +7682,72 @@ impl CoreBackend for BarrierBackend {
     fn load_history(
         &self,
         session: &crate::api::SessionKey,
-        _continuation: Option<String>,
+        continuation: Option<String>,
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<crate::history::HistoryPage>>
     {
+        if let Some(script) = &self.history_script {
+            self.history_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.history_continuations
+                .lock()
+                .expect("history continuations")
+                .push(continuation);
+            let next = script.lock().expect("history script").pop_front();
+            return Box::pin(async move {
+                next.unwrap_or_else(|| {
+                    Err(crate::api::CoreError::Internal(
+                        "history script exhausted".into(),
+                    ))
+                })
+            });
+        }
         let session = session.clone();
         let entered = Arc::clone(&self.history_entered);
-        let release = Arc::clone(&self.history_release);
+        let distinct_pages = self.history_pages_by_continuation;
+        let release = if distinct_pages {
+            // each request's response is gated and shaped by its own
+            // requested continuation, so a stale page and the replacement
+            // window's page are observably different and can be released in a
+            // deterministic order.
+            self.history_continuation_gate(continuation.as_deref())
+        } else {
+            Arc::clone(&self.history_release)
+        };
+        let label = continuation.unwrap_or_else(|| "latest".to_owned());
         self.history_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move {
             entered.notify_one();
             release.notified().await;
+            let (message_id, text, cursor) = if distinct_pages {
+                (
+                    format!("{}-old-{label}", session.session_id),
+                    format!("history page requested with continuation {label}"),
+                    format!("next-{label}"),
+                )
+            } else {
+                (
+                    format!("{}-old", session.session_id),
+                    "stale history".to_owned(),
+                    "stale-cursor".to_owned(),
+                )
+            };
             Ok(crate::history::HistoryPage {
                 projection: "proj".into(),
                 messages: vec![crate::conversation::ConversationMessage {
-                    message_id: format!("{}-old", session.session_id),
+                    message_id,
                     role: crate::conversation::MessageRole::Assistant,
                     blocks: vec![crate::conversation::ContentBlock {
                         block_id: "b1".into(),
                         content: Some(crate::conversation::content_block::Content::Text(
-                            crate::conversation::content_block::TextContent {
-                                text: "stale history".into(),
-                            },
+                            crate::conversation::content_block::TextContent { text },
                         )),
                     }],
                     authored_at_unix_ms: 1,
                     delivery_id: None,
                 }],
                 activities: Vec::new(),
-                continuation: Some("stale-cursor".parse().expect("continuation")),
+                continuation: Some(cursor.parse().expect("continuation")),
                 complete: false,
                 source: crate::history::HistorySource::Online,
             })
@@ -7852,15 +8055,18 @@ impl CoreBackend for BarrierBackend {
         let call = self
             .queue_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let hold = call == 0;
+        let hold = self.queue_hold_call.map_or(call == 0, |held| held == call);
         let entered = self.queue_entered.clone();
         let release = self.queue_release.clone();
-        let result = self
-            .queue_results
-            .lock()
-            .expect("queue results")
-            .pop_front()
-            .unwrap_or(Err(crate::api::CoreError::Unsupported));
+        let result = if let Some(host_queue) = &self.host_queue {
+            Ok(host_queue.lock().expect("host queue").clone())
+        } else {
+            self.queue_results
+                .lock()
+                .expect("queue results")
+                .pop_front()
+                .unwrap_or(Err(crate::api::CoreError::Unsupported))
+        };
         Box::pin(async move {
             if hold {
                 if let (Some(entered), Some(release)) = (entered, release) {
@@ -7883,10 +8089,32 @@ impl CoreBackend for BarrierBackend {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let entered = self.mutate_entered.clone();
         let release = self.mutate_release.clone();
+        let item_id = _item_id.to_owned();
+        let text = _text.to_owned();
+        let host_queue = self
+            .queue_mutate_applies
+            .then(|| self.host_queue.clone())
+            .flatten();
+        let scripted = self
+            .queue_mutate_results
+            .lock()
+            .expect("queue mutate results")
+            .pop_front();
         Box::pin(async move {
             if let (Some(entered), Some(release)) = (entered, release) {
                 entered.notify_one();
                 release.notified().await;
+            }
+            if let Some(host_queue) = host_queue {
+                bp132_apply_host_queue_mutation(
+                    &mut host_queue.lock().expect("host queue"),
+                    &item_id,
+                    action,
+                    &text,
+                );
+            }
+            if let Some(result) = scripted {
+                return result;
             }
             Ok(crate::api::CommandHandle {
                 request_id: "req-queue".to_owned(),
@@ -8014,15 +8242,7 @@ impl CoreBackend for BarrierBackend {
         &self,
         _session: crate::app_state::snapshot::LastSessionRef,
     ) -> crate::app_state::backend::BoxFuture<'_, crate::api::CoreResult<()>> {
-        let entered = self.last_session_entered.clone();
-        let release = self.last_session_release.clone();
-        Box::pin(async move {
-            if let (Some(entered), Some(release)) = (entered, release) {
-                entered.notify_one();
-                release.notified().await;
-            }
-            Ok(())
-        })
+        Box::pin(async { Ok(()) })
     }
     fn load_diagnostics(
         &self,
@@ -8180,6 +8400,20 @@ impl CoreBackend for BarrierBackend {
     {
         self.download_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.download_references
+            .lock()
+            .expect("download references")
+            .push(request.reference.clone());
+        if let Some(script) = &self.download_script {
+            let next = script.lock().expect("download script").pop_front();
+            return Box::pin(async move {
+                next.unwrap_or_else(|| {
+                    Err(crate::api::CoreError::Internal(
+                        "download script exhausted".into(),
+                    ))
+                })
+            });
+        }
         let release = Arc::clone(&self.download_release);
         let gate = self
             .download_gates
@@ -21809,4 +22043,3694 @@ async fn a_memory_only_client_rejects_an_uncacheable_ensure_instead_of_spinning(
         .await
         .expect_err("a client without a cache directory cannot download the attachment");
     assert_eq!(error.code, ErrorCode::Unsupported);
+}
+
+// -- BP-024: expired attachment-handle refresh across error variants and pages --
+
+/// One scripted history page for the attachment-refresh walk.
+fn bp024_page(
+    messages: Vec<crate::conversation::ConversationMessage>,
+    continuation: Option<&str>,
+) -> crate::api::CoreResult<crate::history::HistoryPage> {
+    Ok(crate::history::HistoryPage {
+        source: crate::history::HistorySource::Online,
+        projection: "projection-1".into(),
+        complete: continuation.is_none(),
+        messages,
+        activities: Vec::new(),
+        continuation: continuation.map(|value| value.parse().expect("continuation")),
+    })
+}
+
+/// One committed user message carrying a single attachment occurrence.
+fn bp024_attachment_message(
+    message_id: &str,
+    cache_key: &str,
+    attachment_ref: &str,
+) -> crate::conversation::ConversationMessage {
+    crate::conversation::ConversationMessage {
+        message_id: message_id.into(),
+        role: crate::conversation::MessageRole::User,
+        blocks: vec![crate::conversation::ContentBlock {
+            block_id: format!("{message_id}:att"),
+            content: Some(crate::conversation::content_block::Content::Attachment(
+                crate::conversation::content_block::AttachmentContent {
+                    media_type: "image/png".into(),
+                    name: format!("{message_id}.png"),
+                    size: 12,
+                    available: true,
+                    attachment_ref: attachment_ref.into(),
+                    cache_key: cache_key.into(),
+                    width: 0,
+                    height: 0,
+                },
+            )),
+        }],
+        authored_at_unix_ms: 10,
+        delivery_id: None,
+    }
+}
+
+fn bp024_download_outcome(reference: &str) -> crate::api::DownloadOutcome {
+    crate::api::DownloadOutcome {
+        path: std::path::PathBuf::from(format!("/cache/{reference}.png")),
+        name: format!("{reference}.png"),
+        bytes: 12,
+        sha256: "deadbeef".into(),
+        media_type: "image/png".into(),
+        verified: true,
+    }
+}
+
+/// Seed the inline-images scenario (which owns committed image attachments in
+/// its transcript) and point the controller at an isolated attachment cache.
+fn bp024_refresh_controller(
+    mut backend: BarrierBackend,
+    dir: &std::path::Path,
+) -> (Arc<AppController>, Arc<BarrierBackend>) {
+    let scenario = crate::app_state::scenario::scenario_by_id("conversation.inline-images")
+        .expect("inline-images scenario");
+    let cache_dir = dir.join("cache");
+    std::fs::create_dir_all(&cache_dir).expect("cache dir");
+    backend.attachment_cache_dir = Some(cache_dir);
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::with_parts(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>,
+        Arc::new(FixedClock::new(scenario.now_unix_ms)),
+        Some("conversation.inline-images".to_owned()),
+    ));
+    controller.seed(&scenario);
+    (controller, backend)
+}
+
+fn bp024_ensure_action(session: &SessionRef, cache_key: &str, attachment_ref: &str) -> AppAction {
+    AppAction::EnsureAttachmentCached {
+        session: session.clone(),
+        cache_key: cache_key.to_owned(),
+        attachment_ref: attachment_ref.to_owned(),
+        media_type: "image/png".to_owned(),
+        name: "run-0.png".to_owned(),
+        size: 12,
+        network_tier: crate::app_state::action::NetworkTier::Unconstrained,
+        manual: true,
+    }
+}
+
+/// Wait for one transfer row to leave its active state, addressing it by its
+/// stable key or occurrence reference (legacy rows keep an empty cache key).
+async fn bp024_wait_terminal(controller: &AppController, stable_key: &str, occurrence_ref: &str) {
+    wait_until(controller, |controller| {
+        all(controller)
+            .attachments
+            .transfers
+            .iter()
+            .any(|transfer| {
+                (transfer.cache_key == stable_key || transfer.attachment_ref == occurrence_ref)
+                    && matches!(
+                        transfer.state,
+                        TransferState::Completed | TransferState::Failed | TransferState::Cancelled
+                    )
+            })
+    })
+    .await;
+}
+
+fn bp024_transfer(
+    controller: &AppController,
+    stable_key: &str,
+    occurrence_ref: &str,
+) -> crate::app_state::snapshot::AttachmentTransfer {
+    all(controller)
+        .attachments
+        .transfers
+        .into_iter()
+        .find(|transfer| {
+            transfer.cache_key == stable_key || transfer.attachment_ref == occurrence_ref
+        })
+        .expect("attachment transfer")
+}
+
+fn bp024_latest_ref(controller: &AppController, session: &SessionRef, key: &str) -> Option<String> {
+    controller.shared.update(|state| {
+        state
+            .attachments
+            .latest_ref(session, key)
+            .map(str::to_owned)
+    })
+}
+
+fn bp024_timeline_attachment_ref(controller: &AppController, cache_key: &str) -> Option<String> {
+    conversation(controller)
+        .timeline
+        .iter()
+        .flat_map(|item| item.blocks.iter())
+        .find_map(|block| match &block.payload {
+            crate::app_state::snapshot::BlockPayload::Attachment {
+                cache_key: key,
+                reference,
+                ..
+            } if key == cache_key => Some(reference.clone()),
+            _ => None,
+        })
+}
+
+/// The download task must settle exactly once: no dispatch slot and no tracked
+/// task may remain after a refresh, retry or failure.
+async fn bp024_assert_no_leaked_work(controller: &AppController) {
+    wait_until(controller, |controller| {
+        controller
+            .shared
+            .update(|state| state.attachments.running_count())
+            == 0
+            && controller
+                .shared
+                .downloads
+                .lock()
+                .expect("download lock")
+                .is_empty()
+    })
+    .await;
+    assert_eq!(
+        controller
+            .shared
+            .update(|state| state.attachments.running_count()),
+        0,
+        "a settled refresh/retry must release its dispatch slot"
+    );
+    assert!(
+        controller
+            .shared
+            .downloads
+            .lock()
+            .expect("download lock")
+            .is_empty(),
+        "a settled refresh/retry must drop its tracked download task"
+    );
+}
+
+#[tokio::test]
+async fn bp024_host_expired_handle_is_refreshed_and_download_retried() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut backend = BarrierBackend::new();
+    backend.download_script = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        Err(crate::api::CoreError::Host {
+            code: Some(whalerein_proto::ErrorCode::Expired),
+            message: "attachment handle has expired".into(),
+        }),
+        Ok(bp024_download_outcome("att-inline-1-fresh")),
+    ])));
+    backend.history_script = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        bp024_page(
+            vec![bp024_attachment_message(
+                "m-fresh",
+                "cache-att-inline-1",
+                "att-inline-1-fresh",
+            )],
+            None,
+        ),
+    ])));
+    let (controller, backend) = bp024_refresh_controller(backend, dir.path());
+    let session = SessionRef::new("host-local", "session-inline-images");
+    controller
+        .dispatch(bp024_ensure_action(
+            &session,
+            "cache-att-inline-1",
+            "att-inline-1",
+        ))
+        .await
+        .expect("ensure attachment");
+    bp024_wait_terminal(&controller, "cache-att-inline-1", "att-inline-1").await;
+
+    assert_eq!(
+        backend.download_calls.load(Ordering::SeqCst),
+        2,
+        "a Hub-expired handle must trigger exactly one history refresh and one retry download"
+    );
+    assert_eq!(
+        *backend
+            .download_references
+            .lock()
+            .expect("download references"),
+        vec!["att-inline-1".to_owned(), "att-inline-1-fresh".to_owned()],
+        "the retry must send the freshly sealed handle, never the expired one"
+    );
+    assert_eq!(
+        backend.history_calls.load(Ordering::SeqCst),
+        1,
+        "the target sits on the latest page, so one history read is enough"
+    );
+    assert_eq!(
+        *backend
+            .history_continuations
+            .lock()
+            .expect("history continuations"),
+        vec![None],
+        "the latest page is read without a continuation"
+    );
+    let transfer = bp024_transfer(&controller, "cache-att-inline-1", "att-inline-1");
+    assert_eq!(
+        transfer.state,
+        TransferState::Completed,
+        "the refreshed download must settle as a verified local copy: {:?}",
+        transfer.error
+    );
+    assert!(transfer.verified);
+    assert!(transfer.error.is_none());
+    assert_eq!(
+        bp024_latest_ref(&controller, &session, "cache-att-inline-1").as_deref(),
+        Some("att-inline-1-fresh"),
+        "the freshly sealed handle must be remembered for later retries"
+    );
+    assert_eq!(
+        bp024_timeline_attachment_ref(&controller, "cache-att-inline-1").as_deref(),
+        Some("att-inline-1-fresh"),
+        "the rendered transcript occurrence must also carry the fresh handle"
+    );
+    bp024_assert_no_leaked_work(&controller).await;
+}
+
+#[tokio::test]
+async fn bp024_refresh_walks_continuations_to_an_older_page() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut backend = BarrierBackend::new();
+    // Use `Api` Expired so the older-page walk is proven independently of the
+    // Host-variant trigger covered by the previous test.
+    backend.download_script = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        Err(crate::api::CoreError::Api {
+            code: Some(whalerein_proto::ErrorCode::Expired),
+            message: "attachment transfer has expired".into(),
+        }),
+        Ok(bp024_download_outcome("att-inline-1-fresh")),
+    ])));
+    backend.history_script = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        // Latest page: no occurrence of the expired stable content key.
+        bp024_page(
+            vec![bp024_attachment_message(
+                "m-latest",
+                "cache-other",
+                "other-fresh",
+            )],
+            Some("cursor-older"),
+        ),
+        // Older page reached through the continuation: the fresh handle.
+        bp024_page(
+            vec![bp024_attachment_message(
+                "m-older",
+                "cache-att-inline-1",
+                "att-inline-1-fresh",
+            )],
+            Some("cursor-oldest"),
+        ),
+        // A still older page must not be fetched after the target is found.
+        bp024_page(
+            vec![bp024_attachment_message(
+                "m-oldest",
+                "cache-att-inline-1",
+                "att-inline-1-stale-older",
+            )],
+            None,
+        ),
+    ])));
+    let (controller, backend) = bp024_refresh_controller(backend, dir.path());
+    let session = SessionRef::new("host-local", "session-inline-images");
+    controller
+        .dispatch(bp024_ensure_action(
+            &session,
+            "cache-att-inline-1",
+            "att-inline-1",
+        ))
+        .await
+        .expect("ensure attachment");
+    bp024_wait_terminal(&controller, "cache-att-inline-1", "att-inline-1").await;
+
+    assert_eq!(
+        backend.download_calls.load(Ordering::SeqCst),
+        2,
+        "the attachment found on an older page must be downloaded again with its fresh handle"
+    );
+    assert_eq!(
+        *backend
+            .download_references
+            .lock()
+            .expect("download references"),
+        vec!["att-inline-1".to_owned(), "att-inline-1-fresh".to_owned()]
+    );
+    assert_eq!(
+        backend.history_calls.load(Ordering::SeqCst),
+        2,
+        "the bounded walk must follow the continuation and stop once the target page is read"
+    );
+    assert_eq!(
+        *backend
+            .history_continuations
+            .lock()
+            .expect("history continuations"),
+        vec![None, Some("cursor-older".to_owned())],
+        "the second read must carry the latest page's continuation token"
+    );
+    let transfer = bp024_transfer(&controller, "cache-att-inline-1", "att-inline-1");
+    assert_eq!(
+        transfer.state,
+        TransferState::Completed,
+        "the older-page refresh must settle as a verified local copy: {:?}",
+        transfer.error
+    );
+    assert!(transfer.verified);
+    assert_eq!(
+        bp024_latest_ref(&controller, &session, "cache-att-inline-1").as_deref(),
+        Some("att-inline-1-fresh")
+    );
+    assert_eq!(
+        bp024_timeline_attachment_ref(&controller, "cache-att-inline-1").as_deref(),
+        Some("att-inline-1-fresh")
+    );
+    assert_eq!(
+        bp024_latest_ref(&controller, &session, "cache-other").as_deref(),
+        Some("other-fresh"),
+        "fresh handles on scanned pages are remembered too"
+    );
+    bp024_assert_no_leaked_work(&controller).await;
+}
+
+#[tokio::test]
+async fn bp024_n_minus_one_hub_not_found_gets_one_refresh_attempt() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut backend = BarrierBackend::new();
+    // Before #252, the Hub reported an expired sealed handle as a generic
+    // invalid-handle `not_found` Host error. New Core gives it one re-seal
+    // attempt instead of leaving an upgraded app stuck against an N-1 Hub.
+    backend.download_script = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        Err(crate::api::CoreError::Host {
+            code: Some(whalerein_proto::ErrorCode::NotFound),
+            message: "attachment handle is invalid or expired".into(),
+        }),
+        Ok(bp024_download_outcome("att-inline-1-fresh")),
+    ])));
+    backend.history_script = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        bp024_page(
+            vec![bp024_attachment_message(
+                "m-fresh",
+                "cache-att-inline-1",
+                "att-inline-1-fresh",
+            )],
+            None,
+        ),
+    ])));
+    let (controller, backend) = bp024_refresh_controller(backend, dir.path());
+    let session = SessionRef::new("host-local", "session-inline-images");
+    controller
+        .dispatch(bp024_ensure_action(
+            &session,
+            "cache-att-inline-1",
+            "att-inline-1",
+        ))
+        .await
+        .expect("ensure attachment");
+    bp024_wait_terminal(&controller, "cache-att-inline-1", "att-inline-1").await;
+
+    assert_eq!(
+        backend.download_calls.load(Ordering::SeqCst),
+        2,
+        "an N-1 Hub `not_found` handle failure must get one re-seal retry"
+    );
+    assert_eq!(
+        backend.history_calls.load(Ordering::SeqCst),
+        1,
+        "the retry reads history once, bounded to the same page walk"
+    );
+    let transfer = bp024_transfer(&controller, "cache-att-inline-1", "att-inline-1");
+    assert_eq!(
+        transfer.state,
+        TransferState::Completed,
+        "the fresh handle must make the N-1 retry succeed: {:?}",
+        transfer.error
+    );
+    bp024_assert_no_leaked_work(&controller).await;
+}
+
+#[tokio::test]
+async fn bp024_refresh_walk_is_bounded_by_page_budget() {
+    use std::sync::atomic::Ordering;
+    const PAGE_BUDGET: usize = 8;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut pages = std::collections::VecDeque::new();
+    for index in 0..(PAGE_BUDGET + 4) {
+        let continuation = format!("cursor-{}", index + 1);
+        pages.push_back(bp024_page(
+            vec![bp024_attachment_message(
+                &format!("m-{index}"),
+                &format!("cache-other-{index}"),
+                &format!("other-fresh-{index}"),
+            )],
+            Some(&continuation),
+        ));
+    }
+    let mut backend = BarrierBackend::new();
+    backend.download_script = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        Err(crate::api::CoreError::Host {
+            code: Some(whalerein_proto::ErrorCode::Expired),
+            message: "attachment handle has expired".into(),
+        }),
+    ])));
+    backend.history_script = Some(std::sync::Mutex::new(pages));
+    let (controller, backend) = bp024_refresh_controller(backend, dir.path());
+    let session = SessionRef::new("host-local", "session-inline-images");
+    controller
+        .dispatch(bp024_ensure_action(
+            &session,
+            "cache-att-inline-1",
+            "att-inline-1",
+        ))
+        .await
+        .expect("ensure attachment");
+    bp024_wait_terminal(&controller, "cache-att-inline-1", "att-inline-1").await;
+
+    assert_eq!(
+        backend.history_calls.load(Ordering::SeqCst),
+        PAGE_BUDGET,
+        "a refresh walk with no matching occurrence must stop at the page budget, not scan all history"
+    );
+    let requested = backend
+        .history_continuations
+        .lock()
+        .expect("history continuations")
+        .clone();
+    assert_eq!(requested.len(), PAGE_BUDGET);
+    assert_eq!(requested[0], None);
+    for (index, continuation) in requested.iter().enumerate().skip(1) {
+        assert_eq!(
+            continuation.as_deref(),
+            Some(format!("cursor-{index}").as_str()),
+            "each walk step must carry the previous page's continuation"
+        );
+    }
+    assert_eq!(
+        backend.download_calls.load(Ordering::SeqCst),
+        1,
+        "without a fresh handle for the stable key there is no second download"
+    );
+    let transfer = bp024_transfer(&controller, "cache-att-inline-1", "att-inline-1");
+    assert_eq!(transfer.state, TransferState::Failed);
+    assert_eq!(
+        transfer.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::Unavailable),
+        "the original Host `expired` error stays surfaced when the bounded walk misses"
+    );
+    bp024_assert_no_leaked_work(&controller).await;
+}
+
+#[tokio::test]
+async fn bp024_history_error_still_settles_and_releases_the_slot() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut backend = BarrierBackend::new();
+    backend.download_script = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        Err(crate::api::CoreError::Host {
+            code: Some(whalerein_proto::ErrorCode::Expired),
+            message: "attachment handle has expired".into(),
+        }),
+    ])));
+    backend.history_script = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        Err(crate::api::CoreError::Unavailable(
+            "history read failed".into(),
+        )),
+    ])));
+    let (controller, backend) = bp024_refresh_controller(backend, dir.path());
+    let session = SessionRef::new("host-local", "session-inline-images");
+    controller
+        .dispatch(bp024_ensure_action(
+            &session,
+            "cache-att-inline-1",
+            "att-inline-1",
+        ))
+        .await
+        .expect("ensure attachment");
+    bp024_wait_terminal(&controller, "cache-att-inline-1", "att-inline-1").await;
+
+    assert_eq!(backend.download_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        backend.history_calls.load(Ordering::SeqCst),
+        1,
+        "the refresh must attempt the history read once and stop on its error"
+    );
+    let transfer = bp024_transfer(&controller, "cache-att-inline-1", "att-inline-1");
+    assert_eq!(transfer.state, TransferState::Failed);
+    assert_eq!(
+        transfer.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::Unavailable),
+        "a failed refresh must surface the original expired-handle error"
+    );
+    bp024_assert_no_leaked_work(&controller).await;
+}
+
+#[tokio::test]
+async fn bp024_timeout_download_is_not_refreshed() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut backend = BarrierBackend::new();
+    backend.download_script = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        Err(crate::api::CoreError::Timeout),
+    ])));
+    backend.history_script = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        bp024_page(
+            vec![bp024_attachment_message(
+                "m-fresh",
+                "cache-att-inline-1",
+                "att-inline-1-fresh",
+            )],
+            None,
+        ),
+    ])));
+    let (controller, backend) = bp024_refresh_controller(backend, dir.path());
+    let session = SessionRef::new("host-local", "session-inline-images");
+    controller
+        .dispatch(bp024_ensure_action(
+            &session,
+            "cache-att-inline-1",
+            "att-inline-1",
+        ))
+        .await
+        .expect("ensure attachment");
+    bp024_wait_terminal(&controller, "cache-att-inline-1", "att-inline-1").await;
+
+    assert_eq!(backend.download_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        backend.history_calls.load(Ordering::SeqCst),
+        0,
+        "a timeout is not an expired handle and must not start a history refresh"
+    );
+    let transfer = bp024_transfer(&controller, "cache-att-inline-1", "att-inline-1");
+    assert_eq!(transfer.state, TransferState::Failed);
+    assert_eq!(
+        transfer.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::Timeout)
+    );
+    bp024_assert_no_leaked_work(&controller).await;
+}
+
+#[tokio::test]
+async fn bp024_local_not_found_is_not_mistaken_for_a_stale_handle() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut backend = BarrierBackend::new();
+    // A relay object read 404 arrives as local `CoreError::NotFound`, not a
+    // preserved Host/Source/Api `not_found` code; refreshing the handle cannot
+    // recover a missing object, so it must not add a history read and retry.
+    backend.download_script = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        Err(crate::api::CoreError::NotFound(
+            "attachment object is missing".into(),
+        )),
+    ])));
+    backend.history_script = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        bp024_page(
+            vec![bp024_attachment_message(
+                "m-fresh",
+                "cache-att-inline-1",
+                "att-inline-1-fresh",
+            )],
+            None,
+        ),
+    ])));
+    let (controller, backend) = bp024_refresh_controller(backend, dir.path());
+    let session = SessionRef::new("host-local", "session-inline-images");
+    controller
+        .dispatch(bp024_ensure_action(
+            &session,
+            "cache-att-inline-1",
+            "att-inline-1",
+        ))
+        .await
+        .expect("ensure attachment");
+    bp024_wait_terminal(&controller, "cache-att-inline-1", "att-inline-1").await;
+
+    assert_eq!(backend.download_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        backend.history_calls.load(Ordering::SeqCst),
+        0,
+        "a local relay 404 is not a Hub handle-expiry signal"
+    );
+    let transfer = bp024_transfer(&controller, "cache-att-inline-1", "att-inline-1");
+    assert_eq!(transfer.state, TransferState::Failed);
+    assert_eq!(
+        transfer.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::NotFound)
+    );
+    bp024_assert_no_leaked_work(&controller).await;
+}
+
+#[tokio::test]
+async fn bp024_legacy_empty_cache_key_stays_report_only() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut backend = BarrierBackend::new();
+    backend.download_script = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        Err(crate::api::CoreError::Api {
+            code: Some(whalerein_proto::ErrorCode::Expired),
+            message: "attachment transfer has expired".into(),
+        }),
+    ])));
+    backend.history_script = Some(std::sync::Mutex::new(std::collections::VecDeque::from([
+        bp024_page(
+            vec![bp024_attachment_message("m-legacy", "", "att-legacy-fresh")],
+            Some("cursor-older"),
+        ),
+        bp024_page(
+            vec![bp024_attachment_message(
+                "m-legacy-old",
+                "",
+                "att-legacy-older",
+            )],
+            None,
+        ),
+    ])));
+    let (controller, backend) = bp024_refresh_controller(backend, dir.path());
+    let session = SessionRef::new("host-local", "session-inline-images");
+    controller
+        .dispatch(bp024_ensure_action(&session, "", "att-legacy-old"))
+        .await
+        .expect("ensure legacy attachment");
+    bp024_wait_terminal(&controller, "att-legacy-old", "att-legacy-old").await;
+
+    assert_eq!(
+        backend.download_calls.load(Ordering::SeqCst),
+        1,
+        "a Host without a stable cache_key cannot correlate the rotated handle"
+    );
+    assert_eq!(
+        backend.history_calls.load(Ordering::SeqCst),
+        1,
+        "a legacy row keeps the single latest-page read and does not walk older pages"
+    );
+    assert_eq!(
+        *backend
+            .history_continuations
+            .lock()
+            .expect("history continuations"),
+        vec![None]
+    );
+    let transfer = bp024_transfer(&controller, "att-legacy-old", "att-legacy-old");
+    assert_eq!(
+        transfer.state,
+        TransferState::Failed,
+        "without a local stable identity the retry stays report-only"
+    );
+    assert_eq!(
+        transfer.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::Unavailable)
+    );
+    bp024_assert_no_leaked_work(&controller).await;
+}
+
+// -- BP-025: runtime uncertain sends must not swallow Stop or latch the gate --
+
+#[tokio::test]
+async fn bp025_post_timeout_stop_dispatches_one_interrupt_rpc() {
+    use std::sync::atomic::Ordering;
+    let mut backend = BarrierBackend::new();
+    backend.send_failure = SendFailure::Timeout;
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(backend.clone()));
+    let session = SessionRef::new("host", "session-1");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+
+    let send_task = spawn_send(&controller, "in flight", AppDeliveryChoice::Send);
+    backend.send_entered.notified().await;
+    backend.send_release.notify_one();
+    let error = send_task
+        .await
+        .expect("join send")
+        .expect_err("send times out");
+    assert_eq!(error.code, ErrorCode::Timeout);
+    assert_eq!(
+        conversation(&controller).command.status,
+        AppCommandStatus::Uncertain,
+        "precondition: the timed-out send projects as uncertain"
+    );
+    assert_eq!(
+        backend.interrupt_calls.load(Ordering::SeqCst),
+        0,
+        "precondition: no stop has been requested yet"
+    );
+
+    controller
+        .dispatch(AppAction::Interrupt)
+        .await
+        .expect("stop after timeout");
+    assert_eq!(
+        backend.interrupt_calls.load(Ordering::SeqCst),
+        1,
+        "a Stop after a runtime send timeout must dispatch a real interrupt RPC, not be swallowed"
+    );
+    assert_eq!(
+        backend
+            .interrupt_sessions
+            .lock()
+            .expect("interrupt sessions")
+            .as_slice(),
+        ["session-1".to_owned()],
+        "the interrupt must target the conversation that timed out"
+    );
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        backend.interrupt_calls.load(Ordering::SeqCst),
+        1,
+        "the post-timeout stop must be dispatched exactly once"
+    );
+    assert!(
+        !conversation(&controller).composer.interrupting,
+        "the settled interrupt must clear the interrupting projection"
+    );
+}
+
+#[tokio::test]
+async fn bp025_uncertain_receipt_stop_dispatches_one_interrupt_rpc() {
+    use std::sync::atomic::Ordering;
+    let mut backend = BarrierBackend::new();
+    backend.send_status = crate::api::OnlineStatus::Unknown;
+    backend.send_message_id = false;
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(backend.clone()));
+    let session = SessionRef::new("host", "session-2");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+
+    let send_task = spawn_send(&controller, "maybe applied", AppDeliveryChoice::Send);
+    backend.send_entered.notified().await;
+    backend.send_release.notify_one();
+    send_task
+        .await
+        .expect("join send")
+        .expect("uncertain receipt");
+    let conv = conversation(&controller);
+    assert_eq!(conv.command.status, AppCommandStatus::Uncertain);
+    assert!(conv
+        .timeline
+        .iter()
+        .any(|item| item.state == ItemState::Uncertain));
+    assert_eq!(backend.interrupt_calls.load(Ordering::SeqCst), 0);
+
+    controller
+        .dispatch(AppAction::Interrupt)
+        .await
+        .expect("stop after uncertain receipt");
+    assert_eq!(
+        backend.interrupt_calls.load(Ordering::SeqCst),
+        1,
+        "a Stop after an Uncertain command receipt must dispatch a real interrupt RPC"
+    );
+    assert_eq!(
+        backend
+            .interrupt_sessions
+            .lock()
+            .expect("interrupt sessions")
+            .as_slice(),
+        ["session-2".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn bp025_timeout_persists_uncertain_and_reopen_preserves_it() {
+    use std::sync::atomic::Ordering;
+    let mut backend = BarrierBackend::new();
+    backend.send_failure = SendFailure::Timeout;
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(backend.clone()));
+    let session = SessionRef::new("host", "session-3");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+
+    let send_task = spawn_send(&controller, "in flight", AppDeliveryChoice::Send);
+    backend.send_entered.notified().await;
+    backend.send_release.notify_one();
+    let error = send_task
+        .await
+        .expect("join send")
+        .expect_err("send times out");
+    assert_eq!(error.code, ErrorCode::Timeout);
+    let saved = outbox_snapshot(&backend);
+    assert_eq!(saved.len(), 1);
+    assert!(
+        matches!(
+            &saved[0].state,
+            crate::app_state::stores::outbox::OutboxState::Uncertain { .. }
+        ),
+        "a timed-out send must persist as Uncertain, not a terminal Failed row: {:?}",
+        saved[0].state
+    );
+
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("reopen");
+    let reopened = conversation(&controller);
+    assert_eq!(
+        reopened.command.status,
+        AppCommandStatus::Uncertain,
+        "reopening must hydrate the timed-out send as uncertain, not as a definitive rejection"
+    );
+    assert!(
+        reopened
+            .timeline
+            .iter()
+            .any(|item| item.state == ItemState::Uncertain),
+        "the reopened transcript must keep the uncertain bubble: {:?}",
+        reopened.timeline
+    );
+
+    controller
+        .dispatch(AppAction::Interrupt)
+        .await
+        .expect("stop after reopen");
+    assert_eq!(
+        backend.interrupt_calls.load(Ordering::SeqCst),
+        1,
+        "a Stop after reopening a persisted uncertain send must dispatch a real interrupt RPC"
+    );
+    assert_eq!(
+        backend
+            .interrupt_sessions
+            .lock()
+            .expect("interrupt sessions")
+            .as_slice(),
+        ["session-3".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn bp025_pre_armed_stop_survives_timeout_and_direct_stop_consumes_it_once() {
+    use crate::app_state::stores::outbox::OutboxState;
+    use std::sync::atomic::Ordering;
+    let mut backend = BarrierBackend::new();
+    backend.send_failure = SendFailure::Timeout;
+    // The late recovered accepted proof is scripted up front; the fake fills
+    // in the operation identity from the recovery request.
+    backend.recovery_result = Some(crate::app_state::backend::SendFollowResult {
+        operation_id: String::new(),
+        session: crate::api::SessionKey {
+            host_id: "host".into(),
+            session_id: "session-4".into(),
+        },
+        reply: None,
+        receipt: Some(crate::api::CommandHandle {
+            request_id: "req-recovered".into(),
+            command_id: "cmd-recovered".into(),
+            status: crate::api::OnlineStatus::Succeeded,
+            message_id: Some("msg-session-4".into()),
+            delivery_id: None,
+            model_selection: None,
+            lifecycle_receipt: None,
+            question_receipt: None,
+        }),
+        message: None,
+        read_error: None,
+    });
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(backend.clone()));
+    let session = SessionRef::new("host", "session-4");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+
+    let send_task = spawn_send(&controller, "in flight", AppDeliveryChoice::Send);
+    backend.send_entered.notified().await;
+    // The user taps Stop while the send RPC is in flight: it is deferred on
+    // both the live send and the durable outbox entry.
+    controller
+        .dispatch(AppAction::Interrupt)
+        .await
+        .expect("defer interrupt");
+    assert_eq!(
+        backend.interrupt_calls.load(Ordering::SeqCst),
+        0,
+        "a pre-receipt stop must wait for the send to be proven"
+    );
+    let armed = outbox_snapshot(&backend);
+    assert_eq!(armed.len(), 1);
+    assert!(
+        armed[0].interrupt_after_send,
+        "precondition: the deferred stop is armed on the persisted send"
+    );
+
+    backend.send_release.notify_one();
+    let error = send_task
+        .await
+        .expect("join send")
+        .expect_err("send times out");
+    assert_eq!(error.code, ErrorCode::Timeout);
+    assert_eq!(
+        backend.interrupt_calls.load(Ordering::SeqCst),
+        0,
+        "a timeout alone is not accepted proof; the armed stop still waits"
+    );
+    let saved = outbox_snapshot(&backend);
+    assert_eq!(saved.len(), 1);
+    assert!(
+        matches!(&saved[0].state, OutboxState::Uncertain { .. }),
+        "the timed-out send must persist as Uncertain: {:?}",
+        saved[0].state
+    );
+    assert!(
+        saved[0].interrupt_after_send,
+        "the pre-timeout armed stop must stay claimable for a late accepted proof"
+    );
+
+    // The user taps Stop again after the timeout: the unknown-outcome send
+    // must not swallow it, and the direct stop consumes the persisted arming
+    // so a later accepted proof cannot replay it.
+    controller
+        .dispatch(AppAction::Interrupt)
+        .await
+        .expect("direct stop after timeout");
+    assert_eq!(
+        backend.interrupt_calls.load(Ordering::SeqCst),
+        1,
+        "the post-timeout Stop must dispatch a real interrupt RPC"
+    );
+    let after_stop = outbox_snapshot(&backend);
+    assert_eq!(after_stop.len(), 1);
+    assert!(
+        matches!(&after_stop[0].state, OutboxState::Uncertain { .. }),
+        "the send stays uncertain after the direct stop: {:?}",
+        after_stop[0].state
+    );
+    assert!(
+        !after_stop[0].interrupt_after_send,
+        "the direct stop must consume the persisted deferred-stop arming"
+    );
+    assert!(
+        after_stop[0].stop_dispatched,
+        "the direct stop must be recorded as dispatched"
+    );
+
+    // A late recovered accepted proof must settle the send without sending a
+    // second interrupt for the already-consumed stop.
+    controller
+        .dispatch(AppAction::RecoverRetainedSend {
+            operation_id: after_stop[0].operation_id.clone(),
+            follow: true,
+        })
+        .await
+        .expect("recover accepted send");
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        backend.interrupt_calls.load(Ordering::SeqCst),
+        1,
+        "a late accepted proof must not replay the deferred stop consumed by the direct Stop"
+    );
+    assert!(
+        outbox_snapshot(&backend).is_empty(),
+        "the recovered accepted proof must retire the uncertain outbox entry"
+    );
+}
+
+// -- BP-026: partial/paged/cached baselines must not prove newness ----------
+
+fn bp026_history_snapshot_event(
+    session: &SessionRef,
+    messages: Vec<crate::conversation::ConversationMessage>,
+    complete: bool,
+    continuation: Option<&str>,
+) -> crate::api::SessionEvent {
+    crate::api::SessionEvent {
+        session: session.key(),
+        observation_id: "obs-bp026".into(),
+        generation: 1,
+        delivery: None,
+        preview_range: None,
+        payload: crate::api::SessionEventPayload::HistorySnapshot(crate::api::HistorySnapshot {
+            page: crate::history::HistoryPage {
+                source: crate::history::HistorySource::Online,
+                projection: "projection-bp026".into(),
+                complete,
+                messages,
+                activities: Vec::new(),
+                continuation: continuation.map(|value| value.parse().expect("continuation")),
+            },
+            continuity: crate::api::HistoryContinuity::Replacement,
+        }),
+    }
+}
+
+fn bp026_recent_user_rows() -> Vec<crate::conversation::ConversationMessage> {
+    vec![
+        committed_user_message_at("msg-recent-1", "recent one", 0),
+        committed_user_message_at("msg-recent-2", "recent two", 0),
+        committed_user_message_at("msg-recent-3", "recent three", 0),
+    ]
+}
+
+/// Production cold open delivers a bounded latest page (30 cached / 100 online
+/// / 384 KiB budget) with older history still unloaded. The baseline it
+/// installs must not be recorded as complete: an older same-text message on a
+/// later page/cache is older history, not proof that a failed send committed.
+#[tokio::test]
+async fn bp026_partial_first_page_baseline_is_recorded_incomplete() {
+    let mut backend = BarrierBackend::new();
+    backend.send_failure = SendFailure::HostRejected;
+    let (controller, backend) = barrier_scenario_controller(backend);
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    let generation = current_generation(&controller);
+    controller.shared.apply_event(
+        generation,
+        bp026_history_snapshot_event(&session, bp026_recent_user_rows(), false, Some("older-1")),
+    );
+    stage_photo(
+        &controller,
+        &std::env::temp_dir().join("bp026-unused-photo.jpg"),
+        "Camera-unused.jpg",
+    )
+    .await;
+    let send_task = spawn_send(&controller, "repeat", AppDeliveryChoice::Send);
+    backend.send_entered.notified().await;
+    backend.send_release.notify_one();
+    let _ = send_task.await.expect("join send");
+    let saved = outbox_snapshot(&backend);
+    assert_eq!(saved.len(), 1, "a failed send is retained for retry");
+    assert!(
+        matches!(
+            &saved[0].state,
+            crate::app_state::stores::outbox::OutboxState::Failed { .. }
+        ),
+        "precondition: a definitive rejection leaves a retryable failed entry: {:?}",
+        saved[0].state
+    );
+    assert!(
+        !saved[0].baseline_complete,
+        "a baseline installed from a bounded latest page with older history unloaded must be recorded incomplete: {:?}",
+        saved[0].baseline_user_ids
+    );
+}
+
+#[tokio::test]
+async fn bp026_partial_first_page_does_not_retire_failed_send_or_delete_photo() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let photo = dir.path().join("Camera-partial.jpg");
+    std::fs::write(&photo, b"fake-jpeg-bytes").expect("write photo");
+    let cache_dir = dir.path().join("cache");
+    std::fs::create_dir_all(&cache_dir).expect("cache dir");
+    let mut backend = BarrierBackend::new();
+    backend.attachment_cache_dir = Some(cache_dir);
+    backend.send_failure = SendFailure::HostRejected;
+    let (controller, backend) = barrier_scenario_controller(backend);
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    let generation = current_generation(&controller);
+    // The common production open: a bounded latest page of 3 user messages,
+    // `has_more` still set, and older history (including an authored=0
+    // look-alike) not yet loaded.
+    controller.shared.apply_event(
+        generation,
+        bp026_history_snapshot_event(&session, bp026_recent_user_rows(), false, Some("older-1")),
+    );
+    assert_eq!(
+        user_rows(&controller).len(),
+        3,
+        "precondition: only the bounded latest page is visible"
+    );
+    stage_photo(&controller, &photo, "Camera-partial.jpg").await;
+    let send_task = spawn_send(&controller, "repeat", AppDeliveryChoice::Send);
+    backend.send_entered.notified().await;
+    backend.send_release.notify_one();
+    let _ = send_task.await.expect("join send");
+    let saved = outbox_snapshot(&backend);
+    assert_eq!(saved.len(), 1);
+    assert!(
+        matches!(
+            &saved[0].state,
+            crate::app_state::stores::outbox::OutboxState::Failed { .. }
+        ),
+        "precondition: a definitive rejection leaves a retryable failed entry: {:?}",
+        saved[0].state
+    );
+
+    // Reopen from a cached transcript that includes the previously unloaded
+    // older page carrying the authored=0 look-alike.
+    let mut cached = vec![committed_user_message_at("old-repeat", "repeat", 0)];
+    cached.extend(bp026_recent_user_rows());
+    *backend.cached_history.lock().expect("cached history") = Some(cached);
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("reopen with the older cached page");
+
+    let saved = outbox_snapshot(&backend);
+    assert_eq!(
+        saved.len(),
+        1,
+        "an older look-alike outside the bounded first-page baseline must not retire the failed send: {saved:?}"
+    );
+    assert!(
+        photo.is_file(),
+        "the failed send's staged photo must survive the unloaded-page look-alike"
+    );
+}
+
+/// Cached subset (<64 rows) is what an offline/cold-cache reopen paints from.
+#[tokio::test]
+async fn bp026_cached_subset_baseline_does_not_retire_failed_send_or_delete_photo() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let photo = dir.path().join("Camera-cached.jpg");
+    std::fs::write(&photo, b"fake-jpeg-bytes").expect("write photo");
+    let cache_dir = dir.path().join("cache");
+    std::fs::create_dir_all(&cache_dir).expect("cache dir");
+    let mut backend = BarrierBackend::new();
+    backend.attachment_cache_dir = Some(cache_dir);
+    backend.send_failure = SendFailure::HostRejected;
+    *backend.cached_history.lock().expect("cached history") = Some(bp026_recent_user_rows());
+    let (controller, backend) = barrier_scenario_controller(backend);
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open from cached subset");
+    assert_eq!(
+        user_rows(&controller).len(),
+        3,
+        "precondition: the cache paints three recent user rows"
+    );
+    stage_photo(&controller, &photo, "Camera-cached.jpg").await;
+    let send_task = spawn_send(&controller, "repeat", AppDeliveryChoice::Send);
+    backend.send_entered.notified().await;
+    backend.send_release.notify_one();
+    let _ = send_task.await.expect("join send");
+    let saved = outbox_snapshot(&backend);
+    assert_eq!(saved.len(), 1);
+    assert!(
+        matches!(
+            &saved[0].state,
+            crate::app_state::stores::outbox::OutboxState::Failed { .. }
+        ),
+        "precondition: a definitive rejection leaves a retryable failed entry: {:?}",
+        saved[0].state
+    );
+
+    // The cached transcript later grows to include the older authored=0
+    // look-alike that the subset did not hold when the send was submitted.
+    let mut cached = vec![committed_user_message_at("old-repeat", "repeat", 0)];
+    cached.extend(bp026_recent_user_rows());
+    *backend.cached_history.lock().expect("cached history") = Some(cached);
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("reopen from the larger cache");
+    let saved = outbox_snapshot(&backend);
+    assert_eq!(
+        saved.len(),
+        1,
+        "an older authored=0 look-alike outside the cached-subset baseline must not retire the failed send: {saved:?}"
+    );
+    assert!(
+        photo.is_file(),
+        "the failed send's staged photo must survive the cached-subset look-alike"
+    );
+}
+
+/// Control: when the cache row carries a trustworthy authored timestamp after
+/// the submission, an incomplete baseline still retires the committed send.
+#[tokio::test]
+async fn bp026_timestamped_commit_still_retires_from_incomplete_baseline() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let photo = dir.path().join("Camera-ts.jpg");
+    std::fs::write(&photo, b"fake-jpeg-bytes").expect("write photo");
+    let cache_dir = dir.path().join("cache");
+    std::fs::create_dir_all(&cache_dir).expect("cache dir");
+    let mut backend = BarrierBackend::new();
+    backend.attachment_cache_dir = Some(cache_dir);
+    backend.send_failure = SendFailure::HostRejected;
+    *backend.cached_history.lock().expect("cached history") = Some(bp026_recent_user_rows());
+    let (controller, backend) = barrier_scenario_controller(backend);
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open from cached subset");
+    stage_photo(&controller, &photo, "Camera-ts.jpg").await;
+    let send_task = spawn_send(&controller, "repeat", AppDeliveryChoice::Send);
+    backend.send_entered.notified().await;
+    backend.send_release.notify_one();
+    let _ = send_task.await.expect("join send");
+    assert_eq!(outbox_snapshot(&backend).len(), 1);
+
+    let mut committed = bp026_recent_user_rows();
+    committed.push(committed_user_message_at(
+        "msg-new-commit",
+        "repeat",
+        NEW_COMMIT_AUTHORED_MS,
+    ));
+    *backend.cached_history.lock().expect("cached history") = Some(committed);
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("reopen with the timestamped commit");
+    assert!(
+        outbox_snapshot(&backend).is_empty(),
+        "a newly committed message with a trustworthy timestamp after submission must still retire the failed send: {:?}",
+        outbox_snapshot(&backend)
+    );
+}
+
+/// Control: a genuinely complete online baseline still retires a newly
+/// committed timestamp-less (authored=0) send.
+#[tokio::test]
+async fn bp026_complete_online_baseline_still_retires_a_timestampless_commit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let photo = dir.path().join("Camera-complete.jpg");
+    std::fs::write(&photo, b"fake-jpeg-bytes").expect("write photo");
+    let cache_dir = dir.path().join("cache");
+    std::fs::create_dir_all(&cache_dir).expect("cache dir");
+    let mut backend = BarrierBackend::new();
+    backend.attachment_cache_dir = Some(cache_dir);
+    backend.send_failure = SendFailure::HostRejected;
+    let (controller, backend) = barrier_scenario_controller(backend);
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    let generation = current_generation(&controller);
+    // The Host returns the whole session history in one complete online page.
+    controller.shared.apply_event(
+        generation,
+        bp026_history_snapshot_event(&session, bp026_recent_user_rows(), true, None),
+    );
+    stage_photo(&controller, &photo, "Camera-complete.jpg").await;
+    let send_task = spawn_send(&controller, "repeat", AppDeliveryChoice::Send);
+    backend.send_entered.notified().await;
+    backend.send_release.notify_one();
+    let _ = send_task.await.expect("join send");
+    let saved = outbox_snapshot(&backend);
+    assert_eq!(saved.len(), 1);
+    assert!(
+        saved[0].baseline_complete,
+        "precondition: a complete online history view is recorded as a complete baseline"
+    );
+
+    // A later authoritative online page now carries the newly committed
+    // message, which the Codex-style adapter authors at 0.
+    let mut committed = bp026_recent_user_rows();
+    committed.push(committed_user_message_at("msg-new-repeat", "repeat", 0));
+    controller.shared.apply_event(
+        generation,
+        bp026_history_snapshot_event(&session, committed, true, None),
+    );
+    settle_spawned_cleanup().await;
+    assert!(
+        outbox_snapshot(&backend).is_empty(),
+        "a genuinely complete baseline must still retire the newly committed timestamp-less send: {:?}",
+        outbox_snapshot(&backend)
+    );
+}
+
+// -- BP-027: single-flight survives unavailable/live recovery interleavings --
+
+fn bp027_snapshot_event(
+    session: &SessionRef,
+    messages: Vec<crate::conversation::ConversationMessage>,
+    complete: bool,
+    continuation: Option<&str>,
+) -> crate::api::SessionEvent {
+    crate::api::SessionEvent {
+        session: session.key(),
+        observation_id: "obs-bp027".into(),
+        generation: 1,
+        delivery: None,
+        preview_range: None,
+        payload: crate::api::SessionEventPayload::HistorySnapshot(crate::api::HistorySnapshot {
+            page: crate::history::HistoryPage {
+                source: crate::history::HistorySource::Online,
+                projection: "proj".into(),
+                complete,
+                messages,
+                activities: Vec::new(),
+                continuation: continuation.map(|value| value.parse().expect("continuation")),
+            },
+            continuity: crate::api::HistoryContinuity::Replacement,
+        }),
+    }
+}
+
+fn bp027_history_unavailable_event(session: &SessionRef, code: &str) -> crate::api::SessionEvent {
+    crate::api::SessionEvent {
+        session: session.key(),
+        observation_id: "obs-bp027-unavailable".into(),
+        generation: 1,
+        delivery: None,
+        preview_range: None,
+        payload: crate::api::SessionEventPayload::HistoryUnavailable {
+            code: code.to_owned(),
+        },
+    }
+}
+
+fn bp027_older_in_flight(controller: &AppController) -> bool {
+    controller
+        .shared
+        .state
+        .lock()
+        .expect("app state")
+        .conversation
+        .older_history_in_flight()
+}
+
+fn bp027_history_continuation(controller: &AppController) -> Option<String> {
+    controller
+        .shared
+        .state
+        .lock()
+        .expect("app state")
+        .conversation
+        .history_continuation()
+}
+
+/// t1 begins an older-page read -> the cached timeline receives
+/// HistoryUnavailable (clears `history.loading` while t1 is still pending) ->
+/// live State restores Live. t1 still owns single-flight: a second Load
+/// earlier must be a no-op and t1's page must still land.
+#[tokio::test]
+async fn bp027_unavailable_then_live_recovery_does_not_release_the_pending_older_read() {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = Arc::new(AppController::new(backend.clone()));
+    let session = SessionRef::new("host", "session-idle");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    let generation = current_generation(&controller);
+    controller.shared.apply_event(
+        generation,
+        bp027_snapshot_event(
+            &session,
+            vec![
+                committed_user_message_at("m2", "two", 200),
+                committed_user_message_at("m3", "three", 300),
+            ],
+            false,
+            Some("older-page-1"),
+        ),
+    );
+    assert!(
+        conversation(&controller).history.can_load_older,
+        "precondition: the partial first page offers Load earlier"
+    );
+
+    let first = tokio::spawn({
+        let controller = Arc::clone(&controller);
+        async move { controller.dispatch(AppAction::LoadOlderHistory).await }
+    });
+    backend.history_entered.notified().await;
+    assert!(bp027_older_in_flight(&controller));
+    assert!(conversation(&controller).history.loading);
+
+    // The observation lane reports the history read failed while the timeline
+    // still holds cached rows; the spinner is cleared but t1 is still on the wire.
+    controller.shared.apply_event(
+        generation,
+        bp027_history_unavailable_event(&session, "host_offline"),
+    );
+    assert!(!conversation(&controller).history.loading);
+    assert!(
+        bp027_older_in_flight(&controller),
+        "HistoryUnavailable clearing history.loading must not release the pending older-page request"
+    );
+
+    // Live traffic restores the conversation before t1's reply arrives.
+    controller
+        .shared
+        .apply_event(generation, state_idle_event(&session));
+    assert_eq!(
+        conversation(&controller).availability,
+        crate::app_state::snapshot::ConversationAvailability::Live
+    );
+    assert!(bp027_older_in_flight(&controller));
+    assert!(
+        !conversation(&controller).history.can_load_older,
+        "no Load earlier affordance may be offered while the original read still owns the slot"
+    );
+
+    // A second tap (header button / scroll prefetch) must not start another RPC.
+    controller
+        .dispatch(AppAction::LoadOlderHistory)
+        .await
+        .expect("second Load earlier is a no-op");
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(
+        backend
+            .history_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a second Load earlier must not start a second read while the original still owns the slot"
+    );
+
+    // Release the original read; its page must be applied, not dropped.
+    backend.history_release.notify_waiters();
+    first.await.expect("join first").expect("first load");
+    let snap = conversation(&controller);
+    assert!(!snap.history.loading);
+    assert!(!bp027_older_in_flight(&controller));
+    let ids: Vec<&str> = snap
+        .timeline
+        .iter()
+        .map(|item| item.item_id.as_str())
+        .collect();
+    assert!(
+        ids.contains(&"session-idle-old"),
+        "the original older-page response must still apply after live recovery: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"m2") && ids.contains(&"m3"),
+        "the already-loaded newer rows must stay: {ids:?}"
+    );
+    assert_eq!(
+        backend
+            .history_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "exactly one older-page read was issued"
+    );
+}
+
+/// If a newer older-page request does start (after a window replacement
+/// invalidated t1), t1's late response must not clear t2's loading/slot or
+/// drop t2's page.
+///
+/// the barrier fake serves a distinct page, continuation and next
+/// cursor for each requested continuation, and each request has its own
+/// release gate. t1 (c30) is released and fully awaited while t2 (c60) stays
+/// gated, so the intermediate slot/loading/continuation checks are
+/// deterministic (no sleep race), and the final page must carry t2's own
+/// marker `session-idle-old-c60` with t1's `session-idle-old-c30` absent.
+#[tokio::test]
+async fn bp027_stale_older_response_cannot_drop_the_newer_requests_page() {
+    let mut backend = BarrierBackend::new();
+    backend.history_pages_by_continuation = true;
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(backend.clone()));
+    let session = SessionRef::new("host", "session-idle");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    let generation = current_generation(&controller);
+    controller.shared.apply_event(
+        generation,
+        bp027_snapshot_event(
+            &session,
+            vec![committed_user_message_at("m30", "thirty", 300)],
+            false,
+            Some("c30"),
+        ),
+    );
+
+    let first = tokio::spawn({
+        let controller = Arc::clone(&controller);
+        async move { controller.dispatch(AppAction::LoadOlderHistory).await }
+    });
+    backend.history_entered.notified().await;
+    assert_eq!(
+        bp027_history_continuation(&controller).as_deref(),
+        Some("c30"),
+        "t1 must be requested with the first window's continuation"
+    );
+
+    // A fresh authoritative replacement window arrives while t1 is still on the
+    // wire; it invalidates t1 and gives the user a new Load earlier.
+    controller.shared.apply_event(
+        generation,
+        bp027_snapshot_event(
+            &session,
+            vec![committed_user_message_at("m60", "sixty", 600)],
+            false,
+            Some("c60"),
+        ),
+    );
+    assert!(!bp027_older_in_flight(&controller));
+    assert!(conversation(&controller).history.can_load_older);
+
+    let second = tokio::spawn({
+        let controller = Arc::clone(&controller);
+        async move { controller.dispatch(AppAction::LoadOlderHistory).await }
+    });
+    // Wait for t2 to reach the backend before releasing either response.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while backend
+        .history_calls
+        .load(std::sync::atomic::Ordering::SeqCst)
+        < 2
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the fresh Load earlier never reached the backend"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        bp027_history_continuation(&controller).as_deref(),
+        Some("c60"),
+        "t2 must be requested with the replacement window's continuation"
+    );
+    assert!(bp027_older_in_flight(&controller));
+    assert!(conversation(&controller).history.loading);
+
+    // Release only the stale t1 response (c30) and await its dispatch to
+    // completion while t2 is still held at the backend gate. `first.await`
+    // proves t1's response has been fully processed before the assertions.
+    backend.release_history_continuation("c30");
+    first
+        .await
+        .expect("join first")
+        .expect("a superseded older-page read resolves without surfacing its stale page");
+    assert!(
+        bp027_older_in_flight(&controller),
+        "the stale response must not clear the newer request's slot"
+    );
+    assert!(
+        conversation(&controller).history.loading,
+        "the stale response must not clear the newer request's loading state"
+    );
+    assert_eq!(
+        bp027_history_continuation(&controller).as_deref(),
+        Some("c60"),
+        "the stale response must not replace the newer request's continuation window"
+    );
+    let pending_snap = conversation(&controller);
+    let while_t2_pending: Vec<&str> = pending_snap
+        .timeline
+        .iter()
+        .map(|item| item.item_id.as_str())
+        .collect();
+    assert!(
+        !while_t2_pending.contains(&"session-idle-old-c30"),
+        "the stale request's distinct page must not be spliced while t2 owns the slot: {while_t2_pending:?}"
+    );
+    assert!(
+        while_t2_pending.contains(&"m60"),
+        "the replacement window stays while t2 is still pending: {while_t2_pending:?}"
+    );
+
+    // Now release t2's own response (c60); its distinct page must be applied
+    // and must not have been dropped by the stale completion.
+    backend.release_history_continuation("c60");
+    second.await.expect("join second").expect("second load");
+    let snap = conversation(&controller);
+    assert!(!snap.history.loading, "the newer request settled cleanly");
+    assert!(!bp027_older_in_flight(&controller));
+    let ids: Vec<&str> = snap
+        .timeline
+        .iter()
+        .map(|item| item.item_id.as_str())
+        .collect();
+    assert!(
+        ids.contains(&"session-idle-old-c60"),
+        "the newer request's own distinct older page must not be dropped: {ids:?}"
+    );
+    assert!(
+        !ids.contains(&"session-idle-old-c30"),
+        "the stale request's distinct older page must never be applied: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"m60"),
+        "the replacement window stays: {ids:?}"
+    );
+    assert_eq!(
+        bp027_history_continuation(&controller).as_deref(),
+        Some("next-c60"),
+        "the applied page's next cursor must come from t2's response"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// session-list page commits must not wait on the Host agent catalog
+// ---------------------------------------------------------------------------
+
+fn bp041_agent(id: &str, name: &str, online: bool) -> crate::api::SourceInstance {
+    crate::api::SourceInstance {
+        agent_id: id.into(),
+        product: "dsh".into(),
+        name: name.into(),
+        profile: "default".into(),
+        status: if online { "online" } else { "offline" }.into(),
+        conflict: false,
+        sessions: 1,
+        clients: 1,
+        last_seen_unix_ms: 1,
+        current_instance_id: None,
+        availability: if online {
+            crate::api::SourceAvailability::Online
+        } else {
+            crate::api::SourceAvailability::Offline
+        },
+        capabilities: Default::default(),
+        checked: true,
+        store_scope: "shared".into(),
+    }
+}
+
+fn bp041_summary(
+    id: &str,
+    title: &str,
+    updated_at_unix_ms: i64,
+    instance_id: &str,
+) -> crate::api::SessionSummary {
+    crate::api::SessionSummary {
+        session_id: id.into(),
+        title: title.into(),
+        cwd: "/work".into(),
+        created_at_unix_ms: 1,
+        updated_at_unix_ms,
+        running: false,
+        agent_available: true,
+        blank: false,
+        parent_session_id: String::new(),
+        origin: String::new(),
+        history_cursor: String::new(),
+        source_capabilities: None,
+        queued_prompts: 0,
+        archived: false,
+        instance_id: instance_id.into(),
+        needs_confirmation: false,
+    }
+}
+
+fn bp041_list(
+    sessions: Vec<crate::api::SessionSummary>,
+    complete: bool,
+    next_cursor: Option<&str>,
+) -> crate::api::SessionList {
+    crate::api::SessionList {
+        sessions,
+        source: "remote".into(),
+        complete,
+        next_cursor: next_cursor.map(str::to_owned),
+        archived_count: 0,
+        workspaces: Vec::new(),
+    }
+}
+
+fn bp041_ids(snapshot: &crate::app_state::snapshot::SessionListSnapshot) -> Vec<String> {
+    snapshot
+        .rows
+        .iter()
+        .map(|row| row.session_id.clone())
+        .collect()
+}
+
+fn bp041_events_since(backend: &BarrierBackend, from: usize) -> Vec<String> {
+    backend.session_events.lock().expect("session events")[from..].to_vec()
+}
+
+async fn bp041_wait_for(
+    backend: &BarrierBackend,
+    controller: &AppController,
+    what: &str,
+    predicate: impl Fn(&BarrierBackend, &AppController) -> bool,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if predicate(backend, controller) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}; events={:?}",
+            backend
+                .session_events
+                .lock()
+                .expect("session events")
+                .as_slice()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Load-more already fetched its page, but the unrelated `ListSources` Host
+/// RPC is slow. The page rows, cursor and loading state must be committed as
+/// soon as the page returns; the fresh agent catalog reconciles afterwards.
+#[tokio::test]
+async fn bp041_load_more_commits_page_while_agent_catalog_is_gated() {
+    let agents_entered = Arc::new(tokio::sync::Notify::new());
+    let agents_release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.sessions = Some(bp041_list(
+        vec![bp041_summary("session-1", "One", 200, "agent-1")],
+        false,
+        Some("cursor-1"),
+    ));
+    backend.session_more = Some(bp041_list(
+        vec![bp041_summary("session-2", "Two", 100, "agent-2")],
+        false,
+        Some("cursor-2"),
+    ));
+    backend.session_agents_hold_call = Some(1);
+    backend.session_agents_entered = Some(Arc::clone(&agents_entered));
+    backend.session_agents_release = Some(Arc::clone(&agents_release));
+    backend
+        .session_agents_script
+        .lock()
+        .expect("session agents script")
+        .extend([
+            Ok(vec![
+                bp041_agent("agent-1", "Agent one", true),
+                bp041_agent("agent-2", "Agent two", true),
+            ]),
+            Ok(vec![
+                bp041_agent("agent-1", "Agent one", true),
+                bp041_agent("agent-2", "Agent two fresh", true),
+            ]),
+        ]);
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-local".into(),
+        })
+        .await
+        .expect("page one");
+    let initial = all(&controller).session_list;
+    assert_eq!(bp041_ids(&initial), ["session-1"]);
+    assert_eq!(
+        initial
+            .agents
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Agent one", "Agent two"]
+    );
+    assert!(initial.has_more);
+    assert_eq!(backend.session_agents_calls.load(Ordering::SeqCst), 1);
+    let events_before = backend.session_events.lock().expect("session events").len();
+
+    let load_more = tokio::spawn({
+        let controller = controller.clone();
+        async move {
+            controller
+                .dispatch(AppAction::LoadMoreSessions {
+                    host_id: "host-local".into(),
+                })
+                .await
+        }
+    });
+    agents_entered.notified().await;
+    // Whether the catalog RPC started before or after the page RPC, the page
+    // has now returned while the catalog remains held at the gate.
+    bp041_wait_for(
+        &backend,
+        &controller,
+        "the second page request to complete",
+        |backend, _| backend.session_page_completed.load(Ordering::SeqCst) >= 2,
+    )
+    .await;
+    bp041_wait_for(
+        &backend,
+        &controller,
+        "the returned second page to be committed while the agent catalog is gated",
+        |_, controller| {
+            all(controller)
+                .session_list
+                .rows
+                .iter()
+                .any(|row| row.session_id == "session-2")
+        },
+    )
+    .await;
+
+    let gated = all(&controller).session_list;
+    let events = bp041_events_since(&backend, events_before);
+    let pos = |name: &str| events.iter().position(|event| event == name);
+    let agents_start = pos("agents_start:1");
+    let page_done = pos("page_done:1");
+    let agents_done = pos("agents_done:1");
+    assert!(
+        agents_start.is_some() && page_done.is_some(),
+        "missing call events: {events:?}"
+    );
+    assert_eq!(
+        agents_done, None,
+        "the agent catalog must still be held at the gate when rows are checked"
+    );
+    assert!(
+        agents_start < page_done,
+        "the agent catalog read must start no later than the page response so \
+         the two Host RPCs overlap; events={events:?}"
+    );
+    assert_eq!(
+        bp041_ids(&gated),
+        ["session-1", "session-2"],
+        "the already-fetched second page must be committed while the unrelated \
+         agent catalog RPC is pending; events={events:?}"
+    );
+    assert!(
+        !gated.loading_more,
+        "load-more finished for the committed page"
+    );
+    assert!(
+        gated.has_more,
+        "the page's next cursor must already be committed"
+    );
+    assert!(!gated.complete);
+    assert!(gated.error.is_none());
+    assert_eq!(
+        gated
+            .rows
+            .iter()
+            .find(|row| row.session_id == "session-2")
+            .and_then(|row| row.agent_name.as_deref()),
+        Some("Agent two"),
+        "the committed page initially uses the already-loaded agent summaries"
+    );
+
+    agents_release.notify_one();
+    load_more
+        .await
+        .expect("load-more task")
+        .expect("load-more result");
+    let settled = all(&controller).session_list;
+    assert_eq!(bp041_ids(&settled), ["session-1", "session-2"]);
+    let mut unique = bp041_ids(&settled);
+    unique.sort();
+    unique.dedup();
+    assert_eq!(
+        unique.len(),
+        2,
+        "no duplicate rows after agent reconciliation"
+    );
+    assert_eq!(
+        settled
+            .rows
+            .iter()
+            .map(|row| (row.session_id.as_str(), row.agent_name.as_deref()))
+            .collect::<Vec<_>>(),
+        [
+            ("session-1", Some("Agent one")),
+            ("session-2", Some("Agent two fresh")),
+        ],
+        "deferred agent reconciliation re-decorates committed rows in place"
+    );
+    assert_eq!(
+        settled
+            .agents
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Agent one", "Agent two fresh"]
+    );
+    assert!(settled.has_more);
+    assert!(!settled.complete);
+    assert!(!settled.loading_more);
+    assert!(settled.error.is_none());
+    assert_eq!(
+        backend
+            .session_page_cursors
+            .lock()
+            .expect("cursors")
+            .as_slice(),
+        [None, Some("cursor-1".to_owned())]
+    );
+    assert_eq!(backend.session_page_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.session_agents_calls.load(Ordering::SeqCst), 2);
+}
+
+/// Initial load / pull-to-refresh already started both RPCs, but the fresh
+/// page waited for a slow agent catalog before replacing the visible rows.
+/// The page must commit as soon as it returns; the catalog then updates the
+/// existing rows without losing the new cursor.
+#[tokio::test]
+async fn bp041_refresh_commits_page_while_agent_catalog_is_gated() {
+    let agents_entered = Arc::new(tokio::sync::Notify::new());
+    let agents_release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend
+        .session_page_script
+        .lock()
+        .expect("session page script")
+        .extend([
+            bp041_list(
+                vec![bp041_summary("session-1", "One", 100, "agent-1")],
+                true,
+                Some("cursor-a"),
+            ),
+            bp041_list(
+                vec![
+                    bp041_summary("session-1", "One refreshed", 300, "agent-1"),
+                    bp041_summary("session-3", "Three", 250, "agent-1"),
+                ],
+                false,
+                Some("cursor-b"),
+            ),
+        ]);
+    backend.session_agents_hold_call = Some(1);
+    backend.session_agents_entered = Some(Arc::clone(&agents_entered));
+    backend.session_agents_release = Some(Arc::clone(&agents_release));
+    backend
+        .session_agents_script
+        .lock()
+        .expect("session agents script")
+        .extend([
+            Ok(vec![bp041_agent("agent-1", "Agent one", true)]),
+            Ok(vec![bp041_agent("agent-1", "Agent one fresh", true)]),
+        ]);
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-local".into(),
+        })
+        .await
+        .expect("initial load");
+    let initial = all(&controller).session_list;
+    assert_eq!(bp041_ids(&initial), ["session-1"]);
+    assert_eq!(initial.rows[0].title, "One");
+    let events_before = backend.session_events.lock().expect("session events").len();
+
+    let refresh = tokio::spawn({
+        let controller = controller.clone();
+        async move {
+            controller
+                .dispatch(AppAction::LoadSessions {
+                    host_id: "host-local".into(),
+                })
+                .await
+        }
+    });
+    agents_entered.notified().await;
+    bp041_wait_for(
+        &backend,
+        &controller,
+        "the refresh page request to complete",
+        |backend, _| backend.session_page_completed.load(Ordering::SeqCst) >= 2,
+    )
+    .await;
+    bp041_wait_for(
+        &backend,
+        &controller,
+        "the refreshed page to replace visible rows while the agent catalog is gated",
+        |_, controller| {
+            all(controller)
+                .session_list
+                .rows
+                .iter()
+                .any(|row| row.title == "One refreshed")
+        },
+    )
+    .await;
+
+    let gated = all(&controller).session_list;
+    let events = bp041_events_since(&backend, events_before);
+    let pos = |name: &str| events.iter().position(|event| event == name);
+    let agents_start = pos("agents_start:1");
+    let page_done = pos("page_done:1");
+    let agents_done = pos("agents_done:1");
+    assert!(
+        agents_start.is_some() && page_done.is_some(),
+        "missing call events: {events:?}"
+    );
+    assert_eq!(
+        agents_done, None,
+        "the agent catalog must still be held at the gate when rows are checked"
+    );
+    assert!(
+        agents_start < page_done,
+        "the refresh must overlap the page and agent-catalog reads; events={events:?}"
+    );
+    assert_eq!(
+        bp041_ids(&gated),
+        ["session-1", "session-3"],
+        "the fresh page must replace the visible rows before the unrelated \
+         agent catalog RPC settles; events={events:?}"
+    );
+    assert_eq!(gated.rows[0].title, "One refreshed");
+    assert!(
+        gated.has_more,
+        "the refreshed cursor must already be committed"
+    );
+    assert!(!gated.complete);
+    assert!(!gated.loading_more);
+    assert!(gated.error.is_none());
+    assert_eq!(
+        gated
+            .rows
+            .iter()
+            .map(|row| row.agent_name.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("Agent one"), Some("Agent one")],
+        "the refreshed rows initially use the already-loaded agent summaries"
+    );
+
+    agents_release.notify_one();
+    refresh
+        .await
+        .expect("refresh task")
+        .expect("refresh result");
+    let settled = all(&controller).session_list;
+    assert_eq!(bp041_ids(&settled), ["session-1", "session-3"]);
+    assert_eq!(
+        settled
+            .rows
+            .iter()
+            .map(|row| row.title.as_str())
+            .collect::<Vec<_>>(),
+        ["One refreshed", "Three"]
+    );
+    assert_eq!(
+        settled
+            .rows
+            .iter()
+            .map(|row| row.agent_name.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("Agent one fresh"), Some("Agent one fresh")],
+        "deferred agent reconciliation updates the refreshed rows"
+    );
+    assert_eq!(
+        settled
+            .agents
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Agent one fresh"]
+    );
+    assert!(settled.has_more, "cursor-b survives agent reconciliation");
+    assert!(!settled.complete);
+    assert!(!settled.loading_more);
+    assert!(settled.error.is_none());
+    assert_eq!(backend.session_page_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.session_agents_calls.load(Ordering::SeqCst), 2);
+}
+
+/// A failed agent-catalog read must never erase the catalog already projected
+/// for the Host; the page itself still commits.
+#[tokio::test]
+async fn bp041_agent_catalog_failure_keeps_previous_agents_on_refresh_and_load_more() {
+    let mut backend = BarrierBackend::new();
+    backend.sessions = Some(bp041_list(
+        vec![bp041_summary("session-1", "One", 100, "agent-1")],
+        false,
+        Some("cursor-1"),
+    ));
+    backend.session_more = Some(bp041_list(
+        vec![bp041_summary("session-2", "Two", 90, "agent-1")],
+        false,
+        Some("cursor-2"),
+    ));
+    backend
+        .session_page_script
+        .lock()
+        .expect("session page script")
+        .extend([
+            bp041_list(
+                vec![bp041_summary("session-1", "One", 100, "agent-1")],
+                false,
+                Some("cursor-1"),
+            ),
+            bp041_list(
+                vec![
+                    bp041_summary("session-1", "One refreshed", 200, "agent-1"),
+                    bp041_summary("session-3", "Three", 150, "agent-1"),
+                ],
+                false,
+                Some("cursor-refresh"),
+            ),
+        ]);
+    backend
+        .session_agents_script
+        .lock()
+        .expect("session agents script")
+        .extend([
+            Ok(vec![bp041_agent("agent-1", "Agent one", true)]),
+            Err(crate::api::CoreError::Timeout),
+            Err(crate::api::CoreError::HostOffline),
+        ]);
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-local".into(),
+        })
+        .await
+        .expect("initial load");
+    assert_eq!(all(&controller).session_list.agents[0].name, "Agent one");
+
+    // Refresh: the page is scripted for the second call, then the catalog read
+    // fails; the previous catalog and the fresh page both survive.
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-local".into(),
+        })
+        .await
+        .expect("refresh with failed agent read");
+    let refreshed = all(&controller).session_list;
+    assert_eq!(bp041_ids(&refreshed), ["session-1", "session-3"]);
+    assert_eq!(refreshed.rows[0].title, "One refreshed");
+    assert_eq!(
+        refreshed
+            .agents
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Agent one"],
+        "a failed agent read keeps the previous catalog"
+    );
+    assert_eq!(
+        refreshed.rows[0].agent_name.as_deref(),
+        Some("Agent one"),
+        "rows keep using the previous catalog"
+    );
+    assert!(refreshed.error.is_none());
+    assert!(refreshed.has_more);
+
+    // Load-more: the catalog read fails again; the appended page is committed
+    // and the previous catalog remains.
+    controller
+        .dispatch(AppAction::LoadMoreSessions {
+            host_id: "host-local".into(),
+        })
+        .await
+        .expect("load-more with failed agent read");
+    let more = all(&controller).session_list;
+    assert_eq!(bp041_ids(&more), ["session-1", "session-3", "session-2"]);
+    assert_eq!(
+        more.agents
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Agent one"]
+    );
+    assert!(more.error.is_none());
+    assert!(more.has_more);
+    assert!(!more.loading_more);
+}
+
+/// Once a newer load/filter replaces the list, a late agent-catalog reply from
+/// the superseded load must not overwrite the newer catalog or rows.
+#[tokio::test]
+async fn bp041_stale_agent_catalog_cannot_overwrite_newer_refresh() {
+    let agents_entered = Arc::new(tokio::sync::Notify::new());
+    let agents_release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.session_more = Some(bp041_list(
+        vec![bp041_summary("session-2", "Two", 90, "agent-1")],
+        false,
+        Some("cursor-2"),
+    ));
+    backend
+        .session_page_script
+        .lock()
+        .expect("session page script")
+        .extend([
+            bp041_list(
+                vec![bp041_summary("session-1", "One", 100, "agent-1")],
+                false,
+                Some("cursor-1"),
+            ),
+            bp041_list(
+                vec![bp041_summary("session-2", "Two", 90, "agent-1")],
+                false,
+                Some("cursor-2"),
+            ),
+            bp041_list(
+                vec![bp041_summary("session-1", "One newer", 400, "agent-1")],
+                true,
+                None,
+            ),
+        ]);
+    backend.session_agents_hold_call = Some(1);
+    backend.session_agents_entered = Some(Arc::clone(&agents_entered));
+    backend.session_agents_release = Some(Arc::clone(&agents_release));
+    backend
+        .session_agents_script
+        .lock()
+        .expect("session agents script")
+        .extend([
+            Ok(vec![bp041_agent("agent-1", "Agent one", true)]),
+            Ok(vec![bp041_agent("agent-1", "Stale catalog", true)]),
+            Ok(vec![bp041_agent("agent-1", "New catalog", true)]),
+        ]);
+    let backend = Arc::new(backend);
+    let controller = AppController::new(backend.clone());
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-local".into(),
+        })
+        .await
+        .expect("initial load");
+    assert_eq!(backend.session_agents_calls.load(Ordering::SeqCst), 1);
+
+    let load_more = tokio::spawn({
+        let controller = controller.clone();
+        async move {
+            controller
+                .dispatch(AppAction::LoadMoreSessions {
+                    host_id: "host-local".into(),
+                })
+                .await
+        }
+    });
+    agents_entered.notified().await;
+    bp041_wait_for(
+        &backend,
+        &controller,
+        "the stale load-more page to be committed before its gated catalog returns",
+        |backend, controller| {
+            backend.session_page_completed.load(Ordering::SeqCst) >= 2
+                && all(controller)
+                    .session_list
+                    .rows
+                    .iter()
+                    .any(|row| row.session_id == "session-2")
+        },
+    )
+    .await;
+
+    // A newer refresh supersedes the load-more while the old catalog read is
+    // still pending; its own catalog read answers immediately.
+    controller
+        .dispatch(AppAction::LoadSessions {
+            host_id: "host-local".into(),
+        })
+        .await
+        .expect("newer refresh");
+    let newer = all(&controller).session_list;
+    assert_eq!(bp041_ids(&newer), ["session-1"]);
+    assert_eq!(newer.rows[0].title, "One newer");
+    assert_eq!(
+        newer
+            .agents
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>(),
+        ["New catalog"]
+    );
+
+    agents_release.notify_one();
+    load_more
+        .await
+        .expect("stale load-more task")
+        .expect("stale load-more result");
+    let settled = all(&controller).session_list;
+    assert_eq!(
+        bp041_ids(&settled),
+        ["session-1"],
+        "the superseded load-more page must not be appended over the newer refresh"
+    );
+    assert_eq!(settled.rows[0].title, "One newer");
+    assert_eq!(
+        settled.rows[0].agent_name.as_deref(),
+        Some("New catalog"),
+        "the stale catalog reply must not overwrite the newer row metadata"
+    );
+    assert_eq!(
+        settled
+            .agents
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>(),
+        ["New catalog"],
+        "the stale catalog reply must not overwrite the newer agent catalog"
+    );
+    assert!(settled.complete);
+    assert!(!settled.has_more);
+    assert!(!settled.loading_more);
+    assert!(settled.error.is_none());
+}
+
+// -- Deep Scout 3 batch: Core app-state fixes (BP-130..BP-134) ---------------
+
+// a session-targeted `SaveDraft` is durable even when the session is
+// not the currently open conversation (fire-and-forget flush on switch/close,
+// failed-send recovery for an old route).
+
+#[tokio::test]
+async fn bp130_save_draft_after_close_persists_and_reloads() {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = Arc::new(AppController::new(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>
+    ));
+    let session = SessionRef::new("host", "session-a");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open A");
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close A");
+
+    controller
+        .dispatch(AppAction::SaveDraft {
+            session: session.clone(),
+            text: "typed in A".to_owned(),
+        })
+        .await
+        .expect("a post-close draft flush is still acknowledged");
+    assert_eq!(
+        controller
+            .read_draft(&session)
+            .await
+            .expect("read persisted draft"),
+        Some("typed in A".to_owned()),
+        "SaveDraft after CloseConversation must persist the typed text instead of silently dropping it"
+    );
+    assert_eq!(
+        persisted_document(&backend, &session)
+            .await
+            .map(|document| document.text),
+        Some("typed in A".to_owned()),
+        "the backend draft document must carry the supplied text"
+    );
+
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("reopen A");
+    controller
+        .dispatch(AppAction::LoadDraft {
+            session: session.clone(),
+        })
+        .await
+        .expect("load persisted draft");
+    assert_eq!(
+        conversation(&controller).draft.as_deref(),
+        Some("typed in A"),
+        "reopening A restores the text that was typed before it closed"
+    );
+}
+
+#[tokio::test]
+async fn bp130_save_draft_for_non_current_session_persists_with_disk_chips() {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = Arc::new(AppController::new(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>
+    ));
+    let session_a = SessionRef::new("host", "session-a");
+    let session_b = SessionRef::new("host", "session-b");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let photo = dir.path().join("keep.bin");
+    std::fs::write(&photo, b"keep-bytes").expect("write staged file");
+    // A earlier process persisted A's draft with an attachment and older text.
+    let seeded = crate::app_state::backend::DraftDocument {
+        text: "earlier".to_owned(),
+        local_uploads: vec![local_upload(&photo, "keep.bin")],
+        remote_refs: Vec::new(),
+    };
+    backend
+        .save_draft_document(&session_a.key(), &seeded)
+        .await
+        .expect("seed persisted document");
+
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_a.clone(),
+        })
+        .await
+        .expect("open A");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_b.clone(),
+        })
+        .await
+        .expect("switch to B");
+    let draft_b_before = conversation(&controller).draft.clone();
+
+    controller
+        .dispatch(AppAction::SaveDraft {
+            session: session_a.clone(),
+            text: "updated text".to_owned(),
+        })
+        .await
+        .expect("save A while B is open");
+    assert_eq!(
+        controller
+            .read_draft(&session_a)
+            .await
+            .expect("read persisted draft"),
+        Some("updated text".to_owned()),
+        "a SaveDraft for a non-current session must persist the supplied text"
+    );
+    let persisted = persisted_document(&backend, &session_a)
+        .await
+        .expect("persisted document");
+    assert_eq!(persisted.text, "updated text");
+    let names: Vec<&str> = persisted
+        .local_uploads
+        .iter()
+        .map(|upload| upload.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["keep.bin"],
+        "a non-current save must keep the attachment metadata already on disk"
+    );
+    assert_eq!(
+        conversation(&controller).draft,
+        draft_b_before,
+        "saving A's background draft must not rewrite B's open composer"
+    );
+
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_a.clone(),
+        })
+        .await
+        .expect("reopen A");
+    controller
+        .dispatch(AppAction::LoadDraft {
+            session: session_a.clone(),
+        })
+        .await
+        .expect("load A draft");
+    let reopened = conversation(&controller);
+    assert_eq!(reopened.draft.as_deref(), Some("updated text"));
+    let restored: Vec<&str> = reopened
+        .draft_local_uploads
+        .iter()
+        .map(|upload| upload.name.as_str())
+        .collect();
+    assert_eq!(
+        restored,
+        ["keep.bin"],
+        "reopening A restores the updated text together with its persisted chip"
+    );
+}
+
+#[tokio::test]
+async fn bp130_save_draft_after_switch_preserves_staged_chip_metadata() {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = Arc::new(AppController::new(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>
+    ));
+    let session_a = SessionRef::new("host", "session-a");
+    let session_b = SessionRef::new("host", "session-b");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let photo = dir.path().join("keep.bin");
+    std::fs::write(&photo, b"keep-bytes").expect("write staged file");
+
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_a.clone(),
+        })
+        .await
+        .expect("open A");
+    controller
+        .dispatch(AppAction::StageLocalUpload {
+            staging_path: photo.to_string_lossy().to_string(),
+            name: "keep.bin".to_owned(),
+            media_type: "application/octet-stream".to_owned(),
+            size_bytes: 10,
+            kind: crate::app_state::snapshot::AppDraftLocalUploadKind::File,
+        })
+        .await
+        .expect("stage chip on A");
+    controller
+        .dispatch(AppAction::SaveDraft {
+            session: session_a.clone(),
+            text: "first".to_owned(),
+        })
+        .await
+        .expect("save first text");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_b.clone(),
+        })
+        .await
+        .expect("switch to B");
+    controller
+        .dispatch(AppAction::SaveDraft {
+            session: session_a.clone(),
+            text: "updated text".to_owned(),
+        })
+        .await
+        .expect("save A from B");
+
+    let persisted = persisted_document(&backend, &session_a)
+        .await
+        .expect("persisted document");
+    assert_eq!(
+        persisted.text, "updated text",
+        "the non-current save must update the text A had while it was open"
+    );
+    let names: Vec<&str> = persisted
+        .local_uploads
+        .iter()
+        .map(|upload| upload.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["keep.bin"],
+        "the chip staged while A was open must stay in A's persisted document"
+    );
+}
+
+#[tokio::test]
+async fn bp130_racing_switch_keeps_newer_non_current_save_over_older_in_flight_write() {
+    let (backend, entered, release) = gated_draft_backend(0);
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>
+    ));
+    let session_a = SessionRef::new("host", "session-a");
+    let session_b = SessionRef::new("host", "session-b");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_a.clone(),
+        })
+        .await
+        .expect("open A");
+    let older = {
+        let controller = Arc::clone(&controller);
+        let session = session_a.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::SaveDraft {
+                    session,
+                    text: "older typed".to_owned(),
+                })
+                .await
+        })
+    };
+    entered.notified().await;
+    // The user switches away while A's older write is still in flight, then
+    // A's newest text (for example a failed-send recovery) is saved.
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_b.clone(),
+        })
+        .await
+        .expect("switch to B");
+    controller
+        .dispatch(AppAction::SaveDraft {
+            session: session_a.clone(),
+            text: "newer typed".to_owned(),
+        })
+        .await
+        .expect("newer save completes while the older write is gated");
+    assert_eq!(
+        persisted_document(&backend, &session_a)
+            .await
+            .map(|document| document.text),
+        Some("newer typed".to_owned()),
+        "the newer non-current save must be persisted while the older write is still gated"
+    );
+
+    release.notify_one();
+    older
+        .await
+        .expect("join older save")
+        .expect("older save ok");
+    assert_eq!(
+        persisted_document(&backend, &session_a)
+            .await
+            .map(|document| document.text),
+        Some("newer typed".to_owned()),
+        "the older gated write must not roll back the newer text after it settles"
+    );
+    assert_eq!(
+        conversation(&controller).draft,
+        None,
+        "saving A's draft must not leak into B's composer"
+    );
+}
+
+#[tokio::test]
+async fn bp130_racing_close_keeps_newer_non_current_save_over_older_in_flight_write() {
+    let (backend, entered, release) = gated_draft_backend(0);
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>
+    ));
+    let session_a = SessionRef::new("host", "session-a");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_a.clone(),
+        })
+        .await
+        .expect("open A");
+    let older = {
+        let controller = Arc::clone(&controller);
+        let session = session_a.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::SaveDraft {
+                    session,
+                    text: "older typed".to_owned(),
+                })
+                .await
+        })
+    };
+    entered.notified().await;
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close A");
+    controller
+        .dispatch(AppAction::SaveDraft {
+            session: session_a.clone(),
+            text: "newer typed".to_owned(),
+        })
+        .await
+        .expect("newer save after close");
+    assert_eq!(
+        persisted_document(&backend, &session_a)
+            .await
+            .map(|document| document.text),
+        Some("newer typed".to_owned()),
+        "a save that lands after close must not be dropped behind the older in-flight write"
+    );
+    release.notify_one();
+    older
+        .await
+        .expect("join older save")
+        .expect("older save ok");
+    assert_eq!(
+        persisted_document(&backend, &session_a)
+            .await
+            .map(|document| document.text),
+        Some("newer typed".to_owned()),
+        "the older gated write must settle to the newest draft text"
+    );
+}
+
+#[tokio::test]
+async fn bp130_non_current_save_and_clear_keep_latest_intent_order() {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = Arc::new(AppController::new(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>
+    ));
+    let session_a = SessionRef::new("host", "session-a");
+    let session_b = SessionRef::new("host", "session-b");
+    let session_c = SessionRef::new("host", "session-c");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let photo = dir.path().join("keep.bin");
+    std::fs::write(&photo, b"keep-bytes").expect("write staged file");
+
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_a.clone(),
+        })
+        .await
+        .expect("open A");
+    controller
+        .dispatch(AppAction::StageLocalUpload {
+            staging_path: photo.to_string_lossy().to_string(),
+            name: "keep.bin".to_owned(),
+            media_type: "application/octet-stream".to_owned(),
+            size_bytes: 10,
+            kind: crate::app_state::snapshot::AppDraftLocalUploadKind::File,
+        })
+        .await
+        .expect("stage chip on A");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_b.clone(),
+        })
+        .await
+        .expect("switch to B");
+
+    // Save after switch persists the new text with the chip metadata.
+    controller
+        .dispatch(AppAction::SaveDraft {
+            session: session_a.clone(),
+            text: "typed after switch".to_owned(),
+        })
+        .await
+        .expect("save A");
+    let saved = persisted_document(&backend, &session_a)
+        .await
+        .expect("persisted document");
+    assert_eq!(
+        saved.text, "typed after switch",
+        "a swap of the old route's draft must keep the typed text"
+    );
+    assert_eq!(saved.local_uploads.len(), 1, "chip metadata is preserved");
+
+    // A newer ClearDraft after close clears only the text, keeping the chip.
+    controller
+        .dispatch(AppAction::ClearDraft {
+            session: session_a.clone(),
+        })
+        .await
+        .expect("clear A after close");
+    let cleared = persisted_document(&backend, &session_a)
+        .await
+        .expect("cleared-text document keeps the chip");
+    assert_eq!(
+        cleared.text, "",
+        "ClearDraft must remain the newest intent after a non-current SaveDraft"
+    );
+    assert_eq!(
+        cleared.local_uploads.len(),
+        1,
+        "a post-close ClearDraft still preserves persisted attachments"
+    );
+
+    // Typing again after the non-current clear restores text on top of the chip.
+    controller
+        .dispatch(AppAction::SaveDraft {
+            session: session_a.clone(),
+            text: "typed again".to_owned(),
+        })
+        .await
+        .expect("save A after clear");
+    let restored = persisted_document(&backend, &session_a)
+        .await
+        .expect("persisted document");
+    assert_eq!(restored.text, "typed again");
+    assert_eq!(restored.local_uploads.len(), 1);
+
+    // Save then clear for a session with no attachments ends fully cleared.
+    controller
+        .dispatch(AppAction::SaveDraft {
+            session: session_c.clone(),
+            text: "orphan text".to_owned(),
+        })
+        .await
+        .expect("save C");
+    assert_eq!(
+        controller
+            .read_draft(&session_c)
+            .await
+            .expect("read C draft"),
+        Some("orphan text".to_owned()),
+        "a non-current SaveDraft for an untouched session persists"
+    );
+    controller
+        .dispatch(AppAction::ClearDraft {
+            session: session_c.clone(),
+        })
+        .await
+        .expect("clear C");
+    assert_eq!(
+        persisted_document(&backend, &session_c).await,
+        None,
+        "a newer ClearDraft must win over the older non-current save"
+    );
+    assert_eq!(
+        controller
+            .read_draft(&session_c)
+            .await
+            .expect("read C draft after clear"),
+        None
+    );
+}
+
+// an in-flight `@` capability probe must not resurrect a dismissed
+// popup or roll back a committed mention / cleared draft.
+
+fn bp131_remote_file_item() -> crate::app_state::snapshot::AppCompletionItem {
+    crate::app_state::snapshot::AppCompletionItem {
+        id: "/work/src/lib.rs".to_owned(),
+        title: "lib.rs".to_owned(),
+        subtitle: "src/lib.rs".to_owned(),
+        trigger_name: String::new(),
+        kind: crate::app_state::snapshot::AppCompletionItemKind::RemoteFile,
+        instant: false,
+        path: Some("/work/src/lib.rs".to_owned()),
+    }
+}
+
+fn bp131_gated_caps() -> (
+    Arc<BarrierBackend>,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+) {
+    let mut backend = BarrierBackend::new();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    backend.caps_entered = Some(Arc::clone(&entered));
+    backend.caps_release = Some(Arc::clone(&release));
+    (Arc::new(backend), entered, release)
+}
+
+#[tokio::test]
+async fn bp131_dismissing_at_popup_during_capability_probe_does_not_reopen_it() {
+    let (backend, entered, release) = bp131_gated_caps();
+    let controller = Arc::new(AppController::new(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>
+    ));
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .shared
+        .update(|state| state.conversation.open(&session));
+    let caps_wait = entered.notified();
+    tokio::pin!(caps_wait);
+    let update = {
+        let controller = Arc::clone(&controller);
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::UpdateComposerCursor {
+                    text: "@sr".to_owned(),
+                    cursor_utf16: 3,
+                })
+                .await
+        })
+    };
+    caps_wait.as_mut().await;
+    let probing = conversation(&controller);
+    assert_eq!(probing.draft.as_deref(), Some("@sr"));
+    assert_eq!(
+        probing.completion.as_ref().map(|c| c.query.as_str()),
+        Some("sr"),
+        "the `@` popup is open while the capability read is in flight"
+    );
+
+    controller
+        .dispatch(AppAction::DismissComposerCompletion)
+        .await
+        .expect("dismiss");
+    assert!(conversation(&controller).completion.is_none());
+
+    release.notify_waiters();
+    update.await.expect("join update").expect("update ok");
+    let settled = conversation(&controller);
+    assert_eq!(settled.draft.as_deref(), Some("@sr"));
+    assert!(
+        settled.completion.is_none(),
+        "a late capability answer must not reopen a popup the user dismissed"
+    );
+}
+
+#[tokio::test]
+async fn bp131_commit_during_capability_probe_keeps_the_committed_mention() {
+    let (backend, entered, release) = bp131_gated_caps();
+    let controller = Arc::new(AppController::new(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>
+    ));
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .shared
+        .update(|state| state.conversation.open(&session));
+    // Seed the short-lived `@` cache with a row matching `sr`, like the second
+    // `@` search after a first search populated it.
+    controller
+        .shared
+        .at_completion_cache
+        .lock()
+        .expect("at completion cache")
+        .insert(
+            ("host-local".to_owned(), String::new()),
+            CachedAtCompletion {
+                items: vec![bp131_remote_file_item()],
+                fetched_at: std::time::Instant::now(),
+            },
+        );
+    let caps_wait = entered.notified();
+    tokio::pin!(caps_wait);
+    let update = {
+        let controller = Arc::clone(&controller);
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::UpdateComposerCursor {
+                    text: "@sr".to_owned(),
+                    cursor_utf16: 3,
+                })
+                .await
+        })
+    };
+    caps_wait.as_mut().await;
+    let probing = conversation(&controller);
+    let completion = probing.completion.expect("popup with the seeded row");
+    assert_eq!(completion.query, "sr");
+    assert_eq!(
+        completion
+            .items
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect::<Vec<_>>(),
+        ["/work/src/lib.rs"],
+        "the seeded item is displayed while the capability probe is in flight"
+    );
+
+    controller
+        .dispatch(AppAction::ApplyComposerCompletion {
+            item_id: "/work/src/lib.rs".to_owned(),
+        })
+        .await
+        .expect("commit the seeded mention");
+    let committed = conversation(&controller);
+    assert_eq!(
+        committed.draft.as_deref(),
+        Some("@src/lib.rs "),
+        "the mention commit replaces the @query token"
+    );
+    assert!(committed.completion.is_none());
+
+    release.notify_waiters();
+    update.await.expect("join update").expect("update ok");
+    let settled = conversation(&controller);
+    assert_eq!(
+        settled.draft.as_deref(),
+        Some("@src/lib.rs "),
+        "the late capability probe must not roll the committed mention back to @sr"
+    );
+    assert!(
+        settled.completion.is_none(),
+        "the popup must not reopen after the mention was committed"
+    );
+    assert_eq!(
+        persisted_document(&backend, &session)
+            .await
+            .map(|document| document.text),
+        Some("@src/lib.rs ".to_owned()),
+        "in-memory and persisted composer text stay on the committed mention"
+    );
+}
+
+#[tokio::test]
+async fn bp131_clear_draft_during_capability_probe_is_not_overwritten() {
+    let (backend, entered, release) = bp131_gated_caps();
+    let controller = Arc::new(AppController::new(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>
+    ));
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .shared
+        .update(|state| state.conversation.open(&session));
+    let caps_wait = entered.notified();
+    tokio::pin!(caps_wait);
+    let update = {
+        let controller = Arc::clone(&controller);
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::UpdateComposerCursor {
+                    text: "@sr".to_owned(),
+                    cursor_utf16: 3,
+                })
+                .await
+        })
+    };
+    caps_wait.as_mut().await;
+    assert_eq!(
+        conversation(&controller)
+            .completion
+            .as_ref()
+            .map(|c| c.query.as_str()),
+        Some("sr")
+    );
+
+    controller
+        .dispatch(AppAction::ClearDraft {
+            session: session.clone(),
+        })
+        .await
+        .expect("clear the draft");
+    assert!(conversation(&controller).draft.is_none());
+
+    release.notify_waiters();
+    update.await.expect("join update").expect("update ok");
+    let settled = conversation(&controller);
+    assert!(
+        settled.draft.is_none(),
+        "a late capability probe must not restore a draft the user cleared"
+    );
+    assert!(
+        settled.completion.is_none(),
+        "a cleared draft has no popup to refresh, and a late probe must not reopen one"
+    );
+    assert_eq!(persisted_document(&backend, &session).await, None);
+}
+
+#[tokio::test]
+async fn bp131_capability_answer_still_refreshes_an_open_at_popup() {
+    let (backend, entered, release) = bp131_gated_caps();
+    let controller = Arc::new(AppController::new(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>
+    ));
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .shared
+        .update(|state| state.conversation.open(&session));
+    let caps_wait = entered.notified();
+    tokio::pin!(caps_wait);
+    let update = {
+        let controller = Arc::clone(&controller);
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::UpdateComposerCursor {
+                    text: "@sr".to_owned(),
+                    cursor_utf16: 3,
+                })
+                .await
+        })
+    };
+    caps_wait.as_mut().await;
+    assert_eq!(
+        conversation(&controller)
+            .completion
+            .expect("loading popup")
+            .status,
+        crate::app_state::snapshot::AppCompletionStatus::Loading
+    );
+    release.notify_waiters();
+    update.await.expect("join update").expect("update ok");
+    let settled = conversation(&controller);
+    assert_eq!(settled.draft.as_deref(), Some("@sr"));
+    let completion = settled.completion.expect("popup stays open");
+    assert_eq!(completion.query, "sr");
+    assert_eq!(
+        completion.status,
+        crate::app_state::snapshot::AppCompletionStatus::Ready,
+        "a normal capability answer still settles the open popup's status"
+    );
+    assert!(!completion.can_browse_host);
+}
+
+// an ambiguous queue mutation keeps an uncertain banner, reconciles
+// against Host truth with one bounded read, and still reports the error.
+
+fn bp132_command_handle(status: crate::api::OnlineStatus) -> crate::api::CommandHandle {
+    crate::api::CommandHandle {
+        request_id: "req-queue".to_owned(),
+        command_id: "cmd-queue".to_owned(),
+        status,
+        message_id: None,
+        delivery_id: None,
+        model_selection: None,
+        lifecycle_receipt: None,
+        question_receipt: None,
+    }
+}
+
+fn bp132_apply_host_queue_mutation(
+    queue: &mut crate::api::PendingQueue,
+    item_id: &str,
+    action: crate::api::PendingQueueAction,
+    text: &str,
+) {
+    match action {
+        crate::api::PendingQueueAction::Remove => {
+            queue.items.retain(|item| item.item_id != item_id);
+        }
+        crate::api::PendingQueueAction::Edit => {
+            if let Some(item) = queue.items.iter_mut().find(|item| item.item_id == item_id) {
+                item.blocks = vec![crate::api::PendingQueueBlock::Text {
+                    text: text.to_owned(),
+                }];
+            }
+        }
+        crate::api::PendingQueueAction::Promote => {
+            if let Some(index) = queue.items.iter().position(|item| item.item_id == item_id) {
+                let item = queue.items.remove(index);
+                queue.items.insert(0, item);
+            }
+        }
+    }
+}
+
+fn bp132_queue_ids(controller: &AppController) -> Vec<String> {
+    conversation(controller)
+        .queue
+        .expect("queue")
+        .items
+        .iter()
+        .map(|item| item.item_id.clone())
+        .collect()
+}
+
+fn bp132_queue_texts(controller: &AppController) -> Vec<String> {
+    conversation(controller)
+        .queue
+        .expect("queue")
+        .items
+        .iter()
+        .map(|item| item.text.clone())
+        .collect()
+}
+
+fn bp132_backend(
+    host_queue: &[&str],
+    outcome: crate::api::CoreResult<crate::api::CommandHandle>,
+) -> Arc<BarrierBackend> {
+    let mut backend = BarrierBackend::new();
+    backend.host_queue = Some(Arc::new(std::sync::Mutex::new(queue_with_items(
+        host_queue,
+    ))));
+    backend.queue_mutate_applies = true;
+    backend
+        .queue_mutate_results
+        .lock()
+        .expect("queue mutate results")
+        .push_back(outcome);
+    Arc::new(backend)
+}
+
+#[tokio::test]
+async fn bp132_uncertain_queue_remove_reconciles_with_host_truth() {
+    for (label, outcome, expected_code) in [
+        (
+            "unknown handle",
+            Ok(bp132_command_handle(crate::api::OnlineStatus::Unknown)),
+            ErrorCode::UnknownResult,
+        ),
+        (
+            "timeout error",
+            Err(crate::api::CoreError::Timeout),
+            ErrorCode::Timeout,
+        ),
+    ] {
+        let backend = bp132_backend(&["remove-me", "keep-me"], outcome);
+        let controller = Arc::new(AppController::new(
+            Arc::clone(&backend) as Arc<dyn CoreBackend>
+        ));
+        let session = SessionRef::new("host", "session-1");
+        controller
+            .dispatch(AppAction::OpenConversation {
+                session: session.clone(),
+            })
+            .await
+            .expect("open");
+        controller
+            .dispatch(AppAction::RefreshQueue)
+            .await
+            .expect("load queue");
+        assert_eq!(
+            bp132_queue_ids(&controller),
+            ["item-remove-me", "item-keep-me"]
+        );
+
+        let error = controller
+            .dispatch(AppAction::QueueAction {
+                item_id: "item-remove-me".to_owned(),
+                action: QueueItemAction::Remove,
+                text: None,
+            })
+            .await
+            .expect_err("an ambiguous removal must still report that its outcome is unknown");
+        assert_eq!(error.code, expected_code, "{label}: returned error");
+        assert_eq!(
+            backend
+                .queue_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "{label}: an ambiguous mutation must issue one reconcile load_queue read"
+        );
+        let settled = conversation(&controller);
+        assert_eq!(
+            settled.command.status,
+            crate::app_state::snapshot::AppCommandStatus::Uncertain,
+            "{label}: the banner must stay uncertain instead of claiming a refusal"
+        );
+        assert!(
+            settled.command.error.is_some(),
+            "{label}: the uncertain banner keeps the failed command error"
+        );
+        assert_eq!(
+            bp132_queue_ids(&controller),
+            ["item-keep-me"],
+            "{label}: the reconciled queue must match Host truth after the Host applied the removal"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bp132_uncertain_queue_promote_reconciles_with_host_truth() {
+    let backend = bp132_backend(&["a", "b", "c"], Err(crate::api::CoreError::Timeout));
+    let controller = Arc::new(AppController::new(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>
+    ));
+    let session = SessionRef::new("host", "session-1");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    controller
+        .dispatch(AppAction::RefreshQueue)
+        .await
+        .expect("load queue");
+    assert_eq!(bp132_queue_ids(&controller), ["item-a", "item-b", "item-c"]);
+
+    let error = controller
+        .dispatch(AppAction::QueueAction {
+            item_id: "item-c".to_owned(),
+            action: QueueItemAction::Promote,
+            text: None,
+        })
+        .await
+        .expect_err("an ambiguous promote must still report that its outcome is unknown");
+    assert_eq!(error.code, ErrorCode::Timeout);
+    assert_eq!(
+        backend
+            .queue_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "an ambiguous promote must issue one reconcile load_queue read"
+    );
+    let settled = conversation(&controller);
+    assert_eq!(
+        settled.command.status,
+        crate::app_state::snapshot::AppCommandStatus::Uncertain
+    );
+    assert_eq!(
+        bp132_queue_ids(&controller),
+        ["item-c", "item-a", "item-b"],
+        "the reconciled queue must show the Host's promoted order, not the rolled-back order"
+    );
+}
+
+#[tokio::test]
+async fn bp132_uncertain_queue_edit_reconciles_with_host_truth() {
+    let backend = bp132_backend(
+        &["alpha", "beta"],
+        Ok(bp132_command_handle(crate::api::OnlineStatus::Unknown)),
+    );
+    let controller = Arc::new(AppController::new(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>
+    ));
+    let session = SessionRef::new("host", "session-1");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    controller
+        .dispatch(AppAction::RefreshQueue)
+        .await
+        .expect("load queue");
+    assert_eq!(bp132_queue_texts(&controller), ["alpha", "beta"]);
+
+    let error = controller
+        .dispatch(AppAction::QueueAction {
+            item_id: "item-beta".to_owned(),
+            action: QueueItemAction::Edit,
+            text: Some("BETA edited".to_owned()),
+        })
+        .await
+        .expect_err("an ambiguous edit must still report that its outcome is unknown");
+    assert_eq!(error.code, ErrorCode::UnknownResult);
+    assert_eq!(
+        backend
+            .queue_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "an ambiguous edit must issue one reconcile load_queue read"
+    );
+    let settled = conversation(&controller);
+    assert_eq!(
+        settled.command.status,
+        crate::app_state::snapshot::AppCommandStatus::Uncertain
+    );
+    assert_eq!(
+        bp132_queue_texts(&controller),
+        ["alpha", "BETA edited"],
+        "the reconciled queue must show the Host's edited text, not the rolled-back text"
+    );
+}
+
+#[tokio::test]
+async fn bp132_definite_rejected_queue_mutation_still_rolls_back_without_reconcile_read() {
+    let mut backend = BarrierBackend::new();
+    backend.host_queue = Some(Arc::new(std::sync::Mutex::new(queue_with_items(&[
+        "remove-me",
+        "keep-me",
+    ]))));
+    // The Host refuses the mutation without applying it.
+    backend.queue_mutate_applies = false;
+    backend
+        .queue_mutate_results
+        .lock()
+        .expect("queue mutate results")
+        .push_back(Ok(bp132_command_handle(crate::api::OnlineStatus::Rejected)));
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>
+    ));
+    let session = SessionRef::new("host", "session-1");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open");
+    controller
+        .dispatch(AppAction::RefreshQueue)
+        .await
+        .expect("load queue");
+
+    let error = controller
+        .dispatch(AppAction::QueueAction {
+            item_id: "item-remove-me".to_owned(),
+            action: QueueItemAction::Remove,
+            text: None,
+        })
+        .await
+        .expect_err("a definite rejection must report failure");
+    assert_eq!(error.code, ErrorCode::HostRejected);
+    assert_eq!(
+        backend
+            .queue_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a definite refusal is newer information; it must not issue a reconcile read"
+    );
+    let settled = conversation(&controller);
+    assert_eq!(
+        settled.command.status,
+        crate::app_state::snapshot::AppCommandStatus::Rejected,
+        "a definite refusal keeps the rejected banner"
+    );
+    assert_eq!(
+        bp132_queue_ids(&controller),
+        ["item-remove-me", "item-keep-me"],
+        "a definite refusal restores the refused row as before"
+    );
+}
+
+#[tokio::test]
+async fn bp132_stale_ambiguous_reconcile_read_cannot_overwrite_a_newer_conversation() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.host_queue = Some(Arc::new(std::sync::Mutex::new(queue_with_items(&[
+        "remove-me",
+        "keep-me",
+    ]))));
+    backend.queue_mutate_applies = true;
+    backend
+        .queue_mutate_results
+        .lock()
+        .expect("queue mutate results")
+        .push_back(Ok(bp132_command_handle(crate::api::OnlineStatus::Unknown)));
+    // Hold the reconcile read (load call #1), not the initial refresh (#0).
+    backend.queue_hold_call = Some(1);
+    backend.queue_entered = Some(Arc::clone(&entered));
+    backend.queue_release = Some(Arc::clone(&release));
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>
+    ));
+    let session_a = SessionRef::new("host", "session-a");
+    let session_b = SessionRef::new("host", "session-b");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_a.clone(),
+        })
+        .await
+        .expect("open A");
+    controller
+        .dispatch(AppAction::RefreshQueue)
+        .await
+        .expect("load A queue");
+
+    let reconcile_wait = entered.notified();
+    tokio::pin!(reconcile_wait);
+    let action = {
+        let controller = Arc::clone(&controller);
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::QueueAction {
+                    item_id: "item-remove-me".to_owned(),
+                    action: QueueItemAction::Remove,
+                    text: None,
+                })
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), reconcile_wait.as_mut())
+        .await
+        .expect("an ambiguous mutation must start its reconcile read");
+
+    // The user switches to B while A's reconcile read is still in flight.
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session_b.clone(),
+        })
+        .await
+        .expect("switch to B");
+    assert!(conversation(&controller).queue.is_none());
+    release.notify_one();
+    let error = action
+        .await
+        .expect("join queue action")
+        .expect_err("ambiguous removal still reports uncertainty");
+    assert_eq!(error.code, ErrorCode::UnknownResult);
+    let settled = conversation(&controller);
+    assert_eq!(
+        settled.session,
+        Some(session_b.clone()),
+        "the newer conversation stays open"
+    );
+    assert!(
+        settled.queue.is_none(),
+        "A's late reconcile read must not project A's Host queue into B"
+    );
+    assert_eq!(
+        backend
+            .queue_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+}
+
+// a stale in-flight page must not drop a locally created/forked row.
+
+#[tokio::test]
+async fn bp134_stale_session_list_page_keeps_a_created_row_and_its_workspace() {
+    let mut backend = BarrierBackend::new();
+    let page_wait = Arc::new(tokio::sync::Notify::new());
+    let page_release = Arc::new(tokio::sync::Notify::new());
+    backend.sessions_entered = Some(Arc::clone(&page_wait));
+    backend.sessions_release = Some(Arc::clone(&page_release));
+    let mut stale_page = cached_page("old-session", "/work/old");
+    stale_page.workspaces = vec![crate::api::WorkspaceSummary {
+        cwd: "/work/old".to_owned(),
+        name: "old".to_owned(),
+        instance_id: "agent".to_owned(),
+        session_count: 1,
+        active_count: 0,
+        latest_updated_at_unix_ms: 2,
+    }];
+    backend.sessions = Some(stale_page);
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>
+    ));
+
+    let load_wait = page_wait.notified();
+    tokio::pin!(load_wait);
+    let load = {
+        let controller = Arc::clone(&controller);
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::LoadSessions {
+                    host_id: "host-a".to_owned(),
+                })
+                .await
+        })
+    };
+    load_wait.as_mut().await;
+
+    let create = {
+        let controller = Arc::clone(&controller);
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::CreateSession {
+                    host_id: "host-a".to_owned(),
+                    request: crate::app_state::snapshot::SessionCreateRequest {
+                        cwd: Some("/work/new".to_owned()),
+                        ..Default::default()
+                    },
+                })
+                .await
+        })
+    };
+    backend.create_entered.notified().await;
+    backend.create_release.notify_one();
+    create.await.expect("join create").expect("create ok");
+    let created = all(&controller).session_list;
+    assert_eq!(
+        bp041_ids(&created),
+        ["created-on-host-a"],
+        "the confirmed create is inserted locally before the stale page lands"
+    );
+
+    // The page started before the create now returns without the new session.
+    page_release.notify_one();
+    load.await.expect("join load").expect("load ok");
+    let settled = all(&controller).session_list;
+    assert_eq!(
+        bp041_ids(&settled),
+        ["created-on-host-a", "old-session"],
+        "the stale page must not drop the locally created row"
+    );
+    let new_workspace = settled
+        .workspaces
+        .iter()
+        .find(|workspace| workspace.cwd == "/work/new")
+        .expect("the created row's workspace is projected in the local summaries");
+    assert_eq!(new_workspace.session_count, 1);
+    let old_workspace = settled
+        .workspaces
+        .iter()
+        .find(|workspace| workspace.cwd == "/work/old")
+        .expect("the page's existing workspace remains");
+    assert_eq!(old_workspace.session_count, 1);
+}
+
+#[tokio::test]
+async fn bp134_stale_session_list_page_keeps_a_forked_child_row_and_workspace_count() {
+    let mut backend = BarrierBackend::new();
+    let page_wait = Arc::new(tokio::sync::Notify::new());
+    let page_release = Arc::new(tokio::sync::Notify::new());
+    backend.sessions_entered = Some(Arc::clone(&page_wait));
+    backend.sessions_release = Some(Arc::clone(&page_release));
+    let mut stale_page = cached_page("parent-session", "/work/parent");
+    stale_page.workspaces = vec![crate::api::WorkspaceSummary {
+        cwd: "/work/parent".to_owned(),
+        name: "parent".to_owned(),
+        instance_id: "agent".to_owned(),
+        session_count: 1,
+        active_count: 0,
+        latest_updated_at_unix_ms: 2,
+    }];
+    backend.sessions = Some(stale_page);
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>
+    ));
+
+    // First load establishes the parent row and workspace catalog.
+    let first_wait = page_wait.notified();
+    tokio::pin!(first_wait);
+    let first = {
+        let controller = Arc::clone(&controller);
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::LoadSessions {
+                    host_id: "host-a".to_owned(),
+                })
+                .await
+        })
+    };
+    first_wait.as_mut().await;
+    page_release.notify_one();
+    first
+        .await
+        .expect("join first load")
+        .expect("first load ok");
+    assert_eq!(
+        bp041_ids(&all(&controller).session_list),
+        ["parent-session"]
+    );
+
+    // A refresh starts, then the user forks while its page is still in flight.
+    let refresh_wait = page_wait.notified();
+    tokio::pin!(refresh_wait);
+    let refresh = {
+        let controller = Arc::clone(&controller);
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::LoadSessions {
+                    host_id: "host-a".to_owned(),
+                })
+                .await
+        })
+    };
+    refresh_wait.as_mut().await;
+    let fork = {
+        let controller = Arc::clone(&controller);
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::ForkSessionAt {
+                    session: SessionRef::new("host-a", "parent-session"),
+                })
+                .await
+        })
+    };
+    backend.fork_entered.notified().await;
+    backend.fork_release.notify_one();
+    fork.await.expect("join fork").expect("fork ok");
+    assert_eq!(
+        bp041_ids(&all(&controller).session_list),
+        ["child-of-parent-session", "parent-session"],
+        "the confirmed fork child is inserted locally before the stale page lands"
+    );
+
+    page_release.notify_one();
+    refresh.await.expect("join refresh").expect("refresh ok");
+    let settled = all(&controller).session_list;
+    assert_eq!(
+        bp041_ids(&settled),
+        ["child-of-parent-session", "parent-session"],
+        "the stale page must not drop the locally inserted fork child"
+    );
+    let workspace = settled
+        .workspaces
+        .iter()
+        .find(|workspace| workspace.cwd == "/work/parent")
+        .expect("parent workspace");
+    assert_eq!(
+        workspace.session_count, 2,
+        "the local fork child's workspace count is folded into the stale page's catalog"
+    );
 }

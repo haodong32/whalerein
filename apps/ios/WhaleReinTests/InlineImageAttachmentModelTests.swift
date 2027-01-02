@@ -286,7 +286,221 @@ struct InlineImageAttachmentModelTests {
             sizedFormat: "Download %@",
             sizeLess: "Download"
         )
-        #expect(sized.hasPrefix("Download "))
+        // pin the rendered label literally instead of checking only a
+        // prefix, so a formatter that drops the byte count cannot stay green.
+        #expect(sized == "Download 2 KB")
         #expect(!sized.lowercased().contains("zero"))
+    }
+
+    @Test("The download capsule formats literal byte counts across units and rounding")
+    func downloadCapsuleTitleFormatsLiteralSizes() {
+        // expected strings are literals independent of the helper under
+        // test. KB/MB symbols are stable across the simulator's en/zh locales.
+        let cases: [(UInt64, String)] = [
+            (1_024, "Download 1 KB"),
+            (1_536, "Download 2 KB"),
+            (2_048, "Download 2 KB"),
+            (10_240, "Download 10 KB"),
+            (1_048_576, "Download 1 MB"),
+            (5_000_000, "Download 5 MB"),
+        ]
+        for (size, expected) in cases {
+            let title = InlineImageAttachmentModel.downloadCapsuleTitle(
+                size: size,
+                sizedFormat: "Download %@",
+                sizeLess: "Download"
+            )
+            #expect(title == expected, "manual-download capsule for \(size) bytes")
+        }
+    }
+
+    // MARK: - Accessibility projection
+
+    @Test("an unknown-size manual download announces the size-less action, never a zero byte count")
+    func accessibilityUnknownSizeManualDownloadHasNoZeroSize() {
+        let projection = InlineImageAttachmentModel.accessibility(
+            for: .needsManualDownload(size: 0),
+            decodeFailedURL: nil,
+            attachment: attachment(size: 0)
+        )
+        let sizeLess = L10n.conversationAttachmentDownload.string
+        #expect(projection.label == sizeLess)
+        #expect(!projection.label.lowercased().contains("zero"))
+        #expect(!projection.label.contains("0 KB"))
+        #expect(projection.primaryAction == .download)
+        #expect(projection.isButton)
+        #expect(projection.identifierSuffix == "download")
+    }
+
+    @Test("a known-size manual download pins the literal formatted size in its announcement")
+    func accessibilityKnownSizeManualDownloadKeepsSize() {
+        // the old expectation recomputed the label through
+        // `downloadCapsuleTitle`, so a formatter that dropped the byte count
+        // passed both sides. Pin the literal English label through explicit
+        // templates, then pin the default localized path against the localized
+        // verb plus the same literal size (never the helper under test).
+        let projection = InlineImageAttachmentModel.accessibility(
+            for: .needsManualDownload(size: 2_048),
+            decodeFailedURL: nil,
+            attachment: attachment(size: 2_048),
+            downloadSizedFormat: "Download %@",
+            downloadSizeLess: "Download"
+        )
+        #expect(projection.label == "Download 2 KB")
+        #expect(projection.primaryAction == .download)
+        #expect(projection.isButton)
+
+        let localized = InlineImageAttachmentModel.accessibility(
+            for: .needsManualDownload(size: 2_048),
+            decodeFailedURL: nil,
+            attachment: attachment(size: 2_048)
+        )
+        #expect(
+            localized.label
+                == String(format: L10n.conversationImageDownload.string, "2 KB")
+        )
+        #expect(localized.label.contains("2 KB"))
+        #expect(localized.label != L10n.conversationAttachmentDownload.string)
+        #expect(localized.primaryAction == .download)
+        #expect(localized.isButton)
+    }
+
+    @Test("a known-size manual download announces literal sizes across units and rounding")
+    func accessibilityManualDownloadAnnouncesLiteralSizes() {
+        // multi-byte/KB rounding and unit changes are pinned literally
+        // rather than derived through the formatter being exercised.
+        let cases: [(UInt64, String)] = [
+            (1_024, "Download 1 KB"),
+            (1_536, "Download 2 KB"),
+            (2_048, "Download 2 KB"),
+            (10_240, "Download 10 KB"),
+            (1_048_576, "Download 1 MB"),
+            (5_000_000, "Download 5 MB"),
+        ]
+        for (size, expected) in cases {
+            let projection = InlineImageAttachmentModel.accessibility(
+                for: .needsManualDownload(size: size),
+                decodeFailedURL: nil,
+                attachment: attachment(size: size),
+                downloadSizedFormat: "Download %@",
+                downloadSizeLess: "Download"
+            )
+            #expect(projection.label == expected, "announcement for \(size) bytes")
+            #expect(projection.primaryAction == .download)
+            #expect(projection.isButton)
+            #expect(projection.identifierSuffix == "download")
+        }
+    }
+
+    @Test("a verified image whose decode failed is announced as unavailable with no button action")
+    func accessibilityDecodeFailureAnnouncesUnavailableWithoutAction() {
+        let url = URL(fileURLWithPath: "/tmp/undecodable.png")
+        let projection = InlineImageAttachmentModel.accessibility(
+            for: .loaded(url),
+            decodeFailedURL: url,
+            attachment: attachment()
+        )
+        #expect(projection.label == L10n.conversationImageUnavailable.string)
+        #expect(projection.primaryAction == nil)
+        #expect(!projection.isButton, "an unavailable image must not advertise an activate action")
+        #expect(projection.identifierSuffix == "unavailable")
+        #expect(projection.value.isEmpty)
+    }
+
+    @Test("a healthy loaded image stays a named, openable button")
+    func accessibilityHealthyLoadedImageRemainsOpenable() {
+        let url = URL(fileURLWithPath: "/tmp/healthy.png")
+        let projection = InlineImageAttachmentModel.accessibility(
+            for: .loaded(url),
+            decodeFailedURL: nil,
+            attachment: attachment()
+        )
+        #expect(projection.label == "image.png")
+        #expect(projection.primaryAction == .open)
+        #expect(projection.isButton)
+        #expect(projection.identifierSuffix == "loaded")
+        #expect(projection.value.isEmpty)
+    }
+
+    @Test("a stale decode failure for another URL does not hide the current loaded image")
+    func accessibilityDecodeFailureIsScopedToTheCurrentURL() {
+        let failed = URL(fileURLWithPath: "/tmp/old.png")
+        let current = URL(fileURLWithPath: "/tmp/current.png")
+        let projection = InlineImageAttachmentModel.accessibility(
+            for: .loaded(current),
+            decodeFailedURL: failed,
+            attachment: attachment()
+        )
+        #expect(projection.label == "image.png")
+        #expect(projection.primaryAction == .open)
+        #expect(projection.isButton)
+        #expect(projection.identifierSuffix == "loaded")
+    }
+
+    @Test("downloading projection reports progress and offers cancel")
+    func accessibilityDownloadingReportsProgressAndCancel() {
+        let projection = InlineImageAttachmentModel.accessibility(
+            for: .downloading(progress: 0.4),
+            decodeFailedURL: nil,
+            attachment: attachment()
+        )
+        #expect(projection.label == L10n.conversationImageLoading.string)
+        #expect(projection.value == "40%")
+        #expect(projection.primaryAction == .cancel)
+        #expect(projection.isButton)
+        #expect(projection.identifierSuffix == "loading")
+    }
+
+    @Test("retry and unavailable states project actionable versus inert accessibility")
+    func accessibilityRetryAndUnavailable() {
+        let retry = InlineImageAttachmentModel.accessibility(
+            for: .failed,
+            decodeFailedURL: nil,
+            attachment: attachment()
+        )
+        #expect(retry.label == L10n.conversationImageRetry.string)
+        #expect(retry.primaryAction == .retry)
+        #expect(retry.isButton)
+        #expect(retry.identifierSuffix == "retry")
+
+        let unavailable = InlineImageAttachmentModel.accessibility(
+            for: .unavailable,
+            decodeFailedURL: nil,
+            attachment: attachment()
+        )
+        #expect(unavailable.label == L10n.conversationImageUnavailable.string)
+        #expect(unavailable.primaryAction == nil)
+        #expect(!unavailable.isButton)
+        #expect(unavailable.identifierSuffix == "unavailable")
+    }
+
+    @Test("the effective presentation marks a failed decode for the current URL only")
+    func presentationFoldsDecodeFailureIntoCurrentURL() {
+        let failed = URL(fileURLWithPath: "/tmp/undecodable.png")
+        let healthy = URL(fileURLWithPath: "/tmp/healthy.png")
+        #expect(
+            InlineImageAttachmentModel.presentation(for: .loaded(failed), decodeFailedURL: failed)
+                == .decodeFailed
+        )
+        #expect(
+            InlineImageAttachmentModel.presentation(for: .loaded(healthy), decodeFailedURL: failed)
+                == .image(healthy)
+        )
+        #expect(
+            InlineImageAttachmentModel.presentation(for: .loaded(healthy), decodeFailedURL: nil)
+                == .image(healthy)
+        )
+        #expect(
+            InlineImageAttachmentModel.presentation(
+                for: .needsManualDownload(size: 0),
+                decodeFailedURL: failed
+            ) == .manualDownload(size: 0)
+        )
+        #expect(InlineImageAttachmentModel.presentation(for: .failed) == .retry)
+        #expect(InlineImageAttachmentModel.presentation(for: .unavailable) == .unavailable)
+        #expect(
+            InlineImageAttachmentModel.presentation(for: .downloading(progress: 0.25))
+                == .downloading(progress: 0.25)
+        )
     }
 }

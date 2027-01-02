@@ -149,6 +149,51 @@ enum InlineImageState: Equatable, Sendable {
     case unavailable
 }
 
+/// What VoiceOver's default activate action does for the rendered inline image.
+enum InlineImagePrimaryAction: Equatable, Sendable {
+    case open
+    case cancel
+    case download
+    case retry
+}
+
+/// The effective visible state of one inline image after the frame's local
+/// decode result is folded into the Core transfer state.
+///
+/// Content and accessibility both derive from this one value, so VoiceOver
+/// never describes a different state than the frame actually shows.
+enum InlineImagePresentation: Equatable, Sendable {
+    /// A decoded (or cache-ready) image is on screen; tapping opens the viewer.
+    case image(URL)
+    /// Bytes are being fetched or decoded.
+    case downloading(progress: Double)
+    /// The verified bytes are available on demand; `size == 0` means the Host
+    /// did not report a byte count, not an empty file.
+    case manualDownload(size: UInt64)
+    /// A started transfer failed; tapping retries.
+    case retry
+    /// Verified bytes that the raster pipeline could not decode. Announced
+    /// exactly like `.unavailable` and with no activation action; it stays a
+    /// distinct effective case only because the failure is shown inside the
+    /// loaded frame's layered fill, whose pixels the existing golden pins.
+    case decodeFailed
+    /// The attachment cannot be shown: gone from the source, or the verified
+    /// bytes are unavailable before any decode.
+    case unavailable
+}
+
+/// VoiceOver projection of one inline image. The view derives its traits,
+/// label, value, activation action and identifier suffix from this one value.
+struct InlineImageAccessibility: Equatable, Sendable {
+    let label: String
+    let value: String
+    /// The activation VoiceOver offers; `nil` means the element is not a button.
+    let primaryAction: InlineImagePrimaryAction?
+    let identifierSuffix: String
+
+    var isButton: Bool { primaryAction != nil }
+}
+
 enum InlineImageAttachmentModel {
     static let maxWidth: CGFloat = 300
     static let minHeight: CGFloat = 120
@@ -246,6 +291,89 @@ enum InlineImageAttachmentModel {
     ) -> String {
         guard size > 0 else { return sizeLess }
         return String(format: sizedFormat, byteCount(size))
+    }
+
+    /// Folds the frame's local decode result into the Core transfer state.
+    ///
+    /// `decodeFailedURL` is keyed by URL, matching the view's `decodedURL`, so
+    /// a failure recorded for a previous URL never marks the image a reused
+    /// frame currently shows as unavailable.
+    static func presentation(
+        for state: InlineImageState,
+        decodeFailedURL: URL? = nil
+    ) -> InlineImagePresentation {
+        switch state {
+        case .loaded(let url):
+            return decodeFailedURL == url ? .decodeFailed : .image(url)
+        case .downloading(let progress):
+            return .downloading(progress: progress)
+        case .needsManualDownload(let size):
+            return .manualDownload(size: size)
+        case .failed:
+            return .retry
+        case .unavailable:
+            return .unavailable
+        }
+    }
+
+    /// VoiceOver projection for one inline image. Label, traits, activation
+    /// action and identifier suffix all come from the same effective
+    /// presentation the frame renders: an unknown-size download uses the
+    /// size-less verb, and an undecodable or missing image is announced as
+    /// unavailable with no button action.
+    static func accessibility(
+        for state: InlineImageState,
+        decodeFailedURL: URL? = nil,
+        attachment: InlineImageAttachment,
+        downloadSizedFormat: String = L10n.conversationImageDownload.string,
+        downloadSizeLess: String = L10n.conversationAttachmentDownload.string,
+        imageFallback: String = L10n.conversationImage.string,
+        loading: String = L10n.conversationImageLoading.string,
+        retry: String = L10n.conversationImageRetry.string,
+        unavailable: String = L10n.conversationImageUnavailable.string
+    ) -> InlineImageAccessibility {
+        let presentation = presentation(for: state, decodeFailedURL: decodeFailedURL)
+        let label: String
+        let primaryAction: InlineImagePrimaryAction?
+        let suffix: String
+        switch presentation {
+        case .image:
+            label = attachment.name.isEmpty ? imageFallback : attachment.name
+            primaryAction = .open
+            suffix = "loaded"
+        case .downloading:
+            label = loading
+            primaryAction = .cancel
+            suffix = "loading"
+        case .manualDownload(let size):
+            label = downloadCapsuleTitle(
+                size: size,
+                sizedFormat: downloadSizedFormat,
+                sizeLess: downloadSizeLess
+            )
+            primaryAction = .download
+            suffix = "download"
+        case .retry:
+            label = retry
+            primaryAction = .retry
+            suffix = "retry"
+        case .decodeFailed, .unavailable:
+            label = unavailable
+            primaryAction = nil
+            suffix = "unavailable"
+        }
+        let value: String
+        if case .downloading(let progress) = presentation, progress > 0 {
+            value = "\(Int((progress * 100).rounded()))%"
+        } else {
+            value = ""
+        }
+        return InlineImageAccessibility(
+            label: label,
+            value: value,
+            primaryAction: primaryAction,
+            identifierSuffix: suffix
+        )
     }
 
     private static func hydratedURL(

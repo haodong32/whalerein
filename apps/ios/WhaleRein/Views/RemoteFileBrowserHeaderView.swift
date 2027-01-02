@@ -23,13 +23,15 @@ struct RemoteFileBrowserHeaderView: View {
     @Binding var selectedPaths: Set<String>
     @Binding var showsManualPath: Bool
     @Binding var manualPathDraft: String
-    @Binding var showsNewFolder: Bool
-    @Binding var newFolderDraft: String
+    let folderCreation: RemoteFolderCreationModel
     var focusedField: FocusState<RemoteBrowserFocusField?>.Binding
     let onSelectAnchor: (RemoteBrowserAnchor) -> Void
     let onNavigatePath: (String) -> Void
     let onSubmitManualPath: (String) -> Void
-    let onCreateFolder: ((String) -> Void)?
+    /// Reportable create action: nil on success, localized failure copy when
+    /// Core or the Host refused the folder. Awaited by the row so it only
+    /// closes and clears the draft after a confirmed success.
+    let onCreateFolder: ((String) async -> String?)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -130,25 +132,50 @@ struct RemoteFileBrowserHeaderView: View {
                 }
             }
 
-            if showsNewFolder, let onCreateFolder {
-                HStack(spacing: 8) {
-                    TextField(
-                        L10nKey.remoteBrowserNewFolderPlaceholder.key,
-                        text: $newFolderDraft
-                    )
-                        .focused(focusedField, equals: .newFolder)
-                        .submitLabel(.done)
-                        .onSubmit { submitNewFolder(onCreateFolder) }
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .font(.subheadline)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    Button(L10nKey.remoteBrowserCreate.key) {
-                        submitNewFolder(onCreateFolder)
+            if folderCreation.isShowingRow, let onCreateFolder {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        TextField(
+                            L10nKey.remoteBrowserNewFolderPlaceholder.key,
+                            text: Binding(
+                                get: { folderCreation.draft },
+                                set: { folderCreation.updateDraft($0) }
+                            )
+                        )
+                            .focused(focusedField, equals: .newFolder)
+                            .submitLabel(.done)
+                            .onSubmit { Task { await submitNewFolder(onCreateFolder) } }
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.subheadline)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .disabled(folderCreation.isCreating)
+                            .accessibilityIdentifier("remoteBrowser.newFolderField")
+                        Button(L10nKey.remoteBrowserCreate.key) {
+                            Task { await submitNewFolder(onCreateFolder) }
+                        }
+                        .glassButtonStyle(prominent: true, controlSize: .small)
+                        .disabled(!folderCreation.canSubmit)
+                        .accessibilityIdentifier("remoteBrowser.create")
+                        if folderCreation.isCreating {
+                            ProgressView()
+                                .controlSize(.small)
+                                .accessibilityIdentifier("remoteBrowser.newFolderProgress")
+                        }
                     }
-                    .glassButtonStyle(prominent: true, controlSize: .small)
+                    if let errorMessage = folderCreation.errorMessage {
+                        Label {
+                            Text(verbatim: errorMessage)
+                        } icon: {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                        }
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("remoteBrowser.newFolderError")
+                    }
                 }
             }
 
@@ -160,9 +187,9 @@ struct RemoteFileBrowserHeaderView: View {
                 showHiddenFiles: $showHiddenFiles,
                 showsManualPath: $showsManualPath,
                 manualPathDraft: $manualPathDraft,
-                showsNewFolder: $showsNewFolder,
+                folderCreation: folderCreation,
+                canCreateFolder: onCreateFolder != nil,
                 onNavigatePath: onNavigatePath,
-                onCreateFolder: onCreateFolder,
                 onDismissKeyboard: { focusedField.wrappedValue = nil }
             )
 
@@ -183,13 +210,10 @@ struct RemoteFileBrowserHeaderView: View {
         showsManualPath = false
     }
 
-    private func submitNewFolder(_ onCreateFolder: (String) -> Void) {
-        let trimmed = newFolderDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+    private func submitNewFolder(_ onCreateFolder: @escaping (String) async -> String?) async {
+        guard folderCreation.canSubmit else { return }
         focusedField.wrappedValue = nil
-        onCreateFolder(trimmed)
-        newFolderDraft = ""
-        showsNewFolder = false
+        await folderCreation.submit(create: onCreateFolder)
     }
 
     private var selectedStrip: some View {

@@ -422,12 +422,18 @@ extension AppStateBridge {
                 draftSaveTask?.cancel()
                 draftSaveTask = nil
                 draftText = ""
-                let existing = (try? readDraft(hostId: hostId, sessionId: sessionId)) ?? nil
-                if existing?.isEmpty ?? true {
-                    await dispatchBestEffort(
-                        .saveDraft(session: SessionRef(hostId: hostId, sessionId: sessionId), text: text)
-                    )
-                }
+                // The composer route moved past the conversation snapshot this
+                // send was captured from, so the send is rejected `not_open`
+                // before dispatch. Persist the captured text for the old route
+                // unconditionally instead of consulting `readDraft`: an older
+                // persisted draft may already exist, and skipping the save
+                // would drop the newer text and leave that older draft behind.
+                // Core's revisioned `SaveDraft` is latest-wins for a
+                // non-current session and preserves its attachment metadata,
+                // so saving plain text here cannot erase existing chips.
+                await dispatchBestEffort(
+                    .saveDraft(session: SessionRef(hostId: hostId, sessionId: sessionId), text: text)
+                )
             }
             guard shouldSurfaceActionError(hostId: hostId, sessionId: sessionId, target: nil) else {
                 return

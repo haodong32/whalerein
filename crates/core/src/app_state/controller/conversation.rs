@@ -57,6 +57,15 @@ pub(super) fn command_handle_failure(handle: &CommandHandle) -> Option<AppError>
     crate::app_state::stores::conversation::command_handle_failure(handle)
 }
 
+/// Whether a failed queue mutation may still have been applied by the Host.
+///
+/// `UnknownResult` (an `Uncertain`/`Idle`/`Submitted` receipt) and `Timeout`
+/// prove neither acceptance nor refusal; every other error is a definite
+/// refusal that is newer information than the optimistic projection.
+fn queue_mutation_outcome_is_ambiguous(error: &AppError) -> bool {
+    matches!(error.code, ErrorCode::UnknownResult | ErrorCode::Timeout)
+}
+
 impl AppController {
     pub(super) async fn load_draft(&self, session: &SessionRef) -> AppResult<()> {
         let generation = self.result_generation_for(session);
@@ -71,6 +80,11 @@ impl AppController {
             if generation
                 .is_some_and(|generation| state.conversation.is_current(generation, session))
             {
+                // Restoring a persisted draft (which also closes any popup) is
+                // a newer composer intent than an in-flight `@` probe.
+                self.shared
+                    .composer_input_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 state.conversation.apply_draft_document(document);
             }
         });
@@ -82,18 +96,62 @@ impl AppController {
             return Err(AppError::new(ErrorCode::InvalidInput));
         }
         let generation = self.result_generation_for(session);
-        self.shared.update(|state| {
-            if generation
-                .is_some_and(|generation| state.conversation.is_current(generation, session))
-            {
+        // Snapshot the desired document and record its revision under the same
+        // state lock as the in-memory draft projection. Persistence must not
+        // depend on `session` still being the open target afterwards: a
+        // `SaveDraft` that lands after a switch or close is still that session's
+        // newest text (iOS flushes fire-and-forget on switch and recovers a
+        // failed send on the old route).
+        let (revision, target) = self.shared.mutate_mut(|state| {
+            let current = generation
+                .is_some_and(|generation| state.conversation.is_current(generation, session));
+            if current {
                 state.conversation.set_draft(Some(text.to_owned()));
+                let target = DraftPersistTarget::Document(state.conversation.draft_document());
+                let revision = self
+                    .shared
+                    .record_draft_change_locked(session, target.clone());
+                return (revision, target);
             }
+            let target = match self.shared.latest_draft_write(session) {
+                // The newest recorded intent already carries this session's
+                // attachment metadata (staged or saved while it was open):
+                // replace only the text. Building on that intent avoids reading
+                // a disk row that an older in-flight write has not refreshed.
+                Some((_, DraftPersistTarget::Document(document))) => {
+                    DraftPersistTarget::Document(crate::app_state::backend::DraftDocument {
+                        text: text.to_owned(),
+                        ..document
+                    })
+                }
+                // The whole draft was explicitly cleared or moved into a send:
+                // its attachments were cleared with it, so new text must not
+                // resurrect them from a stale persisted row.
+                Some((_, DraftPersistTarget::Clear)) => {
+                    DraftPersistTarget::Document(crate::app_state::backend::DraftDocument {
+                        text: text.to_owned(),
+                        ..Default::default()
+                    })
+                }
+                // No intent recorded yet in this controller (for example a
+                // failed send recovering an old route from a previous process),
+                // or the newest intent is a post-close clear that preserved
+                // attachments: the writer reads the persisted document so its
+                // attachment metadata survives.
+                _ => DraftPersistTarget::TextPreservingAttachments(text.to_owned()),
+            };
+            let revision = self
+                .shared
+                .record_draft_change_locked(session, target.clone());
+            (revision, target)
         });
         // The document carries the draft text plus the attachment metadata, so
         // one write keeps the persisted composer consistent. The write carries
         // a monotone revision and repairs itself if a newer revision lands
         // while it is in flight (see `persist_draft_target`).
-        self.persist_draft_document(session).await;
+        let _ = self
+            .persist_draft_target(session, revision, target, false)
+            .await;
         Ok(())
     }
 
@@ -113,6 +171,11 @@ impl AppController {
             if generation
                 .is_some_and(|generation| state.conversation.is_current(generation, session))
             {
+                // Clearing the draft is a newer composer intent than any
+                // in-flight completion probe.
+                self.shared
+                    .composer_input_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 state.conversation.clear_draft();
                 let document = state.conversation.draft_document();
                 if document.local_uploads.is_empty() && document.remote_refs.is_empty() {
@@ -186,6 +249,28 @@ impl AppController {
                     .await
             }
             DraftPersistTarget::Clear => self.shared.backend.clear_draft(&session.key()).await,
+            DraftPersistTarget::TextPreservingAttachments(text) => {
+                // A non-current save whose base document is only on disk: keep
+                // whatever attachment metadata is persisted and replace just
+                // the text. An empty result clears the draft rows entirely.
+                let existing = self
+                    .shared
+                    .backend
+                    .load_draft_document(&session.key())
+                    .await
+                    .ok()
+                    .flatten();
+                let mut document = existing.unwrap_or_default();
+                document.text = text.clone();
+                if document.is_empty() {
+                    self.shared.backend.clear_draft(&session.key()).await
+                } else {
+                    self.shared
+                        .backend
+                        .save_draft_document(&session.key(), &document)
+                        .await
+                }
+            }
             DraftPersistTarget::ClearTextPreservingAttachments => {
                 let existing = self
                     .shared
@@ -383,17 +468,10 @@ impl AppController {
                 initial_status,
                 seed_at_items.clone(),
             );
-            Some((
-                input_seq,
-                presentation,
-                catalog,
-                workspace_root,
-                seed_at_items,
-            ))
+            Some((input_seq, presentation, workspace_root, seed_at_items))
         });
         self.shared.publish(snapshots, Vec::new());
-        let Some((input_seq, presentation, catalog, workspace_root, seed_at_items)) = applied
-        else {
+        let Some((input_seq, presentation, workspace_root, seed_at_items)) = applied else {
             return Err(AppError::new(ErrorCode::NotOpen));
         };
         if !is_at_trigger {
@@ -440,15 +518,22 @@ impl AppController {
                 {
                     return;
                 }
-                still_current = true;
-                conv.update_composer(
-                    text.clone(),
-                    cursor_utf16,
-                    &catalog,
+                // The capability answer only refreshes status/browse support
+                // for the exact `@` popup this keystroke opened. Commit/dismiss/
+                // clear advance the input fence above; the draft/popup match in
+                // the store is a second guard so a late answer can never rewrite
+                // newer text or reopen a popup the user already dismissed.
+                if !conv.refresh_completion_probe(
+                    &text,
+                    AppCompletionTrigger::At,
+                    &detected.query,
                     can_browse,
-                    status,
                     seed_at_items.clone(),
-                );
+                    status,
+                ) {
+                    return;
+                }
+                still_current = true;
             });
         if !applied_caps || !still_current || !searching {
             return Ok(());
@@ -501,6 +586,10 @@ impl AppController {
                 {
                     return;
                 }
+                if !conv.completion_probe_matches(&text, AppCompletionTrigger::At, &detected.query)
+                {
+                    return;
+                }
                 conv.apply_completion_items(
                     AppCompletionTrigger::At,
                     &detected.query,
@@ -516,11 +605,20 @@ impl AppController {
         let (session, generation) = self.session_scope()?;
         let host_name = self.host_display_name(&session.host_id);
         let (commit, snapshots) = self.shared.mutate(|state| {
-            state
-                .conversation
-                .is_current(generation, &session)
-                .then(|| state.conversation.commit_completion(item_id, &host_name))
-                .flatten()
+            if !state.conversation.is_current(generation, &session) {
+                return None;
+            }
+            let commit = state.conversation.commit_completion(item_id, &host_name);
+            if commit.is_some() {
+                // Selecting a completion row is a newer composer intent than
+                // any in-flight `@` capability/search probe: advance the input
+                // fence so a late answer cannot rewrite the committed mention
+                // or reopen the popup.
+                self.shared
+                    .composer_input_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            commit
         });
         self.shared.publish(snapshots, Vec::new());
         let Some(commit) = commit else {
@@ -742,6 +840,10 @@ impl AppController {
         let (Some(token), Some(request)) = (token, request) else {
             return Ok(());
         };
+        // Start the Agent catalog read alongside the page RPC, but never let it
+        // gate the page: rows commit as soon as the page returns and the fresh
+        // catalog reconciles them under the load-more fence.
+        let catalog = start_session_agents(&self.shared, host_id).await;
         match self.shared.backend.load_session_page(&request).await {
             Ok(list) => {
                 let seen_marks = self
@@ -750,23 +852,10 @@ impl AppController {
                     .session_seen_marks(host_id)
                     .await
                     .unwrap_or_default();
-                let agents = crate::app_state::stores::session_list::agent_summaries(
-                    &self
-                        .shared
-                        .backend
-                        .load_session_agents(host_id)
-                        .await
-                        .unwrap_or_default(),
-                );
                 self.shared.commit(&scope, |state| {
-                    state.session_list.apply_page(
-                        token,
-                        host_id,
-                        &list,
-                        &seen_marks,
-                        &agents,
-                        true,
-                    );
+                    state
+                        .session_list
+                        .apply_page(token, host_id, &list, &seen_marks, &[], true);
                     if state.session_list.page_is_current(host_id, token, true) {
                         // A load-more page is as authoritative as page one for
                         // every Host summary it carries: resolve the accepted
@@ -779,9 +868,13 @@ impl AppController {
                         }
                     }
                 });
+                reconcile_session_agents(&self.shared, &scope, host_id, token, true, catalog).await;
                 Ok(())
             }
             Err(error) => {
+                // The page failed, so the catalog reply is not consumed here;
+                // a transparent page-one reload below starts its own read.
+                catalog.abort();
                 if error.code() == "snapshot_required" {
                     // The Host changed the inventory or filter scope between
                     // pages. Reload page 1 transparently instead of showing a
@@ -881,7 +974,6 @@ impl AppController {
                     .session_list
                     .mark_seen(&session.host_id, &session.session_id, seen_at);
             });
-            let _ = self.shared.backend.mark_session_seen(&key, seen_at).await;
         }
         self.shared
             .update_conversation_quiet(generation, session, |conv| {
@@ -1043,24 +1135,26 @@ impl AppController {
             session_id: session.session_id.clone(),
             title,
         };
-        if self
-            .shared
-            .backend
-            .set_last_session(last_session.clone())
-            .await
-            .is_ok()
-        {
-            self.shared.update(|state| {
-                if state.conversation.is_current(generation, session) {
-                    state.shell.set_last_session(Some(last_session.clone()));
-                }
-            });
+        // Reflect the opened session in shell state immediately so offline or
+        // slow-network opens never lag behind, then start network observation
+        // before awaiting local SQLite/fsync persistence.
+        self.shared.update(|state| {
+            if state.conversation.is_current(generation, session) {
+                state.shell.set_last_session(Some(last_session.clone()));
+            }
+        });
+        let obs_result = self.start_observation(generation, session).await;
+        if seen_at > 0 {
+            let _ = self.shared.backend.mark_session_seen(&key, seen_at).await;
         }
-        // Always observe conversations through the bounded paged-history path.
-        // Watch establishes the live cursor; history loads a lightweight first
-        // page (30 messages) via one budgeted channel and always settles to
-        // HistorySnapshot or HistoryUnavailable.
-        self.start_observation(generation, session).await
+        let still_current = {
+            let state = self.shared.state.lock().expect("app state");
+            state.conversation.is_current(generation, session)
+        };
+        if still_current {
+            let _ = self.shared.backend.set_last_session(last_session).await;
+        }
+        obs_result
     }
 
     pub(super) async fn reconnect_conversation(&self) -> AppResult<()> {
@@ -1663,6 +1757,12 @@ impl AppController {
                     // and must never clear a draft the user is still editing.
                     state.conversation.clear_draft();
                     state.conversation.clear_draft_attachments();
+                    // Sending clears the draft and closes any completion
+                    // popup: advance the input fence so a capability/search
+                    // answer started for the sent text cannot reopen it.
+                    shared
+                        .composer_input_seq
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     // The draft rows are being cleared for sending; record the
                     // clear as the newest draft intent under the same state
                     // lock so an older in-flight SaveDraft cannot resurrect
@@ -2188,6 +2288,30 @@ impl AppController {
                     let (outbox_save, outbox_delete) = if drop_from_outbox {
                         let removed = state.outbox.remove(&client_id).is_some();
                         (None, removed)
+                    } else if in_flight
+                        && matches!(error.code, ErrorCode::UnknownResult | ErrorCode::Timeout)
+                    {
+                        // The conversation is still open on this send and the
+                        // live store already projects its nonterminal failure
+                        // as `Uncertain` (`fail_send`). Persist that same
+                        // uncertainty like the receipt `Uncertain` branch does
+                        // instead of a terminal `Failed` row, so reopen and
+                        // restart preserve the uncertain outcome. Any already
+                        // armed pre-timeout stop stays on the entry for a late
+                        // accepted proof to claim once.
+                        //
+                        // A send that timed out only after its conversation
+                        // was closed or switched away keeps the existing
+                        // retryable `Failed` contract: the shell presents a
+                        // retryable message/photo bubble for that case, so
+                        // changing it to `Uncertain` would alter unrelated
+                        // recovery UX.
+                        (
+                            state
+                                .outbox
+                                .mark_uncertain(&client_id, None, Some(error.clone())),
+                            false,
+                        )
                     } else {
                         (state.outbox.mark_failed(&client_id, error.clone()), false)
                     };
@@ -2392,20 +2516,22 @@ impl AppController {
         session: &SessionRef,
         generation: u64,
     ) -> AppResult<()> {
-        let (dispatch_now, armed_outbox) = self.shared.mutate_mut(|state| {
+        let (dispatch_now, outbox_saves) = self.shared.mutate_mut(|state| {
             if !state.conversation.is_current(generation, session) {
-                return (false, None);
+                return (false, Vec::new());
             }
             let dispatch_now = state.conversation.request_interrupt();
-            let armed = if dispatch_now {
-                state.outbox.mark_stop_dispatched_for_session(session);
-                None
+            let saves = if dispatch_now {
+                // A direct stop consumes every deferred arming for this
+                // session (including an already-armed pre-timeout stop on an
+                // uncertain send); persist that so a restart cannot replay it.
+                state.outbox.mark_stop_dispatched_for_session(session)
             } else {
-                state.outbox.arm_interrupt(session)
+                state.outbox.arm_interrupt(session).into_iter().collect()
             };
-            (dispatch_now, armed)
+            (dispatch_now, saves)
         });
-        if let Some(entry) = armed_outbox {
+        for entry in outbox_saves {
             let _ = self.shared.backend.save_outbox_entry(&entry).await;
         }
         if !dispatch_now {
@@ -2554,15 +2680,26 @@ impl AppController {
 
     pub(super) async fn refresh_queue(&self) -> AppResult<()> {
         let (session, generation) = self.session_scope()?;
+        self.refresh_queue_for(generation, &session).await
+    }
+
+    /// Refresh one exact conversation target's queue.
+    ///
+    /// Explicit refreshes use the current open target; the reconcile read
+    /// after an ambiguous queue mutation passes the target captured before its
+    /// RPC. The generation check and `queue_fence` token make a late answer a
+    /// no-op instead of overwriting a closed, switched or reopened
+    /// conversation's newer state.
+    async fn refresh_queue_for(&self, generation: u64, session: &SessionRef) -> AppResult<()> {
         // Fence overlapping refreshes so a slower older response cannot apply
         // on top of a newer queue state.
-        let Some(token) = self.shared.begin_queue(generation, &session) else {
+        let Some(token) = self.shared.begin_queue(generation, session) else {
             return Ok(());
         };
         match self.shared.backend.load_queue(&session.key()).await {
             Ok(queue) => {
                 self.shared
-                    .update_conversation(generation, &session, |conv| {
+                    .update_conversation(generation, session, |conv| {
                         conv.apply_queue(token, &queue);
                     });
                 Ok(())
@@ -2570,11 +2707,26 @@ impl AppController {
             Err(error) => {
                 let error = AppError::from(error);
                 self.shared
-                    .update_conversation(generation, &session, |conv| {
+                    .update_conversation(generation, session, |conv| {
                         conv.fail_queue(token, error.clone());
                     });
                 Err(error)
             }
+        }
+    }
+
+    /// Reconcile the queue with Host truth after a mutation whose outcome is
+    /// ambiguous, only while the same conversation generation is still open.
+    ///
+    /// One bounded `load_queue` read; best effort, so a failed or superseded
+    /// read never replaces the mutation's own uncertain error.
+    async fn reconcile_queue_after_mutation(&self, generation: u64, session: &SessionRef) {
+        let still_open = {
+            let state = self.shared.state.lock().expect("app state");
+            state.conversation.is_current(generation, session)
+        };
+        if still_open {
+            let _ = self.refresh_queue_for(generation, session).await;
         }
     }
 
@@ -2616,28 +2768,32 @@ impl AppController {
             Ok(handle) => {
                 let failure = command_handle_failure(&handle);
                 self.apply_command_for(generation, &session, &handle, command_token);
-                if let Some(error) = failure {
-                    // A refused mutation is newer information than the local
-                    // projection, so restore the row the shell stopped showing.
-                    self.shared
-                        .update_conversation(generation, &session, |conv| {
-                            conv.rollback_queue_mutation(rollback);
-                            conv.fail_auxiliary_command(command_token, &error);
-                        });
-                    return Err(error);
-                }
-                let still_open = {
-                    let state = self.shared.state.lock().expect("app state");
-                    state.conversation.is_current(generation, &session)
-                };
-                if still_open {
+                let Some(error) = failure else {
                     // The accepted mutation is authoritative. Confirming it is
                     // a follow-up read: when that read fails, the mutation did
                     // not, and reporting the read error would resurface the
                     // already-applied change as a failure the user retries.
-                    let _ = self.refresh_queue().await;
+                    self.reconcile_queue_after_mutation(generation, &session)
+                        .await;
+                    return Ok(());
+                };
+                // A refused mutation is newer information than the local
+                // projection, so restore the row the shell stopped showing.
+                self.shared
+                    .update_conversation(generation, &session, |conv| {
+                        conv.rollback_queue_mutation(rollback);
+                        conv.fail_auxiliary_command(command_token, &error);
+                    });
+                if queue_mutation_outcome_is_ambiguous(&error) {
+                    // An `Uncertain`/`Idle`/`Submitted` receipt does not prove
+                    // the Host refused the change: it may have applied it while
+                    // the result was lost. Keep the uncertain banner, then read
+                    // the authoritative queue so the strip converges to Host
+                    // truth instead of asserting the pre-mutation state.
+                    self.reconcile_queue_after_mutation(generation, &session)
+                        .await;
                 }
-                Ok(())
+                Err(error)
             }
             Err(error) => {
                 let error = AppError::from(error);
@@ -2649,6 +2805,14 @@ impl AppController {
                         conv.rollback_queue_mutation(rollback);
                         conv.fail_auxiliary_command(command_token, &error);
                     });
+                if queue_mutation_outcome_is_ambiguous(&error) {
+                    // A timeout/unknown RPC may have been applied by the Host.
+                    // Reconcile with one bounded read before returning the
+                    // uncertain outcome; a failed follow-up read never replaces
+                    // the mutation's own error.
+                    self.reconcile_queue_after_mutation(generation, &session)
+                        .await;
+                }
                 Err(error)
             }
         }
@@ -2975,6 +3139,47 @@ pub(super) fn schedule_session_list_reconcile(shared: Arc<Shared>, host_id: Stri
     guard.task = Some(task);
 }
 
+/// Start one Host Agent-catalog read for a session-list page and let it reach
+/// its first await before the page RPC is awaited, so the two Host round trips
+/// overlap instead of running back to back.
+async fn start_session_agents(
+    shared: &Arc<Shared>,
+    host_id: &str,
+) -> tokio::task::JoinHandle<crate::api::CoreResult<Vec<crate::api::SourceInstance>>> {
+    let backend = Arc::clone(&shared.backend);
+    let host = host_id.to_owned();
+    let task = tokio::spawn(async move { backend.load_session_agents(&host).await });
+    tokio::task::yield_now().await;
+    task
+}
+
+/// Apply a completed Agent-catalog read to the page it was started for.
+///
+/// The store fences the update to that exact page token, so a superseded load,
+/// filter change or Host switch ignores the late reply. A failed or aborted
+/// read (or an empty answer) keeps the previously projected catalog.
+async fn reconcile_session_agents(
+    shared: &Arc<Shared>,
+    scope: &ScopeToken,
+    host_id: &str,
+    page_token: OpToken,
+    append: bool,
+    catalog: tokio::task::JoinHandle<crate::api::CoreResult<Vec<crate::api::SourceInstance>>>,
+) {
+    let Ok(Ok(raw)) = catalog.await else {
+        return;
+    };
+    let agents = crate::app_state::stores::session_list::agent_summaries(&raw);
+    if agents.is_empty() {
+        return;
+    }
+    shared.commit(scope, |state| {
+        state
+            .session_list
+            .apply_agents_after_page(host_id, page_token, append, &agents);
+    });
+}
+
 async fn finish_load_sessions_shared(
     shared: &Arc<Shared>,
     scope: ScopeToken,
@@ -3023,14 +3228,11 @@ async fn finish_load_sessions_shared(
                 .apply_cached(page_token, host_id, &cached, &seen_marks, &[]);
         });
     }
-    let (page, agents) = tokio::join!(
-        shared.backend.load_session_page(&request),
-        shared.backend.load_session_agents(host_id)
-    );
-    let agents_result = agents
-        .ok()
-        .map(|raw| crate::app_state::stores::session_list::agent_summaries(&raw));
-    let agents = agents_result.as_deref().unwrap_or(&[]);
+    // The Agent catalog starts with the page RPC so both round trips overlap,
+    // but the page commits as soon as it returns: rows never wait on the
+    // unrelated catalog read. The catalog then reconciles under the load fence.
+    let catalog = start_session_agents(shared, host_id).await;
+    let page = shared.backend.load_session_page(&request).await;
     match page {
         Ok(list) => {
             let mut seen_marks = seen_marks;
@@ -3053,14 +3255,9 @@ async fn finish_load_sessions_shared(
                         );
                     }
                 }
-                state.session_list.apply_page(
-                    page_token,
-                    host_id,
-                    &list,
-                    &seen_marks,
-                    agents,
-                    false,
-                );
+                state
+                    .session_list
+                    .apply_page(page_token, host_id, &list, &seen_marks, &[], false);
                 if state
                     .session_list
                     .page_is_current(host_id, page_token, false)
@@ -3079,9 +3276,20 @@ async fn finish_load_sessions_shared(
                     }
                 }
             });
+            reconcile_session_agents(shared, &scope, host_id, page_token, false, catalog).await;
             Ok(())
         }
         Err(error) => {
+            // A failed page still reports the freshly projected Agent catalog
+            // (for example to distinguish "no enabled Agents" from a transport
+            // failure), so settle the read that was started with it. A failed
+            // catalog read keeps the previously projected summaries.
+            let agents_result = catalog
+                .await
+                .ok()
+                .and_then(|result| result.ok())
+                .map(|raw| crate::app_state::stores::session_list::agent_summaries(&raw));
+            let agents = agents_result.as_deref().unwrap_or(&[]);
             let error = AppError::from(error);
             let no_enabled_agents = error.code == crate::app_state::ErrorCode::InstanceUnavailable
                 && request.instance_id.is_none()

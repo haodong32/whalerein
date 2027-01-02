@@ -447,6 +447,82 @@ pub(crate) fn read_fd_bounded_interruptible(
     }
 }
 
+/// Read stdin to EOF, a byte bound, or an interrupt while awaiting a signal
+/// future that may be delivered asynchronously (the real process signal or a
+/// caller-supplied future).
+///
+/// The blocking read runs on the blocking pool under the same temporary
+/// synchronous handler used by prompts. Selecting the caller's signal future
+/// sets a shared cancel flag, so the poll loop returns within one bounded
+/// slice and restores the previous signal handlers before this returns.
+#[cfg(unix)]
+pub(crate) async fn read_stdin_bounded_interruptible<S>(
+    max_bytes: u64,
+    mut signal: std::pin::Pin<&mut S>,
+) -> Result<Vec<u8>, StdinReadError>
+where
+    S: std::future::Future<Output = ()>,
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_cancelled = cancelled.clone();
+    let mut reader = tokio::task::spawn_blocking(move || {
+        let mut guard = sync_interrupt::Guard::install();
+        let result = read_fd_bounded_interruptible(libc::STDIN_FILENO, max_bytes, || {
+            worker_cancelled.load(Ordering::SeqCst) || guard.take_interrupted()
+        });
+        if guard.restore_and_take_interrupt() {
+            Err(StdinReadError::Interrupted)
+        } else {
+            result
+        }
+    });
+    let result = tokio::select! {
+        biased;
+        _ = signal.as_mut() => {
+            cancelled.store(true, Ordering::SeqCst);
+            // Wait for the worker to observe the flag and restore handlers so
+            // no temporary signal disposition leaks past the cancellation.
+            let _ = reader.await;
+            Err(StdinReadError::Interrupted)
+        }
+        result = &mut reader => match result {
+            Ok(result) => result,
+            Err(_) => Err(StdinReadError::Io),
+        },
+    };
+    // A signal that becomes ready while the reader is finishing still wins:
+    // never submit input after an interrupt the caller already delivered.
+    if result.is_ok() && signal_ready(signal.as_mut()).await {
+        return Err(StdinReadError::Interrupted);
+    }
+    result
+}
+
+/// Observe an already-ready signal future without blocking.
+///
+/// Used before a journaled submission so a signal that landed while input or
+/// confirmation was being prepared cannot race into a Host write.
+pub(crate) async fn signal_pending<S>(signal: std::pin::Pin<&mut S>) -> bool
+where
+    S: std::future::Future<Output = ()>,
+{
+    signal_ready(signal).await
+}
+
+async fn signal_ready<S>(mut signal: std::pin::Pin<&mut S>) -> bool
+where
+    S: std::future::Future<Output = ()>,
+{
+    tokio::select! {
+        biased;
+        _ = signal.as_mut() => true,
+        _ = std::future::ready(()) => false,
+    }
+}
+
 /// Read one prompt line without blocking past a signal.
 ///
 /// Reads exactly one byte at a time so bytes after the newline stay queued for
@@ -525,6 +601,18 @@ pub(crate) fn read_stdin_bounded(max_bytes: u64) -> Result<Vec<u8>, StdinReadErr
     } else {
         Ok(bytes)
     }
+}
+
+/// Non-Unix builds keep the blocking stdin read used by prompts.
+#[cfg(not(unix))]
+pub(crate) async fn read_stdin_bounded_interruptible<S>(
+    max_bytes: u64,
+    _signal: std::pin::Pin<&mut S>,
+) -> Result<Vec<u8>, StdinReadError>
+where
+    S: std::future::Future<Output = ()>,
+{
+    read_stdin_bounded(max_bytes)
 }
 
 /// Register the OS signal handlers immediately and return a future that

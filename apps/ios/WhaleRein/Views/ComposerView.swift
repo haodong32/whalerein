@@ -77,6 +77,13 @@ struct ComposerView: View {
         conversation?.queue?.items.count ?? 0
     }
 
+    /// Ids of the live pending queue rows. Editing follows this projection, not
+    /// a retained copy of the row: a started, promoted or removed item closes
+    /// its edit sheet unless a save for that item is still in flight.
+    private var queueItemIds: [String] {
+        conversation?.queue?.items.map(\.itemId) ?? []
+    }
+
     var body: some View {
         VStack(spacing: 6) {
             if conversation != nil {
@@ -131,6 +138,19 @@ struct ComposerView: View {
         }
         .onChange(of: queueCount) { _, count in
             if count == 0 { queueExpanded = false }
+        }
+        .onChange(of: queueItemIds) { _, itemIds in
+            let reconciled = QueueEditReconciliation.reconcile(
+                editingItemId: editingQueueItem?.itemId,
+                savingItemId: savingQueueItemId,
+                queueItemIds: itemIds
+            )
+            if reconciled.savingItemId != savingQueueItemId {
+                savingQueueItemId = reconciled.savingItemId
+            }
+            if reconciled.editingItemId == nil {
+                editingQueueItem = nil
+            }
         }
         .onChange(of: "\(hostId)/\(sessionId)") { _, _ in
             editingQueueItem = nil
@@ -193,8 +213,14 @@ struct ComposerView: View {
                     savingQueueItemId = item.itemId
                     Task {
                         await bridge.performQueueAction(itemId: item.itemId, action: .edit, text: trimmed)
-                        if savingQueueItemId == item.itemId { savingQueueItemId = nil }
-                        if editingQueueItem?.itemId == item.itemId, bridge.conversationActionError == nil {
+                        let settled = QueueEditReconciliation.finishSave(
+                            editingItemId: editingQueueItem?.itemId,
+                            savingItemId: savingQueueItemId,
+                            savedItemId: item.itemId,
+                            error: bridge.conversationActionError
+                        )
+                        savingQueueItemId = settled.savingItemId
+                        if settled.editingItemId == nil {
                             editingQueueItem = nil
                         }
                     }

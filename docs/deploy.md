@@ -99,6 +99,35 @@ explicit annual rotation. Never reuse a key across environments.
 The reference computation is in the
 [operations runbook](operations/access-runbook.md#correlate-an-operator-held-ip-with-a-record).
 
+## Public control admission
+
+Public control routes — pairing invitations and claims, Host revocation, relay
+attachment fence, Standalone enrollment, session proof, authority relay,
+enrollment and credential replacement, and enrollment proof status — share one
+node-wide pool of 32 concurrent slots, acquired before the request body,
+signature or portable authorization is checked. Each resolved client address
+may hold at most 8 of those slots at once. A request beyond either limit is
+refused with HTTP `429 rate_limited`, reason `admission_limit`, and
+`Retry-After: 1`; an HTTP/1.x rejection also carries `Connection: close`.
+Slots release on handler return, body error, cancellation or panic, and the
+existing per-route and Standalone per-client limits still apply. Core maps the
+429 to retryable `rate_limited` and does not consume `Retry-After` at the
+Access HTTP layer.
+
+The per-source key is the same resolved identity used for client-address logs
+and Standalone enrollment: a direct deployment uses the TCP peer and ignores
+`X-Whalerein-Client-IP`, while a trusted proxy must both be listed in
+`http.client_address.trusted_proxies` and overwrite the single-valued
+`X-Whalerein-Client-IP` header with the client address it observed. A trusted
+peer that omits a usable header shares one fail-closed bucket with the same
+8-slot share. Clients behind a shared NAT or an ingress therefore share the
+8-slot budget of their resolved address, and a missing, broad or wrong
+`trusted_proxies`/header setup collapses a larger population into one bucket.
+Verify the proxy list and the header (for the Compose stack, the
+`access-config` service trusts `access_ingress_subnet` and `access-ingress`
+writes the header) before placing another proxy in front of Access, and watch
+`429`/`admission_limit` if legitimate bursts are refused.
+
 ## Request metadata retention and capacity
 
 Access runs cleanup every `cleanup.interval` (Compose: one minute) and once at
@@ -139,6 +168,19 @@ backend that differs from the startup-persisted binding is rejected while any
 object row is live or pending cleanup; switch only after a full drain and
 verified cleanup, as described in
 [the deployment assets](../deploy/README.md#switching-object-transport).
+The destination is part of that binding for every backend. In `access-http`
+mode the destination is `storage.root_dir`, compared after `filepath.Clean`
+(the same canonicalization the payload service uses for file paths): equivalent
+spellings such as a trailing slash, duplicate separators, or `.`/`..` segments
+that clean to the same absolute directory are accepted while reserved, ready or
+pending-cleanup objects exist, and the persisted binding is rewritten to the
+canonical cleaned path. A genuinely different directory, a backend switch, or
+an S3 destination change (S3 destinations remain byte-exact) fails startup with
+`object transport binding: ... retained access-http destination` (or retained
+`s3` destination) and leaves the stored binding unchanged. Symlink aliases are
+not resolved by `filepath.Clean` and still fail closed as a different
+destination. Restore the prior directory spelling or canonical path, or
+drain/delete the retained objects or plan a migration before changing it.
 
 ### access-http payload capacity
 
@@ -171,10 +213,15 @@ reservations, orphan files and missing ready files in bounded batches; cleanup
 failures stay charged and retry with bounded backoff. A reader lease left by a
 crashed process older than six hours is pruned and the derived reader count is
 repaired in the same transaction, so it cannot pin an expired object forever.
-Cleanup is bound to the storage destination (bucket/prefix) the rows were
-written for: after a destination change, rows from the previous destination are
-never expired or settled through the new configuration and need a one-off
-operator sweep. The claim lease carries no worker token, so exactly one cleanup
+Cleanup is bound to the destination the rows were written for: for
+`access-http` the `filepath.Clean`-canonicalized `storage.root_dir` directory,
+and for `s3` the exact bucket/endpoint/prefix destination. Startup refuses a
+destination change while any reserved, ready or pending-cleanup row exists, so
+rows from a previous destination are never expired or settled through a new
+configuration; the new destination is accepted only after the retained rows
+are drained or deleted (or through a planned migration). Equivalent HTTP
+spelling of the same directory (for example a trailing slash) is not a
+destination change. The claim lease carries no worker token, so exactly one cleanup
 worker per node is assumed; for `s3`, configure a bucket lifecycle rule as the
 backstop for objects orphaned by eventual-consistency failures.
 

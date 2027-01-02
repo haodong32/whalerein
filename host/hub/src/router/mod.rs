@@ -228,6 +228,29 @@ pub struct OperationReceipt {
     pub result: Option<serde_json::Value>,
 }
 
+/// Outcome of the pre-resolution journal lookup for a retryable operation.
+///
+/// The transport checks the journal before resolving attachments so a retry
+/// whose relay object expired can short-circuit. A stored row whose digest is
+/// not the current request digest may still be the legacy N-1 row journaled
+/// under `operation_digest` of the resolved operation; the caller proves that
+/// against the legacy digest before reporting a conflict.
+pub enum JournalLookup {
+    /// No control journal row exists for the operation id yet.
+    Absent,
+    /// The stored row matches the supplied request digest exactly. `receipt` is
+    /// the committed receipt to replay without resolving or dispatching.
+    Exact(OperationReceipt),
+    /// A row exists with a different digest. `receipt` is its journaled
+    /// receipt and `digest` the stored digest; the caller may recover it only
+    /// if it proves the legacy resolved-operation digest matches. Otherwise the
+    /// payload is different and the operation conflicts.
+    DigestMismatch {
+        receipt: OperationReceipt,
+        digest: String,
+    },
+}
+
 /// Public approval facts and digest, never the native guard.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutedApproval {
@@ -507,6 +530,11 @@ pub struct Hub {
     /// has already run for this Hub instance. A transport rebuild reuses the
     /// same Hub (and state lock) and must not delete live staged attachments.
     transport_startup_cleanup_done: AtomicBool,
+    /// Test-only observation of how many times `owner_catalog` projected the
+    /// Agent rows. Lets polling surfaces prove they share one projection per
+    /// read instead of recomputing it in each consumer.
+    #[cfg(feature = "test-support")]
+    owner_catalog_reads: std::sync::atomic::AtomicUsize,
 }
 
 impl Hub {
@@ -842,7 +870,9 @@ fn is_mutating(kind: &OperationKind) -> bool {
     )
 }
 
-fn operation_digest(operation: &RoutedOperation) -> HubResult<String> {
+/// Canonical digest N-1 Hubs journaled for one resolved operation (and still
+/// used for operations without a pre-resolution request digest).
+pub(crate) fn operation_digest(operation: &RoutedOperation) -> HubResult<String> {
     digest_with_payload(operation, &operation.payload)
 }
 
@@ -878,15 +908,30 @@ fn duplicate_receipt(
     digest: &str,
 ) -> HubResult<OperationReceipt> {
     if row.digest != digest {
-        // Earlier wire sends were journaled without a delivery mode. An
-        // exact legacy match may recover its old receipt without dispatch.
+        // Legacy journal digests. A changed digest conflicts unless the stored
+        // row holds one of the digests this exact resolved operation could have
+        // been journaled under by an earlier Hub; a different payload still
+        // produces neither and conflicts.
+        //
+        // 1. N-1 journaled `operation_digest` over the resolved operation,
+        //    which for a file-bearing send is the `Deliver` payload with
+        //    resolved staged files/remote refs. The transport now pins the
+        //    pre-resolution `SendMessage` digest for new attachment rows, so a
+        //    retry of a legacy row reaches here with the new digest and must
+        //    still recover the committed receipt.
+        let resolved_legacy = operation_digest(operation)?;
+        if row.digest == resolved_legacy {
+            return Ok(receipt_from_journal(row));
+        }
+        // 2. Earlier wire sends were journaled without a delivery mode; an
+        //    exact `SendText` match may recover that old receipt.
+        // 3. The model selector was previously ignored and absent from the
+        //    digest; a matching old selector-less row remains recoverable.
         let legacy_payload = match &operation.payload {
             OperationPayload::Deliver { text, images, .. } => Some(OperationPayload::SendText {
                 text: text.clone(),
                 images: images.clone(),
             }),
-            // The selector was previously ignored and absent from the digest.
-            // A matching old row remains recoverable without replaying it.
             OperationPayload::SetModel { model, effort, .. } => Some(OperationPayload::SetModel {
                 model: model.clone(),
                 effort: effort.clone(),
@@ -894,13 +939,12 @@ fn duplicate_receipt(
             }),
             _ => None,
         };
-        let legacy = match legacy_payload {
-            Some(payload) => digest_with_payload(operation, &payload)?,
-            None => return Err(HubError::OperationConflict(operation.operation_id.clone())),
-        };
-        if row.digest != legacy {
-            return Err(HubError::OperationConflict(operation.operation_id.clone()));
+        if let Some(payload) = legacy_payload {
+            if row.digest == digest_with_payload(operation, &payload)? {
+                return Ok(receipt_from_journal(row));
+            }
         }
+        return Err(HubError::OperationConflict(operation.operation_id.clone()));
     }
     Ok(receipt_from_journal(row))
 }
@@ -1813,6 +1857,64 @@ mod tests {
         assert!(found
             .iter()
             .any(|source| source.candidate.install == InstallState::Unsupported));
+    }
+
+    /// A live source the adapter reports as `Unsupported` must stay visible:
+    /// that is how a running product in a repairable state (for example a DSH
+    /// process in plugin `Conflict` or post-repair `Restart`) reaches Settings
+    /// with its health and Repair/Restart action. Absent or unavailable
+    /// non-live candidates keep being hidden for adapters that do not opt in.
+    #[tokio::test]
+    async fn discovery_keeps_live_unavailable_candidates_but_hides_offline_ones() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let hub = Hub::open(HubConfig::new(dir.path())).expect("open hub");
+        hub.set_authority(
+            crate::types::AuthorityId::parse("cloud:acct:ws").expect("authority"),
+            ServiceMode::Cloud,
+        )
+        .expect("authority");
+        hub.register_adapter(Arc::new(StaticCandidateAdapter {
+            product: "dsh",
+            show_unavailable: false,
+            candidates: vec![
+                unavailable_candidate(
+                    "dsh-live-conflict",
+                    "DSH · conflict",
+                    InstallState::Unsupported,
+                    true,
+                ),
+                unavailable_candidate(
+                    "dsh-live-restart",
+                    "DSH · restart",
+                    InstallState::Unsupported,
+                    true,
+                ),
+                unavailable_candidate(
+                    "dsh-offline-unsupported",
+                    "DSH · offline unsupported",
+                    InstallState::Unsupported,
+                    false,
+                ),
+                unavailable_candidate(
+                    "dsh-offline-missing",
+                    "DSH · offline missing",
+                    InstallState::NotInstalled,
+                    false,
+                ),
+            ],
+        }))
+        .expect("dsh adapter");
+
+        let found = hub.discover().await.expect("discover");
+        let labels: Vec<_> = found
+            .iter()
+            .map(|source| source.candidate.label.as_str())
+            .collect();
+        assert_eq!(labels, ["DSH · conflict", "DSH · restart"]);
+        assert!(found.iter().all(|source| source.candidate.live));
+        assert!(found
+            .iter()
+            .all(|source| source.candidate.install == InstallState::Unsupported));
     }
 
     #[test]

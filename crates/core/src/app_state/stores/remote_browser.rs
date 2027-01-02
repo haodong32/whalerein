@@ -11,6 +11,7 @@ use crate::app_state::snapshot::{
     breadcrumbs_for, path_is_under, remote_path_display_name, AppDraftRemoteRef,
     AppRemoteBrowserAnchor, AppRemoteBrowserEntry, AppRemoteBrowserFilter,
     AppRemoteBrowserLoadState, AppRemoteBrowserMode, AppRemoteEntryKind, RemoteBrowserSnapshot,
+    SessionRef,
 };
 use crate::app_state::stores::op_fence::{OpFence, OpToken};
 
@@ -26,6 +27,10 @@ pub(crate) struct RemoteBrowserStore {
     host_id: String,
     host_name: String,
     mode: AppRemoteBrowserMode,
+    /// Conversation the open multi-select page belongs to, when the controller
+    /// opened it for one. `None` for single-directory pages and for seeded
+    /// fixtures that project a page directly.
+    target_session: Option<SessionRef>,
     anchor: AppRemoteBrowserAnchor,
     current_path: String,
     home_path: Option<String>,
@@ -79,6 +84,18 @@ impl RemoteBrowserStore {
 
     pub(crate) fn search_query(&self) -> &str {
         &self.search_query
+    }
+
+    pub(crate) fn anchor(&self) -> AppRemoteBrowserAnchor {
+        self.anchor
+    }
+
+    pub(crate) fn target_session(&self) -> Option<&SessionRef> {
+        self.target_session.as_ref()
+    }
+
+    pub(crate) fn set_target_session(&mut self, target: Option<SessionRef>) {
+        self.target_session = target;
     }
 
     pub(crate) fn is_viewing_recent(&self) -> bool {
@@ -177,6 +194,7 @@ impl RemoteBrowserStore {
         self.host_id = host_id.to_owned();
         self.host_name = host_name.to_owned();
         self.mode = mode;
+        self.target_session = None;
         self.workspace_path = workspace_path;
         self.home_path = None;
         self.current_path = initial_path.unwrap_or_default();
@@ -255,6 +273,7 @@ impl RemoteBrowserStore {
             && self.host_id.is_empty()
             && self.selected.is_empty()
             && self.current_path.is_empty()
+            && self.target_session.is_none()
             && self.recent_paths_by_host.is_empty()
         {
             self.fence.invalidate();
@@ -279,6 +298,7 @@ impl RemoteBrowserStore {
         self.host_id.clear();
         self.host_name.clear();
         self.mode = AppRemoteBrowserMode::default();
+        self.target_session = None;
         self.anchor = AppRemoteBrowserAnchor::default();
         self.current_path.clear();
         self.home_path = None;
@@ -365,6 +385,10 @@ impl RemoteBrowserStore {
         }
         self.entries = page.entries.iter().map(project_entry).collect();
         self.next_cursor = page.next_cursor.clone();
+        // Directory responses never rewrite the search field: a query typed
+        // while this read was in flight is newer than the response. Explicit
+        // transitions own the clear (`set_search_query("")` for CreateFolder,
+        // `navigate`/`select_anchor`/`open`/`close` for page changes).
         self.loading_more = false;
         self.refreshing = false;
         self.load_more_error = None;
@@ -679,16 +703,22 @@ impl RemoteBrowserStore {
     /// directory; multi-select mode projects the existing selection into draft
     /// remote references. Either way the projection stays readable after the
     /// page closes until the next open or an identity reset.
-    pub(crate) fn apply_selection(&mut self) -> Vec<AppDraftRemoteRef> {
+    ///
+    /// Returns `None` when the page is not open: a closed page has no pending
+    /// pick to apply. `Some(Vec::new())` is reserved for an open page whose
+    /// selection is empty (the caller-confirmed "uncheck all" apply), so a
+    /// stale or duplicate apply after close can never be mistaken for an
+    /// authoritative empty selection.
+    pub(crate) fn apply_selection(&mut self) -> Option<Vec<AppDraftRemoteRef>> {
         if !self.open {
-            return Vec::new();
+            return None;
         }
         if self.mode == AppRemoteBrowserMode::SingleDirectory && !self.current_path.is_empty() {
             self.selected = vec![(self.current_path.clone(), AppRemoteEntryKind::Directory)];
         }
         let refs = self.selection_refs();
         self.close();
-        refs
+        Some(refs)
     }
 
     fn display_path(&self, full_path: &str) -> String {
@@ -755,7 +785,7 @@ fn project_entry(entry: &RemoteDirEntry) -> AppRemoteBrowserEntry {
     }
 }
 
-fn load_state_for_error(error: &AppError) -> AppRemoteBrowserLoadState {
+pub(crate) fn load_state_for_error(error: &AppError) -> AppRemoteBrowserLoadState {
     match error.code {
         ErrorCode::HostOffline | ErrorCode::Unavailable => AppRemoteBrowserLoadState::Offline {
             message: error.code.as_str().to_owned(),
@@ -1154,7 +1184,9 @@ mod tests {
         );
         let token = store.begin_load().expect("token");
         store.apply_directory(token, &page(Vec::new(), false));
-        let refs = store.apply_selection();
+        let refs = store
+            .apply_selection()
+            .expect("an open page has a pick to apply");
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].full_path, "/work");
         assert_eq!(refs[0].kind, AppRemoteEntryKind::Directory);
@@ -1180,7 +1212,12 @@ mod tests {
             false,
         );
         assert!(store.snapshot().selected_paths.is_empty());
-        assert!(store.apply_selection().is_empty());
+        assert_eq!(
+            store.apply_selection(),
+            Some(Vec::new()),
+            "an open page with nothing selected still applies an empty pick"
+        );
+        assert_eq!(store.apply_selection(), None);
     }
 
     #[test]
@@ -1199,13 +1236,96 @@ mod tests {
         );
         store.toggle_select("/work/b");
         store.toggle_select("/work/a");
-        let refs = store.apply_selection();
+        let refs = store
+            .apply_selection()
+            .expect("an open page has a pick to apply");
         assert_eq!(refs.len(), 2);
         assert!(!store.is_open());
         assert_eq!(
             store.snapshot().selected_paths,
             vec!["/work/a".to_owned(), "/work/b".to_owned()]
         );
+        let closed = store.snapshot();
+        assert_eq!(store.apply_selection(), None);
+        assert_eq!(store.snapshot(), closed);
+    }
+
+    #[test]
+    fn closed_page_apply_returns_none_distinct_from_an_open_empty_selection() {
+        let mut store = open_store();
+        let token = store.begin_load().expect("token");
+        store.apply_directory(
+            token,
+            &page(vec![entry("a", AppRemoteEntryKind::File, false)], false),
+        );
+        assert!(store.toggle_select("/work/a"));
+        store.close();
+        let closed = store.snapshot();
+        assert_eq!(closed.selected_paths, vec!["/work/a".to_owned()]);
+        assert_eq!(
+            store.apply_selection(),
+            None,
+            "a closed page has no pending pick to apply"
+        );
+        assert!(!store.is_open());
+        assert_eq!(
+            store.snapshot(),
+            closed,
+            "a closed-page apply must not mutate the projection"
+        );
+
+        // An open multi-select page with nothing selected still applies: that
+        // empty set is the authoritative "uncheck all" confirmation.
+        store.open(
+            "host",
+            "Host",
+            AppRemoteBrowserMode::MultiSelectReference,
+            Some("/work".to_owned()),
+            None,
+            Vec::new(),
+            Vec::new(),
+            true,
+            true,
+        );
+        let token = store.begin_load().expect("token");
+        store.apply_directory(token, &page(Vec::new(), false));
+        assert_eq!(store.apply_selection(), Some(Vec::new()));
+        assert!(!store.is_open());
+        assert!(store.snapshot().selected_paths.is_empty());
+    }
+
+    #[test]
+    fn target_session_is_cleared_by_open_and_identity_reset() {
+        let mut store = open_store();
+        let target = SessionRef::new("host", "session-a");
+        store.set_target_session(Some(target.clone()));
+        assert_eq!(store.target_session(), Some(&target));
+        store.close();
+        assert_eq!(
+            store.target_session(),
+            Some(&target),
+            "closing the page keeps the picker's target readable until the next open"
+        );
+        store.open(
+            "host",
+            "Host",
+            AppRemoteBrowserMode::MultiSelectReference,
+            Some("/work".to_owned()),
+            None,
+            Vec::new(),
+            Vec::new(),
+            true,
+            true,
+        );
+        assert_eq!(
+            store.target_session(),
+            None,
+            "a fresh open starts unbound until the controller records its conversation"
+        );
+        store.set_target_session(Some(target.clone()));
+        store.reset_identity();
+        assert_eq!(store.target_session(), None);
+        assert!(!store.is_open());
     }
 
     #[test]
@@ -1270,6 +1390,64 @@ mod tests {
         );
         assert!(store.set_search_query(""));
         store.begin_load().expect("directory reload");
+    }
+
+    #[test]
+    fn a_directory_page_leaves_the_search_field_to_explicit_transitions() {
+        let mut store = open_store();
+        let first = store.begin_load().expect("initial load");
+        assert!(store.apply_directory(
+            first,
+            &page(vec![entry("a.rs", AppRemoteEntryKind::File, false)], false),
+        ));
+        assert!(store.set_search_query("read"));
+
+        // A directory read that gets its token while the query is live (for
+        // example a refresh whose context was captured before the query was
+        // typed) must not wipe the query when its page lands.
+        let refresh = store.begin_refresh().expect("refresh token");
+        assert!(store.apply_directory(
+            refresh,
+            &page(vec![entry("b.rs", AppRemoteEntryKind::File, false)], false),
+        ));
+        assert_eq!(
+            store.snapshot().search_query,
+            "read",
+            "an accepted directory page must not clear a query the user typed"
+        );
+        assert_eq!(
+            store.snapshot().entries.len(),
+            1,
+            "the directory page itself is still applied"
+        );
+
+        // A query accepted after a read began invalidates that read's token, so
+        // the older directory page is rejected and the query survives.
+        let token = store.begin_load().expect("reload token");
+        assert!(store.set_search_query("readme"));
+        assert!(
+            !store.apply_directory(
+                token,
+                &page(vec![entry("c.rs", AppRemoteEntryKind::File, false)], false),
+            ),
+            "the search query invalidates the in-flight directory read"
+        );
+        assert_eq!(store.snapshot().search_query, "readme");
+
+        // Explicit transitions keep owning the clear: CreateFolder calls
+        // `set_search_query("")` before its directory refresh.
+        assert!(store.set_search_query(""));
+        assert_eq!(store.snapshot().search_query, "");
+        let explicit = store.begin_refresh().expect("explicit directory refresh");
+        assert!(store.apply_directory(
+            explicit,
+            &page(
+                vec![entry("new-folder", AppRemoteEntryKind::Directory, false)],
+                false
+            ),
+        ));
+        assert_eq!(store.snapshot().search_query, "");
+        assert_eq!(store.snapshot().entries.len(), 1);
     }
 
     #[test]

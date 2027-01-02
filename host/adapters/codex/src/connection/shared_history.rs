@@ -17,6 +17,25 @@ use std::collections::VecDeque;
 pub(super) const EMPTY: &str = "codex-empty";
 const ITEM: &str = "codex-item:";
 const BEFORE: &str = "codex-before:";
+/// Page byte budget: 4/5 of `max_bytes` with a 4 KiB floor; `max_bytes = 0` is
+/// unbounded. Matches the DSH and OpenCode adapters' documented budget.
+const MIN_PAGE_BYTE_BUDGET: usize = 4 * 1024;
+
+/// Conservative byte cost of one projected history row.
+///
+/// The Hub re-projects every row into the binary `ConversationMessage`
+/// protobuf, which uses tag/varint headers and no field names; a row's
+/// `serde_json` length is therefore an upper bound on its encoded wire size.
+/// Budgeting on it keeps the Hub's proto page inside the caller's `max_bytes`
+/// without needing the proto crate here.
+pub(super) fn history_message_bytes(message: &HistoryMessage) -> usize {
+    serde_json::to_vec(message).map_or(usize::MAX, |encoded| encoded.len())
+}
+
+/// Resolve the caller's `max_bytes` into the adapter's page budget.
+pub(super) fn page_byte_budget(max_bytes: usize) -> Option<usize> {
+    (max_bytes > 0).then(|| (max_bytes.saturating_mul(4) / 5).max(MIN_PAGE_BYTE_BUDGET))
+}
 
 pub(super) fn empty_cursor() -> HistoryCursor {
     HistoryCursor(EMPTY.into())
@@ -40,6 +59,9 @@ pub(super) struct Window<'a> {
     messages: VecDeque<HistoryMessage>,
     limit: usize,
     more: bool,
+    /// Byte budget for backward pages; `None` for unbounded or forward reads.
+    byte_budget: Option<usize>,
+    retained_bytes: usize,
 }
 
 impl<'a> Window<'a> {
@@ -47,6 +69,7 @@ impl<'a> Window<'a> {
         cursor: Option<&'a HistoryCursor>,
         cut: Option<HistoryCursor>,
         limit: usize,
+        max_bytes: usize,
     ) -> Result<Self, super::AdapterError> {
         let (forward, anchor) = match cursor.map(|cursor| cursor.0.as_str()) {
             None => (false, None),
@@ -72,6 +95,10 @@ impl<'a> Window<'a> {
             messages: VecDeque::new(),
             limit: limit.max(1),
             more: false,
+            // A forward/repair read catches up from an anchor and must not
+            // drop rows for a page budget; only backward history pages trim.
+            byte_budget: (!forward).then(|| page_byte_budget(max_bytes)).flatten(),
+            retained_bytes: 0,
         })
     }
 
@@ -107,6 +134,20 @@ impl<'a> Window<'a> {
                 return false;
             }
             self.messages.pop_front();
+        }
+        if !self.forward {
+            if let Some(budget) = self.byte_budget {
+                let bytes = history_message_bytes(&message);
+                // Always keep the newest row so a single heavy message still
+                // lets the client make progress; older rows are added only
+                // while the page stays inside the budget. The untaken row
+                // proves older history exists, so the continuation is set.
+                if !self.messages.is_empty() && self.retained_bytes + bytes > budget {
+                    self.more = true;
+                    return false;
+                }
+                self.retained_bytes += bytes;
+            }
         }
         self.messages.push_back(message);
         true
@@ -185,8 +226,14 @@ mod tests {
         }
     }
 
+    fn sized_message(id: &str, bytes: usize) -> HistoryMessage {
+        let mut message = message(id);
+        message.text = "x".repeat(bytes);
+        message
+    }
+
     fn page(cursor: Option<&HistoryCursor>, cut: HistoryCursor, limit: usize) -> HistoryPage {
-        let mut window = Window::try_new(cursor, Some(cut), limit).unwrap();
+        let mut window = Window::try_new(cursor, Some(cut), limit, 0).unwrap();
         for id in ["new", "three", "two", "one"] {
             if !window.push(message(id)) {
                 break;
@@ -217,7 +264,7 @@ mod tests {
     #[test]
     fn shared_history_forward_burst_pages_without_a_gap() {
         let anchor = HistoryCursor(format!("{ITEM}zero"));
-        let mut window = Window::try_new(Some(&anchor), None, 20).unwrap();
+        let mut window = Window::try_new(Some(&anchor), None, 20, 0).unwrap();
         for id in (1..=30).rev() {
             window.push(message(&format!("m{id}")));
         }
@@ -228,7 +275,7 @@ mod tests {
         assert_eq!(first.messages.last().unwrap().message_id, "m20");
         assert_eq!(first.next_cursor.as_ref().unwrap().0, format!("{ITEM}m20"));
 
-        let mut second = Window::try_new(first.next_cursor.as_ref(), None, 20).unwrap();
+        let mut second = Window::try_new(first.next_cursor.as_ref(), None, 20, 0).unwrap();
         for id in (21..=30).rev() {
             second.push(message(&format!("m{id}")));
         }
@@ -253,8 +300,8 @@ mod tests {
     #[test]
     fn invalid_cursors_are_rejected_and_empty_cuts_finish_cleanly() {
         let invalid = HistoryCursor("bogus".into());
-        assert!(Window::try_new(Some(&invalid), None, 5).is_err());
-        let mut window = Window::try_new(None, Some(empty_cursor()), 5).unwrap();
+        assert!(Window::try_new(Some(&invalid), None, 5, 0).is_err());
+        let mut window = Window::try_new(None, Some(empty_cursor()), 5, 0).unwrap();
         assert!(window.is_empty_cut());
         window.mark_empty_cut();
         let page = window.finish().unwrap();
@@ -266,6 +313,99 @@ mod tests {
             Some("x")
         );
         assert_eq!(cursor_message_id(&empty_cursor()), None);
+    }
+
+    #[test]
+    fn byte_budget_retains_newest_backward_rows_and_keeps_older_rows_reachable() {
+        let max_bytes = 8 * 1024;
+        let page_budget = page_byte_budget(max_bytes).unwrap();
+        assert_eq!(page_budget, max_bytes * 4 / 5);
+        assert_eq!(page_byte_budget(0), None);
+        assert_eq!(page_byte_budget(1), Some(MIN_PAGE_BYTE_BUDGET));
+
+        let mut window = Window::try_new(None, None, 100, max_bytes).unwrap();
+        for id in ["newest", "three", "two", "one"] {
+            if !window.push(sized_message(id, 3 * 1024)) {
+                break;
+            }
+        }
+        let page = window.finish().unwrap();
+        assert!(!page.complete);
+        assert_eq!(page.messages.last().unwrap().message_id, "newest");
+        let bytes: usize = page.messages.iter().map(history_message_bytes).sum();
+        assert!(
+            bytes <= page_budget,
+            "retained rows {bytes} bytes must fit the 4/5 page budget {page_budget}"
+        );
+        let retained: Vec<&str> = page
+            .messages
+            .iter()
+            .map(|message| message.message_id.as_str())
+            .collect();
+        assert_eq!(retained, ["three", "newest"]);
+        let next = page
+            .next_cursor
+            .clone()
+            .expect("continuation for trimmed rows");
+        assert_eq!(next.0, format!("{BEFORE}three"));
+
+        // Following the continuation returns the remaining older rows without
+        // repeating retained ones, and then completes.
+        let mut older = Window::try_new(Some(&next), None, 100, max_bytes).unwrap();
+        for id in ["newest", "three", "two", "one"] {
+            older.push(sized_message(id, 3 * 1024));
+        }
+        let older = older.finish().unwrap();
+        let older_ids: Vec<&str> = older
+            .messages
+            .iter()
+            .map(|message| message.message_id.as_str())
+            .collect();
+        assert_eq!(older_ids, ["one", "two"]);
+        assert!(older.complete);
+        assert!(older.next_cursor.is_none());
+        assert_eq!(older.head_cursor, page.head_cursor);
+    }
+
+    #[test]
+    fn budget_always_keeps_the_newest_row_even_when_it_alone_exceeds_the_budget() {
+        let mut window = Window::try_new(None, None, 100, 128).unwrap();
+        for id in ["newest", "older"] {
+            window.push(sized_message(id, 8 * 1024));
+        }
+        let page = window.finish().unwrap();
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].message_id, "newest");
+        assert!(!page.complete);
+        assert_eq!(
+            page.next_cursor.as_ref().unwrap().0,
+            format!("{BEFORE}newest")
+        );
+    }
+
+    #[test]
+    fn forward_and_unbudgeted_reads_ignore_the_page_budget() {
+        let anchor = HistoryCursor(format!("{ITEM}zero"));
+        let mut forward = Window::try_new(Some(&anchor), None, 100, 512).unwrap();
+        for id in ["zero", "a", "b", "c"] {
+            forward.push(sized_message(id, 4 * 1024));
+        }
+        let page = forward.finish().unwrap();
+        let ids: Vec<&str> = page
+            .messages
+            .iter()
+            .map(|message| message.message_id.as_str())
+            .collect();
+        assert_eq!(ids, ["c", "b", "a"]);
+        assert!(page.complete);
+
+        let mut unbounded = Window::try_new(None, None, 3, 0).unwrap();
+        for id in ["d", "c", "b", "a"] {
+            unbounded.push(sized_message(id, 4 * 1024));
+        }
+        let page = unbounded.finish().unwrap();
+        assert_eq!(page.messages.len(), 3);
+        assert!(!page.complete);
     }
 
     #[test]

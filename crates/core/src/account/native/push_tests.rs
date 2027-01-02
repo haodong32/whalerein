@@ -2910,3 +2910,222 @@ async fn a_dropped_older_live_activity_bind_for_a_removed_host_is_reconciled_aft
     assert_eq!(deletes.load(Ordering::SeqCst), after);
     assert!(!retried.sync_pending);
 }
+
+/// a DELETE for an installation Cloud no longer knows
+/// (`404 device_not_found`) already has its intended end state. Core must
+/// settle the pending clearing intent instead of retrying the DELETE forever;
+/// an existing revoked row (`404 device_revoked`) stays terminal as before.
+#[tokio::test]
+async fn push_404_taxonomy_delete_absent_clears_registration_pending() {
+    let mode = Arc::new(AtomicUsize::new(0));
+    let server_mode = Arc::clone(&mode);
+    let server = MockServer::start(Arc::new(move |request| {
+        match (request.method.as_str(), server_mode.load(Ordering::SeqCst)) {
+            (_, 0) => MockResponse::empty(204),
+            ("DELETE", 1) => MockResponse::json(
+                404,
+                &serde_json::json!({"code": "device_not_found", "error": "not registered yet"}),
+            ),
+            ("DELETE", 2) => MockResponse::json(
+                404,
+                &serde_json::json!({"code": "device_revoked", "error": "revoked"}),
+            ),
+            _ => MockResponse::empty(204),
+        }
+    }))
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let (client, secrets) = client_with_state(root.path(), &server).await;
+
+    let registered = client
+        .set_push_registration("device-1", Some(push_input(&token("ab"))))
+        .await
+        .unwrap();
+    assert!(registered.registration_ready);
+
+    // Cleanup DELETE raced a registration/cleanup path that left no client
+    // row on Cloud. The deletion intent is already satisfied.
+    mode.store(1, Ordering::SeqCst);
+    let cleared = client
+        .set_push_registration("device-1", None)
+        .await
+        .unwrap();
+    assert!(cleared.registration.is_none());
+    assert!(
+        !cleared.sync_pending,
+        "an absent device already satisfies the DELETE; no retry is owed"
+    );
+    assert_eq!(
+        cleared.last_error_code, None,
+        "idempotent delete success is not a rejection"
+    );
+    assert!(!cleared.registration_ready);
+    let journal = load_state(&secrets).unwrap().push;
+    assert!(journal.registration.is_none());
+    assert!(!journal.registration_pending);
+    assert!(journal.registration_error.is_none());
+
+    // A revoked installation row still reports a terminal rejection.
+    mode.store(0, Ordering::SeqCst);
+    let registered = client
+        .set_push_registration("device-1", Some(push_input(&token("cd"))))
+        .await
+        .unwrap();
+    assert!(registered.registration_ready);
+    mode.store(2, Ordering::SeqCst);
+    let revoked = client
+        .set_push_registration("device-1", None)
+        .await
+        .unwrap();
+    assert!(revoked.registration.is_none());
+    assert!(!revoked.sync_pending);
+    assert_eq!(revoked.last_error_code.as_deref(), Some("rejected"));
+    let journal = load_state(&secrets).unwrap().push;
+    assert!(journal.registration.is_none());
+    assert!(!journal.registration_pending);
+}
+
+/// the focused Live Activity unbind leg uses the same idempotent
+/// DELETE contract: an absent device settles the pending unbind, while an
+/// existing revoked row remains terminal.
+#[tokio::test]
+async fn push_404_taxonomy_delete_absent_clears_live_activity_pending() {
+    let mode = Arc::new(AtomicUsize::new(0));
+    let server_mode = Arc::clone(&mode);
+    let server = MockServer::start(Arc::new(move |request| {
+        match (request.method.as_str(), server_mode.load(Ordering::SeqCst)) {
+            (_, 0) => MockResponse::empty(204),
+            ("DELETE", 1) => MockResponse::json(
+                404,
+                &serde_json::json!({"code": "device_not_found", "error": "not registered yet"}),
+            ),
+            ("DELETE", 2) => MockResponse::json(
+                404,
+                &serde_json::json!({"code": "device_revoked", "error": "revoked"}),
+            ),
+            _ => MockResponse::empty(204),
+        }
+    }))
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let (client, secrets) = client_with_state(root.path(), &server).await;
+    let binding = LiveActivityRegistrationInput {
+        host_id: "host-1".to_owned(),
+        route_key: "a".repeat(32),
+        activity_token: Some(token("56")),
+        started_at_unix_ms: 1_000,
+    };
+
+    let bound = client
+        .set_live_activity_registration("device-1", "", Some(binding.clone()))
+        .await
+        .unwrap();
+    assert!(bound.live_activity.is_some());
+    assert!(!bound.sync_pending);
+
+    mode.store(1, Ordering::SeqCst);
+    let cleared = client
+        .set_live_activity_registration("device-1", "", None)
+        .await
+        .unwrap();
+    assert!(cleared.live_activity.is_none());
+    assert!(
+        !cleared.sync_pending,
+        "an absent device already satisfies the live-activity DELETE"
+    );
+    assert_eq!(cleared.last_error_code, None);
+    let journal = load_state(&secrets).unwrap().push;
+    assert!(journal.live_activity.is_none());
+    assert!(!journal.live_activity_pending);
+    assert!(journal.live_activity_error.is_none());
+
+    mode.store(0, Ordering::SeqCst);
+    let bound = client
+        .set_live_activity_registration("device-1", "", Some(binding))
+        .await
+        .unwrap();
+    assert!(bound.live_activity.is_some());
+    assert!(!bound.sync_pending);
+    mode.store(2, Ordering::SeqCst);
+    let revoked = client
+        .set_live_activity_registration("device-1", "", None)
+        .await
+        .unwrap();
+    assert!(revoked.live_activity.is_none());
+    assert!(!revoked.sync_pending);
+    assert_eq!(revoked.last_error_code.as_deref(), Some("rejected"));
+    let journal = load_state(&secrets).unwrap().push;
+    assert!(journal.live_activity.is_none());
+    assert!(!journal.live_activity_pending);
+}
+
+/// keeping DELETE idempotent must not relax registration writes. A
+/// `404 device_not_found` on PUT still means the client row is racing into
+/// existence and stays retryable for both the alert and Live Activity legs;
+/// `404 device_revoked` on a registration write stays terminal.
+#[tokio::test]
+async fn push_404_taxonomy_put_absent_still_retries_and_revoked_is_terminal() {
+    let mode = Arc::new(AtomicUsize::new(1));
+    let server_mode = Arc::clone(&mode);
+    let server = MockServer::start(Arc::new(move |_request| {
+        match server_mode.load(Ordering::SeqCst) {
+            1 => MockResponse::json(
+                404,
+                &serde_json::json!({"code": "device_not_found", "error": "not registered yet"}),
+            ),
+            2 => MockResponse::json(
+                404,
+                &serde_json::json!({"code": "device_revoked", "error": "revoked"}),
+            ),
+            _ => MockResponse::empty(204),
+        }
+    }))
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let (client, secrets) = client_with_state(root.path(), &server).await;
+
+    let status = client
+        .set_push_registration("device-1", Some(push_input(&token("ef"))))
+        .await
+        .unwrap();
+    assert!(status.registration.is_some());
+    assert!(
+        status.sync_pending,
+        "a PUT registration race must stay pending for retry"
+    );
+    assert_eq!(
+        status.last_error_code.as_deref(),
+        Some("device_not_registered")
+    );
+    assert!(!status.registration_ready);
+    assert!(load_state(&secrets).unwrap().push.registration_pending);
+
+    let binding = LiveActivityRegistrationInput {
+        host_id: "host-1".to_owned(),
+        route_key: "b".repeat(32),
+        activity_token: Some(token("78")),
+        started_at_unix_ms: 1_000,
+    };
+    let live = client
+        .set_live_activity_registration("device-1", "", Some(binding))
+        .await
+        .unwrap();
+    assert!(live.live_activity.is_some());
+    assert!(live.sync_pending);
+    assert_eq!(
+        live.last_error_code.as_deref(),
+        Some("device_not_registered")
+    );
+    let journal = load_state(&secrets).unwrap().push;
+    assert!(journal.registration_pending);
+    assert!(journal.live_activity_pending);
+
+    mode.store(2, Ordering::SeqCst);
+    let revoked = client
+        .set_push_registration("device-1", Some(push_input(&token("9a"))))
+        .await
+        .unwrap();
+    assert!(revoked.registration.is_none());
+    assert!(!revoked.sync_pending);
+    assert_eq!(revoked.last_error_code.as_deref(), Some("rejected"));
+}

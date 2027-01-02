@@ -612,6 +612,11 @@ extension TranscriptCollectionView {
 
         func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
             guard !decelerate else { return }
+            // UIKit does not guarantee a final non-interacting `didScroll`
+            // before the drag ends. Settle an interrupted downward fling here so
+            // the deferred convergence below cannot snap a reader who stopped
+            // above the tail.
+            scroll.request(.interactionEnded)
             if needsDeferredUpdate {
                 applyDeferredUpdateIfNeeded()
             }
@@ -619,6 +624,12 @@ extension TranscriptCollectionView {
         }
 
         func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+            // Deceleration can stop short (or be interrupted) without a
+            // trailing non-interacting `didScroll`. Report the end of the
+            // interaction before flushing any convergence deferred during the
+            // fling, so an interrupted downward fling hands the position to
+            // the reader instead of sliding to the bottom.
+            scroll.request(.interactionEnded)
             if needsDeferredUpdate {
                 applyDeferredUpdateIfNeeded()
             }

@@ -91,6 +91,15 @@ type Reporter interface {
 	ReportInterval() time.Duration
 }
 
+// PendingUsageFlusher is the optional durable-outbox drain surface of a
+// Reporter. A reporter that persists the frozen batch before POSTing can settle
+// a batch left by an earlier process without being handed fresh samples. The
+// meter calls it on startup and on report ticks whose in-memory snapshot is
+// empty, so an idle restarted node still replays its pending usage.
+type PendingUsageFlusher interface {
+	FlushPending(ctx context.Context) (settled bool, err error)
+}
+
 // Config bounds the in-memory accounting. Zero values select the documented
 // defaults, so a deployment only sets enabled, report_interval and NIC facts.
 type Config struct {
@@ -256,6 +265,9 @@ func (m *Meter) Run(ctx context.Context) error {
 	pruneTicker := time.NewTicker(m.chargePruneInterval())
 	defer pruneTicker.Stop()
 	lastReport := m.now()
+	// Settle a durable outbox batch left by an earlier process before waiting
+	// for the first report interval or for new relay traffic.
+	m.flushPendingUsage(ctx)
 	for {
 		select {
 		case <-ctx.Done():
@@ -638,6 +650,9 @@ func (m *Meter) report(ctx context.Context, now time.Time) {
 	}
 	m.mu.Unlock()
 	if len(snapshot) == 0 {
+		// An idle node has no in-memory windows, but a batch persisted before a
+		// restart may still await acknowledgement. Drain it on this tick.
+		m.flushPendingUsage(ctx)
 		return
 	}
 	sort.Slice(snapshot, func(i, j int) bool {
@@ -661,6 +676,30 @@ func (m *Meter) report(ctx context.Context, now time.Time) {
 			m.setPending(batch)
 			return
 		}
+	}
+}
+
+// flushPendingUsage asks a durable-outbox reporter to settle a persisted batch
+// when this process has no in-memory windows to report. Reporters without the
+// optional drain surface keep their previous no-op idle behavior.
+func (m *Meter) flushPendingUsage(ctx context.Context) {
+	flusher, ok := m.reporter.(PendingUsageFlusher)
+	if !ok {
+		return
+	}
+	settled, err := flusher.FlushPending(ctx)
+	switch {
+	case err == nil:
+		if settled {
+			m.countBatch("enqueued")
+		}
+		return
+	case errors.Is(err, ErrUsageTerminal):
+		m.countBatch("dropped")
+		m.logger.Error("usage batch booked no samples; windows discarded", "error", err.Error())
+	default:
+		m.countBatch("failed")
+		m.logger.Warn("pending usage batch report failed; kept for retry", "error", err.Error())
 	}
 }
 

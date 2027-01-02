@@ -86,6 +86,65 @@ async fn two_clients_share_one_server_and_observe_the_same_turn() {
 }
 
 #[tokio::test]
+async fn watch_opened_mid_turn_replays_already_emitted_prompt() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = FakeStore::new(directory.path().join("codex-home"));
+    let thread = store.seed_thread("/tmp/project", "existing question").await;
+    let server = FakeServer::start(Arc::clone(&store)).await;
+    let binary = fake_binary(directory.path());
+
+    let adapter = external_adapter(&store, &server.socket, &binary);
+    let conn = attach_connection(&adapter, &server.socket).await;
+    wait_until_clients(&server, 1).await;
+
+    // Start a turn BEFORE opening the watch so the user prompt item/completed
+    // is processed and recorded in active_turn_items while no watcher exists.
+    let turn = server.terminal_turn(&thread, "mid-turn prompt").await;
+    for _ in 0..100 {
+        if let Ok(state) = conn.read_state(&session(&thread)).await {
+            if state.turn.is_some() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let mut watch = conn
+        .watch(
+            &session(&thread),
+            Interests {
+                conversation: true,
+                questions: false,
+                approvals: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    server
+        .complete_turn(&thread, &turn, "mid-turn answer")
+        .await;
+
+    let texts = collect_until(&mut watch, |texts| {
+        texts.iter().any(|text| text == "mid-turn prompt")
+            && texts.iter().any(|text| text == "mid-turn answer")
+    })
+    .await;
+    let prompt_pos = texts
+        .iter()
+        .position(|text| text == "mid-turn prompt")
+        .expect("mid-turn prompt must be replayed");
+    let answer_pos = texts
+        .iter()
+        .position(|text| text == "mid-turn answer")
+        .expect("mid-turn answer must arrive");
+    assert!(
+        prompt_pos < answer_pos,
+        "prompt must precede answer: {texts:?}"
+    );
+}
+
+#[tokio::test]
 async fn send_is_accepted_then_committed_and_receipt_names_the_turn() {
     let directory = tempfile::tempdir().unwrap();
     let store = FakeStore::new(directory.path().join("codex-home"));

@@ -159,11 +159,14 @@ pub enum AccountError {
     #[error("account resource no longer exists")]
     NotFound,
     /// Cloud has not committed this device's client installation row yet
-    /// (`404 device_not_found` / `client_not_found`).
+    /// (`404 device_not_found` / `client_not_found`) when servicing a push
+    /// registration write (`PUT`).
     ///
     /// Unlike `NotFound` (`device_revoked`), this can occur during a
-    /// registration race before pairing finishes, so push sync keeps the
-    /// desired registration pending for retry instead of discarding it.
+    /// registration race before pairing finishes, so a registration write
+    /// keeps the desired registration pending for retry instead of discarding
+    /// it. Push deletes are idempotent: against an absent installation the
+    /// same 404 settles as success because the row is already gone.
     #[error("device installation is not registered yet")]
     DeviceNotRegistered,
     /// Central answered with a contract this client cannot use.

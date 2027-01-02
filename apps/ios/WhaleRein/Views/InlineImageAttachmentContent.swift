@@ -34,22 +34,42 @@ struct InlineImageAttachmentContent: View {
             .clipShape(shape)
             .overlay { if cornerRadius > 0 { shape.strokeBorder(Color(.separator).opacity(0.35), lineWidth: 0.5) } }
             .contentShape(shape)
-            .onTapGesture { if case .loaded = state { onOpen?() } }
+            .onTapGesture { if case .image = presentation { onOpen?() } }
             .accessibilityElement(children: .ignore)
-            .accessibilityAddTraits(accessibilityPrimaryAction != nil ? .isButton : [])
-            .accessibilityLabel(Text(verbatim: accessibilityLabel))
-            .accessibilityValue(Text(verbatim: accessibilityValue))
-            .accessibilityAction { accessibilityPrimaryAction?() }
+            .accessibilityAddTraits(accessibilityProjection.isButton ? .isButton : [])
+            .accessibilityLabel(Text(verbatim: accessibilityProjection.label))
+            .accessibilityValue(Text(verbatim: accessibilityProjection.value))
+            .modifier(
+                InlineImageActivation(
+                    isEnabled: accessibilityProjection.primaryAction != nil,
+                    action: performAccessibilityAction
+                )
+            )
             .accessibilityIdentifier(accessibilityIdentifier)
     }
 
-    private var accessibilityPrimaryAction: (() -> Void)? {
-        switch state {
-        case .loaded: onOpen
-        case .downloading: onCancel
-        case .needsManualDownload: onDownload
-        case .failed: onRetry
-        case .unavailable: nil
+    /// The one effective state the frame renders and announces. A verified file
+    /// whose decode already failed is the shared unavailable surface, not a
+    /// loaded image with an open action.
+    private var presentation: InlineImagePresentation {
+        InlineImageAttachmentModel.presentation(for: state, decodeFailedURL: decodeFailedURL)
+    }
+
+    private var accessibilityProjection: InlineImageAccessibility {
+        InlineImageAttachmentModel.accessibility(
+            for: state,
+            decodeFailedURL: decodeFailedURL,
+            attachment: attachment
+        )
+    }
+
+    private func performAccessibilityAction() {
+        switch accessibilityProjection.primaryAction {
+        case .open: onOpen?()
+        case .cancel: onCancel?()
+        case .download: onDownload?()
+        case .retry: onRetry?()
+        case nil: break
         }
     }
 
@@ -63,15 +83,15 @@ struct InlineImageAttachmentContent: View {
 
     @ViewBuilder
     private var content: some View {
-        switch state {
-        case .loaded(let url):
+        switch presentation {
+        case .image(let url):
             loadedImage(url)
         case .downloading(let progress):
             ZStack {
                 Color(.tertiarySystemFill)
                 progressRing(progress)
             }
-        case .needsManualDownload(let size):
+        case .manualDownload(let size):
             ZStack {
                 Color(.tertiarySystemFill)
                 capsule(
@@ -84,12 +104,20 @@ struct InlineImageAttachmentContent: View {
                     action: { onDownload?() }
                 )
             }
-        case .failed:
+        case .retry:
             ZStack {
                 Color(.tertiarySystemFill)
                 capsule(icon: "arrow.clockwise", title: L10n.conversationImageRetry.string) {
                     onRetry?()
                 }
+            }
+        case .decodeFailed:
+            // Keep the historical layered fill of the decode-failure frame; it
+            // is announced and treated as unavailable exactly like the next
+            // case, without changing the existing undecodable golden.
+            ZStack {
+                Color(.tertiarySystemFill)
+                unavailableBody
             }
         case .unavailable:
             unavailableBody
@@ -130,8 +158,6 @@ struct InlineImageAttachmentContent: View {
                     .resizable()
                     .scaledToFill()
                     .transition(.opacity)
-            } else if decodeFailedURL == url {
-                unavailableBody
             } else {
                 ProgressView()
                     .controlSize(.small)
@@ -246,41 +272,25 @@ struct InlineImageAttachmentContent: View {
         .accessibilityIdentifier("inlineImage.action")
     }
 
-    private var accessibilityLabel: String {
-        switch state {
-        case .loaded:
-            return attachment.name.isEmpty
-                ? L10n.conversationImage.string
-                : attachment.name
-        case .downloading:
-            return L10n.conversationImageLoading.string
-        case .needsManualDownload(let size):
-            return String(
-                format: L10n.conversationImageDownload.string,
-                InlineImageAttachmentModel.byteCount(size)
-            )
-        case .failed:
-            return L10n.conversationImageRetry.string
-        case .unavailable:
-            return L10n.conversationImageUnavailable.string
-        }
-    }
-
-    private var accessibilityValue: String {
-        guard case .downloading(let progress) = state, progress > 0 else { return "" }
-        return "\(Int((progress * 100).rounded()))%"
-    }
-
     private var accessibilityIdentifier: String {
-        let suffix: String
-        switch state {
-        case .loaded: suffix = "loaded"
-        case .downloading: suffix = "loading"
-        case .needsManualDownload: suffix = "download"
-        case .failed: suffix = "retry"
-        case .unavailable: suffix = "unavailable"
-        }
         let key = attachment.reference.isEmpty ? "image" : attachment.reference
-        return "inlineImage.\(key).\(suffix)"
+        return "inlineImage.\(key).\(accessibilityProjection.identifierSuffix)"
+    }
+}
+
+/// Attaches the default VoiceOver action only when the effective presentation
+/// offers one. An unavailable image is announced as inert rather than as a
+/// button whose activation silently does nothing.
+private struct InlineImageActivation: ViewModifier {
+    let isEnabled: Bool
+    let action: () -> Void
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content.accessibilityAction { action() }
+        } else {
+            content
+        }
     }
 }

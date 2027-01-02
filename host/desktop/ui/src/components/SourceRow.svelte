@@ -92,16 +92,20 @@
   });
 
   let loadedAgentId: string | null = null;
+  let inFlightAgentId: string | null = null;
 
   function resetDetails() {
     detailsRequest += 1;
     loadingDetails = false;
     incarnation = null;
     loadedAgentId = null;
+    inFlightAgentId = null;
   }
 
   async function loadDetails(agentId: string) {
+    if (inFlightAgentId === agentId) return;
     const req = ++detailsRequest;
+    inFlightAgentId = agentId;
     const isSameLoaded = loadedAgentId === agentId && incarnation !== null;
     if (!isSameLoaded) loadingDetails = true;
     try {
@@ -116,7 +120,10 @@
         loadedAgentId = null;
       }
     } finally {
-      if (detailsRequest === req) loadingDetails = false;
+      if (detailsRequest === req) {
+        loadingDetails = false;
+        inFlightAgentId = null;
+      }
     }
   }
 
@@ -219,7 +226,7 @@
     </ContextMenu.Trigger>
     {#if agent.agentId}
       <ContextMenu.Portal>
-        <ContextMenu.Content class="wr-floating wr-menu">
+        <ContextMenu.Content class="wr-floating wr-menu" collisionPadding={12}>
           <ContextMenu.Item
             class="wr-menu-item"
             onSelect={() => copyText(agent.agentId ?? '', 'Agent ID')}

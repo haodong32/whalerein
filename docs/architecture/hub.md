@@ -196,6 +196,22 @@ creating a durable row. Recovery and command-result reads ignore legacy
 non-control journal rows, and schema migration 14 scrubs any legacy
 content-bearing results while preserving control recovery rows.
 
+Attachment sends (`session.send` with uploaded, inline or remote files) are
+journaled under a pre-resolution request digest over the canonical wire
+`SendMessage`, so a retry recovers its committed receipt before re-fetching
+relay objects or re-resolving workspace paths. Rows written by an N-1 Hub
+instead store `operation_digest` over the resolved `Deliver` payload. On a
+digest mismatch the Host reconstructs that deterministic legacy payload from
+wire and staging metadata without fetching uploads or writing staged bytes and
+recovers the same committed receipt when it matches; when the legacy payload
+cannot be reconstructed it falls through to normal resolution and compares the
+resolved digest. A payload that matches neither the new nor the legacy digest
+is still `payload_digest_mismatch`, and no recovery path re-invokes the adapter.
+Rollback direction: an N-1 Hub cannot verify a `hub-send-request/v1` row and
+answers `payload_digest_mismatch` for retries of those sends; rolling forward
+to the current Hub recovers the row without replay. Do not roll the Host Hub
+back while new-style attachment-send retries may still arrive.
+
 A duplicate command reports the durable journal state through an explicit
 nonterminal result: an `Admitted` row answers outer `host_accepted` with error
 `conflict` and detail "operation is still in progress", while an `Unknown` row
@@ -358,7 +374,15 @@ The transport is composed from one persisted service profile:
   credential and an optional CA bundle path. The WebSocket client sends
   `Authorization: Bearer host:<hostId>:<relayCredential>`. The relay credential is
   redacted from every projection, log line and diagnostic export; only the
-  owner-only `service.json` (`0600`) holds it.
+  owner-only `service.json` (`0600`) holds it. When a self-signed deployment
+  imports a CA, the bundle is written to a generation file
+  `standalone-ca-<hex>.pem` in the private state directory and `service.json`'s
+  absolute `caPemPath` names it (profiles from older builds may still point at
+  the legacy fixed `standalone-ca.pem`). Only `service.json` references the
+  random generation filename, so back up or restore the whole Host state
+  directory (or resolve `caPemPath`) rather than a fixed CA filename. An older
+  binary reads `caPemPath` generically and still loads generation-backed
+  profiles.
 - **Un-enrolled Standalone** - Standalone is selected but no server is bound: the
   relay stays idle and pairing refuses instead of minting a local link.
 
@@ -509,12 +533,17 @@ The selected mode is authoritative across the Cloud/Standalone switch. A
 Standalone enrollment is a one-time server-issued secret, so switching to Cloud
 keeps it dormant instead of deleting it, and switching back reuses it without a
 new code. Renaming the Hub updates the persisted display name shown by the Hub
-windows and tray, and updates the live router directory so the next `HostReady`
-summary carries the new name; Access persists the updated Host directory name
-(the directory summary is truncated to 64 bytes, while the local owner name may
-be up to 120 characters). There is no separate rename HTTP route. Disconnecting clears the binding, stops
-the relay and removes the deployment CA bundle, leaving Standalone selected but
-un-enrolled.
+windows, and updates the live router directory so the next `HostReady` summary
+carries the new name; Access persists the updated Host directory name. The
+Settings UI validates input against the canonical 64-byte UTF-8 limit
+(`DISPLAY_NAME_MAX_BYTES`), and the backend whitespace-normalizes, clamps to
+the 64-byte `ENROLL_DISPLAY_NAME_LIMIT` on a UTF-8 character boundary and trims
+any whitespace left at that boundary before persisting, showing locally, sending
+in the enrollment request or reporting on `HostReady`. Local settings and the
+Access directory therefore agree, including for legacy profiles clamped on
+load; the UI shows the canonical value after a save. There is no separate
+rename HTTP route. Disconnecting clears the binding, stops the relay and
+removes the deployment CA bundle, leaving Standalone selected but un-enrolled.
 
 ## Presence and Standalone owner actions
 
@@ -578,17 +607,18 @@ the private Host state directory.
   upgrade alone does not unblock AC-32. Its approval auto-review payloads are
   explicitly unstable and are not a review contract.
 - Windows packaging and process-lifetime behavior are not verified.
-- Host display names are clamped asymmetrically for Standalone owner renames:
-  the local Hub accepts up to 120 characters (`DISPLAY_NAME_LIMIT`) and
-  `update_standalone_display_name` pushes that name to the live router, while
-  HostReady/Access truncate the directory summary to 64 bytes; a long
-  Standalone name can therefore differ between local settings and the Access
-  directory. Cloud-mode machine names are now clamped at their source:
-  `host_name()` applies the 64-byte `ENROLL_DISPLAY_NAME_LIMIT`
-  (`enroll_display_name`), so Cloud enrollment, HostReady directory, Windows
-  fallback and Cloud settings all agree, and a long OS hostname is no longer
-  rejected at Cloud enrollment. Codex session titles are separately truncated
-  to 160 characters by the adapter.
+- Host display names: the Settings UI validates against the canonical 64-byte
+  UTF-8 limit (`DISPLAY_NAME_MAX_BYTES`), and the canonical name persisted,
+  shown in the Hub windows, sent in the Standalone enrollment request and
+  reported on `HostReady` is normalized, clamped to the 64-byte
+  `ENROLL_DISPLAY_NAME_LIMIT` on a UTF-8 character boundary and trimmed of any
+  whitespace left at that boundary; `HostReady`/Access apply the same trim.
+  Local settings and the Access directory therefore agree for Standalone and
+  Cloud (Cloud OS machine names are clamped to the same budget at
+  `host_name()`/`enroll_display_name`, so Cloud enrollment, HostReady
+  directory, Windows fallback and Cloud settings agree, and a long OS hostname
+  is no longer rejected at Cloud enrollment). Codex session titles are
+  separately truncated to 160 characters by the adapter.
 - `Hub::recover` is not reachable from the transport: only tests call it.
   Startup reconciliation covers a crash or restart, but an in-process aborted
   approval/question dispatch followed by an explicit `recover` would still
@@ -733,6 +763,16 @@ the private Host state directory.
   and [WIRE](../../proto/v1/WIRE.md#live-delivery-class) now documents the
   dedicated lane, the oldest-preview bound and control-first writer; the
   best-effort and frame-count limits above remain.
+- **Oversized watch events reset instead of recycling the relay.** The watch
+  task seals its `EventPayload` before queueing, and an encoded payload above
+  `MAX_FRAME` minus reserved envelope/frame headroom would make the writer's
+  `Frame::encode` fail and recycle the whole relay connection, dropping every
+  active device watch. Only such an oversized event is replaced by a small
+  reliable `Reset` (`source event exceeds the transport budget`) so the client
+  resynchronizes through bounded history reads; events below the bound travel
+  unchanged. Adapters still own bounding routine tool output and the caller's
+  `max_bytes` history budget — this is a last-resort transport guard, not a
+  substitute for those budgets.
 - **Transport recycles are diagnosed.** Each reconnect cause that recycles a
   connection emits one bounded warn log and one Transport diagnostic (no
   identifiers, no new metric labels): `transport_outbox_overflow`

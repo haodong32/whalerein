@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"hash/fnv"
 	"math"
 	"sort"
@@ -283,6 +284,31 @@ func (s *Store) ReservePayload(ctx context.Context, reservation PayloadReservati
 			return PayloadAdmission{}, err
 		}
 		return PayloadAdmission{Reason: reason}, nil
+	}
+	// Capture the attachment fence generation inside the reservation
+	// transaction. A retention sweep or per-Host trim may legitimately evict an
+	// unreferenced fence row after the relay observed its generation but before
+	// this insert. Trusting that pre-read would store a generation the live
+	// counter has already reset past, so a later Host fence could never advance
+	// beyond it. Reading in the same write transaction as the insert guarantees
+	// either the eviction committed first (generation zero; a later fence starts
+	// at one and refuses this object) or the reservation commits first (a live
+	// object protects its fence row from eviction).
+	if reservation.AttachmentScope != "" {
+		var generation int64
+		err := tx.QueryRow(ctx,
+			`SELECT generation FROM attachment_fences WHERE host_id = ?1 AND scope = ?2`,
+			reservation.HostID, reservation.AttachmentScope).Scan(&generation)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			reservation.AttachmentFenceGeneration = 0
+		case err != nil:
+			return PayloadAdmission{}, fmt.Errorf("read attachment fence for reservation: %w", err)
+		case generation < 0:
+			return PayloadAdmission{}, errors.New("attachment fence: stored generation is negative")
+		default:
+			reservation.AttachmentFenceGeneration = generation
+		}
 	}
 	now := time.Now().UTC()
 	// The explicit authority columns are derived here, at the only place that
@@ -886,7 +912,8 @@ const payloadSessionAuthoritySQL = `e.state = 'enrollment_ready' AND e.disabled_
 	     OR (o.enrollment_generation_legacy = 1 AND e.generation IN (0, 1)))
 	AND NOT EXISTS (SELECT 1 FROM external_device_revocations rv
 		WHERE rv.host_id = e.host_id AND rv.device_id = o.device_id
-		  AND (rv.generation = 0 OR rv.generation = e.generation))`
+		  AND (rv.generation = 0 OR rv.generation = e.generation))
+	AND ` + sessionDeviceRevocationFenceSQL
 
 // payloadSessionFallbackSQL is the complete session-only authority predicate
 // shared by the stale sweep and the workspace in-flight count. It matches the

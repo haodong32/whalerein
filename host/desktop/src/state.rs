@@ -9,10 +9,10 @@ use whalerein_hub::cloud::{CloudError, EnrollmentRejection};
 use whalerein_hub::runtime::RuntimeSnapshot;
 use whalerein_hub::transport::crypto::HostIdentity;
 use whalerein_hub::transport::router::{HostRouter, PairingCompletionHook};
-use whalerein_hub::{AuthorityId, Hub, HubConfig, ServiceMode};
+use whalerein_hub::{AuthorityId, CatalogInstance, Hub, HubConfig, ServiceMode};
 
 use crate::auth::{self, Account, AccountClient, SignInState, SignInView};
-use crate::runtime::Runtime;
+use crate::runtime::{Runtime, ServiceSelection};
 use crate::service::{
     self, CloudEnvironment, Mode, ServiceConfig, ServiceRuntime, StandaloneServerConfig,
 };
@@ -254,7 +254,11 @@ impl AppState {
             .startup_error
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.clone());
-        self.service().error = Some(error);
+        let mut service = self.service();
+        // A startup failure is durable configuration/state damage, never a
+        // transient Cloud operation error that a later sync may clear.
+        service.config_error = Some(error);
+        service.error = None;
     }
 
     fn service(&self) -> std::sync::MutexGuard<'_, ServiceRuntime> {
@@ -278,7 +282,20 @@ impl AppState {
     }
 
     pub fn service_settings(&self) -> service::ServiceSettings {
-        self.service().settings()
+        let mut settings = self.service().settings();
+        // A relay composition failure lives on the Runtime (`startup_error`)
+        // until a successful reconfigure/rebind clears it. Project it so a
+        // preference/rename save that only repairs `service.json` cannot hide
+        // that the relay is still uncomposed. Durable config-file damage keeps
+        // precedence; otherwise the startup failure stays visible over a
+        // transient Cloud/relay error.
+        if let Ok(runtime) = self.runtime() {
+            if let Some(startup_error) = runtime.startup_error() {
+                let config_error = self.service().config_error.clone();
+                settings.error = Some(config_error.unwrap_or(startup_error));
+            }
+        }
+        settings
     }
 
     /// Persist the keep-awake-while-sharing preference and apply it immediately.
@@ -296,7 +313,15 @@ impl AppState {
         let mut selection = self.selection()?;
         selection.config.prevent_sleep = enabled;
         service::save_config(&selection.data_dir, &selection.config)?;
-        self.service().configured = selection.config;
+        {
+            let mut service = self.service();
+            service.configured = selection.config;
+            // The selection is now a valid persisted file: a config-load error
+            // is repaired. A runtime relay-composition error stays on the
+            // Runtime until a successful reconfigure, and transient operation
+            // errors keep their own lifecycle.
+            service.config_error = None;
+        }
         self.sync_sleep_guard();
         Ok(self.service_settings().prevent_sleep)
     }
@@ -314,6 +339,14 @@ impl AppState {
     /// Returns whether an OS assertion is now held. Every caller can rely on a
     /// false contract releasing the assertion, including a missing runtime.
     pub(crate) fn sync_sleep_guard(&self) -> bool {
+        let catalog = self.hub().ok().and_then(|hub| hub.owner_catalog().ok());
+        self.sync_sleep_guard_with_catalog(catalog.as_deref().unwrap_or(&[]))
+    }
+
+    /// Apply the keep-awake contract using an owner catalog already projected
+    /// for this tick. Keeps the sharing decision identical to
+    /// [`Self::sync_sleep_guard`] without projecting the catalog a second time.
+    pub(crate) fn sync_sleep_guard_with_catalog(&self, catalog: &[CatalogInstance]) -> bool {
         let (enabled, service_ready) = {
             let service = self.service();
             let ready = match service.configured.mode {
@@ -324,11 +357,7 @@ impl AppState {
             };
             (service.configured.prevent_sleep, ready)
         };
-        let sharing = self
-            .hub()
-            .ok()
-            .and_then(|hub| hub.owner_catalog().ok())
-            .is_some_and(|catalog| catalog.iter().any(|instance| instance.checked));
+        let sharing = catalog.iter().any(|instance| instance.checked);
         self.sleep_guard.sync(enabled, service_ready && sharing)
     }
 
@@ -654,10 +683,15 @@ impl AppState {
         let stopped = runtime
             .reconfigure(&selection.installation_id, None, None)
             .await;
+        // Cloud stays selected while signed out; the relay is gone, so the
+        // canonical state is Stopped rather than a pending or disabled Cloud.
+        let _ = runtime.finish_cloud_sync();
         let (account, was_enrolled) = {
             let mut service = self.service();
             let was_enrolled = service.enrolled;
             service.enrolled = false;
+            // Sign-out ends the Cloud session's transient operational error;
+            // durable configuration damage remains reported.
             service.error = None;
             (service.account.take(), was_enrolled)
         };
@@ -724,12 +758,16 @@ impl AppState {
         selection.config.mode = mode;
         selection.config.environment = environment;
         service::save_config(&selection.data_dir, &selection.config)?;
+        // The newly selected profile is now a valid persisted configuration;
+        // durable damage from a previous corrupt file is repaired.
+        self.service().config_error = None;
         self.cancel_cloud_sign_in();
         let (account, view) = if mode == Mode::Cloud {
             load_account(&selection)
         } else {
             (None, SignInView::default())
         };
+        let signed_in = account.is_some();
         // Switching to Cloud keeps a Standalone enrollment dormant instead of
         // deleting a one-time server-issued secret; switching back reuses it.
         let standalone = match selection.config.profile() {
@@ -741,6 +779,13 @@ impl AppState {
         let result = runtime
             .reconfigure(&selection.installation_id, None, standalone.as_ref())
             .await;
+        // The owner explicitly selected `mode`. A Cloud selection with a
+        // restored account is validating/enrolling until its sync settles; a
+        // signed-out Cloud or any Standalone selection is settled.
+        runtime.select_service(match mode {
+            Mode::Cloud => ServiceSelection::cloud(signed_in),
+            Mode::Standalone => ServiceSelection::standalone(),
+        });
         self.sign_in().view = view;
         {
             let mut service = self.service();
@@ -778,6 +823,11 @@ impl AppState {
         let _guard = self.service_ops.lock().await;
         let mut selection = self.selection()?;
         let runtime = self.runtime()?;
+        // Persist and report the same canonical (normalized, clamped and
+        // boundary-trimmed) name the enrollment request sent to Access, so
+        // local settings and the peer directory agree. Canonicalization is
+        // idempotent: re-running it on an already-canonical profile is a no-op.
+        server.display_name = service::normalize_standalone_display_name(&server.display_name)?;
         // A rebind invalidates every invitation minted against the previous
         // server before the new transport can become observable.
         self.clear_pending_pairing();
@@ -787,18 +837,56 @@ impl AppState {
             .standalone
             .as_ref()
             .and_then(|existing| existing.ca_pem_path.clone());
-        if let Some(ca_pem) = ca_pem {
-            server.ca_pem_path = Some(service::save_standalone_ca(&selection.data_dir, ca_pem)?);
-        } else {
-            server.ca_pem_path = None;
-            if let Some(path) = previous_ca.filter(|path| path.starts_with(&selection.data_dir)) {
-                service::remove_standalone_ca(&path);
+        // Write a new trust bundle to its own durable generation file before
+        // the profile commit. The still-active profile's CA is never
+        // overwritten or removed until `service.json` names the new profile.
+        let staged_ca = match ca_pem {
+            Some(ca_pem) => {
+                let path = service::save_standalone_ca(&selection.data_dir, ca_pem)?;
+                server.ca_pem_path = Some(path.clone());
+                Some(path)
             }
-        }
+            None => {
+                server.ca_pem_path = None;
+                None
+            }
+        };
         selection.config.mode = Mode::Standalone;
         selection.config.standalone = Some(server.clone());
         selection.config.legacy_standalone_relay = None;
-        service::save_config(&selection.data_dir, &selection.config)?;
+        if let Err(error) = service::save_config(&selection.data_dir, &selection.config) {
+            // `save_config` normally fails before replacing `service.json`, but
+            // a post-rename directory flush failure leaves the new file in
+            // place. Discard the staged bundle only when the persisted profile
+            // does not reference it; the previous profile's CA is never
+            // removed on error.
+            let staged_is_referenced = staged_ca.as_ref().is_some_and(|staged| {
+                service::load_config(&selection.data_dir)
+                    .ok()
+                    .flatten()
+                    .and_then(|config| config.standalone)
+                    .and_then(|server| server.ca_pem_path)
+                    .is_some_and(|path| path == *staged)
+            });
+            if !staged_is_referenced {
+                if let Some(staged) = staged_ca {
+                    service::remove_standalone_ca(&staged);
+                }
+            }
+            return Err(error);
+        }
+        // `service.json` now names the new profile and its own bundle; only
+        // after that commit may the previous profile's CA be removed, and only
+        // when this Hub wrote it inside its own private state directory.
+        if let Some(previous) = previous_ca.filter(|path| path.starts_with(&selection.data_dir)) {
+            if staged_ca.as_deref() != Some(previous.as_path()) {
+                service::remove_standalone_ca(&previous);
+            }
+        }
+        // A freshly enrolled and persisted profile repairs durable config
+        // damage; a transport composition failure below is a transient relay
+        // error that the next successful bind or profile edit clears.
+        self.service().config_error = None;
         let result =
             crate::runtime::standalone_journey::bind(&runtime, &selection.installation_id, &server)
                 .await;
@@ -842,12 +930,16 @@ impl AppState {
         selection.config.standalone = None;
         selection.config.legacy_standalone_relay = None;
         service::save_config(&selection.data_dir, &selection.config)?;
+        // Disconnecting persists a valid Standalone selection, repairing any
+        // durable configuration damage from a previous corrupt file.
+        self.service().config_error = None;
         #[cfg(test)]
         self.disconnect_persisted.notify_one();
         // Test-only: hold the in-flight window until the test released it.
         #[cfg(test)]
         let _disconnect_gate = self.disconnect_gate.lock().await;
         let result = crate::runtime::standalone_journey::disconnect(&runtime).await;
+        runtime.select_service(ServiceSelection::standalone());
         // Only ever remove a CA file this Hub wrote inside its own private state
         // directory: a hand-edited `service.json` must not turn a disconnect into
         // an arbitrary file deletion.
@@ -875,7 +967,10 @@ impl AppState {
         app: AppHandle<R>,
         name: &str,
     ) -> Result<(), String> {
-        let name = service::normalize_display_name(name)?;
+        // Canonical is a fixed point: a trailing space left at the 64-byte
+        // clamp boundary is trimmed here, so persisted/settings/router values
+        // already equal the HostReady directory and a second pass is stable.
+        let name = service::normalize_standalone_display_name(name)?;
         let _guard = self.service_ops.lock().await;
         let mut selection = self.selection()?;
         if selection.config.mode != Mode::Standalone {
@@ -895,6 +990,10 @@ impl AppState {
             let mut service = self.service();
             service.configured = selection.config;
             service.host_name = Some(name);
+            // Renaming re-saves a valid configuration file, repairing a
+            // config-load error. It does not recompose the relay, so a runtime
+            // startup error remains on the Runtime and stays projected.
+            service.config_error = None;
         }
         changed(&app);
         Ok(())
@@ -902,7 +1001,27 @@ impl AppState {
 
     pub async fn retry_cloud<R: tauri::Runtime>(&self, app: AppHandle<R>) -> Result<(), String> {
         let _guard = self.service_ops.lock().await;
-        self.sync_cloud(&|| changed(&app), true, true).await
+        if self.service().account.is_some() {
+            if let Ok(runtime) = self.runtime() {
+                // An owner-forced retry is an in-flight validation: report
+                // Connecting until its outcome is known rather than leaving a
+                // stale Relay offline mark while the request runs.
+                runtime.mark_cloud_pending();
+                changed(&app);
+            }
+        }
+        let result = self.sync_cloud(&|| changed(&app), true, true).await;
+        if result.is_err() {
+            // A failure before the sync body (for example a missing selection)
+            // must still settle the pending mark so the tray never stays on
+            // Connecting forever.
+            if let Ok(runtime) = self.runtime() {
+                if runtime.finish_cloud_sync() {
+                    changed(&app);
+                }
+            }
+        }
+        result
     }
 
     /// Revalidate the native App session and replace a missing or refused
@@ -947,7 +1066,11 @@ impl AppState {
                 return self.expire(notify, &selection, &runtime, client).await;
             }
             if repair || force {
-                self.set_service_error(notify, Some(error.message().to_string()));
+                self.settle_cloud_error(notify, &runtime, Some(error.message().to_string()));
+            } else {
+                // A periodic refresh that fails keeps any existing transient
+                // error, but still settles a pending validation as failed.
+                self.finish_cloud_operation(notify, &runtime);
             }
             return Err(error.message().to_string());
         }
@@ -958,7 +1081,10 @@ impl AppState {
             .is_some_and(|current| current.changed(&account))
         {
             if let Err(error) = client.save(&account) {
-                self.set_service_error(notify, Some(error.message().to_string()));
+                // A Keychain write failure is transient: the next successful
+                // save (or a valid refresh that no longer needs a save) clears
+                // it. Durable configuration damage is not touched.
+                self.settle_cloud_error(notify, &runtime, Some(error.message().to_string()));
                 return Err(error.message().to_string());
             }
             self.service().account = Some(account.clone());
@@ -966,6 +1092,12 @@ impl AppState {
         }
 
         if !repair && !force {
+            // Successful authenticated revalidation is recovery: clear a
+            // transient failure left by an earlier forced retry or save, and
+            // settle any pending validation. Durable config damage remains in
+            // `config_error` until a valid save repairs the file.
+            self.set_service_error(notify, None);
+            self.finish_cloud_operation(notify, &runtime);
             return Ok(());
         }
         if rejected {
@@ -973,7 +1105,7 @@ impl AppState {
             if let Err(error) =
                 service::remove_credential(&selection.data_dir, selection.config.environment)
             {
-                self.set_service_error(notify, Some(error.clone()));
+                self.settle_cloud_error(notify, &runtime, Some(error.clone()));
                 return Err(error);
             }
         }
@@ -993,7 +1125,7 @@ impl AppState {
                 ) {
                     Ok(host) => host,
                     Err(error) => {
-                        self.set_service_error(notify, Some(error.clone()));
+                        self.settle_cloud_error(notify, &runtime, Some(error.clone()));
                         return Err(error);
                     }
                 };
@@ -1013,7 +1145,7 @@ impl AppState {
                     }
                     Err(error) => {
                         let error = enrollment_error_message(&error).to_string();
-                        self.set_service_error(notify, Some(error.clone()));
+                        self.settle_cloud_error(notify, &runtime, Some(error.clone()));
                         return Err(error);
                     }
                 };
@@ -1022,7 +1154,7 @@ impl AppState {
                     selection.config.environment,
                     &credential,
                 ) {
-                    self.set_service_error(notify, Some(error.clone()));
+                    self.settle_cloud_error(notify, &runtime, Some(error.clone()));
                     return Err(error);
                 }
                 credential
@@ -1034,9 +1166,17 @@ impl AppState {
             .await;
         self.service().enrolled = result.is_ok();
         if result.is_err() {
-            service::remove_credential(&selection.data_dir, selection.config.environment)?;
+            if let Err(error) =
+                service::remove_credential(&selection.data_dir, selection.config.environment)
+            {
+                self.settle_cloud_error(notify, &runtime, Some(error.clone()));
+                return Err(error);
+            }
         }
-        self.set_service_error(notify, result.as_ref().err().cloned());
+        // On success `reconfigure` already recorded the selected Cloud relay
+        // and cleared any pending marker; on failure the selection settles to
+        // Cloud/Stopped with the transient relay error.
+        self.settle_cloud_error(notify, &runtime, result.as_ref().err().cloned());
         notify();
         result
     }
@@ -1052,12 +1192,17 @@ impl AppState {
         let stopped = runtime
             .reconfigure(&selection.installation_id, None, None)
             .await;
+        // The session expired: Cloud stays selected but the relay is gone, so
+        // the canonical state is Stopped (signed out/expired), not Connecting.
+        let _ = runtime.finish_cloud_sync();
         let relay = service::remove_credential(&selection.data_dir, selection.config.environment);
         let account = client.clear().map_err(|error| error.message().to_string());
         {
             let mut service = self.service();
             service.account = None;
             service.enrolled = false;
+            // Only the transient operational error clears on expiry; durable
+            // configuration damage remains reported.
             service.error = None;
         }
         self.sign_in().view =
@@ -1066,6 +1211,8 @@ impl AppState {
         stopped.and(relay).and(account)
     }
 
+    /// Set or clear the transient Cloud/relay operational error. Durable
+    /// configuration damage lives in `config_error` and is never changed here.
     fn set_service_error(&self, notify: &(impl Fn() + Sync), error: Option<String>) {
         let mut service = self.service();
         if service.error != error {
@@ -1073,6 +1220,24 @@ impl AppState {
             drop(service);
             notify();
         }
+    }
+
+    /// Settle an in-flight Cloud validation without recording an error.
+    fn finish_cloud_operation(&self, notify: &(impl Fn() + Sync), runtime: &Runtime) {
+        if runtime.finish_cloud_sync() {
+            notify();
+        }
+    }
+
+    /// Record a transient Cloud failure and settle the pending validation.
+    fn settle_cloud_error(
+        &self,
+        notify: &(impl Fn() + Sync),
+        runtime: &Runtime,
+        error: Option<String>,
+    ) {
+        self.set_service_error(notify, error);
+        self.finish_cloud_operation(notify, runtime);
     }
 
     /// Stop remote admission and release the Host lock. Local agent processes
@@ -1188,6 +1353,13 @@ async fn finish_login<R: tauri::Runtime>(
         state.service().account = Some(account);
         pending.view = SignInView::new(SignInState::SignedIn);
     }
+    // The account is now signed in and the post-login sync is about to
+    // validate/enroll it. Mark the Cloud service as pending before the first
+    // state notification so the tray never samples the placeholder authority
+    // as Disabled (Relay offline + alert mark) during a normal sign-in.
+    if let Ok(runtime) = state.runtime() {
+        runtime.mark_cloud_pending();
+    }
     changed(app);
     if focus_on_completion {
         if let Some(window) = app.get_webview_window("settings") {
@@ -1197,7 +1369,9 @@ async fn finish_login<R: tauri::Runtime>(
     // The guard taken above already covers this sync. Re-acquiring would
     // deadlock: `tokio::sync::Mutex` is not reentrant and shadowing a guard
     // does not drop it before the end of the scope.
-    let _ = state.sync_cloud(&|| changed(app), false, false).await;
+    let _ = state
+        .sync_cloud_with_client(&|| changed(app), false, false, client)
+        .await;
 }
 
 fn load_account(selection: &Selection) -> (Option<Account>, SignInView) {
@@ -1404,14 +1578,28 @@ fn initialize_service<R: tauri::Runtime>(
     state.products().set_dsh(builtins.dsh);
     state.products().set_opencode(builtins.opencode);
     let fingerprint = identity.fingerprint();
+    // The persisted selection is authoritative even while the Hub's local
+    // state placeholder authority is Standalone: a signed-in Cloud launch is
+    // validating/enrolling (Connecting) until the first sync settles, while a
+    // signed-out Cloud launch is settled (Stopped), never Disabled.
+    let selection = match selected.config.mode {
+        Mode::Cloud => ServiceSelection::cloud(account.is_some()),
+        Mode::Standalone => ServiceSelection::standalone(),
+    };
     let runtime = Runtime::start(
         hub,
         identity,
         None,
         &selected.installation_id,
         standalone.as_ref(),
+        selection,
     );
-    let runtime_error = runtime.startup_error();
+    // Only a damaged or missing `service.json` (or another configuration-load
+    // failure) is a durable config-file error. A startup relay that cannot be
+    // composed stays on the Runtime (`startup_error`) and is projected through
+    // `AppState::service_settings` until a successful reconfigure/rebind clears
+    // it; a preference save repairs the file but must not hide the relay error.
+    let config_error = error;
     *state.service() = ServiceRuntime {
         data_dir: selected.data_dir,
         installation_id: selected.installation_id,
@@ -1425,7 +1613,8 @@ fn initialize_service<R: tauri::Runtime>(
         configured: selected.config,
         account,
         enrolled: false,
-        error: runtime_error.or(error),
+        config_error,
+        error: None,
     };
     state.sign_in().view = view;
     state.set_runtime(runtime);
@@ -1853,6 +2042,93 @@ mod harness_tests {
     #[cfg(target_os = "macos")]
     use crate::test_support::keychain_lock;
     use crate::test_support::{env_lock, standalone_app, MockApp};
+
+    /// Scripted HTTP reply for a fake Account Service `/me` endpoint.
+    type MeReply = (u16, String);
+
+    /// Serialize one valid native session for `/me`, optionally overriding its
+    /// expiry so a test can force the sliding-renewal save path.
+    fn session_body(expires_at: Option<u64>) -> String {
+        let mut value =
+            serde_json::to_value(crate::auth::test_account("owner@example.test")).unwrap();
+        if let Some(expires_at) = expires_at {
+            value["session"]["expiresAt"] = serde_json::json!(expires_at);
+        }
+        value["session"].to_string()
+    }
+
+    fn expiry_after(seconds: u64) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + seconds
+    }
+
+    fn memory_account_client(origin: String) -> AccountClient {
+        AccountClient::new(
+            CloudEnvironment::Production,
+            crate::test_support::INSTALLATION,
+        )
+        .with_api_origin(origin)
+        .with_secret_store(std::sync::Arc::new(
+            whalerein_cloud_account::secrets::MemorySecretStore::new(),
+        ))
+    }
+
+    /// Serve one `GET /api/v1/client/me` reply per entry, in order.
+    async fn serve_me_sequence(replies: Vec<MeReply>) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (status, body) in replies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = tokio::io::BufReader::new(&mut stream);
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                drop(reader);
+                let reason = match status {
+                    200 => "OK",
+                    503 => "Service Unavailable",
+                    _ => "Error",
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+                drop(stream);
+            }
+        });
+        (origin, server)
+    }
+
+    /// One valid cached Cloud relay credential for the repair path.
+    fn cached_relay_credential() -> whalerein_hub::cloud::RelayCredential {
+        whalerein_hub::cloud::RelayCredential {
+            ws_url: "ws://127.0.0.1:1".to_string(),
+            username: "host".to_string(),
+            password: "fixture".to_string(),
+            node_id: "node".to_string(),
+            incarnation: "1".to_string(),
+            authority_public_key: "A".repeat(43),
+            access_origin: "https://access.example".to_string(),
+            issuer: "https://cloud.example".to_string(),
+            workspace_id: "workspace-test".to_string(),
+            region: "test".to_string(),
+            service: "official-production".to_string(),
+            environment: "production".to_string(),
+            enrollment_revision: "1".to_string(),
+            operation_id: "op".to_string(),
+        }
+    }
 
     #[test]
     fn runtime_accessors_explain_a_missing_service() {
@@ -3441,6 +3717,7 @@ mod harness_tests {
             None,
             "test-installation",
             None,
+            ServiceSelection::standalone(),
         ));
         let state = app.state();
         state.set_runtime(runtime);
@@ -3643,6 +3920,586 @@ mod harness_tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_successful_periodic_refresh_clears_a_transient_cloud_error() {
+        let (origin, server) =
+            serve_me_sequence(vec![(503, "{}".to_string()), (200, session_body(None))]).await;
+        let app = MockApp::new();
+        app.configure(Mode::Cloud, None);
+        let _runtime = crate::test_support::start_runtime(&app).await;
+        let state = app.state();
+        state.set_service_runtime(ServiceRuntime {
+            data_dir: app.state_dir(),
+            installation_id: crate::test_support::INSTALLATION.to_string(),
+            configured: ServiceConfig {
+                mode: Mode::Cloud,
+                ..ServiceConfig::default()
+            },
+            account: Some(crate::auth::test_account("owner@example.test")),
+            enrolled: true,
+            ..ServiceRuntime::default()
+        });
+        let client = memory_account_client(origin);
+        let unavailable = "Could not reach WhaleRein Cloud. Check your connection and try again.";
+
+        let failed = state
+            .sync_cloud_with_client(&|| {}, true, true, &client)
+            .await;
+        assert_eq!(
+            failed,
+            Err(unavailable.to_string()),
+            "a forced retry during an outage reports the transient Cloud failure"
+        );
+        assert_eq!(state.service_settings().error.as_deref(), Some(unavailable));
+
+        let recovered = state
+            .sync_cloud_with_client(&|| {}, true, false, &client)
+            .await;
+        assert_eq!(recovered, Ok(()));
+        assert_eq!(
+            state.service_settings().error,
+            None,
+            "a successful authenticated periodic refresh is recovery and must clear the transient Cloud error"
+        );
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn corrupt_settings_error_survives_a_successful_cloud_sync_until_a_valid_save() {
+        let _guard = env_lock();
+        let (origin, server) =
+            tauri::async_runtime::block_on(serve_me_sequence(vec![(200, session_body(None))]));
+        let app = MockApp::new();
+        let dir = app.state_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(service::SERVICE_FILE), b"{not json").unwrap();
+        std::env::set_var("WHALEREIN_HUB_STATE_DIR", &dir);
+        // `initialize` starts the runtime through Tauri's synchronous startup
+        // path, so it runs outside a Tokio test runtime.
+        initialize(&app.handle()).expect("Hub initialization");
+        std::env::remove_var("WHALEREIN_HUB_STATE_DIR");
+        let state = app.app.state::<AppState>();
+        tauri::async_runtime::block_on(async {
+            // Keep the spawned monitor out of this direct sync; its first turn
+            // cannot race the account installed below.
+            let monitor_guard = state.service_ops.lock().await;
+            let damaged = state
+                .service_settings()
+                .error
+                .expect("corrupt settings are reported at startup");
+            assert!(
+                damaged.contains("service settings are invalid"),
+                "{damaged}"
+            );
+            state.service().account = Some(crate::auth::test_account("owner@example.test"));
+            service::save_credential(
+                &dir,
+                CloudEnvironment::Production,
+                &cached_relay_credential(),
+            )
+            .unwrap();
+            let client = memory_account_client(origin);
+
+            let synced = state
+                .sync_cloud_with_client(&|| {}, true, false, &client)
+                .await;
+            assert_eq!(
+                synced,
+                Ok(()),
+                "the restorable account should repair the Cloud relay"
+            );
+            assert!(state.service_settings().enrolled);
+            assert_eq!(
+                state.service_settings().error.as_deref(),
+                Some(damaged.as_str()),
+                "a successful sync must not hide that service.json is still corrupt"
+            );
+            {
+                let service = state.service();
+                assert_eq!(service.config_error.as_deref(), Some(damaged.as_str()));
+                assert_eq!(
+                    service.error, None,
+                    "the successful sync owns only the transient slot"
+                );
+            }
+            assert_eq!(
+                std::fs::read(dir.join(service::SERVICE_FILE)).unwrap(),
+                b"{not json"
+            );
+            assert!(service::load_config(&dir).is_err());
+
+            // Stop the monitor before releasing the guard so no background
+            // refresh touches the fake Account Service while the repair save
+            // runs.
+            state.shutdown_gracefully().await;
+            server.await.unwrap();
+            drop(monitor_guard);
+        });
+
+        // A valid save repairs the file and is the point where the durable
+        // warning may clear.
+        assert!(tauri::async_runtime::block_on(state.set_prevent_sleep(true)).unwrap());
+        assert_eq!(
+            state.service_settings().error,
+            None,
+            "a valid save repairs the durable configuration error"
+        );
+        let repaired = service::load_config(&dir)
+            .unwrap()
+            .expect("valid service.json");
+        assert!(repaired.prevent_sleep);
+    }
+
+    /// Process-local credential store whose save can be refused once, to drive
+    /// the Keychain write failure path without touching the real one.
+    struct SaveRefusalStore {
+        inner: whalerein_cloud_account::secrets::MemorySecretStore,
+        refuse_save: std::sync::atomic::AtomicBool,
+    }
+
+    impl SaveRefusalStore {
+        fn new() -> Self {
+            Self {
+                inner: whalerein_cloud_account::secrets::MemorySecretStore::new(),
+                refuse_save: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        fn refuse_save(&self, refuse: bool) {
+            self.refuse_save
+                .store(refuse, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    impl whalerein_cloud_account::secrets::SecretStore for SaveRefusalStore {
+        fn load(
+            &self,
+            key: &str,
+        ) -> Result<Option<Vec<u8>>, whalerein_cloud_account::secrets::SecretError> {
+            self.inner.load(key)
+        }
+
+        fn save(
+            &self,
+            key: &str,
+            value: &[u8],
+        ) -> Result<(), whalerein_cloud_account::secrets::SecretError> {
+            if self.refuse_save.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(whalerein_cloud_account::secrets::SecretError::Unavailable);
+            }
+            self.inner.save(key, value)
+        }
+
+        fn delete(&self, key: &str) -> Result<(), whalerein_cloud_account::secrets::SecretError> {
+            self.inner.delete(key)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_keychain_save_failure_is_a_transient_cloud_error_cleared_by_the_next_save() {
+        let extended = expiry_after(7200);
+        let (origin, server) = serve_me_sequence(vec![
+            (200, session_body(Some(extended))),
+            (200, session_body(Some(extended))),
+        ])
+        .await;
+        let app = MockApp::new();
+        app.configure(Mode::Cloud, None);
+        let _runtime = crate::test_support::start_runtime(&app).await;
+        let state = app.state();
+        state.set_service_runtime(ServiceRuntime {
+            data_dir: app.state_dir(),
+            installation_id: crate::test_support::INSTALLATION.to_string(),
+            configured: ServiceConfig {
+                mode: Mode::Cloud,
+                ..ServiceConfig::default()
+            },
+            account: Some(crate::auth::test_account("owner@example.test")),
+            enrolled: true,
+            ..ServiceRuntime::default()
+        });
+        let store = std::sync::Arc::new(SaveRefusalStore::new());
+        let client = AccountClient::new(
+            CloudEnvironment::Production,
+            crate::test_support::INSTALLATION,
+        )
+        .with_api_origin(origin)
+        .with_secret_store(store.clone());
+
+        store.refuse_save(true);
+        let failed = state
+            .sync_cloud_with_client(&|| {}, true, false, &client)
+            .await;
+        let keychain_error = "The OS Keychain is unavailable. Unlock it and try again.";
+        assert_eq!(failed, Err(keychain_error.to_string()));
+        assert_eq!(
+            state.service_settings().error.as_deref(),
+            Some(keychain_error)
+        );
+        {
+            let service = state.service();
+            assert_eq!(
+                service.error.as_deref(),
+                Some(keychain_error),
+                "a Keychain write refusal is a transient Cloud operation error"
+            );
+            assert_eq!(
+                service.config_error, None,
+                "a Keychain write refusal must not be classified as durable configuration damage"
+            );
+        }
+
+        store.refuse_save(false);
+        let recovered = state
+            .sync_cloud_with_client(&|| {}, true, false, &client)
+            .await;
+        assert_eq!(recovered, Ok(()));
+        assert_eq!(
+            state.service_settings().error,
+            None,
+            "a later successful Keychain save clears the transient error"
+        );
+        assert_eq!(state.service().config_error, None);
+        assert_eq!(state.service().error, None);
+        server.await.unwrap();
+    }
+
+    /// Start an initialized Hub whose persisted Standalone profile cannot
+    /// compose its relay at launch (the configured CA bundle is missing).
+    /// Returns the app and the startup error surfaced through `ServiceSettings`.
+    fn initialize_with_failed_standalone_relay() -> (MockApp, String) {
+        let app = MockApp::new();
+        let dir = app.state_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut profile = crate::test_support::standalone_profile("wss://127.0.0.1:1/v1/ws");
+        profile.display_name = "Broken CA Hub".to_string();
+        profile.ca_pem_path = Some(dir.join("missing-standalone-ca.pem"));
+        service::save_config(
+            &dir,
+            &ServiceConfig {
+                mode: Mode::Standalone,
+                standalone: Some(profile),
+                ..ServiceConfig::default()
+            },
+        )
+        .unwrap();
+        std::env::set_var("WHALEREIN_HUB_STATE_DIR", &dir);
+        initialize(&app.handle()).expect("Hub initialization");
+        std::env::remove_var("WHALEREIN_HUB_STATE_DIR");
+        let fatal = app
+            .state()
+            .service_settings()
+            .error
+            .expect("startup relay composition failure is reported");
+        assert!(
+            fatal.contains("self-hosted CA"),
+            "test setup expects the missing-CA composition failure, got {fatal:?}"
+        );
+        (app, fatal)
+    }
+
+    /// a startup relay composition failure belongs to the
+    /// runtime, not to `service.json`. Saving the preference repairs the file
+    /// but must not clear the warning while the relay is still uncomposed.
+    #[test]
+    fn startup_relay_error_is_a_runtime_error_not_a_config_file_error() {
+        let _guard = env_lock();
+        let (app, fatal) = initialize_with_failed_standalone_relay();
+        let state = app.state();
+        assert_eq!(
+            state.service().config_error,
+            None,
+            "the persisted standalone selection is valid; relay composition failure is runtime state"
+        );
+        assert_eq!(
+            state.runtime().expect("runtime").startup_error().as_deref(),
+            Some(fatal.as_str()),
+            "the runtime owns the startup composition error"
+        );
+        assert_eq!(
+            state.service_settings().error.as_deref(),
+            Some(fatal.as_str()),
+            "the runtime startup error is still projected through ServiceSettings"
+        );
+        assert_eq!(
+            state.service().error,
+            None,
+            "a composition failure is not misclassified as a transient Cloud error"
+        );
+    }
+
+    #[test]
+    fn startup_relay_error_survives_a_prevent_sleep_save() {
+        let _guard = env_lock();
+        let (app, fatal) = initialize_with_failed_standalone_relay();
+        tauri::async_runtime::block_on(async {
+            let state = app.state();
+            assert_eq!(
+                state.service_settings().error.as_deref(),
+                Some(fatal.as_str())
+            );
+            assert!(
+                state
+                    .set_prevent_sleep(true)
+                    .await
+                    .expect("save preference"),
+                "the keep-awake preference is persisted"
+            );
+            assert_eq!(
+                state.service_settings().error.as_deref(),
+                Some(fatal.as_str()),
+                "saving keep-awake repairs service.json but must not hide that the startup relay was never composed"
+            );
+            assert_eq!(
+                state.runtime().expect("runtime").startup_error().as_deref(),
+                Some(fatal.as_str()),
+                "the relay is still uncomposed after the preference save"
+            );
+            assert_eq!(
+                state.service().config_error,
+                None,
+                "a valid save clears only durable config-file damage"
+            );
+            let saved = service::load_config(&app.state_dir())
+                .unwrap()
+                .expect("valid service.json");
+            assert!(saved.prevent_sleep);
+        });
+    }
+
+    #[test]
+    fn startup_relay_error_survives_a_display_name_rename_and_clears_on_successful_recompose() {
+        let _guard = env_lock();
+        let (app, fatal) = initialize_with_failed_standalone_relay();
+        tauri::async_runtime::block_on(async {
+            let state = app.state();
+            state
+                .update_standalone_display_name(app.handle(), "Renamed Hall")
+                .await
+                .expect("rename");
+            assert_eq!(
+                state.service_settings().error.as_deref(),
+                Some(fatal.as_str()),
+                "renaming re-saves service.json but does not recompose the relay; the startup failure must stay visible"
+            );
+            assert_eq!(
+                state.runtime().expect("runtime").startup_error().as_deref(),
+                Some(fatal.as_str())
+            );
+            let saved = service::load_config(&app.state_dir())
+                .unwrap()
+                .expect("valid service.json");
+            assert_eq!(
+                saved
+                    .standalone
+                    .as_ref()
+                    .map(|server| server.display_name.as_str()),
+                Some("Renamed Hall")
+            );
+
+            // Actual recovery: a successful reconfigure composes a relay, which
+            // clears the runtime startup error and therefore the warning.
+            let switched = state
+                .switch_service_mode(app.handle(), "cloud", "production")
+                .await
+                .expect("mode switch reconfigures the relay");
+            assert_eq!(
+                switched.error, None,
+                "a successful recompose clears the startup relay error: {switched:?}"
+            );
+            assert_eq!(state.service_settings().error, None);
+            assert_eq!(state.runtime().expect("runtime").startup_error(), None);
+            assert_eq!(state.service().config_error, None);
+        });
+    }
+
+    /// A completed browser sign-in must project Connecting while the gated
+    /// post-login `/me` validation is in flight, then the real failure state.
+    #[tokio::test]
+    async fn post_login_validation_reports_connecting_until_the_gate_fails() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let server = {
+            let entered = std::sync::Arc::clone(&entered);
+            let release = std::sync::Arc::clone(&release);
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = tokio::io::BufReader::new(&mut stream);
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                drop(reader);
+                entered.notify_one();
+                release.notified().await;
+                let body = "{}";
+                let reply = format!(
+                    "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+                drop(stream);
+            })
+        };
+        let app = MockApp::new();
+        app.configure(Mode::Cloud, None);
+        let _runtime = crate::test_support::start_runtime(&app).await;
+        let state = app.state();
+        assert_eq!(
+            state.runtime_snapshot().unwrap().cloud.state,
+            whalerein_hub::runtime::CloudState::Stopped,
+            "a signed-out Cloud launch is settled offline, not pending"
+        );
+        state.set_sign_in_view(SignInView::new(SignInState::Waiting), 7);
+        let handle = app.handle();
+        let client = memory_account_client(origin);
+        let app_state: &AppState = &state;
+        let login = finish_login(
+            &handle,
+            app_state,
+            &client,
+            7,
+            false,
+            Ok(crate::auth::test_account("owner@example.test")),
+        );
+        let probe = async {
+            entered.notified().await;
+            let observed = app_state
+                .runtime_snapshot()
+                .expect("runtime snapshot")
+                .cloud
+                .state;
+            release.notify_one();
+            observed
+        };
+        let ((), observed) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(login, probe)
+        })
+        .await
+        .expect("the gated post-login sync completes");
+        assert_eq!(
+            observed,
+            whalerein_hub::runtime::CloudState::Connecting,
+            "the post-login changed notification must project Connecting while /me is in flight"
+        );
+        assert_eq!(
+            app_state.runtime_snapshot().unwrap().cloud.state,
+            whalerein_hub::runtime::CloudState::Stopped
+        );
+        assert_eq!(app_state.sign_in_status().state, SignInState::SignedIn);
+        assert_eq!(
+            app_state.service_settings().account_email.as_deref(),
+            Some("owner@example.test")
+        );
+        assert_eq!(
+            app_state.service_settings().error.as_deref(),
+            Some("Could not reach WhaleRein Cloud. Check your connection and try again.")
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_in_flight_cloud_sync_reports_connecting_until_the_failure_is_known() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let server = {
+            let entered = std::sync::Arc::clone(&entered);
+            let release = std::sync::Arc::clone(&release);
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = tokio::io::BufReader::new(&mut stream);
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                drop(reader);
+                entered.notify_one();
+                release.notified().await;
+                let body = "{}";
+                let reply = format!(
+                    "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+                drop(stream);
+            })
+        };
+        let app = MockApp::new();
+        app.configure(
+            Mode::Cloud,
+            Some(crate::auth::test_account("owner@example.test")),
+        );
+        let runtime = crate::test_support::start_runtime(&app).await;
+        let state = app.state();
+        // A restorable account at launch: validation has not completed yet.
+        assert_eq!(
+            runtime.snapshot().cloud.state,
+            whalerein_hub::runtime::CloudState::Connecting,
+            "a signed-in Cloud launch must not project Disabled while validating"
+        );
+        state.set_service_runtime(ServiceRuntime {
+            data_dir: app.state_dir(),
+            installation_id: crate::test_support::INSTALLATION.to_string(),
+            configured: ServiceConfig {
+                mode: Mode::Cloud,
+                ..ServiceConfig::default()
+            },
+            account: Some(crate::auth::test_account("owner@example.test")),
+            enrolled: false,
+            ..ServiceRuntime::default()
+        });
+        let client = memory_account_client(origin);
+        let app_state: &AppState = &state;
+        let sync = app_state.sync_cloud_with_client(&|| {}, true, false, &client);
+        let probe = async {
+            entered.notified().await;
+            let observed = app_state
+                .runtime_snapshot()
+                .expect("runtime snapshot")
+                .cloud
+                .state;
+            release.notify_one();
+            observed
+        };
+        let (result, observed) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(sync, probe)
+        })
+        .await
+        .expect("the gated Cloud sync completes");
+        assert_eq!(
+            observed,
+            whalerein_hub::runtime::CloudState::Connecting,
+            "an in-flight authenticated validation reports Connecting, not Disabled"
+        );
+        assert_ne!(observed, whalerein_hub::runtime::CloudState::Disabled);
+        // The eventual failure is reported as Stopped with the transient error,
+        // never left at Disabled/Connecting.
+        assert!(result.is_err());
+        assert_eq!(
+            app_state.runtime_snapshot().unwrap().cloud.state,
+            whalerein_hub::runtime::CloudState::Stopped
+        );
+        assert_eq!(
+            app_state.service_settings().error.as_deref(),
+            Some("Could not reach WhaleRein Cloud. Check your connection and try again.")
+        );
+        server.await.unwrap();
+    }
+
     /// Service shapes the keep-awake contract distinguishes.
     #[derive(Clone, Copy)]
     enum SleepService {
@@ -3678,7 +4535,16 @@ mod harness_tests {
         };
         hub.set_authority(authority, mode).unwrap();
         let identity = Arc::new(whalerein_hub::transport::crypto::HostIdentity::generate());
-        let runtime = Runtime::start_async(hub, identity, None, SLEEP_INSTALLATION, None).await;
+        let selection = match service {
+            SleepService::CloudSignedIn | SleepService::CloudSignedOut => {
+                ServiceSelection::cloud(false)
+            }
+            SleepService::StandaloneEnrolled | SleepService::StandaloneUnenrolled => {
+                ServiceSelection::standalone()
+            }
+        };
+        let runtime =
+            Runtime::start_async(hub, identity, None, SLEEP_INSTALLATION, None, selection).await;
 
         let configured = match service {
             SleepService::CloudSignedIn | SleepService::CloudSignedOut => ServiceConfig {
@@ -3706,6 +4572,7 @@ mod harness_tests {
             configured,
             account: signed_in.then(|| crate::auth::test_account("owner@example.test")),
             enrolled: signed_in,
+            config_error: None,
             error: None,
         });
         state.set_runtime(runtime);
@@ -3847,5 +4714,674 @@ mod harness_tests {
         state.shutdown();
         assert!(!state.sleep_guard_active());
         assert_eq!(backend.release_count(), 1);
+    }
+
+    /// Public self-signed test CA, matching the `service` and
+    /// `standalone_journey` fixtures. No private key is stored here.
+    const TEST_CA_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIC+DCCAeCgAwIBAgIUVMN6tW7JM72dYWXmTs1g7G3omGMwDQYJKoZIhvcNAQEL
+BQAwHDEaMBgGA1UEAwwRV2hhbGVSZWluIFRlc3QgQ0EwHhcNMjYxMjIzMDI0NzUx
+WhcNMzYxMjIwMDI0NzUxWjAcMRowGAYDVQQDDBFXaGFsZVJlaW4gVGVzdCBDQTCC
+ASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBANfTmwh+SlSVYWG1Vd9OGW3G
+6CCK4IsfJfZltM5Nu146oClL/+r/IA4ozedH4IYi6+1PYdftM8byfDhvOEtr5G6I
+CQ6OFPb8Wpaan+D9dvz/qW2hXOH8a6CLu2TUISVVI6WqXUYkho67BqP3wc7nwjJS
+OBq5WrS4BO5T7WRx3KWLSWpiUuGm1i8TemTvsPF4wa1ehWer8gK0tsbVHyT8jTSi
+YYMdnteo96yB2mQbr10ctHI4UK44u2VRgwsWYRvqUIH/+MRAl/kM2FJT3Jmkr8Bn
+bGxpwQiXM69Gwa4xK4Gs/GK3pGpiMgVEe0Vt1MkmXHj2oQMQ3dM4RSv9Wn+JuCEC
+AwEAAaMyMDAwHQYDVR0OBBYEFP383oxuPuSwbammJ1qaKSxs0nZ4MA8GA1UdEwEB
+/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEBABcDc2WaoOuXPPMK0uILJ/vxa75q
+O/gz4zZk9NgFLjt1FA2nRq0YZH8jIalNk6l2bcMzmQyhk68vZigv1Vh6GG2Tq6xQ
+01cLFMykUM+MoI5POvjWIdH2rF522GxDOivkg/a+0Igxkb8pTUtSaAD1M+Txnxop
+4KEaSzb4MVxcV38zaTIDDH0WilRve/YIvvbaUUaOyjIyoStyIUCV4e3e47Asym10
++rObgaSFEap7nQp8X6JCq0p+IztDEM1KrjUAbOQyw4mSjSGodi/PQVYU6xeBPjpl
+OVHgG+hy6do2uQOy09l48IkmNlv6q9DNXDCkwYx9pPJmuAI3P9Mh7I5c0z4=
+-----END CERTIFICATE-----
+";
+
+    /// A valid but byte-distinct CA bundle, so overwriting A's bundle with B's
+    /// is observable even though both parse as trust anchors.
+    fn second_test_ca_bundle() -> String {
+        format!("{TEST_CA_PEM}{TEST_CA_PEM}")
+    }
+
+    /// Generation CA bundles written by `service::save_standalone_ca`.
+    fn standalone_ca_generation_files(data_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut files: Vec<_> = std::fs::read_dir(data_dir)
+            .expect("state directory")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.starts_with("standalone-ca-") && name.ends_with(".pem")
+                    })
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// Replace `service.json` with a non-empty directory so only the profile
+    /// commit fails deterministically: CA generation writes in the same state
+    /// directory still succeed. Returns the previous persisted bytes.
+    fn block_service_config_write(data_dir: &std::path::Path) -> Vec<u8> {
+        let config_path = data_dir.join(service::SERVICE_FILE);
+        let saved = std::fs::read(&config_path).expect("previously persisted service.json");
+        std::fs::remove_file(&config_path).expect("release service.json");
+        std::fs::create_dir(&config_path).expect("blocking directory at service.json");
+        std::fs::write(config_path.join("not-a-file"), b"blocks atomic replace")
+            .expect("blocker content");
+        saved
+    }
+
+    fn unblock_service_config_write(data_dir: &std::path::Path, saved: &[u8]) {
+        let config_path = data_dir.join(service::SERVICE_FILE);
+        std::fs::remove_dir_all(&config_path).expect("remove blocking directory");
+        std::fs::write(&config_path, saved).expect("restore service.json");
+    }
+
+    /// a rename to a valid 65-120 byte name must persist, project and
+    /// report the same 64-byte-clamped value that Access's directory accepts.
+    #[tokio::test]
+    async fn standalone_wire_budget_rename_keeps_local_and_directory_names_in_sync() {
+        let (app, runtime) = crate::test_support::enrolled_standalone_app().await;
+        let state = app.state();
+        for name in ["界".repeat(21), "a".repeat(64)] {
+            assert!(name.len() <= service::DISPLAY_NAME_LIMIT);
+            assert!(service::normalize_display_name(&name).is_ok());
+
+            state
+                .update_standalone_display_name(app.handle(), &name)
+                .await
+                .expect("a name within the 64-byte wire budget is accepted");
+
+            let directory = runtime
+                .router()
+                .expect("composed Standalone router")
+                .host_directory()
+                .0;
+            assert_eq!(
+                directory, name,
+                "the Host directory must carry the exact accepted name"
+            );
+            assert!(directory.len() <= service::ENROLL_DISPLAY_NAME_LIMIT);
+            let settings = state.service_settings();
+            assert_eq!(
+                settings
+                    .standalone
+                    .as_ref()
+                    .map(|server| server.display_name.as_str()),
+                Some(name.as_str()),
+                "local Settings must show the same name as the directory"
+            );
+            assert_eq!(settings.host_name.as_deref(), Some(name.as_str()));
+            let persisted = service::load_config(&app.state_dir())
+                .unwrap()
+                .expect("persisted profile");
+            assert_eq!(
+                persisted
+                    .standalone()
+                    .map(|server| server.display_name.as_str()),
+                Some(name.as_str()),
+                "the persisted profile must own the exact accepted name"
+            );
+        }
+        // Empty/whitespace and over-64-byte owner input are rejected, not
+        // silently truncated.
+        assert_eq!(
+            state
+                .update_standalone_display_name(app.handle(), "   ")
+                .await
+                .unwrap_err(),
+            "Enter a display name."
+        );
+        for too_long in ["界".repeat(22), "a".repeat(service::DISPLAY_NAME_LIMIT + 1)] {
+            assert!(state
+                .update_standalone_display_name(app.handle(), &too_long)
+                .await
+                .unwrap_err()
+                .contains("at most 64 bytes"));
+        }
+    }
+
+    /// Initial enrollment through the profile-commit path must reject
+    /// over-64-byte names and persist valid 64-byte names identically.
+    #[tokio::test]
+    async fn standalone_wire_budget_initial_enrollment_persists_the_canonical_name() {
+        let (app, runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        let mut over = crate::test_support::local_profile();
+        over.display_name = "界".repeat(30);
+        assert!(state
+            .connect_standalone_server(app.handle(), over, None)
+            .await
+            .unwrap_err()
+            .contains("at most 64 bytes"));
+
+        let name = "界".repeat(21);
+        let mut profile = crate::test_support::local_profile();
+        profile.display_name = name.clone();
+
+        state
+            .connect_standalone_server(app.handle(), profile, None)
+            .await
+            .expect("initial Standalone enrollment");
+
+        assert_eq!(
+            runtime
+                .router()
+                .expect("composed Standalone router")
+                .host_directory()
+                .0,
+            name,
+            "the initial HostReady directory must match the accepted name"
+        );
+        let settings = state.service_settings();
+        assert_eq!(
+            settings
+                .standalone
+                .as_ref()
+                .map(|server| server.display_name.as_str()),
+            Some(name.as_str())
+        );
+        assert_eq!(settings.host_name.as_deref(), Some(name.as_str()));
+        let persisted = service::load_config(&app.state_dir())
+            .unwrap()
+            .expect("persisted profile");
+        assert_eq!(
+            persisted
+                .standalone()
+                .map(|server| server.display_name.as_str()),
+            Some(name.as_str()),
+            "initial enrollment must persist the accepted name locally"
+        );
+    }
+
+    /// a profile persisted by an older build with a 90-byte name is
+    /// clamped on load so local windows, HostReady and the next save agree.
+    #[test]
+    fn standalone_wire_budget_legacy_profile_is_clamped_on_load_and_next_save() {
+        let _guard = env_lock();
+        let app = MockApp::new();
+        let dir = app.state_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "界".repeat(30);
+        let expected = service::enroll_display_name(&name);
+        let mut profile = crate::test_support::local_profile();
+        profile.display_name = name.clone();
+        let legacy = ServiceConfig {
+            mode: Mode::Standalone,
+            standalone: Some(profile),
+            ..ServiceConfig::default()
+        };
+        // Write the raw shape an older build left on disk; `save_config` is not
+        // used so the load boundary itself is what gets exercised.
+        std::fs::write(
+            dir.join(service::SERVICE_FILE),
+            serde_json::to_vec_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        std::env::set_var("WHALEREIN_HUB_STATE_DIR", &dir);
+        initialize(&app.handle()).expect("Hub initialization");
+        std::env::remove_var("WHALEREIN_HUB_STATE_DIR");
+
+        let state = app.state();
+        let runtime = state.runtime().expect("runtime");
+        assert_eq!(
+            runtime
+                .router()
+                .expect("composed Standalone router")
+                .host_directory()
+                .0,
+            expected,
+            "a legacy over-budget persisted name must be clamped before HostReady"
+        );
+        let settings = state.service_settings();
+        assert_eq!(
+            settings
+                .standalone
+                .as_ref()
+                .map(|server| server.display_name.as_str()),
+            Some(expected.as_str()),
+            "local Settings must not keep a longer legacy name than the directory"
+        );
+        assert_eq!(settings.host_name.as_deref(), Some(expected.as_str()));
+
+        tauri::async_runtime::block_on(async {
+            state
+                .set_prevent_sleep(true)
+                .await
+                .expect("save preference");
+        });
+        let persisted = service::load_config(&dir).unwrap().expect("persisted");
+        assert_eq!(
+            persisted
+                .standalone()
+                .map(|server| server.display_name.as_str()),
+            Some(expected.as_str()),
+            "the next save must persist the clamped legacy name"
+        );
+        tauri::async_runtime::block_on(state.shutdown_gracefully());
+    }
+
+    /// A name whose normalized form exceeds 64 UTF-8 bytes (such as 63 ASCII
+    /// bytes + space + `b`) is rejected on rename/enrollment rather than
+    /// silently truncated, while legacy persisted profiles with that shape are
+    /// trimmed on load and next save.
+    #[tokio::test]
+    async fn standalone_boundary_space_rename_and_enrollment_reject_over_budget() {
+        let (app, _runtime) = crate::test_support::enrolled_standalone_app().await;
+        let state = app.state();
+        let raw = format!("{} b", "a".repeat(63));
+        assert_eq!(raw.len(), 65);
+        assert!(state
+            .update_standalone_display_name(app.handle(), &raw)
+            .await
+            .unwrap_err()
+            .contains("at most 64 bytes"));
+
+        let mut profile = crate::test_support::local_profile();
+        profile.display_name = raw;
+        assert!(state
+            .connect_standalone_server(app.handle(), profile, None)
+            .await
+            .unwrap_err()
+            .contains("at most 64 bytes"));
+    }
+
+    /// a legacy persisted profile whose normalized name was
+    /// `"a"*63 + " b"` must be trimmed to the canonical 63-byte value on load
+    /// and on the next save, not keep the invisible boundary space per restart.
+    #[test]
+    fn standalone_boundary_space_legacy_profile_is_trimmed_on_load_and_save() {
+        let _guard = env_lock();
+        let app = MockApp::new();
+        let dir = app.state_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = format!("{} b", "a".repeat(63));
+        let expected = "a".repeat(63);
+        let mut profile = crate::test_support::local_profile();
+        profile.display_name = raw;
+        let legacy = ServiceConfig {
+            mode: Mode::Standalone,
+            standalone: Some(profile),
+            ..ServiceConfig::default()
+        };
+        // Raw persisted shape an older/normalized build may have written; the
+        // load boundary itself must canonicalize it.
+        std::fs::write(
+            dir.join(service::SERVICE_FILE),
+            serde_json::to_vec_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        std::env::set_var("WHALEREIN_HUB_STATE_DIR", &dir);
+        initialize(&app.handle()).expect("Hub initialization");
+        std::env::remove_var("WHALEREIN_HUB_STATE_DIR");
+
+        let state = app.state();
+        let runtime = state.runtime().expect("runtime");
+        let directory = runtime
+            .router()
+            .expect("composed Standalone router")
+            .host_directory()
+            .0;
+        assert_eq!(
+            directory, expected,
+            "legacy boundary-space names must be trimmed before HostReady"
+        );
+        assert_eq!(directory, directory.trim());
+        let settings = state.service_settings();
+        assert_eq!(
+            settings
+                .standalone
+                .as_ref()
+                .map(|server| server.display_name.as_str()),
+            Some(expected.as_str())
+        );
+        assert_eq!(settings.host_name.as_deref(), Some(expected.as_str()));
+
+        tauri::async_runtime::block_on(async {
+            state
+                .set_prevent_sleep(true)
+                .await
+                .expect("save preference");
+        });
+        let persisted = service::load_config(&dir).unwrap().expect("persisted");
+        assert_eq!(
+            persisted
+                .standalone()
+                .map(|server| server.display_name.as_str()),
+            Some(expected.as_str()),
+            "the next save must persist the trimmed canonical legacy name"
+        );
+        assert_eq!(
+            service::normalize_standalone_display_name(&expected).unwrap(),
+            expected
+        );
+        tauri::async_runtime::block_on(state.shutdown_gracefully());
+    }
+
+    /// a rebind that fails to commit `service.json` must leave the
+    /// previous profile's CA bundle and active settings untouched, even when
+    /// the new enrollment supplies a different CA.
+    #[tokio::test]
+    async fn standalone_ca_commit_failed_rebind_with_new_ca_keeps_previous_ca() {
+        let (app, runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        let profile_a = crate::test_support::standalone_profile("ws://127.0.0.1:1/v1/ws");
+        state
+            .connect_standalone_server(app.handle(), profile_a, Some(TEST_CA_PEM))
+            .await
+            .expect("enroll profile A with CA A");
+        let data_dir = app.state_dir();
+        let config_a = service::load_config(&data_dir).unwrap().unwrap();
+        let server_a = config_a.standalone().expect("profile A").clone();
+        let old_ca_path = server_a.ca_pem_path.clone().expect("A has a CA");
+        assert_eq!(std::fs::read(&old_ca_path).unwrap(), TEST_CA_PEM.as_bytes());
+        let before = state.service_settings();
+
+        let saved_config = block_service_config_write(&data_dir);
+        let ca_b = second_test_ca_bundle();
+        let profile_b = crate::test_support::standalone_profile("ws://127.0.0.1:2/v1/ws");
+        let error = state
+            .connect_standalone_server(app.handle(), profile_b, Some(ca_b.as_str()))
+            .await
+            .expect_err("service.json cannot be replaced while blocked");
+        assert!(!error.is_empty());
+
+        assert_eq!(
+            state.service_settings().standalone,
+            before.standalone,
+            "the still-active profile A must remain current"
+        );
+        assert_eq!(state.service_settings().host_name, before.host_name);
+        assert_eq!(state.service_settings().mode, "standalone");
+        assert_eq!(
+            std::fs::read(&old_ca_path).expect("old CA bundle still present"),
+            TEST_CA_PEM.as_bytes(),
+            "a failed config commit must not overwrite A's CA bundle with B's"
+        );
+        assert_eq!(
+            standalone_ca_generation_files(&data_dir)
+                .into_iter()
+                .filter(|path| path != &old_ca_path)
+                .collect::<Vec<_>>(),
+            Vec::<std::path::PathBuf>::new(),
+            "a staged CA bundle must be removed after a failed config commit"
+        );
+
+        unblock_service_config_write(&data_dir, &saved_config);
+        let restored = service::load_config(&data_dir).unwrap().unwrap();
+        assert_eq!(restored.standalone(), Some(&server_a));
+        assert_eq!(
+            service::read_standalone_ca(restored.standalone().unwrap()).unwrap(),
+            Some(TEST_CA_PEM.as_bytes().to_vec()),
+            "profile A must still trust its original CA after the failed rebind"
+        );
+        assert!(runtime.router().is_ok(), "A's live relay remains composed");
+    }
+
+    /// a rebind to a server without a custom CA must not delete the
+    /// previous profile's CA bundle before `service.json` commits.
+    #[tokio::test]
+    async fn standalone_ca_commit_failed_rebind_without_ca_keeps_previous_ca() {
+        let (app, runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        let profile_a = crate::test_support::standalone_profile("ws://127.0.0.1:1/v1/ws");
+        state
+            .connect_standalone_server(app.handle(), profile_a, Some(TEST_CA_PEM))
+            .await
+            .expect("enroll profile A with CA A");
+        let data_dir = app.state_dir();
+        let config_a = service::load_config(&data_dir).unwrap().unwrap();
+        let server_a = config_a.standalone().expect("profile A").clone();
+        let old_ca_path = server_a.ca_pem_path.clone().expect("A has a CA");
+        assert_eq!(std::fs::read(&old_ca_path).unwrap(), TEST_CA_PEM.as_bytes());
+        let before = state.service_settings();
+
+        let saved_config = block_service_config_write(&data_dir);
+        let mut profile_b = crate::test_support::standalone_profile("ws://127.0.0.1:2/v1/ws");
+        profile_b.display_name = "No CA Server".to_string();
+        let error = state
+            .connect_standalone_server(app.handle(), profile_b, None)
+            .await
+            .expect_err("service.json cannot be replaced while blocked");
+        assert!(!error.is_empty());
+
+        assert_eq!(
+            state.service_settings().standalone,
+            before.standalone,
+            "the still-active profile A must remain current"
+        );
+        assert_eq!(state.service_settings().host_name, before.host_name);
+        assert_eq!(
+            std::fs::read(&old_ca_path).expect("old CA bundle still present"),
+            TEST_CA_PEM.as_bytes(),
+            "a failed no-CA rebind must not delete A's CA bundle"
+        );
+
+        unblock_service_config_write(&data_dir, &saved_config);
+        let restored = service::load_config(&data_dir).unwrap().unwrap();
+        assert_eq!(restored.standalone(), Some(&server_a));
+        assert_eq!(
+            service::read_standalone_ca(restored.standalone().unwrap()).unwrap(),
+            Some(TEST_CA_PEM.as_bytes().to_vec()),
+            "profile A must still trust its original CA after the failed rebind"
+        );
+        assert!(runtime.router().is_ok(), "A's live relay remains composed");
+    }
+
+    /// the exact reported install: profile A persisted with its bundle
+    /// at the legacy fixed `<data_dir>/standalone-ca.pem`; a failed rebind to B
+    /// with a new CA must leave that file and A's settings intact.
+    #[test]
+    fn standalone_ca_commit_failed_rebind_keeps_legacy_fixed_ca() {
+        let _guard = env_lock();
+        let app = MockApp::new();
+        let dir = app.state_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy_ca_path = dir.join(service::STANDALONE_CA_FILE);
+        std::fs::write(&legacy_ca_path, TEST_CA_PEM).unwrap();
+        let mut profile_a = crate::test_support::local_profile();
+        profile_a.display_name = "Legacy CA Hub".to_string();
+        profile_a.ca_pem_path = Some(legacy_ca_path.clone());
+        service::save_config(
+            &dir,
+            &ServiceConfig {
+                mode: Mode::Standalone,
+                standalone: Some(profile_a.clone()),
+                ..ServiceConfig::default()
+            },
+        )
+        .unwrap();
+        std::env::set_var("WHALEREIN_HUB_STATE_DIR", &dir);
+        initialize(&app.handle()).expect("Hub initialization");
+        std::env::remove_var("WHALEREIN_HUB_STATE_DIR");
+
+        let state = app.state();
+        tauri::async_runtime::block_on(async {
+            let runtime = state.runtime().expect("runtime");
+            assert_eq!(
+                runtime
+                    .router()
+                    .expect("composed Standalone router")
+                    .host_directory()
+                    .0,
+                "Legacy CA Hub"
+            );
+            let before = state.service_settings();
+            let saved_config = block_service_config_write(&dir);
+            let ca_b = second_test_ca_bundle();
+            let profile_b = crate::test_support::standalone_profile("ws://127.0.0.1:2/v1/ws");
+            let error = state
+                .connect_standalone_server(app.handle(), profile_b, Some(ca_b.as_str()))
+                .await
+                .expect_err("service.json cannot be replaced while blocked");
+            assert!(!error.is_empty());
+            assert_eq!(
+                state.service_settings().standalone,
+                before.standalone,
+                "the legacy profile A must remain current after the failed save"
+            );
+            assert_eq!(
+                std::fs::read(&legacy_ca_path).expect("legacy CA bundle still present"),
+                TEST_CA_PEM.as_bytes(),
+                "a failed rebind must not overwrite the legacy fixed CA bundle"
+            );
+
+            unblock_service_config_write(&dir, &saved_config);
+            let restored = service::load_config(&dir).unwrap().unwrap();
+            assert_eq!(restored.standalone(), Some(&profile_a));
+            assert_eq!(
+                service::read_standalone_ca(restored.standalone().unwrap()).unwrap(),
+                Some(TEST_CA_PEM.as_bytes().to_vec()),
+                "the legacy profile must still trust its original bundle"
+            );
+            state.shutdown_gracefully().await;
+        });
+    }
+
+    /// successful flows still work with generation CA
+    /// files - same-server rename keeps the bundle, rebind with a new CA swaps
+    /// it only after commit, persisted state survives a restart, and a no-CA
+    /// rebind removes the previous bundle only after commit.
+    #[tokio::test]
+    async fn standalone_ca_commit_preserves_ca_across_rename_and_rebind() {
+        let (app, runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        let profile_a = crate::test_support::standalone_profile("ws://127.0.0.1:1/v1/ws");
+        state
+            .connect_standalone_server(app.handle(), profile_a, Some(TEST_CA_PEM))
+            .await
+            .expect("enroll profile A with CA A");
+        let data_dir = app.state_dir();
+        let ca_path_a = service::load_config(&data_dir)
+            .unwrap()
+            .unwrap()
+            .standalone()
+            .unwrap()
+            .ca_pem_path
+            .clone()
+            .expect("A has a CA");
+        assert!(ca_path_a.starts_with(&data_dir));
+        assert_ne!(
+            ca_path_a,
+            data_dir.join(service::STANDALONE_CA_FILE),
+            "a new CA bundle must use its own generation file, not the legacy fixed name"
+        );
+        assert!(standalone_ca_generation_files(&data_dir).contains(&ca_path_a));
+        assert_eq!(std::fs::read(&ca_path_a).unwrap(), TEST_CA_PEM.as_bytes());
+
+        // Same-server rename: profile CA path and bytes stay; directory and
+        // local projection follow the renamed value.
+        state
+            .update_standalone_display_name(app.handle(), "  Renamed   Hall ")
+            .await
+            .expect("rename A");
+        let renamed = service::load_config(&data_dir)
+            .unwrap()
+            .unwrap()
+            .standalone()
+            .unwrap()
+            .clone();
+        assert_eq!(renamed.display_name, "Renamed Hall");
+        assert_eq!(renamed.ca_pem_path.as_deref(), Some(ca_path_a.as_path()));
+        assert_eq!(std::fs::read(&ca_path_a).unwrap(), TEST_CA_PEM.as_bytes());
+        assert_eq!(
+            state.service_settings().host_name.as_deref(),
+            Some("Renamed Hall")
+        );
+        assert_eq!(runtime.router().unwrap().host_directory().0, "Renamed Hall");
+
+        // Rebind to B with a new CA: B's generation bundle is committed with
+        // the profile, and A's bundle is removed only after that commit.
+        let ca_b = second_test_ca_bundle();
+        let mut profile_b = crate::test_support::standalone_profile("ws://127.0.0.1:2/v1/ws");
+        profile_b.display_name = "Server B".to_string();
+        state
+            .connect_standalone_server(app.handle(), profile_b, Some(ca_b.as_str()))
+            .await
+            .expect("rebind profile B with CA B");
+        let config_b = service::load_config(&data_dir).unwrap().unwrap();
+        let server_b = config_b.standalone().expect("profile B").clone();
+        assert_eq!(server_b.ws_url, "ws://127.0.0.1:2/v1/ws");
+        assert_eq!(server_b.display_name, "Server B");
+        let ca_path_b = server_b.ca_pem_path.clone().expect("B has a CA");
+        assert_ne!(ca_path_b, ca_path_a, "B's CA must use its own file");
+        assert!(
+            !ca_path_a.exists(),
+            "A's CA bundle is removed only after B's profile commit"
+        );
+        assert_eq!(std::fs::read(&ca_path_b).unwrap(), ca_b.as_bytes());
+        assert_eq!(
+            standalone_ca_generation_files(&data_dir),
+            vec![ca_path_b.clone()]
+        );
+        // A restart reads B's committed profile and bundle.
+        let restored = service::load_config(&data_dir).unwrap().unwrap();
+        assert_eq!(restored.standalone(), Some(&server_b));
+        assert_eq!(
+            service::read_standalone_ca(restored.standalone().unwrap())
+                .unwrap()
+                .as_deref(),
+            Some(ca_b.as_bytes())
+        );
+        assert_eq!(runtime.router().unwrap().host_directory().0, "Server B");
+
+        // Rebind to C without a CA: the committed no-CA profile removes B's
+        // bundle; the directory returns to the machine name.
+        let profile_c = crate::test_support::standalone_profile("ws://127.0.0.1:3/v1/ws");
+        state
+            .connect_standalone_server(app.handle(), profile_c, None)
+            .await
+            .expect("rebind profile C without CA");
+        let config_c = service::load_config(&data_dir).unwrap().unwrap();
+        let server_c = config_c.standalone().expect("profile C");
+        assert_eq!(server_c.ws_url, "ws://127.0.0.1:3/v1/ws");
+        assert_eq!(server_c.ca_pem_path, None);
+        assert!(
+            !ca_path_b.exists(),
+            "a no-CA rebind removes the previous bundle only after commit"
+        );
+        assert!(standalone_ca_generation_files(&data_dir).is_empty());
+        assert_eq!(service::read_standalone_ca(server_c).unwrap(), None);
+        assert_eq!(runtime.router().unwrap().host_directory().0, "Test Hub");
+
+        // Enroll D with a CA and disconnect: the cleared profile commits first,
+        // then its generation bundle is removed and the local name resets.
+        let profile_d = crate::test_support::standalone_profile("ws://127.0.0.1:4/v1/ws");
+        state
+            .connect_standalone_server(app.handle(), profile_d, Some(TEST_CA_PEM))
+            .await
+            .expect("enroll profile D with CA D");
+        let ca_path_d = service::load_config(&data_dir)
+            .unwrap()
+            .unwrap()
+            .standalone()
+            .unwrap()
+            .ca_pem_path
+            .clone()
+            .expect("D has a CA");
+        assert!(ca_path_d.exists());
+        state
+            .disconnect_standalone_server(app.handle())
+            .await
+            .expect("disconnect D");
+        assert!(
+            !ca_path_d.exists(),
+            "disconnect removes the disconnected profile's generation CA bundle"
+        );
+        assert!(service::load_config(&data_dir)
+            .unwrap()
+            .unwrap()
+            .standalone()
+            .is_none());
+        assert_eq!(
+            state.service_settings().host_name,
+            Some(service::host_name())
+        );
     }
 }

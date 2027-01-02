@@ -2089,6 +2089,12 @@ mod question_batch_fake {
         /// Model Codex: expired batches stay in the flat inventory until a
         /// normalized `question_batches` read retires them.
         pub(super) retire_on_batches: bool,
+        /// One-shot transient failure for the next unscoped `questions(None)`
+        /// inventory read.
+        pub(super) fail_next_unscoped_questions: bool,
+        /// One-shot transient failure for the next per-session
+        /// `question_batches` normalized read.
+        pub(super) fail_next_question_batches: bool,
     }
 
     #[derive(Default)]
@@ -2221,10 +2227,19 @@ mod question_batch_fake {
             &self,
             session: Option<&crate::NativeSessionId>,
         ) -> Result<Vec<crate::QuestionRequest>, crate::AdapterError> {
-            if session.is_none() {
-                self.calls.questions_unscoped.fetch_add(1, Ordering::SeqCst);
-            }
-            let batches = self.state.lock().unwrap().batches.clone();
+            let batches = {
+                let mut state = self.state.lock().unwrap();
+                if session.is_none() {
+                    self.calls.questions_unscoped.fetch_add(1, Ordering::SeqCst);
+                    if state.fail_next_unscoped_questions {
+                        state.fail_next_unscoped_questions = false;
+                        return Err(crate::AdapterError::Transport(
+                            "injected transient question inventory failure".into(),
+                        ));
+                    }
+                }
+                state.batches.clone()
+            };
             let mut items = Vec::new();
             for batch in batches {
                 if let Some(target) = session {
@@ -2270,6 +2285,12 @@ mod question_batch_fake {
             let now = crate::util::now_unix_ms();
             let active: Vec<FakeBatch> = {
                 let mut state = self.state.lock().unwrap();
+                if state.fail_next_question_batches {
+                    state.fail_next_question_batches = false;
+                    return Err(crate::AdapterError::Transport(
+                        "injected transient question_batches failure".into(),
+                    ));
+                }
                 if state.retire_on_batches {
                     let before = state.batches.len();
                     state.batches.retain(|batch| {
@@ -2395,6 +2416,16 @@ mod question_batch_fake {
         pub(super) fn retire_expired_on_batches(&self, enabled: bool) {
             self.state.lock().unwrap().retire_on_batches = enabled;
         }
+        pub(super) fn arm_unscoped_questions_failure(&self) {
+            self.state.lock().unwrap().fail_next_unscoped_questions = true;
+        }
+        pub(super) fn arm_question_batches_failure(&self) {
+            self.state.lock().unwrap().fail_next_question_batches = true;
+        }
+        pub(super) fn armed_failure_remaining(&self) -> bool {
+            let state = self.state.lock().unwrap();
+            state.fail_next_unscoped_questions || state.fail_next_question_batches
+        }
         pub(super) fn emit(&self, event: crate::ActivityEvent) {
             let _ = self.activity_tx.send(event);
         }
@@ -2428,6 +2459,8 @@ mod question_batch_fake {
         let state = Arc::new(StdMutex::new(State {
             batches,
             retire_on_batches: false,
+            fail_next_unscoped_questions: false,
+            fail_next_question_batches: false,
         }));
         let (activity_tx, _) = tokio::sync::broadcast::channel(64);
         let connection = Arc::new(Connection {
@@ -2467,6 +2500,19 @@ mod question_batch_fake {
             state,
             activity_tx,
         }
+    }
+}
+
+/// DSH `continued` question shape: the flat inventory always reports it
+/// answerable, while admission-normalized `question_batches` decides whether a
+/// queued reply currently hides it from the user.
+fn queued_reply_batch(answerable: bool) -> question_batch_fake::FakeBatch {
+    question_batch_fake::FakeBatch {
+        session: "s1",
+        expires_at_unix_ms: 0,
+        answerable,
+        flat_answerable: true,
+        questions: 1,
     }
 }
 
@@ -3279,4 +3325,277 @@ async fn tick_recovered_pending_attention_sets_session_needs_confirmation() {
         "tick-only recovered pending attention must set sessions.needs_confirmation"
     );
     drop(hub);
+}
+
+/// A DSH `continued` question with a queued reply caches a normalized zero
+/// while the flat guard stays answerable. Only the bounded zero revalidation
+/// can notice the queued reply being dropped without a native event, and for a
+/// single-session instance that revalidation tick is also the only reason the
+/// monitor keeps polling at all. A single transient unscoped inventory failure
+/// on that tick must not permanently gate off attention polling: the next tick
+/// retries from authoritative inventories and raises the alert.
+#[tokio::test(start_paused = true)]
+async fn transient_unscoped_question_failure_during_zero_revalidation_recovers_single_session() {
+    let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
+    let fake = question_batch_fake::attach(&hub, &["s1"], vec![queued_reply_batch(false)]).await;
+    let targets = hub.alert_targets().expect("targets");
+    let s1_route = crate::transport::router::session_alerts::session_route_key(
+        &router.fingerprint(),
+        &targets
+            .iter()
+            .find(|target| target.session_native == "s1")
+            .expect("s1 target")
+            .session_public,
+    );
+    router.enable_session_alerts_with(SessionAlertConfig {
+        tick: Duration::from_millis(20),
+        running_throttle: Duration::from_millis(50),
+        query_timeout: Duration::from_millis(500),
+        ..Default::default()
+    });
+    wait_for_question_batch_calls(
+        &fake.calls,
+        |calls| {
+            calls.unscoped_questions() >= 1
+                && calls.session_list_reads() >= 1
+                && calls.batches_for("s1") >= 1
+        },
+        "the single-session baseline with s1 reply_queued",
+    )
+    .await;
+    expect_no_alert(&mut outbox, Duration::from_millis(80)).await;
+    let baseline_unscoped = fake.calls.unscoped_questions();
+    assert_eq!(fake.calls.batches_for("s1"), 1);
+
+    // The next zero-revalidation deadline is the only reason this quiet
+    // single-session instance will tick an inventory read again.
+    fake.arm_unscoped_questions_failure();
+    tokio::time::advance(Duration::from_millis(1_100)).await;
+    wait_for_question_batch_calls(
+        &fake.calls,
+        |calls| calls.unscoped_questions() > baseline_unscoped,
+        "the due zero-revalidation tick to attempt its inventory read",
+    )
+    .await;
+    assert!(
+        !fake.armed_failure_remaining(),
+        "the one-shot unscoped failure must have been consumed by the due tick"
+    );
+
+    // Queued reply dropped without settling the native question and without a
+    // questions_changed event: normalized admission flips back to answerable
+    // while the flat guard/version/items are byte-identical.
+    fake.set_batches(vec![queued_reply_batch(true)]);
+    let awaiting = tokio::time::timeout(Duration::from_secs(4), next_alert(&mut outbox))
+        .await
+        .expect(
+            "a transient failed revalidation must not kill recovery of the answerable question",
+        );
+    assert_eq!(awaiting.route_key, s1_route);
+    assert_eq!(awaiting.phase, 3, "awaiting_question");
+    assert_eq!(awaiting.pending_count, 1);
+
+    // The recovered positive count is cached; no alert storm or duplicate.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        outbox.try_recv().is_err(),
+        "recovery must publish the awaiting_question alert exactly once"
+    );
+}
+
+/// The per-session normalized `question_batches` read is a second failure point
+/// inside the same zero-revalidation tick. Clearing the half-updated cache must
+/// still leave a retry obligation so the next tick observes the flip.
+#[tokio::test(start_paused = true)]
+async fn transient_question_batches_failure_during_zero_revalidation_recovers_single_session() {
+    let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
+    let fake = question_batch_fake::attach(&hub, &["s1"], vec![queued_reply_batch(false)]).await;
+    let targets = hub.alert_targets().expect("targets");
+    let s1_route = crate::transport::router::session_alerts::session_route_key(
+        &router.fingerprint(),
+        &targets
+            .iter()
+            .find(|target| target.session_native == "s1")
+            .expect("s1 target")
+            .session_public,
+    );
+    router.enable_session_alerts_with(SessionAlertConfig {
+        tick: Duration::from_millis(20),
+        running_throttle: Duration::from_millis(50),
+        query_timeout: Duration::from_millis(500),
+        ..Default::default()
+    });
+    wait_for_question_batch_calls(
+        &fake.calls,
+        |calls| {
+            calls.unscoped_questions() >= 1
+                && calls.session_list_reads() >= 1
+                && calls.batches_for("s1") >= 1
+        },
+        "the single-session baseline with s1 reply_queued",
+    )
+    .await;
+    expect_no_alert(&mut outbox, Duration::from_millis(80)).await;
+    let baseline_batches = fake.calls.batches_for("s1");
+    assert_eq!(baseline_batches, 1);
+
+    fake.arm_question_batches_failure();
+    tokio::time::advance(Duration::from_millis(1_100)).await;
+    wait_for_question_batch_calls(
+        &fake.calls,
+        |calls| calls.batches_for("s1") > baseline_batches,
+        "the due zero-revalidation tick to attempt its normalized batch read",
+    )
+    .await;
+    assert!(
+        !fake.armed_failure_remaining(),
+        "the one-shot question_batches failure must have been consumed by the due tick"
+    );
+
+    fake.set_batches(vec![queued_reply_batch(true)]);
+    let awaiting = tokio::time::timeout(Duration::from_secs(4), next_alert(&mut outbox))
+        .await
+        .expect("a failed normalized read must not discard the zero-revalidation retry");
+    assert_eq!(awaiting.route_key, s1_route);
+    assert_eq!(awaiting.phase, 3, "awaiting_question");
+    assert_eq!(awaiting.pending_count, 1);
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        outbox.try_recv().is_err(),
+        "recovery must publish the awaiting_question alert exactly once"
+    );
+}
+
+/// `AttentionChangedAll` is an instance-wide notice that pending attention may
+/// have changed. If its refresh fails while no tracked session has pending
+/// attention yet (only cached normalized zeros exist), the event must not be
+/// lost: the next tick retries and raises a question that became answerable.
+#[tokio::test(start_paused = true)]
+async fn transient_attention_changed_all_failure_keeps_idle_instance_polling() {
+    let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
+    let fake = question_batch_fake::attach(&hub, &["s1"], vec![queued_reply_batch(false)]).await;
+    let targets = hub.alert_targets().expect("targets");
+    let s1_route = crate::transport::router::session_alerts::session_route_key(
+        &router.fingerprint(),
+        &targets
+            .iter()
+            .find(|target| target.session_native == "s1")
+            .expect("s1 target")
+            .session_public,
+    );
+    router.enable_session_alerts_with(SessionAlertConfig {
+        tick: Duration::from_millis(20),
+        running_throttle: Duration::from_millis(50),
+        query_timeout: Duration::from_millis(500),
+        ..Default::default()
+    });
+    wait_for_question_batch_calls(
+        &fake.calls,
+        |calls| {
+            calls.unscoped_questions() >= 1
+                && calls.session_list_reads() >= 1
+                && calls.batches_for("s1") >= 1
+        },
+        "the single-session baseline with s1 reply_queued",
+    )
+    .await;
+    expect_no_alert(&mut outbox, Duration::from_millis(80)).await;
+    let baseline_unscoped = fake.calls.unscoped_questions();
+
+    fake.arm_unscoped_questions_failure();
+    fake.emit(crate::ActivityEvent::AttentionChangedAll);
+    wait_for_question_batch_calls(
+        &fake.calls,
+        |calls| calls.unscoped_questions() > baseline_unscoped,
+        "AttentionChangedAll to attempt its instance inventory refresh",
+    )
+    .await;
+    assert!(
+        !fake.armed_failure_remaining(),
+        "the one-shot unscoped failure must have been consumed by AttentionChangedAll"
+    );
+
+    fake.set_batches(vec![queued_reply_batch(true)]);
+    let awaiting = tokio::time::timeout(Duration::from_secs(4), next_alert(&mut outbox))
+        .await
+        .expect("an idle instance must retry a failed AttentionChangedAll refresh");
+    assert_eq!(awaiting.route_key, s1_route);
+    assert_eq!(awaiting.phase, 3, "awaiting_question");
+    assert_eq!(awaiting.pending_count, 1);
+
+    // Retrying is one bounded refresh, not a per-tick storm.
+    let batches_after_alert = fake.calls.batches_for("s1");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        outbox.try_recv().is_err(),
+        "recovery must publish the awaiting_question alert exactly once"
+    );
+    assert_eq!(
+        fake.calls.batches_for("s1"),
+        batches_after_alert,
+        "the recovered positive count must be cached between ticks"
+    );
+}
+
+/// Same idle-instance failure recovery when `AttentionChangedAll` fails inside
+/// the per-session normalized batch read rather than the flat inventory.
+#[tokio::test(start_paused = true)]
+async fn transient_attention_changed_all_batch_failure_keeps_idle_instance_polling() {
+    let (hub, router, _device, mut outbox) = fixture_with_outbox().await;
+    let fake = question_batch_fake::attach(&hub, &["s1"], vec![queued_reply_batch(false)]).await;
+    let targets = hub.alert_targets().expect("targets");
+    let s1_route = crate::transport::router::session_alerts::session_route_key(
+        &router.fingerprint(),
+        &targets
+            .iter()
+            .find(|target| target.session_native == "s1")
+            .expect("s1 target")
+            .session_public,
+    );
+    router.enable_session_alerts_with(SessionAlertConfig {
+        tick: Duration::from_millis(20),
+        running_throttle: Duration::from_millis(50),
+        query_timeout: Duration::from_millis(500),
+        ..Default::default()
+    });
+    wait_for_question_batch_calls(
+        &fake.calls,
+        |calls| {
+            calls.unscoped_questions() >= 1
+                && calls.session_list_reads() >= 1
+                && calls.batches_for("s1") >= 1
+        },
+        "the single-session baseline with s1 reply_queued",
+    )
+    .await;
+    expect_no_alert(&mut outbox, Duration::from_millis(80)).await;
+    let baseline_batches = fake.calls.batches_for("s1");
+
+    fake.arm_question_batches_failure();
+    fake.emit(crate::ActivityEvent::AttentionChangedAll);
+    wait_for_question_batch_calls(
+        &fake.calls,
+        |calls| calls.batches_for("s1") > baseline_batches,
+        "AttentionChangedAll to attempt its normalized batch refresh",
+    )
+    .await;
+    assert!(
+        !fake.armed_failure_remaining(),
+        "the one-shot batch failure must have been consumed by AttentionChangedAll"
+    );
+
+    fake.set_batches(vec![queued_reply_batch(true)]);
+    let awaiting = tokio::time::timeout(Duration::from_secs(4), next_alert(&mut outbox))
+        .await
+        .expect("an idle instance must retry a failed normalized AttentionChangedAll refresh");
+    assert_eq!(awaiting.route_key, s1_route);
+    assert_eq!(awaiting.phase, 3, "awaiting_question");
+    assert_eq!(awaiting.pending_count, 1);
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        outbox.try_recv().is_err(),
+        "recovery must publish the awaiting_question alert exactly once"
+    );
 }

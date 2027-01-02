@@ -144,10 +144,16 @@ final class StandalonePairingFlowModel {
     }
 
     func toggleDrawer(_ next: StandalonePairingDrawer) {
-        drawer = drawer == next ? nil : next
+        if drawer == next {
+            drawer = nil
+        } else {
+            showDrawer(next)
+        }
     }
 
     func showDrawer(_ next: StandalonePairingDrawer) {
+        // No manual link can be entered once the prompt or paired state owns the screen.
+        if next == .link, prompt != nil || isCompleted { return }
         drawer = next
     }
 
@@ -165,7 +171,8 @@ final class StandalonePairingFlowModel {
     /// in-flight step. The scanner fallback and the drawer share this rule, so
     /// it lives here instead of being derived in the view.
     var canSubmitInvitation: Bool {
-        !isBusy && !invitationText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !isCompleted && prompt == nil && !isBusy
+            && !invitationText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     // MARK: - Intents
@@ -321,11 +328,16 @@ final class StandalonePairingFlowModel {
     /// an attempt this flow never started) are ignored.
     func applyPairingProjection() -> StandalonePairingProjectionEvent? {
         let pairing = bridge?.shell?.pairing
+        // Core publishes the prompt without an outcome; let the confirmation take over.
+        if prompt != nil {
+            drawer = nil
+        }
         guard let outcome = pairing?.outcome else { return nil }
         guard attemptStarted else { return nil }
         attemptStarted = false
         isAwaitingDecisionResult = false
         if let hostId = outcome.hostId, !hostId.isEmpty {
+            drawer = nil
             completedHostId = hostId
             flowErrorKey = nil
             failureCode = nil
@@ -341,6 +353,7 @@ final class StandalonePairingFlowModel {
             } else {
                 flowErrorKey = code.errorKey
             }
+            drawer = nil
         } else {
             failureCode = code
             failureKey = outcome.failure.map(L10nKey.pairingFailureKey(for:))
@@ -385,8 +398,14 @@ final class StandalonePairingFlowModel {
     /// then drain the newest link that arrived while it was in flight.
     private func submit(raw: String) async {
         isSubmitting = true
+        // The scanner/confirmation surface owns the outcome; never hide it behind a stale sheet.
+        drawer = nil
         await performSubmit(raw: raw)
         isSubmitting = false
+        if prompt != nil || flowErrorKey != nil || serverMismatchOrigin != nil
+            || (failureCode != nil && failureCode != .tlsUntrusted) {
+            drawer = nil
+        }
         await drainPendingLink()
     }
 
@@ -459,6 +478,8 @@ final class StandalonePairingFlowModel {
         // user can import the self-signed root and retry.
         if code == .tlsUntrusted {
             drawer = .ca
+        } else {
+            drawer = nil
         }
         if code == .serverMismatch, serverMismatchOrigin == nil {
             serverMismatchOrigin = preflight?.accessOrigin

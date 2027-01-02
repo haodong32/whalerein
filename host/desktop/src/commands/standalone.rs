@@ -311,7 +311,11 @@ async fn enroll_standalone_server_inner<R: tauri::Runtime>(
             });
         }
     };
-    let display_name = service::normalize_display_name(&display_name)?;
+    // Validate the owner's input, then canonicalize once to the same trimmed
+    // 64-byte budget the enrollment request sends to Access. Both the request
+    // and the persisted profile use this exact canonical value so local windows
+    // and the Host directory agree.
+    let display_name = service::normalize_standalone_display_name(&display_name)?;
     let ca_pem = ca_pem
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
@@ -389,7 +393,9 @@ async fn enroll_standalone_server_inner<R: tauri::Runtime>(
     let request = StandaloneEnrollRequest {
         token: parsed.token,
         host_id: runtime.installation_id(),
-        display_name: service::enroll_display_name(&display_name),
+        // Already canonical (normalized, wire-clamped and boundary-trimmed), so
+        // Access receives the same value the profile persists below.
+        display_name: display_name.clone(),
         os_family: service::os_family().to_string(),
     };
     let outcome = match client.enroll(&request, &identity).await {
@@ -943,6 +949,125 @@ mod tests {
         assert_eq!(profile.relay_credential.len(), 43);
     }
 
+    /// Enrollment rejects over-64-byte names directly and keeps a valid 64-byte
+    /// name identical across the Access request, persisted profile, local
+    /// Settings projection and router directory.
+    #[tokio::test]
+    async fn standalone_enrollment_request_profile_and_directory_agree_on_wire_budget() {
+        let (app, runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        let over_budget = format!("{} b", "a".repeat(63));
+        assert_eq!(over_budget.len(), 65);
+        assert!(enroll_standalone_server_inner(
+            app.handle(),
+            state.inner(),
+            format!(
+                "whalerein://enroll?v=1&access={}&token={}",
+                percent_encode("https://access.example.test"),
+                token()
+            ),
+            over_budget,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .message
+        .contains("at most 64 bytes"));
+
+        let (relay_port, relay) = fake_relay().await;
+        let (origin, access) = fake_access(
+            format!("ws://127.0.0.1:{relay_port}/v1/ws"),
+            crate::test_support::INSTALLATION,
+            None,
+        )
+        .await;
+        let canonical = "a".repeat(64);
+        assert_eq!(
+            service::normalize_standalone_display_name(&canonical).unwrap(),
+            canonical,
+        );
+
+        let enrollment = enroll_standalone_server_inner(
+            app.handle(),
+            state.inner(),
+            format!(
+                "whalerein://enroll?v=1&access={}&token={}",
+                percent_encode(&origin),
+                token()
+            ),
+            canonical.clone(),
+            None,
+        )
+        .await
+        .expect("enrollment result");
+        let (healthz, enrollment_request) = access.await.unwrap();
+        relay.await.unwrap();
+        assert!(healthz.starts_with("GET /healthz"));
+        let (_, body) = enrollment_request
+            .split_once("\r\n\r\n")
+            .expect("enrollment request has a body");
+        let request: serde_json::Value =
+            serde_json::from_str(body).expect("enrollment request JSON");
+        assert_eq!(
+            request["displayName"],
+            serde_json::json!(canonical),
+            "the enrollment request sent to Access must carry the trimmed canonical name"
+        );
+        assert_eq!(
+            enrollment
+                .steps
+                .iter()
+                .map(|step| (step.id, step.status, step.code))
+                .collect::<Vec<_>>(),
+            vec![
+                ("transport", "ok", None),
+                ("token", "ok", None),
+                ("ws", "ok", None),
+            ]
+        );
+
+        let server = enrollment.server.expect("persisted server");
+        let standalone = server.standalone.expect("standalone projection");
+        assert_eq!(standalone.display_name, canonical);
+        let settings = state.service_settings();
+        assert_eq!(
+            settings
+                .standalone
+                .as_ref()
+                .map(|server| server.display_name.as_str()),
+            Some(canonical.as_str()),
+            "local Settings must equal the enrollment request value"
+        );
+        assert_eq!(settings.host_name.as_deref(), Some(canonical.as_str()));
+        let persisted = crate::service::load_config(&app.state_dir())
+            .unwrap()
+            .expect("persisted config");
+        let profile = persisted.standalone().expect("persisted profile");
+        assert_eq!(
+            profile.display_name, canonical,
+            "the persisted profile must equal the enrollment request value"
+        );
+        assert_eq!(
+            crate::service::normalize_standalone_display_name(&profile.display_name).unwrap(),
+            canonical,
+            "re-canonicalizing the persisted name must be a fixed point"
+        );
+        let directory = runtime
+            .router()
+            .expect("composed Standalone router")
+            .host_directory()
+            .0;
+        assert_eq!(
+            directory, canonical,
+            "the router directory must equal the enrollment request value"
+        );
+        assert_eq!(
+            directory,
+            directory.trim(),
+            "HostReady trims the directory name; the value is already trimmed so its output is byte-identical"
+        );
+    }
+
     #[tokio::test]
     async fn a_rejected_token_stops_after_the_token_step() {
         let (app, _runtime) = crate::test_support::standalone_app().await;
@@ -1168,6 +1293,7 @@ mod tests {
                 configured,
                 account: None,
                 enrolled: false,
+                config_error: None,
                 error: None,
             });
         let _runtime = crate::test_support::start_runtime(&app).await;
