@@ -134,7 +134,7 @@ pub(crate) async fn uninstall_app_server_inner(
 ) -> Result<AppServerSetupView, CommandError> {
     let hub = state.hub()?;
     let discovered = hub.discover().await?;
-    let restart_required = match product {
+    let (restart_required, affected) = match product {
         "dsh" => {
             let dsh = state
                 .products()
@@ -142,8 +142,8 @@ pub(crate) async fn uninstall_app_server_inner(
                 .ok_or("The DSH App Server is unavailable.")?;
             let source = dsh_source(&hub, discovered, id)
                 .ok_or("This DSH profile is no longer available.")?;
-            disable_before_uninstall(&hub, std::slice::from_ref(&source));
-            dsh.uninstall_bundled_app_server(&source.candidate).await?
+            let restart_required = dsh.uninstall_bundled_app_server(&source.candidate).await?;
+            (restart_required, vec![source])
         }
         "opencode" => {
             let opencode = state
@@ -157,14 +157,18 @@ pub(crate) async fn uninstall_app_server_inner(
                 .collect();
             let source = product_source(&hub, discovered, id, "opencode")
                 .ok_or("This OpenCode profile is no longer available.")?;
-            // OpenCode uses one global plugin file shared by all workspaces.
-            disable_before_uninstall(&hub, &all_opencode);
-            opencode
+            let restart_required = opencode
                 .uninstall_bundled_app_server(&source.candidate)
-                .await?
+                .await?;
+            // OpenCode uses one global plugin file shared by all workspaces.
+            (restart_required, all_opencode)
         }
         _ => return Err("This agent does not use a managed App Server plugin.".into()),
     };
+    {
+        let _ops = state.lock_service_ops().await;
+        disable_after_uninstall(&hub, &affected);
+    }
     state.wake_supervisor();
     Ok(AppServerSetupView {
         sources: source_views(state).await?,
@@ -172,7 +176,7 @@ pub(crate) async fn uninstall_app_server_inner(
     })
 }
 
-fn disable_before_uninstall(hub: &whalerein_hub::Hub, sources: &[DiscoveredSource]) {
+fn disable_after_uninstall(hub: &whalerein_hub::Hub, sources: &[DiscoveredSource]) {
     let Ok(catalog) = hub.owner_catalog() else {
         return;
     };

@@ -141,23 +141,12 @@ fn dsh_bundle_version() -> &'static str {
 
 fn plugin_command(profile: &str, action: &str, package: &str) -> Vec<String> {
     match action {
-        "add" => [
+        "add" | "remove" => [
             "plugin",
             "--profile",
             profile,
-            "add",
+            action,
             "--prefer-offline",
-            package,
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect(),
-        "remove" => [
-            "plugin",
-            "--profile",
-            profile,
-            "remove",
-            "--offline",
             package,
         ]
         .into_iter()
@@ -172,7 +161,7 @@ fn plugin_command(profile: &str, action: &str, package: &str) -> Vec<String> {
 
 fn offline_plugin_command(profile: &str, action: &str, package: &str) -> Vec<String> {
     match action {
-        "add" => ["plugin", "--profile", profile, "add", "--offline", package]
+        "add" | "remove" => ["plugin", "--profile", profile, action, "--offline", package]
             .into_iter()
             .map(str::to_owned)
             .collect(),

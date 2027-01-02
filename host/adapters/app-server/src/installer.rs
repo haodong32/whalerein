@@ -516,22 +516,20 @@ impl PluginInstaller {
     }
 
     async fn command(&self, profile: &str, action: &str, package: &str) -> Result<(), String> {
-        if action == "add" {
-            if let Some(offline_command) = self.spec.install_hooks.offline_command {
-                let offline_args = offline_command(profile, action, package);
-                let result = self
-                    .runner
-                    .run(&self.executable, &offline_args, &self.home)
-                    .await?;
-                if result.success {
-                    return Ok(());
-                }
-                if !(self.spec.install_hooks.is_offline_miss)(&result.stdout, &result.stderr) {
-                    return Err((self.spec.install_hooks.command_failure)(
-                        &result.stdout,
-                        &result.stderr,
-                    ));
-                }
+        if let Some(offline_command) = self.spec.install_hooks.offline_command {
+            let offline_args = offline_command(profile, action, package);
+            let result = self
+                .runner
+                .run(&self.executable, &offline_args, &self.home)
+                .await?;
+            if result.success {
+                return Ok(());
+            }
+            if !(self.spec.install_hooks.is_offline_miss)(&result.stdout, &result.stderr) {
+                return Err((self.spec.install_hooks.command_failure)(
+                    &result.stdout,
+                    &result.stderr,
+                ));
             }
         }
         let args = (self.spec.plugin_command)(profile, action, package);

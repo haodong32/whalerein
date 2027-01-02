@@ -37,6 +37,7 @@
   let accountBusy = $state(false);
   let refreshing = $state(false);
   let pendingSourceId = $state<string | null>(null);
+  let confirmingUninstall = false;
   // One failed per-row action. A rejection recorded while reads stayed healthy
   // is a current backend refusal and remains visible until the next action. A
   // rejection observed alongside a failing refresh read is the stale
@@ -330,13 +331,13 @@
     if (!product) return;
     agentRevision += 1;
     pendingSourceId = agent.id;
-    sourceErrors = { ...sourceErrors, [agent.id]: '' };
+    clearSourceError(agent.id);
     try {
       const result = await bridge.reinstallAppServer(product, agent.id);
       controls = result.sources;
       if (result.restartRequired) toast.info(appServerRestartToast(agent.product));
     } catch (cause) {
-      sourceErrors = { ...sourceErrors, [agent.id]: safeDetail(cause) };
+      recordSourceError(agent.id, safeDetail(cause));
     } finally {
       pendingSourceId = null;
       void refresh();
@@ -344,15 +345,21 @@
   }
 
   async function uninstallPlugin(agent: Agent) {
-    if (pendingSourceId) return;
+    if (pendingSourceId || confirmingUninstall) return;
     const product = appServerProductKey(agent.product);
     if (!product) return;
-    const confirmCopy = appServerUninstallConfirm(agent.product, agent.label);
-    const confirmed = await bridge.confirmNative(confirmCopy.title, confirmCopy.message);
-    if (!confirmed) return;
+    confirmingUninstall = true;
+    let confirmed = false;
+    try {
+      const confirmCopy = appServerUninstallConfirm(agent.product, agent.label);
+      confirmed = await bridge.confirmNative(confirmCopy.title, confirmCopy.message);
+    } finally {
+      confirmingUninstall = false;
+    }
+    if (!confirmed || pendingSourceId) return;
     agentRevision += 1;
     pendingSourceId = agent.id;
-    sourceErrors = { ...sourceErrors, [agent.id]: '' };
+    clearSourceError(agent.id);
     try {
       const result = await bridge.uninstallAppServer(product, agent.id);
       controls = result.sources;
@@ -362,7 +369,7 @@
         toast.info(`${productDisplayName(agent.product)} plugin uninstalled.`);
       }
     } catch (cause) {
-      sourceErrors = { ...sourceErrors, [agent.id]: safeDetail(cause) };
+      recordSourceError(agent.id, safeDetail(cause));
     } finally {
       pendingSourceId = null;
       void refresh();

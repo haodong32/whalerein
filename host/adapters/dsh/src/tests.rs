@@ -378,7 +378,7 @@ fn installer_spec_exposes_the_dsh_install_view() {
             "--profile",
             "work",
             "remove",
-            "--offline",
+            "--prefer-offline",
             "@whalerein/dsh-app-server"
         ]
     );
@@ -389,6 +389,17 @@ fn installer_spec_exposes_the_dsh_install_view() {
             "--profile",
             "work",
             "add",
+            "--offline",
+            "@whalerein/dsh-app-server"
+        ]
+    );
+    assert_eq!(
+        (installer.hooks.offline_command.unwrap())("work", "remove", "@whalerein/dsh-app-server"),
+        [
+            "plugin",
+            "--profile",
+            "work",
+            "remove",
             "--offline",
             "@whalerein/dsh-app-server"
         ]
