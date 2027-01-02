@@ -23,6 +23,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -63,8 +64,9 @@ func Open(ctx context.Context, path string) (*Store, error) {
 }
 
 type sqliteDatabase struct {
-	db     *sql.DB
-	onBusy func()
+	db             *sql.DB
+	onBusy         func()
+	queryOnlyDirty atomic.Bool
 }
 
 func (d *sqliteDatabase) normalize(err error) error {
@@ -86,11 +88,24 @@ func (d *sqliteDatabase) Query(ctx context.Context, query string, args ...any) (
 	return &sqliteRows{rows: rows, normalize: d.normalize}, nil
 }
 
+func (d *sqliteDatabase) clearQueryOnlyIfDirty(ctx context.Context) {
+	// Defense-in-depth: if a prior read-only transaction failed to clear
+	// PRAGMA query_only on the sole pooled connection, clear it before
+	// executing a write statement or starting a write transaction.
+	if d.queryOnlyDirty.Load() {
+		if _, err := d.db.ExecContext(ctx, `PRAGMA query_only = OFF`); err == nil {
+			d.queryOnlyDirty.Store(false)
+		}
+	}
+}
+
 func (d *sqliteDatabase) QueryRow(ctx context.Context, query string, args ...any) pgx.Row {
+	d.clearQueryOnlyIfDirty(ctx)
 	return &sqliteRow{row: d.db.QueryRowContext(ctx, query, normalizeArgs(args)...), normalize: d.normalize}
 }
 
 func (d *sqliteDatabase) Exec(ctx context.Context, query string, args ...any) (pgconn.CommandTag, error) {
+	d.clearQueryOnlyIfDirty(ctx)
 	result, err := d.db.ExecContext(ctx, query, normalizeArgs(args)...)
 	if err != nil {
 		return pgconn.CommandTag{}, fmt.Errorf("%w [%s]", d.normalize(err), query)
@@ -100,6 +115,7 @@ func (d *sqliteDatabase) Exec(ctx context.Context, query string, args ...any) (p
 }
 
 func (d *sqliteDatabase) Begin(ctx context.Context) (pgx.Tx, error) {
+	d.clearQueryOnlyIfDirty(ctx)
 	// The PostgreSQL implementation used a transaction-local setting. SQLite
 	// has no equivalent, so clear the previous value before a new transaction
 	// can observe it; Commit and Rollback clear it again.
@@ -116,25 +132,49 @@ func (d *sqliteDatabase) Begin(ctx context.Context) (pgx.Tx, error) {
 // so the transaction sets PRAGMA query_only=ON on its sole connection and
 // resets it on Commit/Rollback; Exec is also rejected before reaching SQLite.
 // Commit and Rollback skip the write-transaction authority cleanup.
+//
+// d.db.Conn(ctx) respects caller cancellation/deadlines while waiting for the
+// sole pooled connection, while conn.BeginTx uses context.Background() so
+// database/sql's awaitDone goroutine cannot roll back and release that
+// connection before resetQueryOnly clears PRAGMA query_only = OFF. Callers
+// still pass their own ctx to Query/QueryRow so individual queries cancel
+// promptly.
 func (d *sqliteDatabase) BeginRead(ctx context.Context) (pgx.Tx, error) {
-	tx, err := d.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	conn, err := d.db.Conn(ctx)
 	if err != nil {
 		return nil, d.normalize(err)
 	}
-	if _, err := tx.ExecContext(ctx, `PRAGMA query_only = ON`); err != nil {
-		_ = tx.Rollback()
-		_, _ = d.db.ExecContext(context.Background(), `PRAGMA query_only = OFF`)
+	tx, err := conn.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		_ = conn.Close()
 		return nil, d.normalize(err)
 	}
-	return &sqliteTx{tx: tx, db: d.db, readOnly: true, normalize: d.normalize}, nil
+	if _, err := tx.ExecContext(ctx, `PRAGMA query_only = ON`); err != nil {
+		if _, resetErr := tx.ExecContext(context.Background(), `PRAGMA query_only = OFF`); resetErr != nil {
+			d.queryOnlyDirty.Store(true)
+		}
+		_ = tx.Rollback()
+		_ = conn.Close()
+		return nil, d.normalize(err)
+	}
+	return &sqliteTx{
+		tx:             tx,
+		conn:           conn,
+		db:             d.db,
+		readOnly:       true,
+		normalize:      d.normalize,
+		queryOnlyDirty: &d.queryOnlyDirty,
+	}, nil
 }
 
 type sqliteTx struct {
 	pgx.Tx
-	tx        *sql.Tx
-	db        *sql.DB
-	readOnly  bool
-	normalize func(error) error
+	tx             *sql.Tx
+	conn           *sql.Conn
+	db             *sql.DB
+	readOnly       bool
+	normalize      func(error) error
+	queryOnlyDirty *atomic.Bool
 }
 
 func (t *sqliteTx) norm(err error) error {
@@ -171,8 +211,16 @@ func (t *sqliteTx) Exec(ctx context.Context, query string, args ...any) (pgconn.
 	return pgconn.NewCommandTag(fmt.Sprintf("UPDATE %d", affected)), nil
 }
 
+func (t *sqliteTx) closeConn() {
+	if t.conn != nil {
+		_ = t.conn.Close()
+		t.conn = nil
+	}
+}
+
 func (t *sqliteTx) Commit(ctx context.Context) error {
 	if t.readOnly {
+		defer t.closeConn()
 		// Reset while the transaction still owns the sole pooled connection:
 		// a writer waiting for the connection must not inherit query_only=ON.
 		if err := t.resetQueryOnly(); err != nil {
@@ -188,6 +236,7 @@ func (t *sqliteTx) Commit(ctx context.Context) error {
 
 func (t *sqliteTx) Rollback(ctx context.Context) error {
 	if t.readOnly {
+		defer t.closeConn()
 		resetErr := t.resetQueryOnly()
 		rollbackErr := t.norm(t.tx.Rollback())
 		if resetErr != nil {
@@ -205,17 +254,26 @@ func (t *sqliteTx) Rollback(ctx context.Context) error {
 // reset uses a bounded background context so a canceled caller context cannot
 // strand the only pooled connection in query_only mode.
 func (t *sqliteTx) resetQueryOnly() error {
+	if t.readOnly && t.conn == nil {
+		// Already committed/rolled back and returned the pinned connection.
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	if _, err := t.tx.ExecContext(ctx, `PRAGMA query_only = OFF`); err != nil {
-		// The transaction may already have ended because its context was
-		// canceled. Clear the pooled connection as a best effort so later
-		// writers do not inherit the read-only mode.
-		if t.db != nil {
-			if _, resetErr := t.db.ExecContext(ctx, `PRAGMA query_only = OFF`); resetErr != nil {
+		// The transaction may already have ended. Clear the pinned connection
+		// directly (never via t.db while t.conn still holds MaxOpenConns(1)).
+		if t.conn != nil {
+			if _, resetErr := t.conn.ExecContext(ctx, `PRAGMA query_only = OFF`); resetErr != nil {
+				if t.queryOnlyDirty != nil {
+					t.queryOnlyDirty.Store(true)
+				}
 				return fmt.Errorf("reset read-only transaction: %w (transaction: %v)", resetErr, err)
 			}
 			return nil
+		}
+		if t.queryOnlyDirty != nil {
+			t.queryOnlyDirty.Store(true)
 		}
 		return fmt.Errorf("reset read-only transaction: %w", err)
 	}

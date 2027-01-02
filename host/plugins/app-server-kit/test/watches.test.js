@@ -200,3 +200,27 @@ test('activity book tracks subscriptions, fan-out and lazy listeners', () => {
   const book2 = createActivityBook()
   assert.throws(() => book2.unsubscribe(client(), undefined), { code: ERROR.INVALID_PARAMS })
 })
+
+test('refuses watch and activity subscriptions for an already-aborted client without leaking', () => {
+  const disconnected = client()
+  disconnected.abort.abort()
+
+  const watchBook = createWatchBook({ maxPerClient: 2, channel: product.watchChannel })
+  assert.throws(
+    () => watchBook.open(disconnected, { session_id: 's1', questions: true }),
+    { code: ERROR.UNAVAILABLE },
+  )
+  assert.equal(watchBook.count(disconnected), 0)
+  assert.equal(watchBook.forSession('s1').length, 0)
+  assert.equal(disconnected.cleanups.size, 0)
+
+  let activated = 0
+  const activityBook = createActivityBook({
+    onActive: () => { activated += 1 },
+  })
+  assert.throws(() => activityBook.subscribe(disconnected), { code: ERROR.UNAVAILABLE })
+  assert.equal(activityBook.count(disconnected), 0)
+  assert.equal(activityBook.size(), 0)
+  assert.equal(activated, 0)
+  assert.equal(disconnected.cleanups.size, 0)
+})

@@ -167,7 +167,8 @@ pub(crate) async fn uninstall_app_server_inner(
     };
     {
         let _ops = state.lock_service_ops().await;
-        disable_after_uninstall(&hub, &affected);
+        disable_after_uninstall(&hub, product, &affected);
+        state.sync_sleep_guard();
     }
     state.wake_supervisor();
     Ok(AppServerSetupView {
@@ -176,10 +177,26 @@ pub(crate) async fn uninstall_app_server_inner(
     })
 }
 
-fn disable_after_uninstall(hub: &whalerein_hub::Hub, sources: &[DiscoveredSource]) {
+fn disable_after_uninstall(hub: &whalerein_hub::Hub, product: &str, sources: &[DiscoveredSource]) {
     let Ok(catalog) = hub.owner_catalog() else {
         return;
     };
+    if product == "opencode" {
+        // OpenCode uses one global plugin file shared across all workspaces,
+        // including closed/offline workspaces absent from `discover()`.
+        for entry in catalog
+            .iter()
+            .filter(|entry| entry.product_key == "opencode")
+        {
+            if entry.checked {
+                let _ = hub.set_checked(&entry.public_id, false);
+            }
+            if entry.connected {
+                let _ = hub.mark_offline(&entry.public_id);
+            }
+        }
+        return;
+    }
     for source in sources {
         if let Some(public_id) = hub.agent_for_source(source) {
             if catalog
@@ -1053,6 +1070,137 @@ mod toggle_tests {
                 .join("plugins/whalerein-opencode-app-server.js")
                 .exists(),
             "uninstall must remove the plugin file"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn opencode_uninstall_clears_offline_registered_workspaces_and_syncs_sleep_guard() {
+        let _guard = crate::test_support::env_lock();
+        let (app, _runtime) = enrolled_standalone_app().await;
+        let state = app.state();
+        let hub = state.hub().expect("hub");
+
+        let root = tempfile::tempdir().unwrap();
+        let bundle = root.path().join("bundle");
+        let home = root.path().join("opencode-home");
+        let binary = root.path().join("opencode");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            bundle.join("whalerein-opencode-app-server.mjs"),
+            crate::test_support::opencode_plugin_source(),
+        )
+        .unwrap();
+        std::fs::write(&binary, b"#!/bin/sh\n").unwrap();
+        std::env::set_var(whalerein_hub_opencode::spec::OPENCODE_BIN_ENV, &binary);
+
+        let opencode = Arc::new(
+            whalerein_hub_opencode::OpencodeAdapter::new(
+                whalerein_hub_opencode::config(bundle).with_product_home(home.clone()),
+            )
+            .expect("opencode adapter"),
+        );
+
+        // Register a wrapper adapter for "opencode" that first exposes a live
+        // synthetic workspace (so we can register & check it), then switches to
+        // delegating to the real `OpencodeAdapter` (so discover() returns only
+        // `opencode-setup`, while the offline workspace stays in
+        // `hub.owner_catalog()` with `checked == true`).
+        struct OfflineOpencodeFixture {
+            synthetic: SyntheticAdapter,
+            real: Arc<whalerein_hub_opencode::OpencodeAdapter>,
+            online: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait::async_trait]
+        impl AgentAdapter for OfflineOpencodeFixture {
+            fn product_key(&self) -> &'static str {
+                "opencode"
+            }
+            async fn discover(&self) -> Result<Vec<AgentCandidate>, AdapterError> {
+                if self.online.load(Ordering::Acquire) {
+                    let mut rows = self.synthetic.discover().await?;
+                    for row in &mut rows {
+                        row.product = "opencode".into();
+                    }
+                    Ok(rows)
+                } else {
+                    self.real.discover().await
+                }
+            }
+            async fn attach(
+                &self,
+                candidate: &AgentCandidate,
+            ) -> Result<AttachedInstance, AdapterError> {
+                if self.online.load(Ordering::Acquire) {
+                    let mut inner_candidate = candidate.clone();
+                    inner_candidate.product = "synthetic".into();
+                    let mut attached = self.synthetic.attach(&inner_candidate).await?;
+                    attached.identity.product_key = "opencode".into();
+                    Ok(attached)
+                } else {
+                    self.real.attach(candidate).await
+                }
+            }
+        }
+
+        let fixture = Arc::new(OfflineOpencodeFixture {
+            synthetic: SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
+                "opencode-workspace-offline",
+                "OpenCode · offline-project",
+                "opencode-fp-offline",
+                StoreKind::Isolated,
+            )]),
+            real: opencode.clone(),
+            online: std::sync::atomic::AtomicBool::new(true),
+        });
+        hub.register_adapter(fixture.clone()).unwrap();
+        state.products().set_opencode(Some(opencode.clone()));
+
+        let discovered = hub.discover().await.unwrap();
+        let source = discovered
+            .into_iter()
+            .find(|s| s.product_key == "opencode")
+            .expect("synthetic opencode workspace");
+        let registered = hub.attach(&source).await.unwrap();
+        hub.set_checked(&registered.public_id, true).unwrap();
+        hub.mark_offline(&registered.public_id).unwrap();
+        fixture.online.store(false, Ordering::Release);
+
+        // Enable prevent_sleep and verify sleep guard is active while the
+        // offline workspace is checked.
+        state.set_prevent_sleep(true).await.unwrap();
+        assert!(
+            state.sleep_guard_active(),
+            "sleep guard must be active while opencode workspace is checked"
+        );
+
+        let setup_rows = hub.discover().await.unwrap();
+        let setup_row = setup_rows
+            .iter()
+            .find(|s| s.product_key == "opencode")
+            .expect("opencode-setup row");
+        opencode
+            .apply_bundled_app_server(&setup_row.candidate)
+            .await
+            .expect("install opencode plugin");
+
+        let result = uninstall_app_server_inner(state.inner(), "opencode", "opencode-setup").await;
+        std::env::remove_var(whalerein_hub_opencode::spec::OPENCODE_BIN_ENV);
+        result.expect("uninstall opencode plugin");
+
+        let catalog = hub.owner_catalog().unwrap();
+        let still_checked: Vec<_> = catalog
+            .iter()
+            .filter(|entry| entry.product_key == "opencode" && entry.checked)
+            .collect();
+        assert!(
+            still_checked.is_empty(),
+            "uninstalling opencode must uncheck all offline opencode workspaces: {still_checked:?}"
+        );
+        assert!(
+            !state.sleep_guard_active(),
+            "sleep guard must be released after uninstalling opencode clears the last checked workspace"
         );
     }
 }

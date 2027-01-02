@@ -49,30 +49,6 @@ impl AppController {
         });
     }
 
-    /// Project the typed unsupported state when the Host does not advertise
-    /// remote browsing, instead of leaving a cleared listing marked loaded.
-    fn project_remote_browser_unsupported(&self) {
-        self.shared.update(|state| {
-            state
-                .remote_browser
-                .project_unavailable(remote_browser_unsupported_state());
-        });
-    }
-
-    /// Project the typed state for a capability probe that did not complete.
-    ///
-    /// A Host that answered `browse=false` is handled by
-    /// [`Self::project_remote_browser_unsupported`]. An unsupported or
-    /// protocol-incompatible capability contract means the same thing; every
-    /// other probe error (timeout, confirmed offline, transiently unavailable,
-    /// permission failure, ...) is a Host access failure and keeps its typed
-    /// state so the browser shows offline/failed copy and Retry re-probes.
-    fn project_remote_browser_probe_error(&self, error: &AppError) {
-        self.shared.update(|state| {
-            project_remote_browser_probe_error_state(state, error);
-        });
-    }
-
     /// Invalidate any debounced search that has not reached the Host yet.
     ///
     /// Every browser transition that replaces or closes the projected listing
@@ -355,8 +331,10 @@ impl AppController {
         initial_selected_paths: Vec<String>,
     ) -> AppResult<()> {
         // A pending debounced search belongs to the previous browser session
-        // (possibly another Host or directory). The new Open owns the page.
-        self.invalidate_pending_remote_search();
+        // (possibly another Host or directory). The new Open owns the page and
+        // fences itself across the capability-probe await below so a Close or
+        // newer Open cannot be overwritten by a stale probe completion.
+        let open_seq = self.invalidate_pending_remote_search();
         let host_name = self.host_display_name(host_id);
         let online = self.host_is_online(host_id);
         // Bind an open multi-select page to the conversation that requested it
@@ -414,9 +392,18 @@ impl AppController {
         let capabilities = match capability_result {
             Some(Ok(capabilities)) => capabilities,
             Some(Err(error)) => {
-                // Project the page identity (Host, mode, resolved root) first so
-                // Retry re-reads the intended directory, then the typed state.
+                // Project the page identity (Host, mode, resolved root) and
+                // typed probe error in one fenced transition so a Close or
+                // newer Open that landed while probing is never overwritten.
                 self.shared.update(|state| {
+                    if self
+                        .shared
+                        .remote_browser_search_seq
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        != open_seq
+                    {
+                        return;
+                    }
                     state.remote_browser.open(
                         host_id,
                         &host_name,
@@ -431,18 +418,26 @@ impl AppController {
                     state
                         .remote_browser
                         .set_target_session(target_session.clone());
+                    project_remote_browser_probe_error_state(state, &error);
                 });
-                self.project_remote_browser_probe_error(&error);
                 return Ok(());
             }
             None => RemoteFsCapabilities::default(),
         };
-        // Persist the resolved initial directory in the store before any read
-        // or offline projection. Offline opens and transiently failed reads
-        // then keep the intended root for Retry instead of leaving
-        // `current_path` empty, which the Host would resolve to `$HOME` and
-        // which SingleDirectory confirmation would project as the chosen cwd.
-        self.shared.update(|state| {
+        // Persist the resolved initial directory and mint the initial load
+        // token (or project offline/unsupported) under one sequence-fenced
+        // state lock. Offline opens and transiently failed reads keep the
+        // intended root for Retry, and a Close or newer Open while probing
+        // supersedes this Open cleanly.
+        let token = self.shared.update(|state| {
+            if self
+                .shared
+                .remote_browser_search_seq
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != open_seq
+            {
+                return None;
+            }
             state.remote_browser.open(
                 host_id,
                 &host_name,
@@ -457,16 +452,24 @@ impl AppController {
             state
                 .remote_browser
                 .set_target_session(target_session.clone());
+            if !online {
+                state
+                    .remote_browser
+                    .project_unavailable(remote_browser_offline_state());
+                return None;
+            }
+            if !capabilities.browse {
+                state
+                    .remote_browser
+                    .project_unavailable(remote_browser_unsupported_state());
+                return None;
+            }
+            state.remote_browser.begin_load()
         });
-        if !online {
-            self.project_remote_browser_offline();
-            return Ok(());
+        if let Some(token) = token {
+            self.read_remote_directory_with_token(host_id, &path, token)
+                .await;
         }
-        if !capabilities.browse {
-            self.project_remote_browser_unsupported();
-            return Ok(());
-        }
-        self.read_remote_directory(host_id, &path, false).await;
         Ok(())
     }
 
@@ -685,18 +688,26 @@ impl AppController {
             .create_directory(&host_id, &parent, name)
             .await
             .map_err(AppError::from)?;
-        // Creating a folder refreshes the directory view. Any debounced search
-        // captured against the old listing is abandoned with the search query.
-        self.invalidate_pending_remote_search();
-        // The refresh below projects the unfiltered directory (including the
-        // new folder) and its pagination cursor. Clear the active query first
-        // so the search field, the projected entries and `has_more` all
-        // describe the same directory view instead of showing a stale query
-        // over an unfiltered listing.
-        self.shared.update(|state| {
+        // Re-verify the browser is still open on the same Host and directory
+        // under one state lock before clearing the search query and refreshing:
+        // if the user navigated away, switched Hosts, or closed the browser
+        // while `create_directory` was in flight, do not clobber the newer view.
+        let token = self.shared.update(|state| {
+            if !state.remote_browser.is_open()
+                || state.remote_browser.is_viewing_recent()
+                || state.remote_browser.host_id() != host_id
+                || state.remote_browser.current_path() != parent
+            {
+                return None;
+            }
+            self.invalidate_pending_remote_search();
             state.remote_browser.set_search_query("");
+            state.remote_browser.begin_refresh()
         });
-        self.read_remote_directory(&host_id, &parent, true).await;
+        if let Some(token) = token {
+            self.read_remote_directory_with_token(&host_id, &parent, token)
+                .await;
+        }
         Ok(())
     }
 
@@ -1234,6 +1245,8 @@ mod tests {
         probe_gate: Option<Arc<FakeGate>>,
         /// Gates the next directory read when set (taken by that call).
         list_gate: Option<Arc<FakeGate>>,
+        /// Gates the next create_directory call when set (taken by that call).
+        create_dir_gate: Option<Arc<FakeGate>>,
     }
 
     impl FakeRemoteFsState {
@@ -1272,6 +1285,12 @@ mod tests {
             request: &SessionListRequest,
         ) -> BoxFuture<'_, CoreResult<SessionList>> {
             self.inner.load_session_page(request)
+        }
+        fn cached_session_capabilities(
+            &self,
+            key: &SessionKey,
+        ) -> BoxFuture<'_, CoreResult<Option<SessionCapabilities>>> {
+            self.inner.cached_session_capabilities(key)
         }
         fn load_session_capabilities(
             &self,
@@ -1499,12 +1518,20 @@ mod tests {
             let parent = parent_path.to_owned();
             let name = name.to_owned();
             Box::pin(async move {
+                let gate = {
+                    let mut state = state.lock().expect("fake remote fs");
+                    state.calls.push(FakeFsCall::CreateDirectory {
+                        host_id: host_id.clone(),
+                        parent: parent.clone(),
+                        name: name.clone(),
+                    });
+                    state.create_dir_gate.take()
+                };
+                if let Some(gate) = gate {
+                    gate.entered.add_permits(1);
+                    gate.pass().await;
+                }
                 let mut state = state.lock().expect("fake remote fs");
-                state.calls.push(FakeFsCall::CreateDirectory {
-                    host_id: host_id.clone(),
-                    parent: parent.clone(),
-                    name: name.clone(),
-                });
                 let parent_trimmed = parent.trim_end_matches('/');
                 let created = if parent_trimmed.is_empty() {
                     format!("/{name}")
@@ -1551,6 +1578,7 @@ mod tests {
             calls: Vec::new(),
             probe_gate: None,
             list_gate: None,
+            create_dir_gate: None,
         }));
         let inner: Arc<dyn CoreBackend> = Arc::new(ScenarioBackend::new(scenario.clone()));
         let backend: Arc<dyn CoreBackend> = Arc::new(ScriptedRemoteBackend {
@@ -3040,5 +3068,273 @@ mod tests {
             .expect("apply after reopen");
         assert_eq!(draft_remote_paths(&controller), vec![README.to_owned()]);
         assert!(!browser_is_open(&controller));
+    }
+
+    #[tokio::test]
+    async fn bug84_open_remote_browser_fenced_against_close_while_probing() {
+        let (controller, fs) = scripted_browser("picker.remote-browser-workspace");
+        let controller = Arc::new(controller);
+        dispatch_browser(&controller, RemoteBrowserAction::Close)
+            .await
+            .expect("close initial");
+        assert!(!browser_is_open(&controller));
+
+        let gate = Arc::new(FakeGate::new());
+        fs.lock().expect("fs").probe_gate = Some(Arc::clone(&gate));
+
+        let open_task = {
+            let controller = Arc::clone(&controller);
+            tokio::spawn(async move {
+                dispatch_browser(
+                    &controller,
+                    RemoteBrowserAction::Open {
+                        host_id: "host-local".to_owned(),
+                        mode: AppRemoteBrowserMode::SingleDirectory,
+                        initial_path: Some("/work/whalerein".to_owned()),
+                        workspace_path: Some("/work/whalerein".to_owned()),
+                        initial_selected_paths: Vec::new(),
+                    },
+                )
+                .await
+            })
+        };
+
+        gate.wait_entered().await;
+        dispatch_browser(&controller, RemoteBrowserAction::Close)
+            .await
+            .expect("close while probing");
+        gate.open();
+        open_task.await.expect("join open").expect("open ok");
+
+        assert!(
+            !browser_is_open(&controller),
+            "stale Open completing after Close must not resurrect the remote browser"
+        );
+    }
+
+    #[tokio::test]
+    async fn bug84_open_remote_browser_fenced_against_newer_open_while_probing() {
+        let (controller, fs) = scripted_browser("picker.remote-browser-workspace");
+        let controller = Arc::new(controller);
+        // Seed a second online host `host-b` in shell and scripted remote fs.
+        controller.shared.update(|state| {
+            let mut shell = crate::app_state::backend::ShellStatus {
+                paired: true,
+                signed_in: true,
+                default_host: Some("host-local".to_owned()),
+                hosts: vec![
+                    crate::api::HostInfo {
+                        host_id: "host-local".to_owned(),
+                        display_name: "Host Local".to_owned(),
+                        online: true,
+                        ..Default::default()
+                    },
+                    crate::api::HostInfo {
+                        host_id: "host-b".to_owned(),
+                        display_name: "Host B".to_owned(),
+                        online: true,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            };
+            shell.connections.push(crate::api::ConnectionSnapshot {
+                host_id: "host-local".to_owned(),
+                state: crate::api::ConnectionState::Connected,
+                code: None,
+                since_unix_ms: 1,
+            });
+            shell.connections.push(crate::api::ConnectionSnapshot {
+                host_id: "host-b".to_owned(),
+                state: crate::api::ConnectionState::Connected,
+                code: None,
+                since_unix_ms: 1,
+            });
+            state.shell.apply(shell);
+        });
+        fs.lock().expect("fs").directories.insert(
+            ("host-b".to_owned(), "/b".to_owned()),
+            DirectoryPage {
+                canonical_path: "/b".to_owned(),
+                parent_path: Some("/".to_owned()),
+                home_path: "/".to_owned(),
+                entries: Vec::new(),
+                next_cursor: None,
+                truncated: false,
+                total_count: 0,
+            },
+        );
+        dispatch_browser(&controller, RemoteBrowserAction::Close)
+            .await
+            .expect("close initial");
+
+        let gate = Arc::new(FakeGate::new());
+        fs.lock().expect("fs").probe_gate = Some(Arc::clone(&gate));
+
+        let stale_open = {
+            let controller = Arc::clone(&controller);
+            tokio::spawn(async move {
+                dispatch_browser(
+                    &controller,
+                    RemoteBrowserAction::Open {
+                        host_id: "host-local".to_owned(),
+                        mode: AppRemoteBrowserMode::SingleDirectory,
+                        initial_path: Some("/work/whalerein".to_owned()),
+                        workspace_path: Some("/work/whalerein".to_owned()),
+                        initial_selected_paths: Vec::new(),
+                    },
+                )
+                .await
+            })
+        };
+
+        gate.wait_entered().await;
+        // Newer Open for host-b completes while host-local probe is gated.
+        dispatch_browser(
+            &controller,
+            RemoteBrowserAction::Open {
+                host_id: "host-b".to_owned(),
+                mode: AppRemoteBrowserMode::SingleDirectory,
+                initial_path: Some("/b".to_owned()),
+                workspace_path: Some("/b".to_owned()),
+                initial_selected_paths: Vec::new(),
+            },
+        )
+        .await
+        .expect("open host-b");
+        assert_eq!(browser_snapshot(&controller).host_id, "host-b");
+
+        gate.open();
+        stale_open.await.expect("join stale open").expect("open ok");
+
+        let settled = browser_snapshot(&controller);
+        assert!(browser_is_open(&controller));
+        assert_eq!(
+            settled.host_id, "host-b",
+            "stale Open(host-local) must not overwrite newer Open(host-b)"
+        );
+        assert_eq!(settled.current_path, "/b");
+    }
+
+    #[tokio::test]
+    async fn bug85_create_folder_completing_after_navigate_does_not_overwrite_new_directory() {
+        let (controller, fs) = scripted_browser("picker.remote-browser-workspace");
+        let controller = Arc::new(controller);
+        {
+            let mut guard = fs.lock().expect("fs");
+            guard.directories.insert(
+                ("host-local".to_owned(), "/dir-a".to_owned()),
+                DirectoryPage {
+                    canonical_path: "/dir-a".to_owned(),
+                    parent_path: Some("/".to_owned()),
+                    home_path: "/".to_owned(),
+                    entries: Vec::new(),
+                    next_cursor: None,
+                    truncated: false,
+                    total_count: 0,
+                },
+            );
+            guard.directories.insert(
+                ("host-local".to_owned(), "/dir-b".to_owned()),
+                DirectoryPage {
+                    canonical_path: "/dir-b".to_owned(),
+                    parent_path: Some("/".to_owned()),
+                    home_path: "/".to_owned(),
+                    entries: vec![RemoteDirEntry {
+                        name: "b-only.txt".to_owned(),
+                        full_path: "/dir-b/b-only.txt".to_owned(),
+                        relative_path: "b-only.txt".to_owned(),
+                        kind: crate::api::RemoteEntryKind::File,
+                        is_hidden: false,
+                        size_bytes: 10,
+                    }],
+                    next_cursor: None,
+                    truncated: false,
+                    total_count: 1,
+                },
+            );
+        }
+
+        dispatch_browser(
+            &controller,
+            RemoteBrowserAction::Open {
+                host_id: "host-local".to_owned(),
+                mode: AppRemoteBrowserMode::SingleDirectory,
+                initial_path: Some("/dir-a".to_owned()),
+                workspace_path: Some("/dir-a".to_owned()),
+                initial_selected_paths: Vec::new(),
+            },
+        )
+        .await
+        .expect("open /dir-a");
+        assert_eq!(browser_snapshot(&controller).current_path, "/dir-a");
+
+        let gate = Arc::new(FakeGate::new());
+        fs.lock().expect("fs").create_dir_gate = Some(Arc::clone(&gate));
+
+        let create_task = {
+            let controller = Arc::clone(&controller);
+            tokio::spawn(async move {
+                dispatch_browser(
+                    &controller,
+                    RemoteBrowserAction::CreateFolder {
+                        name: "sub".to_owned(),
+                    },
+                )
+                .await
+            })
+        };
+
+        gate.wait_entered().await;
+        dispatch_browser(
+            &controller,
+            RemoteBrowserAction::Navigate {
+                path: "/dir-b".to_owned(),
+            },
+        )
+        .await
+        .expect("navigate to /dir-b");
+        assert_eq!(browser_snapshot(&controller).current_path, "/dir-b");
+
+        let dir_a_lists_before = fs
+            .lock()
+            .expect("fs")
+            .calls
+            .iter()
+            .filter(
+                |call| matches!(call, FakeFsCall::ListDirectory { path, .. } if path == "/dir-a"),
+            )
+            .count();
+
+        gate.open();
+        create_task.await.expect("join create").expect("create ok");
+
+        let settled = browser_snapshot(&controller);
+        assert_eq!(
+            settled.current_path, "/dir-b",
+            "late CreateFolder completion must not overwrite navigated /dir-b"
+        );
+        assert_eq!(
+            settled
+                .entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b-only.txt"],
+            "entries from /dir-a must not overwrite /dir-b"
+        );
+        let dir_a_lists_after = fs
+            .lock()
+            .expect("fs")
+            .calls
+            .iter()
+            .filter(
+                |call| matches!(call, FakeFsCall::ListDirectory { path, .. } if path == "/dir-a"),
+            )
+            .count();
+        assert_eq!(
+            dir_a_lists_after, dir_a_lists_before,
+            "late CreateFolder completion must not re-fetch /dir-a into /dir-b"
+        );
     }
 }

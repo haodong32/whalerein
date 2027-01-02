@@ -134,3 +134,73 @@ def test_node_identity_survives_line_changes_and_names_nested_cases(tmp_path):
     selected = collect(project, runner, True, only=identity)
     assert selected["exit_code"] == 0
     assert any(c["id"] == identity for c in selected["tests"])
+
+
+def test_bug46_node_only_matches_relative_posix_and_preserves_other_files(tmp_path):
+    from conftest import result as make_result
+
+    from repo.runners.node import collect as collect_node
+
+    # Parent directory intentionally contains "fix" so matching against full OS
+    # paths would falsely treat every test file as a path match.
+    project_root = tmp_path / "fix-worktree"
+    test_dir = project_root / "test"
+    test_dir.mkdir(parents=True)
+    alpha = test_dir / "alpha.test.js"
+    beta = test_dir / "beta.test.js"
+    alpha.write_text("const {test}=require('node:test');test('c',()=>{});")
+    beta.write_text("const {test}=require('node:test');test('alpha case',()=>{});")
+    project = Project("sample", "node", project_root, project_root / "package.json", project_root)
+
+    class SpyRunner:
+        def __init__(self):
+            self.calls = []
+
+        def run(self, argv, cwd, **kwargs):
+            self.calls.append(list(argv))
+            summary = {
+                "summary": True,
+                "counts": {
+                    "tests": 0,
+                    "passed": 0,
+                    "failed": 0,
+                    "skipped": 0,
+                    "todo": 0,
+                    "cancelled": 0,
+                },
+            }
+            return make_result(argv, stdout=json.dumps(summary) + "\n")
+
+    # (a) `only="fix"` must not match the ancestor directory name "fix-worktree";
+    #     it must pass `--test-name-pattern` to Node.
+    spy_fix = SpyRunner()
+    collect_node(project, spy_fix, True, only="fix")
+    assert len(spy_fix.calls) == 1
+    assert "--test-name-pattern" in spy_fix.calls[0], spy_fix.calls[0]
+
+    # (b) `only="alpha"` matches `test/alpha.test.js` by path, and must STILL
+    #     inspect `test/beta.test.js` with `--test-name-pattern`.
+    spy_alpha = SpyRunner()
+    collect_node(project, spy_alpha, True, only="alpha")
+    beta_calls = [argv for argv in spy_alpha.calls if str(beta) in argv]
+    assert len(beta_calls) == 1, spy_alpha.calls
+    assert "--test-name-pattern" in beta_calls[0], beta_calls[0]
+    alpha_calls = [argv for argv in spy_alpha.calls if str(alpha) in argv]
+    assert len(alpha_calls) == 1, spy_alpha.calls
+    assert "--test-name-pattern" not in alpha_calls[0], alpha_calls[0]
+
+    # (c) `only="fix-worktree::c"` must NOT match outside project.path, while
+    #     `only="test/alpha.test.js::c"` matches POSIX relative paths even if
+    #     OS paths use backslashes.
+    spy_outside = SpyRunner()
+    outside_scope = collect_node(project, spy_outside, True, only="fix-worktree::c")
+    assert spy_outside.calls == []
+    assert outside_scope["tests"] == []
+    assert outside_scope["completeness"] == "complete"
+
+    if shutil.which("node"):
+        real_scope = collect_node(
+            project, Runner(Output(quiet=True)), True, only="test/alpha.test.js::c"
+        )
+        assert real_scope["exit_code"] == 0
+        assert [c["id"] for c in real_scope["tests"]] == ["test/alpha.test.js::c"]

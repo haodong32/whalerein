@@ -178,6 +178,11 @@ pub trait AgentConnection: Send + Sync {
         !self.is_closed() && self.list_sessions(None).await.is_ok()
     }
 
+    /// Deterministically detach and release connection resources (such as
+    /// flushing pending approval cancellations and closing child transports)
+    /// before dropping the handle. Default is a no-op for backward compatibility.
+    async fn shutdown(&self) {}
+
     async fn read_history(
         &self,
         session: &NativeSessionId,

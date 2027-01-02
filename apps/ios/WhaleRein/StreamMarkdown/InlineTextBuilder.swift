@@ -39,7 +39,8 @@ enum InlineTextBuilder {
         _ spans: [MarkdownInlineSpan],
         theme: StreamMarkdownTheme,
         configuration: StreamMarkdownConfiguration,
-        baseFontSize: CGFloat
+        baseFontSize: CGFloat,
+        colorScheme: ColorScheme = .light
     ) -> StreamMarkdownInlineText {
         var text = Text(verbatim: "")
         var accessible = ""
@@ -82,7 +83,8 @@ enum InlineTextBuilder {
                     span: span,
                     theme: theme,
                     configuration: configuration,
-                    baseFontSize: baseFontSize
+                    baseFontSize: baseFontSize,
+                    colorScheme: colorScheme
                 )
                 text = text + run.text
                 if let link = run.link { links.append(link) }
@@ -160,7 +162,8 @@ enum InlineTextBuilder {
         span: MarkdownInlineSpan,
         theme: StreamMarkdownTheme,
         configuration: StreamMarkdownConfiguration,
-        baseFontSize: CGFloat
+        baseFontSize: CGFloat,
+        colorScheme: ColorScheme
     ) -> (text: Text, link: StreamMarkdownInlineLink?) {
         // An image-backed `Text(Image)` cannot carry a link. When the IR
         // allows one, keep the formula interactive by falling back to the
@@ -168,7 +171,11 @@ enum InlineTextBuilder {
         if allowedLinkURL(for: span) == nil,
            !latex.isEmpty,
            let renderer = configuration.mathRenderer,
-           let formula = renderer.inlineFormula(for: latex, fontSize: baseFontSize) {
+           let formula = renderer.inlineFormula(
+               for: latex,
+               fontSize: baseFontSize,
+               colorScheme: colorScheme
+           ) {
             // `Text(Image)` aligns the image bottom with the text baseline; use
             // the typesetter's exact descent so superscripts and fractions sit
             // squarely on the surrounding baseline.
@@ -279,7 +286,8 @@ struct StreamMarkdownInlineTextView: View {
             inlines,
             theme: context.theme,
             configuration: context.configuration,
-            baseFontSize: context.bodyFontSize
+            baseFontSize: context.bodyFontSize,
+            colorScheme: context.colorScheme
         )
         Group {
             if let accessible = inline.accessibilityText {

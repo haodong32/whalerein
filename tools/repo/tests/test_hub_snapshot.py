@@ -270,3 +270,31 @@ def test_hub_snapshot_missing_playwright_package_is_a_prerequisite_error(
     assert code == 3
     assert payload["error"]["code"] == "tool_missing"
     assert "pnpm install --frozen-lockfile" in captured.err
+
+
+def test_bug50_hub_snapshot_gallery_render_failure_does_not_mask_exit_code(
+    monkeypatch, capsys, tmp_path
+):
+    from repo.reports import snapshot_html
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("RECORD_SNAPSHOTS", raising=False)
+
+    def fail_render(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(snapshot_html, "render", fail_render)
+
+    # Interrupted run (130) must preserve exit code 130 and log render error.
+    _install_runner(monkeypatch, returncode=130, stderr="interrupted")
+    code_130 = cli.main(["test", "hub-snapshot", "--json"])
+    captured_130 = capsys.readouterr()
+    assert code_130 == 130
+    assert "disk full" in captured_130.err
+
+    # Unmatched --only (2) must preserve exit code 2 and log render error.
+    _install_runner(monkeypatch, returncode=0, events=_summary(0))
+    code_2 = cli.main(["test", "hub-snapshot", "--only", "no-such-snapshot", "--json"])
+    captured_2 = capsys.readouterr()
+    assert code_2 == 2
+    assert "disk full" in captured_2.err

@@ -146,7 +146,9 @@ func (s *Store) ApplyPairingEvidenceResult(ctx context.Context, upd PairingEvide
 }
 
 // PublishDuringPairingEvidence applies the same managed-session fence to the
-// evidence outbox that requests use for command delivery.
+// evidence outbox that requests use for command delivery. The read-only
+// verification transaction is closed before publish runs so network I/O never
+// holds the SQLite connection.
 func (s *Store) PublishDuringPairingEvidence(ctx context.Context, requestID string, publish func() error) error {
 	var sessionID, authority *string
 	var deviceID string
@@ -164,13 +166,17 @@ func (s *Store) PublishDuringPairingEvidence(ctx context.Context, requestID stri
 	if authority == nil || (current != "" && *authority != current) {
 		return ErrDeviceSessionEnded
 	}
-	tx, err := s.poolBegin(ctx)
+	if err := s.verifyPairingEvidencePublish(ctx, *sessionID, deviceID, *authority); err != nil {
+		return err
+	}
+	return publish()
+}
+
+func (s *Store) verifyPairingEvidencePublish(ctx context.Context, sessionID, deviceID, authority string) error {
+	tx, err := s.poolReadBegin(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if err := lockActiveDeviceSession(ctx, tx, *sessionID, deviceID, "", *authority); err != nil {
-		return err
-	}
-	return publish()
+	return lockActiveDeviceSession(ctx, tx, sessionID, deviceID, "", authority)
 }

@@ -347,6 +347,7 @@ final class ActivationCoordinator {
         }
         ImagePipeline.shared.purge()
         StreamMarkdownEngine.purgeAll()
+        SwiftMathRenderer.shared.purgeAll()
     }
 
     func clearUnownedIdentityFilesIfNeeded() {
@@ -411,7 +412,9 @@ final class ActivationCoordinator {
         runtime.lifecycleEpoch &+= 1
         let generation = runtime.activationGeneration
         clearActivationScopedPresentation(preservingStandaloneFlow: preservingStandaloneFlow)
+        ImagePipeline.shared.purge()
         StreamMarkdownEngine.purgeAll()
+        SwiftMathRenderer.shared.purgeAll()
         runtime.bridge = newBridge
         runtime.bootstrapError = nil
         runtime.activeInstance = target

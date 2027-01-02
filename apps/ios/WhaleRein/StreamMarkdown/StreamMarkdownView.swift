@@ -17,6 +17,7 @@ struct StreamMarkdownView: View {
     private let theme: StreamMarkdownTheme
     private let configuration: StreamMarkdownConfiguration
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var parsed: StreamMarkdownParsedDocument?
     @State private var lastParseAt = Date.distantPast
     @ScaledMetric(relativeTo: .body) private var bodyFontSize: CGFloat = 17
@@ -65,7 +66,8 @@ struct StreamMarkdownView: View {
                     document: document,
                     theme: theme,
                     configuration: configuration,
-                    bodyFontSize: bodyFontSize
+                    bodyFontSize: bodyFontSize,
+                    colorScheme: colorScheme
                 )
             } else {
                 Color.clear.frame(height: 0)

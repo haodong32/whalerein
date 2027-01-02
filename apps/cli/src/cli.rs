@@ -938,6 +938,17 @@ impl AppCommand {
             Self::Refresh => "app.refresh",
         }
     }
+
+    pub fn session_id_mut(&mut self) -> Option<&mut String> {
+        match self {
+            Self::Open { session } => Some(session),
+            Self::SelectModel {
+                session: Some(session),
+                ..
+            } => Some(session),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]

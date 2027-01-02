@@ -140,10 +140,12 @@ impl Registry {
             .cloned()
             .unwrap_or_default();
         let mut live = Vec::new();
+        let mut retired = Vec::new();
         for entry in previous {
             if entry.attached.identity.incarnation == identity.incarnation
                 || entry.attached.connection.is_closed()
             {
+                retired.push(entry);
                 continue;
             }
             if tokio::time::timeout(LIVE_PROBE_DEADLINE, entry.attached.connection.probe_live())
@@ -151,13 +153,20 @@ impl Registry {
                 .unwrap_or(false)
             {
                 live.push(entry);
+            } else {
+                retired.push(entry);
             }
         }
         live.push(LiveEntry {
             attached: Arc::new(attached),
             endpoint: candidate.endpoint.clone(),
         });
-        self.update_live_set(authority, &row, live)
+        let registered = self.update_live_set(authority, &row, live)?;
+        drop(_reconcile);
+        for entry in retired {
+            entry.attached.connection.shutdown().await;
+        }
+        Ok(registered)
     }
 
     pub async fn resolve_conflict(&self, authority: &AuthorityId, agent_id: &str) -> HubResult<()> {
@@ -173,6 +182,7 @@ impl Registry {
             .cloned()
             .unwrap_or_default();
         let mut live = Vec::new();
+        let mut retired = Vec::new();
         for entry in previous {
             if !entry.attached.connection.is_closed()
                 && tokio::time::timeout(LIVE_PROBE_DEADLINE, entry.attached.connection.probe_live())
@@ -180,9 +190,15 @@ impl Registry {
                     .unwrap_or(false)
             {
                 live.push(entry);
+            } else {
+                retired.push(entry);
             }
         }
         self.update_live_set(authority, &row, live)?;
+        drop(_reconcile);
+        for entry in retired {
+            entry.attached.connection.shutdown().await;
+        }
         Ok(())
     }
 
@@ -224,9 +240,12 @@ impl Registry {
                 "disable sharing before forgetting an Agent".into(),
             ));
         }
-        if let Some(scope) = self.live_guard().get_mut(authority) {
-            scope.remove(agent_id);
-        }
+        let removed = self
+            .live_guard()
+            .get_mut(authority)
+            .and_then(|scope| scope.remove(agent_id))
+            .unwrap_or_default();
+        shutdown_detached(removed);
         Ok(())
     }
 
@@ -450,9 +469,12 @@ impl Registry {
     /// A live instance became unreachable. Membership stays visible but stale.
     pub fn mark_offline(&self, authority: &AuthorityId, public_id: &str) -> HubResult<()> {
         let row = self.instance_row(authority, public_id)?;
-        if let Some(scope) = self.live_guard().get_mut(authority) {
-            scope.remove(public_id);
-        }
+        let removed = self
+            .live_guard()
+            .get_mut(authority)
+            .and_then(|scope| scope.remove(public_id))
+            .unwrap_or_default();
+        shutdown_detached(removed);
         self.store.set_instance_availability(
             authority.as_str(),
             public_id,
@@ -466,12 +488,37 @@ impl Registry {
 
     /// Forget all live handles, e.g. when the authority changes or the Hub quits.
     pub fn clear_live(&self) {
-        self.live_guard().clear();
+        let removed = self.take_all_live();
+        shutdown_detached(removed);
+    }
+
+    /// Deterministically detach and await `shutdown()` on every live handle.
+    pub async fn clear_live_and_shutdown(&self) {
+        let removed = self.take_all_live();
+        for entry in removed {
+            entry.attached.connection.shutdown().await;
+        }
+    }
+
+    fn take_all_live(&self) -> Vec<LiveEntry> {
+        let mut guard = self.live_guard();
+        let mut removed = Vec::new();
+        for (_, scope) in guard.drain() {
+            for (_, entries) in scope {
+                removed.extend(entries);
+            }
+        }
+        removed
     }
 
     /// Mark every stored instance offline, e.g. after a Hub restart.
     pub fn mark_all_offline(&self, authority: &AuthorityId) -> HubResult<()> {
-        self.live_guard().remove(authority);
+        let removed: Vec<LiveEntry> = self
+            .live_guard()
+            .remove(authority)
+            .map(|scope| scope.into_values().flatten().collect())
+            .unwrap_or_default();
+        shutdown_detached(removed);
         self.store.set_all_offline(authority.as_str())?;
         Ok(())
     }
@@ -479,6 +526,19 @@ impl Registry {
     /// Number of live attachments, for tests and diagnostics.
     pub fn live_count(&self) -> usize {
         self.live_guard().values().map(HashMap::len).sum()
+    }
+}
+
+fn shutdown_detached(entries: Vec<LiveEntry>) {
+    if entries.is_empty() {
+        return;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            for entry in entries {
+                entry.attached.connection.shutdown().await;
+            }
+        });
     }
 }
 
@@ -501,6 +561,7 @@ mod tests {
         capabilities: CapabilitySet,
         live: Arc<std::sync::atomic::AtomicBool>,
         closed: Arc<std::sync::atomic::AtomicBool>,
+        shutdown_called: Arc<std::sync::atomic::AtomicBool>,
     }
 
     #[async_trait]
@@ -516,6 +577,10 @@ mod tests {
         }
         async fn probe_live(&self) -> bool {
             !self.is_closed() && self.live.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        async fn shutdown(&self) {
+            self.shutdown_called
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         async fn list_sessions(
             &self,
@@ -657,6 +722,7 @@ mod tests {
             capabilities: capabilities.clone(),
             live: live.clone(),
             closed,
+            shutdown_called: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         (
             AttachedInstance {
@@ -1253,6 +1319,7 @@ mod tests {
                 capabilities: capabilities.clone(),
                 live: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 closed: closed.clone(),
+                shutdown_called: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             }),
         };
         let mut cand = candidate("reg-closed", "fp-closed");
@@ -1309,5 +1376,74 @@ mod tests {
                 checked.visibility_generation.0
             )
             .is_ok());
+    }
+
+    #[tokio::test]
+    async fn registry_shutdown_is_awaited_on_replacement_and_clear() {
+        let (_dir, registry, authority) = fixture();
+        let mut cand = candidate("reg-sd", "fp-sd");
+        cand.instance_id = Some("inc-sd".into());
+
+        let first_shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let first_identity = InstanceIdentity {
+            product_key: "synthetic".into(),
+            registration: "reg-sd".into(),
+            incarnation: "inc-sd".into(),
+            label: "Synthetic".into(),
+            store: StoreKind::Isolated,
+        };
+        let first = AttachedInstance {
+            identity: first_identity.clone(),
+            capabilities: CapabilitySet::new(),
+            features: Default::default(),
+            connection: Arc::new(FakeConnection {
+                identity: first_identity,
+                capabilities: CapabilitySet::new(),
+                live: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                shutdown_called: Arc::clone(&first_shutdown),
+            }),
+        };
+        registry
+            .register(&authority, "synthetic", "synthetic", &cand, first)
+            .await
+            .expect("register first");
+        assert!(!first_shutdown.load(std::sync::atomic::Ordering::SeqCst));
+
+        let second_shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let second_identity = InstanceIdentity {
+            product_key: "synthetic".into(),
+            registration: "reg-sd".into(),
+            incarnation: "inc-sd".into(),
+            label: "Synthetic".into(),
+            store: StoreKind::Isolated,
+        };
+        let second = AttachedInstance {
+            identity: second_identity.clone(),
+            capabilities: CapabilitySet::new(),
+            features: Default::default(),
+            connection: Arc::new(FakeConnection {
+                identity: second_identity,
+                capabilities: CapabilitySet::new(),
+                live: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                shutdown_called: Arc::clone(&second_shutdown),
+            }),
+        };
+        registry
+            .register(&authority, "synthetic", "synthetic", &cand, second)
+            .await
+            .expect("replace with second");
+        assert!(
+            first_shutdown.load(std::sync::atomic::Ordering::SeqCst),
+            "replaced connection must have shutdown().await invoked"
+        );
+        assert!(!second_shutdown.load(std::sync::atomic::Ordering::SeqCst));
+
+        registry.clear_live_and_shutdown().await;
+        assert!(
+            second_shutdown.load(std::sync::atomic::Ordering::SeqCst),
+            "clear_live_and_shutdown must await shutdown() on live connections"
+        );
     }
 }

@@ -463,18 +463,34 @@ async fn watch(
     let deadline =
         tokio::time::Instant::now() + Duration::from_secs_f64(seconds.clamp(0.05, 900.0));
     let mut count = 0usize;
+    let mut closed = false;
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => break,
             received = events.recv() => match received {
                 Ok(event) => {
-                    count += 1;
-                    if json {
-                        if let Ok(line) = serde_json::to_string(&event) {
-                            let _ = writeln!(output, "{line}");
+                    let line = if json {
+                        match serde_json::to_string(&event) {
+                            Ok(serialized) => format!("{serialized}\n"),
+                            Err(_) => continue,
                         }
                     } else {
-                        let _ = writeln!(output, "{}", render_event(&event));
+                        format!("{}\n", render_event(&event))
+                    };
+                    match crate::stream::write_all(output, line.as_bytes()) {
+                        Ok(()) => count += 1,
+                        Err(crate::stream::WriteFailure::Closed) => {
+                            closed = true;
+                            break;
+                        }
+                        Err(crate::stream::WriteFailure::Failed(error)) => {
+                            return CliOutcome::local_failure(
+                                command,
+                                "internal",
+                                format!("Failed writing app watch output: {error}"),
+                                1,
+                            );
+                        }
                     }
                 }
                 Err(RecvError::Lagged(_)) => continue,
@@ -483,11 +499,14 @@ async fn watch(
         }
     }
     let human = String::new();
-    let data = json!({
+    let mut data = json!({
         "schema": "whalerein/app-state/v1",
         "events": count,
         "scenario": controller.scenario_id(),
     });
+    if closed {
+        data["closed"] = json!(true);
+    }
     CliOutcome::success(command, data, human)
 }
 
@@ -3167,6 +3186,74 @@ mod tests {
         assert!(
             backend.select_calls().is_empty(),
             "no model selection may be submitted for an unknown session"
+        );
+    }
+
+    #[tokio::test]
+    async fn bug48_watch_exits_promptly_on_closed_pipe_and_fails_on_write_error() {
+        struct ClosedPipe;
+        impl std::io::Write for ClosedPipe {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "closed",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "closed",
+                ))
+            }
+        }
+
+        struct FailingSink;
+        impl std::io::Write for FailingSink {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("disk full"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("disk full"))
+            }
+        }
+
+        let cmd = command();
+        let closed = tokio::time::timeout(
+            Duration::from_secs(1),
+            run_scenario(
+                "conversation.idle-ready",
+                &AppCommand::Watch { seconds: 30.0 },
+                &cmd,
+                true,
+                &mut ClosedPipe,
+            ),
+        )
+        .await
+        .expect("app watch must stop promptly on BrokenPipe instead of hanging until --seconds");
+        assert_eq!(closed.exit, 0, "{closed:?}");
+        assert_eq!(
+            closed.data.as_ref().expect("data")["closed"],
+            true,
+            "{closed:?}"
+        );
+
+        let failed = tokio::time::timeout(
+            Duration::from_secs(1),
+            run_scenario(
+                "conversation.idle-ready",
+                &AppCommand::Watch { seconds: 30.0 },
+                &cmd,
+                true,
+                &mut FailingSink,
+            ),
+        )
+        .await
+        .expect("app watch must stop promptly on write error instead of hanging until --seconds");
+        assert_eq!(failed.exit, 1, "{failed:?}");
+        assert_eq!(
+            failed.error.as_ref().expect("error").code,
+            "internal",
+            "{failed:?}"
         );
     }
 }

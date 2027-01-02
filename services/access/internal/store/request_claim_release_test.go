@@ -102,3 +102,38 @@ func TestSQLiteReleaseForwardClaimMakesUnattemptedRowsImmediatelyClaimable(t *te
 		t.Fatalf("reclaimed r2 = attempts %d after %s; want 1, %s", due[0].ForwardAttempts, due[0].ForwardAfter, releaseNow.Add(lease))
 	}
 }
+
+func TestSQLiteClaimRequestUnclaimableReturnsFalseNil(t *testing.T) {
+	data, ctx := openSQLite(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if err := data.CreatePairedDevice(ctx, "host", "device", "fingerprint", []byte("fixture-auth"), now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := data.CreateRequest(ctx, store.Request{
+		RequestID: "r-claim-1", HostID: "host", DeviceID: "device", CommandID: "cmd-claim-1",
+		PayloadDigest: bytes.Repeat([]byte{4}, 32), Kind: whalereinv1.RequestKind_REQUEST_KIND_COMMAND,
+		ProtocolVersion: 1, RelayVersion: 6, Status: whalereinv1.OnlineStatus_received,
+		ForwardState: store.ForwardPending, ForwardAfter: now,
+		ExpiresAt: now.Add(time.Hour), CreatedAt: now, UpdatedAt: now,
+		Stamp: &store.GrantStamp{ResultLimitBytes: 1 << 20},
+	}); err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+
+	// Missing request_id must return (zero, false, nil), not an error.
+	if req, ok, err := data.ClaimRequest(ctx, "missing-req", now, 30*time.Second); err != nil || ok || req.RequestID != "" {
+		t.Fatalf("ClaimRequest(missing) = (%+v, %v, %v); want (zero, false, nil)", req, ok, err)
+	}
+
+	// First claim succeeds.
+	claimed, ok, err := data.ClaimRequest(ctx, "r-claim-1", now, 30*time.Second)
+	if err != nil || !ok || claimed.RequestID != "r-claim-1" || claimed.ForwardAttempts != 1 {
+		t.Fatalf("ClaimRequest(first) = (%+v, %v, %v); want claimed with attempts=1", claimed, ok, err)
+	}
+
+	// Second claim while lease is still active (0-row UPDATE ... RETURNING)
+	// must return (zero, false, nil), not a wrapped pgx.ErrNoRows error.
+	if req, ok, err := data.ClaimRequest(ctx, "r-claim-1", now.Add(time.Second), 30*time.Second); err != nil || ok || req.RequestID != "" {
+		t.Fatalf("ClaimRequest(already leased) = (%+v, %v, %v); want (zero, false, nil)", req, ok, err)
+	}
+}

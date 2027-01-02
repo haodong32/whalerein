@@ -455,7 +455,10 @@ def test_rust_coverage_uses_an_empty_build_directory(tmp_path):
                 targets.append(target)
             return super().run(argv, cwd, env=env, **kwargs)
 
-    runner = CoverageRunner(default_returncode=0, default_stdout='{"data":[{"totals":{}}]}')
+    runner = CoverageRunner(
+        default_returncode=0,
+        default_stdout='{"data":[{"totals":{"lines":{"covered":10,"count":10,"percent":100.0}}}]}',
+    )
     for _ in range(2):
         assert rust.measure(project, runner).ok
     first, second = targets

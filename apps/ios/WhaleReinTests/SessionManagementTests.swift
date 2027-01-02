@@ -121,6 +121,65 @@ struct SessionManagementTests {
         #expect(picker.effective?.model == "gpt-5")
     }
 
+    @Test("BUG-65: ComposerOptions treats empty picker while catalog is loading as loading")
+    func composerOptionsEmptyPickerWhileCatalogLoadingIsLoading() async throws {
+        let (bridge, hostId, sessionId) = try await scopedBridge()
+        var management = try #require(bridge.sessionManagement)
+        management.revision += 1
+        management.picker = ModelPickerView(
+            groups: [],
+            effective: nil,
+            failures: [],
+            showGroups: false,
+            stale: false,
+            defaultNote: nil
+        )
+        management.effectiveModel = nil
+        management.catalogStatus = .loading
+        management.catalogError = nil
+        management.sessionModelStatus = .ready
+        bridge.apply(.sessionManagement(management))
+
+        let options = ComposerOptionsView(
+            bridge: bridge,
+            hostId: hostId,
+            sessionId: sessionId,
+            source: .active
+        )
+        #expect(
+            options.isModelLoading == true,
+            "empty picker with catalogStatus == .loading must render loading rather than unavailable"
+        )
+
+        // Boundary: sessionModelStatus == .loading with empty picker is also loading.
+        management.revision += 1
+        management.catalogStatus = .ready
+        management.sessionModelStatus = .loading
+        bridge.apply(.sessionManagement(management))
+        #expect(options.isModelLoading == true)
+
+        // Boundary: settled empty picker (both .ready) is no longer loading -> unavailable.
+        management.revision += 1
+        management.catalogStatus = .ready
+        management.sessionModelStatus = .ready
+        bridge.apply(.sessionManagement(management))
+        #expect(options.isModelLoading == false)
+
+        // Boundary: picker with provider failures while loading keeps showing failures.
+        management.revision += 1
+        management.catalogStatus = .loading
+        management.picker = ModelPickerView(
+            groups: [],
+            effective: nil,
+            failures: [AppModelProviderFailureView(id: "openai", name: "OpenAI", code: "timeout")],
+            showGroups: false,
+            stale: false,
+            defaultNote: nil
+        )
+        bridge.apply(.sessionManagement(management))
+        #expect(options.isModelLoading == false)
+    }
+
     @Test("ComposerOptionsBar distinguishes loading, failed, unselected, known, and offline states")
     func composerOptionsBarBadgeStates() async throws {
         let bridge = try AppStateBridge.scenario("management.model-picker")

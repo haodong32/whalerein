@@ -37,7 +37,7 @@
   let accountBusy = $state(false);
   let refreshing = $state(false);
   let pendingSourceId = $state<string | null>(null);
-  let confirmingUninstall = false;
+  let confirmingUninstall = $state(false);
   // One failed per-row action. A rejection recorded while reads stayed healthy
   // is a current backend refusal and remains visible until the next action. A
   // rejection observed alongside a failing refresh read is the stale
@@ -291,22 +291,24 @@
   }
 
   async function refreshAgents() {
-    if (refreshing || pendingSourceId) return;
+    if (refreshing || pendingSourceId || confirmingUninstall) return;
     refreshing = true;
-    agentRevision += 1;
+    const req = ++agentRevision;
     try {
-      controls = await bridge.listSources();
+      const next = await bridge.listSources();
+      if (destroyed || req !== agentRevision) return;
+      controls = next;
       sourceErrors = {};
     } catch (cause) {
-      toast.error(safeDetail(cause));
+      if (!destroyed && req === agentRevision) toast.error(safeDetail(cause));
     } finally {
       refreshing = false;
-      void refresh();
+      if (!destroyed) void refresh();
     }
   }
 
   async function applyAppServer(agent: Agent) {
-    if (pendingSourceId) return;
+    if (pendingSourceId || refreshing || confirmingUninstall) return;
     agentRevision += 1;
     pendingSourceId = agent.id;
     clearSourceError(agent.id);
@@ -326,7 +328,7 @@
   }
 
   async function reinstallPlugin(agent: Agent) {
-    if (pendingSourceId) return;
+    if (pendingSourceId || refreshing || confirmingUninstall) return;
     const product = appServerProductKey(agent.product);
     if (!product) return;
     agentRevision += 1;
@@ -345,7 +347,7 @@
   }
 
   async function uninstallPlugin(agent: Agent) {
-    if (pendingSourceId || confirmingUninstall) return;
+    if (pendingSourceId || refreshing || confirmingUninstall) return;
     const product = appServerProductKey(agent.product);
     if (!product) return;
     confirmingUninstall = true;
@@ -353,10 +355,13 @@
     try {
       const confirmCopy = appServerUninstallConfirm(agent.product, agent.label);
       confirmed = await bridge.confirmNative(confirmCopy.title, confirmCopy.message);
+    } catch (cause) {
+      recordSourceError(agent.id, safeDetail(cause));
+      return;
     } finally {
       confirmingUninstall = false;
     }
-    if (!confirmed || pendingSourceId) return;
+    if (!confirmed || pendingSourceId || refreshing) return;
     agentRevision += 1;
     pendingSourceId = agent.id;
     clearSourceError(agent.id);
@@ -377,7 +382,7 @@
   }
 
   async function toggleSource(agent: Agent, enabled: boolean) {
-    if (pendingSourceId || refreshing) return;
+    if (pendingSourceId || refreshing || confirmingUninstall) return;
     agentRevision += 1;
     const hadFocus =
       document.activeElement?.closest('li.agent')?.getAttribute('data-agent-id') === agent.id;
@@ -530,7 +535,7 @@
                 {agent}
                 paused={sharingPaused}
                 pausedStatus={pausedRowStatus}
-                busy={pendingSourceId !== null || refreshing}
+                busy={pendingSourceId !== null || refreshing || confirmingUninstall}
                 pending={pendingSourceId === agent.id}
                 error={sourceErrors[agent.id]?.detail}
                 onToggle={toggleSource}

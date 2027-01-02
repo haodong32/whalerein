@@ -135,15 +135,20 @@ impl FrameEncryptor {
     }
 
     /// Append plaintext and return any complete encrypted frames.
+    ///
+    /// A full 1 MiB buffer is flushed with `encrypt_next` only when more
+    /// plaintext follows, so an input whose total length is an exact positive
+    /// multiple of `FRAME_BYTES` seals its final frame with `encrypt_last` and
+    /// stays byte-identical to [`encrypt_frames`].
     pub fn push(&mut self, mut data: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let mut output = Vec::new();
         while !data.is_empty() {
-            let take = (FRAME_BYTES - self.buffer.len()).min(data.len());
-            self.buffer.extend_from_slice(&data[..take]);
-            data = &data[take..];
             if self.buffer.len() == FRAME_BYTES {
                 self.flush_next(&mut output)?;
             }
+            let take = (FRAME_BYTES - self.buffer.len()).min(data.len());
+            self.buffer.extend_from_slice(&data[..take]);
+            data = &data[take..];
         }
         Ok(output)
     }
@@ -204,19 +209,91 @@ mod tests {
     fn incremental_encryptor_matches_one_shot() {
         let key = [3u8; 32];
         let nonce = [4u8; 7];
-        let plaintext = vec![9u8; FRAME_BYTES * 2 + 17];
-        let expected = encrypt_frames(&key, &nonce, b"aad", &plaintext).unwrap();
+        for len in [
+            0usize,
+            1,
+            FRAME_BYTES,
+            FRAME_BYTES + 1,
+            FRAME_BYTES * 2,
+            FRAME_BYTES * 2 + 17,
+        ] {
+            let plaintext = vec![9u8; len];
+            let expected = encrypt_frames(&key, &nonce, b"aad", &plaintext).unwrap();
+            let mut encryptor = FrameEncryptor::new(&key, &nonce, b"aad");
+            let mut frames = Vec::new();
+            for part in plaintext.chunks(12345) {
+                frames.extend_from_slice(&encryptor.push(part).unwrap());
+            }
+            frames.extend_from_slice(&encryptor.finish().unwrap());
+            assert_eq!(
+                frames.len(),
+                expected.len(),
+                "frame length mismatch for len={len}"
+            );
+            assert_eq!(frames, expected, "mismatch for len={len}");
+            assert_eq!(
+                decrypt_frames(&key, &nonce, b"aad", &frames).unwrap(),
+                plaintext
+            );
+        }
+
+        // Verify chunk-size invariance across 0-byte, 1-byte, half-frame, and
+        // exact FRAME_BYTES pushes at exact frame boundaries.
+        for len in [
+            0usize,
+            1,
+            FRAME_BYTES - 1,
+            FRAME_BYTES,
+            FRAME_BYTES + 1,
+            FRAME_BYTES * 2,
+        ] {
+            let plaintext = vec![5u8; len];
+            let expected = encrypt_frames(&key, &nonce, b"aad", &plaintext).unwrap();
+            for chunk_size in [FRAME_BYTES / 2, FRAME_BYTES] {
+                let mut encryptor = FrameEncryptor::new(&key, &nonce, b"aad");
+                let mut frames = Vec::new();
+                frames.extend_from_slice(&encryptor.push(&[]).unwrap());
+                for part in plaintext.chunks(chunk_size) {
+                    frames.extend_from_slice(&encryptor.push(part).unwrap());
+                    frames.extend_from_slice(&encryptor.push(&[]).unwrap());
+                }
+                frames.extend_from_slice(&encryptor.finish().unwrap());
+                assert_eq!(
+                    frames.len(),
+                    expected.len(),
+                    "frame length mismatch for len={len} chunk_size={chunk_size}"
+                );
+                assert_eq!(frames, expected);
+            }
+        }
+
+        // 1-byte push across the exact FRAME_BYTES boundary: push FRAME_BYTES-1
+        // bytes, then 1 byte (reaches FRAME_BYTES without flushing), then 0 bytes,
+        // then 1 more byte (flushes the full first frame), then finish.
+        let boundary = vec![11u8; FRAME_BYTES + 1];
+        let expected_boundary = encrypt_frames(&key, &nonce, b"aad", &boundary).unwrap();
         let mut encryptor = FrameEncryptor::new(&key, &nonce, b"aad");
         let mut frames = Vec::new();
-        for part in plaintext.chunks(12345) {
-            frames.extend_from_slice(&encryptor.push(part).unwrap());
-        }
-        frames.extend_from_slice(&encryptor.finish().unwrap());
-        assert_eq!(frames, expected);
-        assert_eq!(
-            decrypt_frames(&key, &nonce, b"aad", &frames).unwrap(),
-            plaintext
+        frames.extend_from_slice(&encryptor.push(&boundary[..FRAME_BYTES - 1]).unwrap());
+        assert!(frames.is_empty());
+        frames.extend_from_slice(
+            &encryptor
+                .push(&boundary[FRAME_BYTES - 1..FRAME_BYTES])
+                .unwrap(),
         );
+        assert!(
+            frames.is_empty(),
+            "must not flush exact FRAME_BYTES until more data arrives"
+        );
+        frames.extend_from_slice(&encryptor.push(&[]).unwrap());
+        assert!(frames.is_empty());
+        frames.extend_from_slice(&encryptor.push(&boundary[FRAME_BYTES..]).unwrap());
+        assert!(
+            !frames.is_empty(),
+            "subsequent byte must flush the buffered full frame"
+        );
+        frames.extend_from_slice(&encryptor.finish().unwrap());
+        assert_eq!(frames, expected_boundary);
     }
 
     #[test]

@@ -230,7 +230,9 @@ export async function createAppServer({ ctx, options = {} } = {}) {
   }
 
   async function addWorkspace(workspaceCtx) {
+    if (closed) return false
     const dir = await canonicalDirectory(workspaceCtx.location?.directory)
+    if (closed) return false
     const previousStop = workspacePumps.get(dir)
     if (previousStop) previousStop()
     const unregister = router.register(dir, workspaceCtx)
@@ -298,9 +300,20 @@ const SINGLETON_KEY = Symbol.for('whalerein.opencode.appServerHost')
 
 function singletonSlot() {
   if (!globalThis[SINGLETON_KEY]) {
-    globalThis[SINGLETON_KEY] = { host: null, pending: null, generation: null }
+    globalThis[SINGLETON_KEY] = { host: null, generation: null, queue: null }
   }
   return globalThis[SINGLETON_KEY]
+}
+
+function enqueueSlot(slot, task) {
+  const previous = slot.queue ?? Promise.resolve()
+  const next = previous.catch(() => {}).then(task)
+  slot.queue = next
+  const release = () => {
+    if (slot.queue === next) slot.queue = null
+  }
+  void next.then(release, release)
+  return next
 }
 
 async function moduleGeneration() {
@@ -312,6 +325,17 @@ async function moduleGeneration() {
   }
 }
 
+function makeDetach(slot, server, detachFn) {
+  return () => enqueueSlot(slot, async () => {
+    detachFn()
+    if (server.router.size() === 0 && slot.host === server) {
+      slot.host = null
+      slot.generation = null
+      await server.close()
+    }
+  })
+}
+
 /**
  * Attach one OpenCode v2 workspace context to the process-wide singleton App
  * Server. Uses a `globalThis` symbol slot keyed by the plugin file's
@@ -321,42 +345,29 @@ async function moduleGeneration() {
  */
 export async function attachWorkspace({ ctx, options = {} } = {}) {
   const slot = singletonSlot()
-  const generation = await moduleGeneration()
-  while (slot.pending) {
-    await slot.pending.catch(() => {})
-  }
-  if (!slot.host || slot.generation !== generation) {
-    const stale = slot.host
-    slot.host = null
-    slot.generation = null
-    const start = (async () => {
-      if (stale) await stale.close().catch(() => {})
-      const server = await createAppServer({ ctx, options })
-      slot.host = server
-      slot.generation = generation
-      return server
-    })().finally(() => {
-      if (slot.pending === start) slot.pending = null
-    })
-    slot.pending = start
-    const server = await start
-    return async () => {
-      server.initialDetach()
-      if (server.router.size() === 0 && slot.host === server) {
+  return enqueueSlot(slot, async () => {
+    const generation = await moduleGeneration()
+    for (;;) {
+      if (!slot.host || slot.generation !== generation) {
+        const stale = slot.host
         slot.host = null
         slot.generation = null
-        await server.close()
+        if (stale) await stale.close().catch(() => {})
+        const server = await createAppServer({ ctx, options })
+        slot.host = server
+        slot.generation = generation
+        return makeDetach(slot, server, server.initialDetach)
       }
+      const server = slot.host
+      const detach = await server.addWorkspace(ctx)
+      if (!detach) {
+        if (slot.host === server) {
+          slot.host = null
+          slot.generation = null
+        }
+        continue
+      }
+      return makeDetach(slot, server, detach)
     }
-  }
-  const server = slot.host
-  const detach = await server.addWorkspace(ctx)
-  return async () => {
-    detach()
-    if (server.router.size() === 0 && slot.host === server) {
-      slot.host = null
-      slot.generation = null
-      await server.close()
-    }
-  }
+  })
 }

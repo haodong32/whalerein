@@ -781,4 +781,408 @@ final class AppStateBridgeTests: XCTestCase {
             "a later snapshot must not clobber active typing with a stale debounced draft"
         )
     }
+
+    func testBug75_updateComposerCursorSerializesAndCoalescesLatestWins() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let gate = DefaultHostGate()
+        var started: [(String, UInt32)] = []
+        var inFlight = 0
+        var maxConcurrent = 0
+
+        bridge.dispatchInterceptor = { action, _ in
+            guard case let .updateComposerCursor(text, cursor) = action else { return false }
+            started.append((text, cursor))
+            inFlight += 1
+            maxConcurrent = max(maxConcurrent, inFlight)
+            defer { inFlight -= 1 }
+            if started.count == 1 {
+                await gate.wait()
+            }
+            return true
+        }
+
+        bridge.updateComposerCursor(text: "@a", cursorUTF16: 2)
+        for _ in 0..<20 where !gate.isWaiting {
+            await Task.yield()
+        }
+        XCTAssertTrue(gate.isWaiting, "first cursor update should enter Core")
+
+        bridge.updateComposerCursor(text: "@ab", cursorUTF16: 3)
+        bridge.updateComposerCursor(text: "", cursorUTF16: 0)
+        for _ in 0..<10 {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(
+            maxConcurrent,
+            1,
+            "updateComposerCursor must never dispatch concurrently into Core"
+        )
+        XCTAssertEqual(started.count, 1, "newer cursor updates must wait while one is in flight")
+
+        gate.release()
+        for _ in 0..<30 where started.count < 2 {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(started.map(\.0), ["@a", ""], "intermediate cursor updates must coalesce latest-wins")
+        XCTAssertEqual(started.map(\.1), [2, 0])
+    }
+
+    func testBug75_searchRemoteBrowserSerializesAndCoalescesLatestWins() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let gate = DefaultHostGate()
+        var queries: [String] = []
+        var inFlight = 0
+        var maxConcurrent = 0
+
+        bridge.dispatchInterceptor = { action, _ in
+            guard case let .remoteBrowser(action: .search(query)) = action else { return false }
+            queries.append(query)
+            inFlight += 1
+            maxConcurrent = max(maxConcurrent, inFlight)
+            defer { inFlight -= 1 }
+            if queries.count == 1 {
+                await gate.wait()
+            }
+            return true
+        }
+
+        bridge.searchRemoteBrowser("a")
+        for _ in 0..<20 where !gate.isWaiting {
+            await Task.yield()
+        }
+        XCTAssertTrue(gate.isWaiting)
+
+        bridge.searchRemoteBrowser("ab")
+        bridge.searchRemoteBrowser("abc")
+        for _ in 0..<10 {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(
+            maxConcurrent,
+            1,
+            "searchRemoteBrowser must never dispatch concurrently into Core"
+        )
+        XCTAssertEqual(queries, ["a"])
+
+        gate.release()
+        for _ in 0..<30 where queries.count < 2 {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(queries, ["a", "abc"], "intermediate search queries must coalesce latest-wins")
+    }
+
+    func testBug75_dismissComposerCompletionWaitsForInFlightCursorUpdate() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let gate = DefaultHostGate()
+        var events: [String] = []
+
+        bridge.dispatchInterceptor = { action, _ in
+            switch action {
+            case let .updateComposerCursor(text, _):
+                events.append("cursor.start:\(text)")
+                if text == "@a" {
+                    await gate.wait()
+                }
+                events.append("cursor.end:\(text)")
+                return true
+            case .dismissComposerCompletion:
+                events.append("dismiss")
+                return true
+            default:
+                return false
+            }
+        }
+
+        bridge.updateComposerCursor(text: "@a", cursorUTF16: 2)
+        for _ in 0..<20 where !gate.isWaiting {
+            await Task.yield()
+        }
+        XCTAssertTrue(gate.isWaiting)
+
+        // Queue another cursor update that should be dropped by dismiss.
+        bridge.updateComposerCursor(text: "@ab", cursorUTF16: 3)
+        bridge.dismissComposerCompletion()
+        for _ in 0..<10 {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(
+            events,
+            ["cursor.start:@a"],
+            "dismissComposerCompletion must not dispatch concurrently while an updateComposerCursor is in flight"
+        )
+
+        gate.release()
+        for _ in 0..<30 where !events.contains("dismiss") {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(
+            events,
+            ["cursor.start:@a", "cursor.end:@a", "dismiss"],
+            "in-flight cursor update must finish before dismiss dispatches, and queued cursor updates must be dropped"
+        )
+    }
+
+    func testBug75_applyComposerCompletionWaitsForInFlightCursorUpdate() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let gate = DefaultHostGate()
+        var events: [String] = []
+
+        bridge.dispatchInterceptor = { action, _ in
+            switch action {
+            case let .updateComposerCursor(text, _):
+                events.append("cursor.start:\(text)")
+                if text == "@a" {
+                    await gate.wait()
+                }
+                events.append("cursor.end:\(text)")
+                return true
+            case let .applyComposerCompletion(itemId):
+                events.append("apply:\(itemId)")
+                return true
+            default:
+                return false
+            }
+        }
+
+        bridge.updateComposerCursor(text: "@a", cursorUTF16: 2)
+        for _ in 0..<20 where !gate.isWaiting {
+            await Task.yield()
+        }
+        XCTAssertTrue(gate.isWaiting)
+
+        bridge.updateComposerCursor(text: "@ab", cursorUTF16: 3)
+        bridge.applyComposerCompletion("item-1")
+        for _ in 0..<10 {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(
+            events,
+            ["cursor.start:@a"],
+            "applyComposerCompletion must not dispatch concurrently while an updateComposerCursor is in flight"
+        )
+
+        gate.release()
+        for _ in 0..<30 where !events.contains("apply:item-1") {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(
+            events,
+            ["cursor.start:@a", "cursor.end:@a", "apply:item-1"],
+            "in-flight cursor update must finish before applyComposerCompletion dispatches"
+        )
+    }
+
+    func testBug75_closeRemoteBrowserWaitsForInFlightSearch() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let gate = DefaultHostGate()
+        var events: [String] = []
+
+        bridge.dispatchInterceptor = { action, _ in
+            switch action {
+            case let .remoteBrowser(action: .search(query)):
+                events.append("search.start:\(query)")
+                if query == "a" {
+                    await gate.wait()
+                }
+                events.append("search.end:\(query)")
+                return true
+            case .remoteBrowser(action: .close):
+                events.append("close")
+                return true
+            default:
+                return false
+            }
+        }
+
+        bridge.searchRemoteBrowser("a")
+        for _ in 0..<20 where !gate.isWaiting {
+            await Task.yield()
+        }
+        XCTAssertTrue(gate.isWaiting)
+
+        bridge.searchRemoteBrowser("ab")
+        bridge.closeRemoteBrowser()
+        for _ in 0..<10 {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(
+            events,
+            ["search.start:a"],
+            "closeRemoteBrowser must not dispatch concurrently while a search is in flight"
+        )
+
+        gate.release()
+        for _ in 0..<30 where !events.contains("close") {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(
+            events,
+            ["search.start:a", "search.end:a", "close"],
+            "in-flight search must finish before closeRemoteBrowser dispatches, and queued searches must be dropped"
+        )
+    }
+
+    func testBug75_applyRemoteBrowserSelectionWaitsForInFlightSearch() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let gate = DefaultHostGate()
+        var events: [String] = []
+
+        bridge.dispatchInterceptor = { action, _ in
+            switch action {
+            case let .remoteBrowser(action: .search(query)):
+                events.append("search.start:\(query)")
+                if query == "a" {
+                    await gate.wait()
+                }
+                events.append("search.end:\(query)")
+                return true
+            case .remoteBrowser(action: .applySelection):
+                events.append("applySelection")
+                return true
+            default:
+                return false
+            }
+        }
+
+        bridge.searchRemoteBrowser("a")
+        for _ in 0..<20 where !gate.isWaiting {
+            await Task.yield()
+        }
+        XCTAssertTrue(gate.isWaiting)
+
+        bridge.searchRemoteBrowser("ab")
+        let applyTask = Task { await bridge.applyRemoteBrowserSelection() }
+        for _ in 0..<10 {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(
+            events,
+            ["search.start:a"],
+            "applyRemoteBrowserSelection must not dispatch concurrently while a search is in flight"
+        )
+
+        gate.release()
+        await applyTask.value
+
+        XCTAssertEqual(
+            events,
+            ["search.start:a", "search.end:a", "applySelection"],
+            "in-flight search must finish before applyRemoteBrowserSelection dispatches, and queued searches must be dropped"
+        )
+    }
+
+    func testFinalRev_dismissComposerCompletionSupersededByNewCursorUpdate() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let gate = DefaultHostGate()
+        var events: [String] = []
+
+        bridge.dispatchInterceptor = { action, _ in
+            switch action {
+            case let .updateComposerCursor(text, cursorUtf16):
+                events.append("cursor.start:\(text):\(cursorUtf16)")
+                if text == "@a" {
+                    await gate.wait()
+                }
+                events.append("cursor.end:\(text):\(cursorUtf16)")
+                return true
+            case .dismissComposerCompletion:
+                events.append("dismiss")
+                return true
+            default:
+                return false
+            }
+        }
+
+        bridge.updateComposerCursor(text: "@a", cursorUTF16: 2)
+        for _ in 0..<20 where !gate.isWaiting {
+            await Task.yield()
+        }
+        XCTAssertTrue(gate.isWaiting)
+
+        // Dismiss while `@a` is in flight, then type a newer cursor update before `@a` finishes.
+        bridge.dismissComposerCompletion()
+        bridge.updateComposerCursor(text: "@new", cursorUTF16: 4)
+        for _ in 0..<10 {
+            await Task.yield()
+        }
+
+        gate.release()
+        for _ in 0..<40 where !events.contains("cursor.end:@new:4") {
+            await Task.yield()
+        }
+        // Yield extra turns to ensure any stale deferred dismiss task would have fired.
+        for _ in 0..<20 {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(
+            events,
+            ["cursor.start:@a:2", "cursor.end:@a:2", "cursor.start:@new:4", "cursor.end:@new:4"],
+            "superseded dismissComposerCompletion must not wipe out a newer updateComposerCursor"
+        )
+    }
+
+    func testFinalRev_closeRemoteBrowserSupersededByNewOpen() async throws {
+        let bridge = try AppStateBridge.scenario("conversation.idle-ready")
+        let gate = DefaultHostGate()
+        var events: [String] = []
+
+        bridge.dispatchInterceptor = { action, _ in
+            switch action {
+            case let .remoteBrowser(action: .search(query)):
+                events.append("search.start:\(query)")
+                if query == "a" {
+                    await gate.wait()
+                }
+                events.append("search.end:\(query)")
+                return true
+            case .remoteBrowser(action: .close):
+                events.append("close")
+                return true
+            case let .remoteBrowser(action: .open(hostId, _, _, _, _)):
+                events.append("open:\(hostId)")
+                return true
+            default:
+                return false
+            }
+        }
+
+        bridge.searchRemoteBrowser("a")
+        for _ in 0..<20 where !gate.isWaiting {
+            await Task.yield()
+        }
+        XCTAssertTrue(gate.isWaiting)
+
+        // Close while search `"a"` is in flight, then reopen before `"a"` finishes.
+        bridge.closeRemoteBrowser()
+        bridge.openRemoteBrowser(hostId: "host-1", mode: .multiSelectReference)
+        for _ in 0..<10 {
+            await Task.yield()
+        }
+
+        gate.release()
+        for _ in 0..<40 where !events.contains("open:host-1") {
+            await Task.yield()
+        }
+        for _ in 0..<20 {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(
+            events,
+            ["search.start:a", "search.end:a", "open:host-1"],
+            "superseded closeRemoteBrowser must not fire after a newer openRemoteBrowser"
+        )
+    }
 }

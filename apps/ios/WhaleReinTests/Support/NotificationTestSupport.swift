@@ -124,6 +124,10 @@ final class FakeLiveActivityProvider: LiveActivityProviding {
     /// the request's `remotePushEligible`, which models a successful `.token`
     /// request; false models the provider falling back to a tokenless activity.
     var remoteUpdatesActiveOnStart: Bool?
+    /// When false, a `.token` activity starts with `hasPushToken == false`,
+    /// modeling the real ActivityKit window before APNs delivers the initial
+    /// push token asynchronously.
+    var deliversPushTokenImmediatelyOnStart = true
     /// When false, `start` returns `.started(activityId: "")` to prove the
     /// coordinator refuses to track a phantom activity.
     var exposesStartedIdentifier = true
@@ -173,6 +177,7 @@ final class FakeLiveActivityProvider: LiveActivityProviding {
         }
         let id = "activity-\(sequence)"
         activeIds.append(id)
+        let remoteActive = remoteUpdatesActiveOnStart ?? request.remotePushEligible
         records.append(LiveActivityRecord(
             id: id,
             hostId: request.hostId,
@@ -180,11 +185,12 @@ final class FakeLiveActivityProvider: LiveActivityProviding {
             routeKey: request.routeKey,
             hidesTitleOnLockScreen: request.hidesTitleOnLockScreen,
             isActive: true,
-            contentState: request.contentState
+            contentState: request.contentState,
+            hasPushToken: remoteActive && deliversPushTokenImmediatelyOnStart
         ))
         return .started(
             activityId: id,
-            remoteUpdatesActive: remoteUpdatesActiveOnStart ?? request.remotePushEligible
+            remoteUpdatesActive: remoteActive
         )
     }
 

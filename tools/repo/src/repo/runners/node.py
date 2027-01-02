@@ -75,21 +75,25 @@ def collect(project, runner, execute=False, only=None, coverage=False):
     if not files:
         scope["note"] = "No supported *.test.js entry points; scope not collected."
         return scope
-    name_filter = None
-    if only:
-        if "::" in only:
-            location, name_filter = only.split("::", 1)
-            files = [path for path in files if location in str(path)]
-        elif any(only in str(path) for path in files):
-            files = [path for path in files if only in str(path)]
-        if not files:
+    rel_paths = [(path, path.relative_to(project.path).as_posix()) for path in files]
+    if not only:
+        batches = [(files, None)]
+    elif "::" in only:
+        location, raw_name = only.split("::", 1)
+        matched = [path for path, rel in rel_paths if location in rel]
+        if not matched:
             scope["completeness"] = "complete"
             return scope
-    if name_filter is not None:
         # Native full names use spaces; canonical IDs encode each path segment.
-        name_filter = name_pattern(name_filter, anchored=True)
-    elif only and not any(only in str(path) for path in files):
-        name_filter = name_pattern(only)
+        batches = [(matched, name_pattern(raw_name, anchored=True))]
+    else:
+        path_matched = [path for path, rel in rel_paths if only in rel]
+        remaining = [path for path, rel in rel_paths if only not in rel]
+        batches = []
+        if path_matched:
+            batches.append((path_matched, None))
+        if remaining:
+            batches.append((remaining, name_pattern(only)))
     browser_coverage = coverage and project.coverage_source == "browser"
     flags = []
     if coverage and not browser_coverage:
@@ -97,36 +101,48 @@ def collect(project, runner, execute=False, only=None, coverage=False):
         flags = [flag for flag in shlex.split(script) if flag.startswith("--test-coverage-")]
         flags = ["--experimental-test-coverage", *flags]
     browser_measurement = None
+    results = []
     with TemporaryDirectory(prefix="whalerein-node-coverage-") as directory:
         coverage_file = Path(directory) / "browser.json"
-        result = runner.run(
-            [
-                "node",
-                "--test",
-                *flags,
-                *(["--test-name-pattern", name_filter] if name_filter else []),
-                "--test-reporter",
-                str(reporter),
-                *map(str, files),
-            ],
-            project.path,
-            quiet=True,
-            env={"WHALEREIN_BROWSER_COVERAGE": str(coverage_file) if browser_coverage else ""},
-            timeout=1800,
-        )
+        for batch_files, batch_filter in batches:
+            result = runner.run(
+                [
+                    "node",
+                    "--test",
+                    *flags,
+                    *(["--test-name-pattern", batch_filter] if batch_filter else []),
+                    "--test-reporter",
+                    str(reporter),
+                    *map(str, batch_files),
+                ],
+                project.path,
+                quiet=True,
+                env={"WHALEREIN_BROWSER_COVERAGE": str(coverage_file) if browser_coverage else ""},
+                timeout=1800,
+            )
+            results.append(result)
+            if result.missing:
+                scope["exit_code"] = result.returncode
+                return blocked_missing_tool(scope, "node")
+            if result.returncode == 130:
+                break
         if browser_coverage:
             try:
                 browser_measurement = json.loads(coverage_file.read_text())
             except (OSError, ValueError):
                 pass
-    scope["exit_code"] = result.returncode
-    if result.missing:
-        return blocked_missing_tool(scope, "node")
-    if not result.ok:
-        scope["errors"] = [sanitize(result.tail()) or "Native test execution failed"]
+    if any(r.returncode == 130 for r in results):
+        scope["exit_code"] = 130
+    else:
+        scope["exit_code"] = next((r.returncode for r in results if r.returncode), 0)
+    failed_results = [r for r in results if not r.ok]
+    if failed_results:
+        scope["errors"] = [
+            sanitize(r.tail()) or "Native test execution failed" for r in failed_results
+        ]
     events = []
     try:
-        events = [json.loads(line) for line in result.stdout.splitlines()]
+        events = [json.loads(line) for result in results for line in result.stdout.splitlines()]
         summaries = [e for e in events if e.get("summary") and (not e.get("file"))]
         previous_nesting = {}
         for index, event in enumerate(events):
@@ -170,11 +186,11 @@ def collect(project, runner, execute=False, only=None, coverage=False):
                         ),
                     }
                 )
-        if len(summaries) == 1:
-            counts = summaries[0]["counts"]
+        if len(summaries) == len(batches):
             observed = Counter(c["status"] for c in scope["tests"])
-            if counts["tests"] == len(scope["tests"]) and all(
-                counts.get(key, 0) == observed[key]
+            total_tests = sum(s["counts"]["tests"] for s in summaries)
+            if total_tests == len(scope["tests"]) and all(
+                sum(s["counts"].get(key, 0) for s in summaries) == observed[key]
                 for key in ("passed", "failed", "skipped", "todo", "cancelled")
             ):
                 scope["completeness"] = "complete"
@@ -266,7 +282,7 @@ def collect(project, runner, execute=False, only=None, coverage=False):
                 measured.error = "Missing or empty native Node line coverage"
         else:
             measured.error = "Missing native Node coverage event"
-        if not result.ok:
+        if failed_results:
             measured.error = "Coverage execution failed"
         scope["coverage"].append({**measured.as_dict(), "unit": "lines", "phase": "test_execution"})
     scope["note"] += "Native Node test nodes (including parent tests), suites excluded."

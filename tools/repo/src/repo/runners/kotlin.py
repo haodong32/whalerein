@@ -228,7 +228,7 @@ def _coverage(scope, project, coverage):
         return scope
     for package in packages:
         total = package["total"]
-        percent = package["covered"] / total * 100.0 if total else 100.0
+        percent = package["covered"] / total * 100.0 if total > 0 else None
         measured = CoverageResult(
             package["name"],
             "kotlin",
@@ -237,6 +237,7 @@ def _coverage(scope, project, coverage):
             total=total,
             percent=percent,
             threshold=THRESHOLD,
+            error="Empty JaCoCo coverage measurement (0 lines)" if total <= 0 else None,
         )
         entry = measured.as_dict()
         entry.update(unit="lines", phase="test_execution")

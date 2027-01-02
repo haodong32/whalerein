@@ -293,6 +293,10 @@ final class ShellLaunchCoordinator {
         }
         let sessions = bridge.sessionRows
         guard !sessions.isEmpty else {
+            if AppStateBridge.sessionListDisplayState(bridge.sessionList, forHostId: host.hostId) == .loading {
+                runtime.rootState = .ready
+                return
+            }
             runtime.pendingDeepLink = nil
             runtime.rootState = .empty(.noSessions)
             return

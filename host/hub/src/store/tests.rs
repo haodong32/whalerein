@@ -705,9 +705,20 @@ fn journal_requires_an_authoritative_grant_match() {
         incarnation: None,
     };
     store.admit_journal(authority(), &entry).expect("admit");
+    let live = store
+        .recover_journal(authority(), "device-1", "op-1")
+        .expect("recover live")
+        .expect("row");
+    assert_eq!(live.state, JournalState::Admitted);
+    assert_eq!(
+        store
+            .recover_interrupted_admissions()
+            .expect("startup recovery"),
+        1
+    );
     let recovered = store
         .recover_journal(authority(), "device-1", "op-1")
-        .expect("recover")
+        .expect("recover after restart")
         .expect("row");
     assert_eq!(recovered.state, JournalState::Unknown);
     assert!(store

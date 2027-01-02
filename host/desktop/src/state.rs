@@ -417,7 +417,11 @@ impl AppState {
     /// epoch. A clear that lost to a newer clear must not discard the invitation
     /// that newer attempt has already installed.
     pub(crate) fn clear_pending_pairing(&self) -> u64 {
-        self.clear_invitation(None)
+        let router = self
+            .runtime()
+            .ok()
+            .and_then(|runtime| runtime.router().ok());
+        self.clear_invitation(router.as_deref())
     }
 
     /// Drop the displayed Standalone pairing attempt and, when the Host router
@@ -444,13 +448,13 @@ impl AppState {
             *pending = None;
             if let Some(router) = router {
                 router.set_active_pairing_token(None);
-            }
-            #[cfg(test)]
-            {
-                *self
-                    .registered_pairing_token
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                #[cfg(test)]
+                {
+                    *self
+                        .registered_pairing_token
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                }
             }
         }
         epoch
@@ -1714,10 +1718,9 @@ fn register_opencode_adapter<R: tauri::Runtime>(
     if !bundle_dir.exists() {
         return None;
     }
-    let adapter = Arc::new(
-        whalerein_hub_opencode::OpencodeAdapter::new(whalerein_hub_opencode::config(bundle_dir))
-            .ok()?,
-    );
+    let config = whalerein_hub_opencode::config(bundle_dir)
+        .with_restart_marker_dir(state_dir.join("opencode-app-server-state"));
+    let adapter = Arc::new(whalerein_hub_opencode::OpencodeAdapter::new(config).ok()?);
     let _ = hub.register_adapter(adapter.clone());
     Some(adapter)
 }
@@ -5131,6 +5134,100 @@ OVHgG+hy6do2uQOy09l48IkmNlv6q9DNXDCkwYx9pPJmuAI3P9Mh7I5c0z4=
             "profile A must still trust its original CA after the failed rebind"
         );
         assert!(runtime.router().is_ok(), "A's live relay remains composed");
+    }
+
+    #[tokio::test]
+    async fn failed_standalone_rebind_clears_router_active_pairing_token() {
+        let (app, runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        let profile_a = crate::test_support::standalone_profile("ws://127.0.0.1:1/v1/ws");
+        state
+            .connect_standalone_server(app.handle(), profile_a, Some(TEST_CA_PEM))
+            .await
+            .expect("enroll profile A");
+        let router = runtime.router().expect("active Standalone router");
+        let selection = state
+            .pairing_selection()
+            .expect("Standalone pairing selection");
+        let epoch = state.clear_pairing_invitation(Some(router.as_ref()));
+        assert!(
+            state
+                .install_pending_pairing(
+                    epoch,
+                    &selection,
+                    PendingPairing {
+                        expires_at_unix_ms: 4_102_444_800_000,
+                        paired: None,
+                    },
+                )
+                .await
+        );
+        let token_hash = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+        assert!(state.bind_pairing_invitation(
+            epoch,
+            router.as_ref(),
+            token_hash.to_string(),
+            Arc::new(|_| {}),
+        ));
+        assert_eq!(router.active_pairing_token().as_deref(), Some(token_hash));
+
+        // Fail connect_standalone_server before runtime bind (invalid CA PEM)
+        // after clear_pending_pairing() has run.
+        let profile_b = crate::test_support::standalone_profile("ws://127.0.0.1:2/v1/ws");
+        let error = state
+            .connect_standalone_server(app.handle(), profile_b, Some("not-a-valid-ca-pem"))
+            .await
+            .expect_err("invalid CA PEM must fail before bind");
+        assert!(!error.is_empty());
+
+        // pending_pairing was cleared, so the active router's single-use
+        // pairing token must also be disarmed.
+        assert!(state
+            .pending_pairing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_none());
+        assert_eq!(
+            router.active_pairing_token(),
+            None,
+            "HostRouter::active_pairing_token must not stay armed after clear_pending_pairing"
+        );
+
+        // Same-class check: disconnect_standalone_server failing save_config
+        // before runtime disconnect must also disarm the active router token.
+        let epoch2 = state.clear_pairing_invitation(Some(router.as_ref()));
+        assert!(
+            state
+                .install_pending_pairing(
+                    epoch2,
+                    &selection,
+                    PendingPairing {
+                        expires_at_unix_ms: 4_102_444_800_000,
+                        paired: None,
+                    },
+                )
+                .await
+        );
+        assert!(state.bind_pairing_invitation(
+            epoch2,
+            router.as_ref(),
+            token_hash.to_string(),
+            Arc::new(|_| {}),
+        ));
+        assert_eq!(router.active_pairing_token().as_deref(), Some(token_hash));
+        let data_dir = app.state_dir();
+        let saved_config = block_service_config_write(&data_dir);
+        let disconnect_err = state
+            .disconnect_standalone_server(app.handle())
+            .await
+            .expect_err("disconnect must fail when service.json write is blocked");
+        assert!(!disconnect_err.is_empty());
+        unblock_service_config_write(&data_dir, &saved_config);
+        assert_eq!(
+            router.active_pairing_token(),
+            None,
+            "HostRouter::active_pairing_token must be disarmed even when disconnect fails before reconfigure"
+        );
     }
 
     /// a rebind to a server without a custom CA must not delete the

@@ -14,6 +14,7 @@ func registryTestConn(principal Principal, id uint64, epoch string) *Conn {
 		id:        id,
 		epoch:     epoch,
 		send:      make(chan Frame, sendQueue),
+		liveSend:  make(chan Frame, bestEffortQueueLimit),
 		closed:    make(chan struct{}),
 	}
 }
@@ -76,10 +77,10 @@ func TestRegistryLivenessQueriesExcludeClosedSocketsWhileCountsKeepAccounting(t 
 
 	// Fan-out and acknowledged publish selection must skip the closed socket.
 	registry.publish(HostRequestChannel("h"), []byte("probe"), "", false, time.Time{})
-	if queued := len(liveHost.send); queued != 1 {
-		t.Fatalf("live Host queued %d frames, want 1", queued)
+	if queued := len(liveHost.liveSend); queued != 1 {
+		t.Fatalf("live Host queued %d best-effort frames, want 1", queued)
 	}
-	if queued := len(closedHost.send); queued != 0 {
+	if queued := len(closedHost.send) + len(closedHost.liveSend); queued != 0 {
 		t.Fatalf("closed Host queued %d frames, want 0", queued)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)

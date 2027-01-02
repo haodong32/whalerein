@@ -564,27 +564,18 @@ test('rejects malformed or foreign history cursors', async () => {
   })
 })
 
-test('an oversized history page is reported as a response size failure', async () => {
-  const { call, controller, session } = makeFixture()
+test('an oversized single-message history page is reported as a response size failure', async () => {
   // The Host turns RESPONSE_TOO_LARGE into payload_too_large so a client knows
-  // the page cannot be delivered in a frame rather than treating the read as
-  // an uncertain, retryable source failure. Inventory keeps LIMIT_EXCEEDED.
-  // Each individual oversized prompt is bounded by the projector (covered by
-  // projector-content-budget.test.js); an untrimmed page (no max_bytes) can
-  // still accumulate more bounded rows than one frame can carry.
-  const huge = seq => native(seq, 'user/message', {
-    id: `huge-${seq}`,
-    source: { kind: 'user', rpcId: `huge-${seq}` },
-    content: [{ type: 'text', text: 'a'.repeat(8 * 1024 * 1024) }],
-  })
-  const records = [huge(5), huge(6), huge(7), huge(8), huge(9)]
-  controller.events = async ({ throughSeq, beforeSeq, maxMessages }) => {
-    const upper = throughSeq ?? 9
-    const filtered = records.filter(record =>
-      record.event.seq <= upper && (beforeSeq === undefined || record.event.seq < beforeSeq))
-    const slice = filtered.slice(-maxMessages)
-    return { cursor: 9, records: slice, hasMore: slice.length < filtered.length }
+  // a single message cannot be delivered in a frame rather than treating the
+  // read as an uncertain, retryable source failure. Inventory keeps LIMIT_EXCEEDED.
+  // Multi-message pages are budgeted to PAGE_BUDGET and paginate cleanly; only
+  // a single message that exceeds PAGE_BUDGET fails with RESPONSE_TOO_LARGE.
+  const oversized = {
+    promoteMessages: async messages => messages.map(msg => ({ ...msg, text: 'a'.repeat(9 * 1024 * 1024) })),
   }
+  const { call, controller, session } = makeFixture({ workspaceImages: oversized })
+  const records = [historyEvent(5, 'huge-5', 'hi')]
+  controller.events = pageReader(records)
   await assert.rejects(call('session.history', session), { code: ERROR.RESPONSE_TOO_LARGE })
   await assert.rejects(call('session.history', { ...session, after_seq: 4 }), { code: ERROR.RESPONSE_TOO_LARGE })
 })
@@ -1736,4 +1727,76 @@ test('forward history drains events projecting many notices with cumulative skip
       if (limit <= 2) assert.ok(opaque > 0, `retries=${retries} limit=${limit} needs sub-event continuations`)
     }
   }
+})
+
+test('session.history budgets multi-message pages to PAGE_BUDGET on forward and backward reads', async t => {
+  // Five ~1.8 MiB projected messages total ~9 MiB (> PAGE_BUDGET ~8 MiB - 16 KiB),
+  // while each individual message is safely below the 2 MiB per-message cap.
+  const blockText = 'x'.repeat(120 * 1024)
+  const heavyContent = () => Array.from({ length: 14 }, () => ({ type: 'text', text: blockText }))
+  const records = Array.from({ length: 5 }, (_, index) => native(index + 1, 'user/message', {
+    id: `heavy-${index + 1}`,
+    source: { kind: 'user', rpcId: `heavy-${index + 1}` },
+    content: heavyContent(),
+  }))
+  const { controller, call, session } = makeFixture()
+  controller.events = pageReader(records)
+
+  await t.test('forward catch-up paginates all 5 messages within PAGE_BUDGET', async () => {
+    const forwardIds = []
+    let forwardReq = { ...session, after_seq: 0, limit: 100 }
+    let forwardPages = 0
+    for (; forwardPages < 10; forwardPages += 1) {
+      const page = await call('session.history', forwardReq)
+      assert.ok(page.messages.length > 0 && page.messages.length < 5,
+        `expected budgeted forward page, got ${page.messages.length} messages`)
+      for (const msg of page.messages) forwardIds.push(msg.message_id)
+      if (!page.has_more) {
+        assert.equal(page.next_cursor, undefined)
+        break
+      }
+      assert.equal(typeof page.next_cursor, 'string')
+      forwardReq = { ...session, limit: 100, cursor: page.next_cursor }
+    }
+    assert.ok(forwardPages >= 1 && forwardPages < 10)
+    assert.deepEqual(forwardIds, ['heavy-1', 'heavy-2', 'heavy-3', 'heavy-4', 'heavy-5'])
+  })
+
+  for (const maxBytes of [16 * 1024 * 1024, 0]) {
+    await t.test(`backward paging with max_bytes=${maxBytes} paginates all 5 messages within PAGE_BUDGET`, async () => {
+      const backwardBatches = []
+      let backwardReq = { ...session, limit: 100, max_bytes: maxBytes }
+      let backwardPages = 0
+      for (; backwardPages < 10; backwardPages += 1) {
+        const page = await call('session.history', backwardReq)
+        assert.ok(page.messages.length > 0 && page.messages.length < 5,
+          `expected budgeted backward page for max_bytes=${maxBytes}, got ${page.messages.length}`)
+        backwardBatches.unshift(...page.messages.map(msg => msg.message_id))
+        if (!page.has_more) {
+          assert.equal(page.next_cursor, undefined)
+          break
+        }
+        assert.equal(typeof page.next_cursor, 'string')
+        backwardReq = { ...session, limit: 100, max_bytes: maxBytes, cursor: page.next_cursor }
+      }
+      assert.ok(backwardPages >= 1 && backwardPages < 10)
+      assert.deepEqual(backwardBatches, ['heavy-1', 'heavy-2', 'heavy-3', 'heavy-4', 'heavy-5'])
+    })
+  }
+
+  await t.test('single oversized message still fails with -32015 response_too_large', async () => {
+    const oversized = {
+      promoteMessages: async messages => messages.map(msg => ({ ...msg, text: 'z'.repeat(9 * 1024 * 1024) })),
+    }
+    const fixture = makeFixture({ workspaceImages: oversized })
+    fixture.controller.events = pageReader([historyEvent(1, 'single-1', 'hi')])
+    await assert.rejects(
+      fixture.call('session.history', { ...fixture.session, after_seq: 0, limit: 100 }),
+      { code: ERROR.RESPONSE_TOO_LARGE },
+    )
+    await assert.rejects(
+      fixture.call('session.history', { ...fixture.session, limit: 100, max_bytes: 0 }),
+      { code: ERROR.RESPONSE_TOO_LARGE },
+    )
+  })
 })

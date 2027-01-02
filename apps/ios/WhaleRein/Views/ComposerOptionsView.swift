@@ -58,8 +58,13 @@ struct ComposerOptionsView: View {
     var picker: ModelPickerView? { management?.picker }
     private var effective: EffectiveModelView? { picker?.effective ?? management?.effectiveModel }
     var isModelLoading: Bool {
-        picker == nil
-            && (management?.catalogStatus == .loading || management?.sessionModelStatus == .loading)
+        guard let management else { return false }
+        let hasContent = management.picker.map { !$0.groups.isEmpty || !$0.failures.isEmpty } ?? false
+        return ComposerModelOptionsPresentation.isModelLoading(
+            hasContent: hasContent,
+            isCatalogLoading: management.catalogStatus == .loading,
+            isSessionModelLoading: management.sessionModelStatus == .loading
+        )
     }
     var isSubmitting: Bool { management?.selection.status == .submitting }
 

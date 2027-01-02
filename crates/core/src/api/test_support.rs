@@ -879,6 +879,7 @@ pub struct FakeHost {
     pub wait_timeout_values: Vec<u32>,
     pub wait_receipt_delay_ms: u64,
     pub channel_receipt_delay_ms: u64,
+    pub close_ws_after_next_handshake: bool,
     pub channel_handshake_steps: usize,
     pending_wait_delay_ms: u64,
     pub drop_channel_after_command: bool,
@@ -1427,6 +1428,7 @@ impl FakeHost {
             wait_timeout_values: Vec::new(),
             wait_receipt_delay_ms: 0,
             channel_receipt_delay_ms: 0,
+            close_ws_after_next_handshake: false,
             channel_handshake_steps: 0,
             pending_wait_delay_ms: 0,
             drop_channel_after_command: false,
@@ -4190,10 +4192,17 @@ async fn serve_ws_connection(shared: Arc<WsShared>, stream: tokio::net::TcpStrea
                 let Ok(request) = HostRequest::decode(frame.body.as_slice()) else {
                     continue;
                 };
-                let (result, delay_ms, history_gate) = {
+                let (result, delay_ms, history_gate, close_after_reply) = {
                     let mut host = shared.host.lock().unwrap();
                     let (result, delay_ms) = ws_answer(&mut host, &request);
-                    (result, delay_ms, host.pending_history_gate.take())
+                    let close_after_reply = request.kind == RequestKind::Handshake as i32
+                        && std::mem::take(&mut host.close_ws_after_next_handshake);
+                    (
+                        result,
+                        delay_ms,
+                        host.pending_history_gate.take(),
+                        close_after_reply,
+                    )
                 };
                 if delay_ms > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
@@ -4228,6 +4237,13 @@ async fn serve_ws_connection(shared: Arc<WsShared>, stream: tokio::net::TcpStrea
                     });
                 } else {
                     send_reply();
+                    if close_after_reply {
+                        drop(send_reply);
+                        shared.state.lock().unwrap().connections.remove(&id);
+                        drop(outgoing);
+                        let _ = writer.await;
+                        return;
+                    }
                 }
             }
             _ => {}

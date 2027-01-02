@@ -121,9 +121,9 @@ async fn ac08_crash_between_admission_and_receipt_recovers_unknown_without_secon
     let recovered = fixture
         .hub
         .recover(&device(PHONE), "op-crash")
-        .expect("recover")
+        .expect("recover before restart")
         .expect("admitted row");
-    assert_eq!(recovered.state, ReceiptState::Unknown);
+    assert_eq!(recovered.state, ReceiptState::Admitted);
     assert_eq!(fixture.adapter.execute_count("reg-a"), 0);
 
     fixture.hub.close();
@@ -191,6 +191,63 @@ async fn ac08_restart_reconciles_an_admitted_command_without_an_explicit_recover
         ReceiptState::Unknown,
         "a duplicate after a restart must report unknown, not still in progress"
     );
+}
+
+#[tokio::test]
+async fn ac08_recover_does_not_mutate_in_flight_admitted_operation() {
+    let gate = Gate::new();
+    let spec = SyntheticInstanceSpec::new("reg-a", "Instance A", "fp-a", isolated_store())
+        .with_send()
+        .with_session(session("native-1", "One", true, true, None))
+        .with_execute_gate(gate.clone());
+    let fixture = fixture(vec![spec]).await;
+    let instance = attach_shared(&fixture, "reg-a").await;
+    let session = session_id(
+        &fixture
+            .hub
+            .sessions(&device(PHONE), &instance.public_id)
+            .expect("sessions"),
+    );
+
+    let hub = fixture.hub.clone();
+    let operation = send_op(&session, "hello", "op-in-flight");
+    let task = tokio::spawn(async move { hub.dispatch(&device(PHONE), operation).await });
+    gate.wait_entered().await;
+
+    // While the native send is still in flight, recovering must observe
+    // Admitted without mutating the durable journal row to Unknown.
+    let recovered = fixture
+        .hub
+        .recover(&device(PHONE), "op-in-flight")
+        .expect("recover while in flight")
+        .expect("admitted row");
+    assert_eq!(
+        recovered.state,
+        ReceiptState::Admitted,
+        "Hub::recover must not turn a live in-flight operation into Unknown"
+    );
+    let stored = fixture
+        .hub
+        .command_result(&device(PHONE), "op-in-flight")
+        .expect("command result")
+        .expect("durable row");
+    assert_eq!(
+        stored.state,
+        JournalState::Admitted,
+        "Store::recover_journal must not mutate an in-flight admitted row in SQLite"
+    );
+    assert_eq!(stored.detail, None);
+
+    // Releasing the gate lets the live operation finish cleanly as Confirmed.
+    gate.release();
+    let finished = task.await.expect("task joined").expect("dispatch");
+    assert_eq!(finished.state, ReceiptState::Confirmed);
+    let after = fixture
+        .hub
+        .recover(&device(PHONE), "op-in-flight")
+        .expect("recover after finish")
+        .expect("confirmed row");
+    assert_eq!(after.state, ReceiptState::Confirmed);
 }
 
 #[tokio::test]

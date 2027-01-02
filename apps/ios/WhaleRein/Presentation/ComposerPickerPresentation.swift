@@ -244,4 +244,15 @@ enum ComposerModelOptionsPresentation {
     static func showsFailuresBeforeGroups(failureCount: Int) -> Bool {
         failureCount > 0
     }
+
+    /// True when no catalog groups or provider failures are available to render
+    /// while either the catalog or session-model read is still in flight.
+    static func isModelLoading(
+        hasContent: Bool,
+        isCatalogLoading: Bool,
+        isSessionModelLoading: Bool
+    ) -> Bool {
+        guard !hasContent else { return false }
+        return isCatalogLoading || isSessionModelLoading
+    }
 }

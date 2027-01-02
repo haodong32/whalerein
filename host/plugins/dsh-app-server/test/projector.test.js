@@ -1936,3 +1936,120 @@ test('user event without a source kind is ignored by reply correlation', () => {
   ]
   assert.equal(replyEvidence(events, 'command').message_id, 'answer')
 })
+
+test('mid-turn watch open preserves turn.open for stream end and interrupted settlements', () => {
+  const wireCtx = { watch_id: CTX.watchId, session_id: CTX.sessionId }
+  const snapshotWithActiveAttempt = () => {
+    const state = createWatchState(CTX)
+    projectWatchSnapshot(state, {
+      cursor: 10,
+      records: [],
+      assistantStream: {
+        revision: 1,
+        activeAttempt: { attemptId: 'a1', turn: 1, step: 1, stream: [] },
+      },
+    })
+    return state
+  }
+
+  // (a1) Abandoned stream end after mid-turn snapshot emits live.ended(committed: false).
+  {
+    const state = snapshotWithActiveAttempt()
+    const out = projectWatchFrame(state, {
+      type: 'assistant-stream',
+      frame: {
+        type: 'end',
+        attemptId: 'a1',
+        revision: 2,
+        outcome: { kind: 'abandoned' },
+      },
+    })
+    assert.deepEqual(paramsOf(out, 'live.ended'), [{
+      ...wireCtx,
+      attempt: 'a1',
+      committed: false,
+    }])
+  }
+
+  // (a2) Committed assistant/message stream end after mid-turn snapshot emits live.ended(committed: true).
+  {
+    const state = snapshotWithActiveAttempt()
+    const out = projectWatchFrame(state, {
+      type: 'assistant-stream',
+      frame: {
+        type: 'end',
+        attemptId: 'a1',
+        revision: 2,
+        outcome: { kind: 'committed', eventType: 'assistant/message', seq: 11 },
+      },
+    })
+    assert.deepEqual(paramsOf(out, 'live.ended'), [{
+      ...wireCtx,
+      attempt: 'a1',
+      committed: true,
+      committed_seq: 11,
+    }])
+  }
+
+  // (b) Interrupted assistant/message after mid-turn snapshot emits live.ended(committed: false).
+  {
+    const state = snapshotWithActiveAttempt()
+    const out = projectWatchFrame(state, {
+      type: 'event',
+      attempt_id: 'a1',
+      event: event('assistant/message', {
+        interrupted: true,
+        message: { id: 'msg-1', content: [{ type: 'text', text: 'partial' }] },
+      }, { seq: 11 }),
+    })
+    assert.deepEqual(paramsOf(out, 'live.ended'), [{
+      ...wireCtx,
+      attempt: 'a1',
+      committed: false,
+    }])
+  }
+
+  // (c) Watch opened mid-turn between attempts (no activeAttempt), then start -> end.
+  {
+    const state = createWatchState(CTX)
+    projectWatchSnapshot(state, { cursor: 10, records: [] })
+    projectWatchFrame(state, {
+      type: 'assistant-stream',
+      frame: { type: 'start', attemptId: 'a2', revision: 1, turn: 1, step: 2 },
+    })
+    const out = projectWatchFrame(state, {
+      type: 'assistant-stream',
+      frame: {
+        type: 'end',
+        attemptId: 'a2',
+        revision: 2,
+        outcome: { kind: 'abandoned' },
+      },
+    })
+    assert.deepEqual(paramsOf(out, 'live.ended'), [{
+      ...wireCtx,
+      attempt: 'a2',
+      committed: false,
+    }])
+  }
+
+  // (d) Late stream end after turn/end is STILL ignored.
+  {
+    const state = snapshotWithActiveAttempt()
+    const ended = projectWatchFrame(state, {
+      type: 'event',
+      event: event('turn/end', { turn: 1, reason: { kind: 'error' } }, { seq: 12 }),
+    })
+    assert.equal(paramsOf(ended, 'live.ended')[0].committed, false)
+    const late = projectWatchFrame(state, {
+      type: 'assistant-stream',
+      frame: {
+        type: 'end',
+        attemptId: 'a1',
+        revision: 2,
+        outcome: { kind: 'committed', eventType: 'assistant/message', seq: 11 },
+      },
+    })
+    assert.deepEqual(late, [])
+  }
+})

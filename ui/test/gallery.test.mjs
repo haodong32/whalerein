@@ -1380,6 +1380,103 @@ test('AC-01.dialog-busy Dialog blocks every dismissal path while busy and still 
   }
 });
 
+test('AC-01.dialog-overflow-actions Dialog with actions near viewport height settles into scroll mode without oscillating', async () => {
+  const { context, page } = await openPage(harness.browser, {
+    viewport: { width: 1280, height: 500 }
+  });
+  const pageErrors = [];
+  page.on('pageerror', (error) => {
+    pageErrors.push(error.message);
+  });
+  try {
+    await visit(page, 'Dialog');
+    await page.getByRole('button', { name: 'Open dialog' }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.waitFor({ state: 'visible' });
+
+    const result = await page.evaluate(async () => {
+      const el = document.querySelector('[role="dialog"]');
+      const head = el?.querySelector('.wr-dialog-head');
+      const body = el?.querySelector('.wr-dialog-body');
+      const actions = el?.querySelector('.wr-dialog-actions');
+      if (!el || !head || !body || !actions) {
+        throw new Error('Dialog structure missing head, body, or actions');
+      }
+
+      let toggles = 0;
+      let lastScroll = el.classList.contains('wr-dialog--scroll');
+      const observer = new MutationObserver(() => {
+        const current = el.classList.contains('wr-dialog--scroll');
+        if (current !== lastScroll) {
+          toggles += 1;
+          lastScroll = current;
+        }
+      });
+      observer.observe(el, { attributes: true, attributeFilter: ['class'] });
+
+      // Size the body so that head + body fits comfortably under `limit`,
+      // while head + body + actions exceeds `limit`. This is the exact zone
+      // where omitting actions height from the pinned-mode measurement causes
+      // overflowing to oscillate between true and false.
+      const limit = Number.parseFloat(getComputedStyle(el).maxHeight) || window.innerHeight - 32;
+      const actionsHeight = actions.offsetHeight;
+      const currentBodyHeight = body.scrollHeight;
+      const spacer = document.createElement('div');
+      spacer.dataset.testSpacer = 'true';
+      const targetBodyHeight = Math.round(limit - head.offsetHeight - 66 - actionsHeight / 2);
+      const spacerHeight = Math.max(10, targetBodyHeight - currentBodyHeight);
+      spacer.style.height = `${spacerHeight}px`;
+      body.appendChild(spacer);
+
+      await new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 150)))
+      );
+
+      const settledScroll = el.classList.contains('wr-dialog--scroll');
+      const togglesWhenOverflowing = toggles;
+
+      // Also verify shrinking back below the limit cleanly exits scroll mode.
+      spacer.remove();
+      await new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 150)))
+      );
+      const settledFit = el.classList.contains('wr-dialog--scroll');
+      const totalToggles = toggles;
+      observer.disconnect();
+      return {
+        limit,
+        actionsHeight,
+        settledScroll,
+        togglesWhenOverflowing,
+        settledFit,
+        totalToggles
+      };
+    });
+
+    assert.deepEqual(
+      pageErrors,
+      [],
+      `Dialog overflow check threw runtime errors: ${pageErrors.join('; ')}`
+    );
+    assert.equal(
+      result.settledScroll,
+      true,
+      `Dialog with actions exceeding max-height did not settle into wr-dialog--scroll (${JSON.stringify(result)})`
+    );
+    assert.ok(
+      result.togglesWhenOverflowing <= 2,
+      `Dialog oscillated wr-dialog--scroll ${result.togglesWhenOverflowing} times (${JSON.stringify(result)})`
+    );
+    assert.equal(
+      result.settledFit,
+      false,
+      `Dialog did not exit wr-dialog--scroll after content shrank (${JSON.stringify(result)})`
+    );
+  } finally {
+    await context.close();
+  }
+});
+
 test('AC-01.overlay-names floating surfaces expose their consumer label as the accessible name', async () => {
   const { context, page } = await openPage(harness.browser, {
     viewport: { width: 1280, height: 900 }

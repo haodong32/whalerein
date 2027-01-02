@@ -229,6 +229,18 @@ struct DraftWriteState {
     latest: DraftPersistTarget,
 }
 
+struct HostMonitorHandle {
+    hosts: Vec<String>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl HostMonitorHandle {
+    #[cfg(test)]
+    fn is_finished(&self) -> bool {
+        self.task.is_finished()
+    }
+}
+
 struct Shared {
     backend: Arc<dyn CoreBackend>,
     state: Mutex<AppState>,
@@ -240,7 +252,7 @@ struct Shared {
     /// observation" step so a stale open cannot take the slot from a newer
     /// reconnect after its own check passed.
     observation_start: tokio::sync::Mutex<()>,
-    host_monitor: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    host_monitor: Mutex<Option<HostMonitorHandle>>,
     session_list_reconcile: Mutex<SessionListReconcile>,
     pairing: Mutex<PairingRuntime>,
     bootstrap: Mutex<BootstrapRuntime>,
@@ -356,6 +368,10 @@ impl Shared {
         let hosts_before = state.shell.host_ids();
         let cloud_only_before = state.shell.cloud_only_host_ids();
         let cloud_generation_before = state.shell.cloud_account_generation();
+        let open_conversation_host_before = state
+            .conversation
+            .session()
+            .map(|session| session.host_id.clone());
         let value = change(&mut state);
         let mut removed_hosts: Vec<String> = hosts_before
             .into_iter()
@@ -373,6 +389,10 @@ impl Shared {
         // snapshot revisions are compared after the Host reconciliation is
         // applied. This is the single Host-removal reconcile point.
         let dropped_host_uploads = state.clear_hosts_from_stores(&removed_hosts);
+        let conversation_closed_by_host_removal = open_conversation_host_before
+            .as_ref()
+            .is_some_and(|host_id| removed_hosts.contains(host_id))
+            && state.conversation.session().is_none();
         // Active in-flight outbox sends keep their session's running status
         // visible in the session list even after closing the conversation page.
         state.reconcile_outbox_projections();
@@ -408,6 +428,13 @@ impl Shared {
             conversation::delete_staged_uploads(&dropped_host_uploads);
         }
         if !removed_hosts.is_empty() {
+            self.remote_browser_search_seq
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.evict_at_completion_cache_for_hosts(&removed_hosts);
+            if conversation_closed_by_host_removal {
+                self.stop_observation();
+            }
+            self.stop_host_monitor_for_hosts(&removed_hosts);
             self.cancel_downloads_for_hosts(&removed_hosts);
             // The Host's cached attachment files live outside the cache
             // database, so the row deletion done inside the state transition is
@@ -417,6 +444,27 @@ impl Shared {
                 .clear_cached_attachments_for_hosts(&removed_hosts);
         }
         (value, snapshots)
+    }
+
+    fn evict_at_completion_cache_for_hosts(&self, removed_hosts: &[String]) {
+        self.at_completion_cache
+            .lock()
+            .expect("at completion cache")
+            .retain(|(host_id, _), _| !removed_hosts.contains(host_id));
+    }
+
+    fn stop_host_monitor_for_hosts(&self, removed_hosts: &[String]) {
+        let mut slot = self.host_monitor.lock().expect("host monitor");
+        if let Some(handle) = slot.as_mut() {
+            handle
+                .hosts
+                .retain(|host_id| !removed_hosts.contains(host_id));
+            if handle.hosts.is_empty() {
+                if let Some(handle) = slot.take() {
+                    handle.task.abort();
+                }
+            }
+        }
     }
 
     /// A Host removed by any state transition no longer owns in-flight
@@ -1002,9 +1050,16 @@ impl Shared {
     }
 
     fn stop_host_monitor_task(&self) {
-        if let Some(task) = self.host_monitor.lock().expect("host monitor").take() {
-            task.abort();
+        if let Some(handle) = self.host_monitor.lock().expect("host monitor").take() {
+            handle.task.abort();
         }
+    }
+
+    fn host_monitor_running_for(&self, host_id: &str) -> bool {
+        let guard = self.host_monitor.lock().expect("host monitor");
+        guard.as_ref().is_some_and(|handle| {
+            !handle.task.is_finished() && handle.hosts.iter().any(|host| host == host_id)
+        })
     }
 
     /// Drop any in-flight single-flight session-list reconcile and its fence
@@ -1907,6 +1962,9 @@ impl AppController {
                                     }
                                 }
                             }
+                            orphaned.retain(|upload| {
+                                !state.outbox.references_staging_path(&upload.staging_path)
+                            });
                         }
                         (orphaned, outbox_removed.is_some())
                     } else {

@@ -1859,8 +1859,8 @@ async fn a_stale_open_does_not_replace_a_newer_reconnect_observation() {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let mut backend = BarrierBackend::new();
-    backend.last_session_entered = Some(Arc::clone(&entered));
-    backend.last_session_release = Some(Arc::clone(&release));
+    backend.cached_history_entered = Some(Arc::clone(&entered));
+    backend.cached_history_release = Some(Arc::clone(&release));
     let backend = Arc::new(backend);
     let calls = Arc::clone(&backend);
     let controller = AppController::new(backend);
@@ -6238,6 +6238,8 @@ struct BarrierBackend {
     caps_entered: Option<Arc<tokio::sync::Notify>>,
     caps_release: Option<Arc<tokio::sync::Notify>>,
     caps_calls: std::sync::atomic::AtomicUsize,
+    remote_fs_browse: bool,
+    search_calls: std::sync::atomic::AtomicUsize,
     select_entered: Arc<tokio::sync::Notify>,
     select_release: Arc<tokio::sync::Notify>,
     create_entered: Arc<tokio::sync::Notify>,
@@ -6332,6 +6334,14 @@ struct BarrierBackend {
     session_page_cwds: std::sync::Mutex<Vec<Option<String>>>,
     /// Monotone timestamp for injected connection transitions.
     connection_since: std::sync::atomic::AtomicU64,
+    /// Optional per-call scripted send failures; falls back to `send_failure`.
+    send_failures: std::sync::Mutex<std::collections::VecDeque<SendFailure>>,
+    /// Optional capabilities returned by `load_session_capabilities`.
+    session_capabilities: Option<crate::api::SessionCapabilities>,
+    /// Hold `load_cached_history` so a test can pause `OpenConversation`
+    /// before `start_observation`.
+    cached_history_entered: Option<Arc<tokio::sync::Notify>>,
+    cached_history_release: Option<Arc<tokio::sync::Notify>>,
 }
 
 fn paired_host_shell(host_id: &str) -> crate::app_state::backend::ShellStatus {
@@ -6507,6 +6517,8 @@ impl BarrierBackend {
             caps_entered: None,
             caps_release: None,
             caps_calls: std::sync::atomic::AtomicUsize::new(0),
+            remote_fs_browse: false,
+            search_calls: std::sync::atomic::AtomicUsize::new(0),
             select_entered: Arc::new(tokio::sync::Notify::new()),
             select_release: Arc::new(tokio::sync::Notify::new()),
             create_entered: Arc::new(tokio::sync::Notify::new()),
@@ -6560,6 +6572,10 @@ impl BarrierBackend {
             start_monitor_revoked: false,
             session_page_cwds: std::sync::Mutex::new(Vec::new()),
             connection_since: std::sync::atomic::AtomicU64::new(0),
+            send_failures: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            session_capabilities: None,
+            cached_history_entered: None,
+            cached_history_release: None,
         }
     }
 
@@ -7321,12 +7337,13 @@ impl CoreBackend for BarrierBackend {
     > {
         let entered = self.last_session_entered.clone();
         let release = self.last_session_release.clone();
+        let capabilities = self.session_capabilities.clone();
         Box::pin(async move {
             if let (Some(entered), Some(release)) = (entered, release) {
                 entered.notify_one();
                 release.notified().await;
             }
-            Ok(None)
+            Ok(capabilities)
         })
     }
     fn load_session_details(
@@ -7677,7 +7694,15 @@ impl CoreBackend for BarrierBackend {
         crate::api::CoreResult<Option<Vec<crate::conversation::ConversationMessage>>>,
     > {
         let value = self.cached_history.lock().expect("cached history").clone();
-        Box::pin(async move { Ok(value) })
+        let entered = self.cached_history_entered.clone();
+        let release = self.cached_history_release.clone();
+        Box::pin(async move {
+            if let (Some(entered), Some(release)) = (entered, release) {
+                entered.notify_one();
+                release.notified().await;
+            }
+            Ok(value)
+        })
     }
     fn load_history(
         &self,
@@ -8009,7 +8034,12 @@ impl CoreBackend for BarrierBackend {
         let session = session.clone();
         let entered = Arc::clone(&self.send_entered);
         let release = Arc::clone(&self.send_release);
-        let failure = self.send_failure;
+        let failure = self
+            .send_failures
+            .lock()
+            .expect("send failures")
+            .pop_front()
+            .unwrap_or(self.send_failure);
         let status = self.send_status;
         let include_message_id = self.send_message_id;
         Box::pin(async move {
@@ -8383,10 +8413,32 @@ impl CoreBackend for BarrierBackend {
                 }
             }
             Ok(crate::api::RemoteFsCapabilities {
-                browse: false,
+                browse: self.remote_fs_browse,
                 mkdir: false,
                 file_attachments: false,
                 composer_commands: false,
+            })
+        })
+    }
+
+    fn search_workspace_files(
+        &self,
+        _host_id: &str,
+        root_path: &str,
+        _query: &str,
+        _limit: u32,
+    ) -> crate::app_state::backend::BoxFuture<
+        '_,
+        crate::api::CoreResult<crate::api::WorkspaceSearchPage>,
+    > {
+        self.search_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let root = root_path.to_owned();
+        Box::pin(async move {
+            Ok(crate::api::WorkspaceSearchPage {
+                canonical_root: root,
+                entries: Vec::new(),
+                truncated: false,
             })
         })
     }
@@ -25732,5 +25784,1009 @@ async fn bp134_stale_session_list_page_keeps_a_forked_child_row_and_workspace_co
     assert_eq!(
         workspace.session_count, 2,
         "the local fork child's workspace count is folded into the stale page's catalog"
+    );
+}
+
+#[tokio::test]
+async fn bug29_resend_message_reuses_exact_item_id_for_image_only_and_trimmed_text() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let photo_a = dir.path().join("a.jpg");
+    let photo_b = dir.path().join("b.jpg");
+    std::fs::write(&photo_a, b"jpeg-a").expect("write a.jpg");
+    std::fs::write(&photo_b, b"jpeg-b").expect("write b.jpg");
+
+    let backend = Arc::new(BarrierBackend::new());
+    let scenario =
+        crate::app_state::scenario::scenario_by_id("conversation.idle-ready").expect("scenario");
+    let controller = AppController::with_parts(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>,
+        Arc::new(FixedClock::new(scenario.now_unix_ms)),
+        Some("conversation.idle-ready".to_owned()),
+    );
+    controller.seed(&scenario);
+    let session = SessionRef::new("host-local", "session-idle");
+
+    let make_failed_entry =
+        |client_id: &str, seq: u64, text: &str, photo: Option<(&std::path::Path, &str)>| {
+            let local_uploads = photo
+                .map(|(path, name)| {
+                    vec![crate::app_state::snapshot::AppDraftLocalUpload {
+                        id: format!("u-{seq}"),
+                        name: name.to_owned(),
+                        media_type: "image/jpeg".to_owned(),
+                        size_bytes: 6,
+                        kind: crate::app_state::snapshot::AppDraftLocalUploadKind::Camera,
+                        staging_path: path.to_string_lossy().to_string(),
+                        thumbnail_path: None,
+                        upload_state: crate::app_state::snapshot::AppDraftUploadState::Staged,
+                        error: None,
+                    }]
+                })
+                .unwrap_or_default();
+            crate::app_state::stores::outbox::OutboxEntry {
+                client_id: client_id.to_owned(),
+                sequence: seq,
+                operation_id: format!("op-{seq:032x}"),
+                session: session.clone(),
+                text: text.to_owned(),
+                delivery: AppDeliveryChoice::Send,
+                attachments: crate::app_state::backend::SendAttachments {
+                    local_uploads,
+                    remote_refs: Vec::new(),
+                },
+                created_at_unix_ms: 1_000 + seq as i64,
+                state: crate::app_state::stores::outbox::OutboxState::Failed {
+                    error: AppError::new(ErrorCode::HostRejected),
+                },
+                interrupt_after_send: false,
+                stop_dispatched: false,
+                queued_behind_turn: false,
+                accepted_pending_host_sync: false,
+                baseline_user_ids: None,
+                baseline_complete: false,
+            }
+        };
+
+    controller.update_state(|state| {
+        state.outbox.upsert(make_failed_entry(
+            "local-1",
+            1,
+            "",
+            Some((&photo_a, "a.jpg")),
+        ));
+        state.outbox.upsert(make_failed_entry(
+            "local-2",
+            2,
+            "",
+            Some((&photo_b, "b.jpg")),
+        ));
+        state
+            .outbox
+            .upsert(make_failed_entry("local-3", 3, "  hello  ", None));
+        state
+            .outbox
+            .upsert(make_failed_entry("local-4", 4, "hello", None));
+    });
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("open conversation with hydrated failed outbox entries");
+
+    // Resend local-1 specifically; while in flight, local-1 must be Pending with a.jpg
+    // and local-2 must remain Failed with b.jpg.
+    let resend = {
+        let controller = controller.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::ResendMessage {
+                    text: String::new(),
+                    item_id: Some("local-1".to_owned()),
+                })
+                .await
+        })
+    };
+    backend.send_entered.notified().await;
+
+    let snap = conversation(&controller);
+    let item1 = snap
+        .timeline
+        .iter()
+        .find(|item| item.item_id == "local-1")
+        .expect("local-1 must still exist");
+    let item2 = snap
+        .timeline
+        .iter()
+        .find(|item| item.item_id == "local-2")
+        .expect("local-2 must still exist");
+    assert_eq!(
+        item1.state,
+        ItemState::Pending,
+        "local-1 must transition to Pending on ResendMessage(item_id=local-1)"
+    );
+    assert!(
+        item1.blocks.iter().any(|block| matches!(
+            &block.payload,
+            crate::app_state::snapshot::BlockPayload::Attachment { name, .. } if name == "a.jpg"
+        )),
+        "local-1 must keep a.jpg"
+    );
+    assert_eq!(
+        item2.state,
+        ItemState::Failed,
+        "local-2 must remain Failed when resending local-1"
+    );
+    assert!(
+        item2.blocks.iter().any(|block| matches!(
+            &block.payload,
+            crate::app_state::snapshot::BlockPayload::Attachment { name, .. } if name == "b.jpg"
+        )),
+        "local-2 must keep b.jpg and not be overwritten with a.jpg"
+    );
+
+    backend.send_release.notify_one();
+    resend.await.expect("join resend").expect("resend ok");
+
+    // Return the session to idle before Part B so ResendMessage uses idle
+    // (in-place) delivery rather than queuing behind the turn started by local-1.
+    controller.update_state(|state| {
+        state.conversation.apply_capabilities(None, false);
+    });
+
+    // Part B: whitespace-trimmed ResendMessage text matching exact item_id (local-3 vs local-4).
+    let resend_trimmed = {
+        let controller = controller.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::ResendMessage {
+                    text: "hello".to_owned(),
+                    item_id: Some("local-3".to_owned()),
+                })
+                .await
+        })
+    };
+    backend.send_entered.notified().await;
+    let snap_trimmed = conversation(&controller);
+    let first_item = snap_trimmed
+        .timeline
+        .iter()
+        .find(|item| item.item_id == "local-3")
+        .expect("local-3 failed text item");
+    let second_item = snap_trimmed
+        .timeline
+        .iter()
+        .find(|item| item.item_id == "local-4")
+        .expect("local-4 failed text item");
+    assert_eq!(
+        first_item.state,
+        ItemState::Pending,
+        "exact item_id must transition to Pending even when ResendMessage text is trimmed"
+    );
+    assert_eq!(
+        second_item.state,
+        ItemState::Failed,
+        "sibling failed text bubble must remain Failed"
+    );
+    backend.send_release.notify_one();
+    resend_trimmed
+        .await
+        .expect("join trimmed resend")
+        .expect("trimmed resend ok");
+
+    // Same-class sweep: DiscardLocalItem must NOT delete a staging file still
+    // referenced by another surviving outbox entry.
+    let shared_photo = dir.path().join("shared-staging.jpg");
+    std::fs::write(&shared_photo, b"shared-jpeg").expect("write shared photo");
+    controller.update_state(|state| {
+        state.outbox.upsert(make_failed_entry(
+            "local-10",
+            10,
+            "first",
+            Some((&shared_photo, "shared-staging.jpg")),
+        ));
+        state.outbox.upsert(make_failed_entry(
+            "local-11",
+            11,
+            "second",
+            Some((&shared_photo, "shared-staging.jpg")),
+        ));
+    });
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: session.clone(),
+        })
+        .await
+        .expect("reopen for discard guard");
+    controller
+        .dispatch(AppAction::DiscardLocalItem {
+            item_id: "local-10".to_owned(),
+            restore_to_draft: false,
+        })
+        .await
+        .expect("discard local-10");
+    assert!(
+        shared_photo.is_file(),
+        "DiscardLocalItem must not delete a staging file still referenced by local-11 in outbox"
+    );
+    controller
+        .dispatch(AppAction::DiscardLocalItem {
+            item_id: "local-11".to_owned(),
+            restore_to_draft: false,
+        })
+        .await
+        .expect("discard local-11");
+    assert!(
+        !shared_photo.exists(),
+        "DiscardLocalItem must delete the staging file once no outbox entry references it"
+    );
+}
+
+#[tokio::test]
+async fn bug30_switched_away_queued_resend_retires_original_failed_outbox_entry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let photo = dir.path().join("queued-retry.jpg");
+    std::fs::write(&photo, b"jpeg-queued-retry").expect("write photo");
+
+    let backend = BarrierBackend::new();
+    backend
+        .send_failures
+        .lock()
+        .expect("send failures")
+        .extend([SendFailure::HostRejected, SendFailure::None]);
+    let backend = Arc::new(backend);
+    let scenario =
+        crate::app_state::scenario::scenario_by_id("conversation.idle-ready").expect("scenario");
+    let controller = AppController::with_parts(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>,
+        Arc::new(FixedClock::new(scenario.now_unix_ms)),
+        Some("conversation.idle-ready".to_owned()),
+    );
+    controller.seed(&scenario);
+
+    // Stage photo + fail initial send local-1.
+    controller
+        .dispatch(AppAction::StageLocalUpload {
+            staging_path: photo.to_string_lossy().to_string(),
+            name: "queued-retry.jpg".to_owned(),
+            media_type: "image/jpeg".to_owned(),
+            size_bytes: 17,
+            kind: crate::app_state::snapshot::AppDraftLocalUploadKind::Camera,
+        })
+        .await
+        .expect("stage photo");
+    let initial_send = {
+        let controller = controller.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::SendMessage {
+                    text: "retry me".to_owned(),
+                    delivery: AppDeliveryChoice::Send,
+                })
+                .await
+        })
+    };
+    backend.send_entered.notified().await;
+    backend.send_release.notify_one();
+    assert!(initial_send.await.expect("join").is_err());
+    assert!(
+        session_row(&controller, "session-idle").has_failed_send,
+        "failed send must set has_failed_send"
+    );
+
+    // Mark session running with ENQUEUE_AFTER_RUN so ResendMessage uses Queue delivery.
+    controller.update_state(|state| {
+        state
+            .conversation
+            .apply_capabilities(Some(delivery_capabilities(&["ENQUEUE_AFTER_RUN"])), true);
+    });
+
+    // Dispatch ResendMessage for local-1, switch away before acceptance, then release Ok(Accepted).
+    let resend = {
+        let controller = controller.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::ResendMessage {
+                    text: "retry me".to_owned(),
+                    item_id: Some("local-1".to_owned()),
+                })
+                .await
+        })
+    };
+    backend.send_entered.notified().await;
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close conversation");
+    backend.send_release.notify_one();
+    resend.await.expect("join resend").expect("resend ok");
+
+    // local-1 must be retired from OutboxStore, backend persistence, and session_list.
+    let remaining_outbox: Vec<String> = backend
+        .saved_outbox
+        .lock()
+        .expect("saved outbox")
+        .iter()
+        .map(|entry| entry.client_id.clone())
+        .collect();
+    assert!(
+        !remaining_outbox.contains(&"local-1".to_owned()),
+        "switched-away queued resend must retire local-1 from backend outbox; remaining: {remaining_outbox:?}"
+    );
+    assert!(
+        !session_row(&controller, "session-idle").has_failed_send,
+        "switched-away queued resend must clear has_failed_send in session list"
+    );
+    assert!(
+        !photo.exists(),
+        "staging file for retired queued resend must be cleaned up"
+    );
+}
+
+#[tokio::test]
+async fn bug31_open_conversation_starts_observation_without_waiting_on_load_session_capabilities() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.last_session_entered = Some(Arc::clone(&entered));
+    backend.last_session_release = Some(Arc::clone(&release));
+    backend.session_capabilities = Some(delivery_capabilities(&["ENQUEUE_AFTER_RUN"]));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+    let session = SessionRef::new("host", "session");
+
+    let open = {
+        let controller = controller.clone();
+        let session = session.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::OpenConversation { session })
+                .await
+        })
+    };
+    entered.notified().await;
+
+    // Wait briefly for start_observation to run while load_session_capabilities is still blocked.
+    for _ in 0..20 {
+        if backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= 1
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        backend
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "OpenConversation must start WatchSession observation without blocking on load_session_capabilities"
+    );
+
+    release.notify_one();
+    open.await.expect("join open").expect("open ok");
+    // Background capability load settles onto the still-open conversation.
+    for _ in 0..20 {
+        if controller
+            .shared
+            .state
+            .lock()
+            .expect("state")
+            .conversation
+            .capabilities()
+            .is_some()
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        controller
+            .shared
+            .state
+            .lock()
+            .expect("state")
+            .conversation
+            .capabilities()
+            .is_some(),
+        "background load_session_capabilities must apply to the open conversation"
+    );
+
+    // Generation fence: switching away to another session before
+    // load_session_capabilities resolves must NOT apply stale capabilities
+    // from the first session onto the newly opened conversation.
+    let other = SessionRef::new("host", "other-session");
+    let open_first = {
+        let controller = controller.clone();
+        let session = session.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::OpenConversation { session })
+                .await
+        })
+    };
+    entered.notified().await;
+    open_first.await.expect("join open_first").expect("ok");
+
+    // Switch to `other`; its own load_session_capabilities parks behind `session`'s.
+    let open_other = {
+        let controller = controller.clone();
+        let other = other.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::OpenConversation { session: other })
+                .await
+        })
+    };
+    entered.notified().await;
+    open_other.await.expect("join open_other").expect("ok");
+    assert_eq!(conversation(&controller).session, Some(other.clone()));
+
+    // Release ONLY the first (stale) session's load_session_capabilities.
+    release.notify_one();
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(conversation(&controller).session, Some(other.clone()));
+    assert!(
+        controller
+            .shared
+            .state
+            .lock()
+            .expect("state")
+            .conversation
+            .capabilities()
+            .is_none(),
+        "stale capabilities from the previous session must not apply to the newly opened session"
+    );
+
+    // Now release `other`'s own capability load and confirm it applies.
+    release.notify_one();
+    for _ in 0..20 {
+        if controller
+            .shared
+            .state
+            .lock()
+            .expect("state")
+            .conversation
+            .capabilities()
+            .is_some()
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        controller
+            .shared
+            .state
+            .lock()
+            .expect("state")
+            .conversation
+            .capabilities()
+            .is_some(),
+        "active session's own load_session_capabilities must apply"
+    );
+
+    // Also verify closing before stale capabilities resolve leaves conversation closed.
+    let open_third = {
+        let controller = controller.clone();
+        let session = session.clone();
+        tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::OpenConversation { session })
+                .await
+        })
+    };
+    entered.notified().await;
+    open_third.await.expect("join open_third").expect("ok");
+
+    controller
+        .dispatch(AppAction::CloseConversation)
+        .await
+        .expect("close before stale capabilities arrive");
+    release.notify_one();
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        conversation(&controller).session.is_none(),
+        "closed conversation must remain closed after stale capabilities resolve"
+    );
+}
+
+#[tokio::test]
+async fn bug32_network_restored_starts_missing_or_finished_host_monitor_without_restarting_live_one(
+) {
+    let backend = Arc::new(BarrierBackend::new());
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+    controller.update_state(|state| {
+        state.shell.apply(paired_host_shell("host-a"));
+    });
+
+    // No host_monitor is running yet -> NetworkRestored must start one for host-a.
+    controller
+        .dispatch(AppAction::NetworkRestored)
+        .await
+        .expect("network restored 1");
+    assert_eq!(
+        backend
+            .start_monitor_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "NetworkRestored must start host_monitor for the active host when none is running"
+    );
+    assert_eq!(
+        backend
+            .monitored_host_ids
+            .lock()
+            .expect("monitored hosts")
+            .as_slice(),
+        &[vec!["host-a".to_owned()]]
+    );
+
+    // While host_monitor is still alive for host-a, NetworkRestored must NOT restart it.
+    controller
+        .dispatch(AppAction::NetworkRestored)
+        .await
+        .expect("network restored 2");
+    assert_eq!(
+        backend
+            .start_monitor_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "NetworkRestored must not abort or recreate an already-running host_monitor for the active host"
+    );
+
+    // Drop the backend monitor channels so the host_monitor task exits cleanly.
+    backend.host_monitor.lock().expect("host monitor").take();
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+
+    // Now the monitor task has finished -> NetworkRestored must restart it.
+    controller
+        .dispatch(AppAction::NetworkRestored)
+        .await
+        .expect("network restored 3");
+    assert_eq!(
+        backend
+            .start_monitor_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "NetworkRestored must restart host_monitor after the previous monitor task finished"
+    );
+}
+
+#[tokio::test]
+async fn bug83_cloud_sign_out_aborts_monitor_observation_and_evicts_at_completion_cache() {
+    let mut backend = BarrierBackend::new();
+    backend.observe_live = true;
+    let account = crate::app_state::scenario::scenario_cloud_account();
+    *backend.cloud_account.lock().expect("cloud account") = Some(account.clone());
+    backend.shell_first = Some(crate::app_state::backend::ShellStatus {
+        paired: true,
+        signed_in: true,
+        service: "whalerein_cloud".to_owned(),
+        default_host: Some("host-cloud".to_owned()),
+        hosts: vec![crate::api::HostInfo {
+            host_id: "host-cloud".to_owned(),
+            display_name: "Cloud Host".to_owned(),
+            online: true,
+            ..Default::default()
+        }],
+        cloud: crate::app_state::snapshot::CloudSnapshot {
+            account: Some(account),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+
+    controller
+        .dispatch(AppAction::CloudAuthComplete {
+            callback_url: "whalerein://auth/callback?code=a&state=b".into(),
+        })
+        .await
+        .expect("sign in");
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("refresh shell");
+    controller
+        .dispatch(AppAction::StartHostMonitor {
+            host_ids: vec!["host-cloud".to_owned()],
+        })
+        .await
+        .expect("start host monitor");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: SessionRef::new("host-cloud", "session-cloud"),
+        })
+        .await
+        .expect("open conversation");
+    // Seed `@` completion cache for the Cloud host.
+    controller
+        .shared
+        .at_completion_cache
+        .lock()
+        .expect("at completion cache")
+        .insert(
+            ("host-cloud".to_owned(), String::new()),
+            CachedAtCompletion {
+                items: vec![bp131_remote_file_item()],
+                fetched_at: std::time::Instant::now(),
+            },
+        );
+
+    assert!(controller
+        .shared
+        .host_monitor
+        .lock()
+        .expect("host monitor")
+        .is_some());
+    assert!(controller
+        .shared
+        .observation
+        .lock()
+        .expect("observation")
+        .is_some());
+
+    controller
+        .dispatch(AppAction::CloudSignOut)
+        .await
+        .expect("cloud sign out");
+
+    assert!(
+        controller
+            .shared
+            .host_monitor
+            .lock()
+            .expect("host monitor")
+            .is_none(),
+        "CloudSignOut must stop and clear the Cloud host monitor task"
+    );
+    assert!(
+        controller
+            .shared
+            .observation
+            .lock()
+            .expect("observation")
+            .is_none(),
+        "CloudSignOut must abort and clear the Cloud conversation observation task"
+    );
+    assert!(
+        !controller
+            .shared
+            .at_completion_cache
+            .lock()
+            .expect("at completion cache")
+            .keys()
+            .any(|(host_id, _)| host_id == "host-cloud"),
+        "CloudSignOut must evict removed Cloud hosts from at_completion_cache"
+    );
+
+    // A late monitor snapshot sent on the old channel must not mutate shell state.
+    let rev_after_sign_out = shell(&controller).revision;
+    if let Some(channels) = backend.host_monitor.lock().expect("host monitor").as_ref() {
+        let _ = channels
+            .connections
+            .try_send(crate::api::ConnectionSnapshot {
+                host_id: "host-cloud".to_owned(),
+                state: crate::api::ConnectionState::Connected,
+                code: None,
+                since_unix_ms: 999,
+            });
+    }
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        shell(&controller).revision,
+        rev_after_sign_out,
+        "a late monitor snapshot for a removed Cloud host must not mutate shell state"
+    );
+}
+
+#[tokio::test]
+async fn bug83_remove_standalone_host_aborts_monitor_observation_and_evicts_at_completion_cache() {
+    let mut backend = BarrierBackend::new();
+    backend.observe_live = true;
+    backend.shell_first = Some(paired_host_shell("host-a"));
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("refresh shell");
+    controller
+        .dispatch(AppAction::StartHostMonitor {
+            host_ids: vec!["host-a".to_owned()],
+        })
+        .await
+        .expect("start host monitor");
+    controller
+        .dispatch(AppAction::OpenConversation {
+            session: SessionRef::new("host-a", "session-a"),
+        })
+        .await
+        .expect("open conversation");
+    controller
+        .shared
+        .at_completion_cache
+        .lock()
+        .expect("at completion cache")
+        .insert(
+            ("host-a".to_owned(), String::new()),
+            CachedAtCompletion {
+                items: vec![bp131_remote_file_item()],
+                fetched_at: std::time::Instant::now(),
+            },
+        );
+
+    controller
+        .dispatch(AppAction::RemoveStandaloneHost {
+            host_id: "host-a".to_owned(),
+        })
+        .await
+        .expect("remove standalone host");
+
+    assert!(
+        controller
+            .shared
+            .host_monitor
+            .lock()
+            .expect("host monitor")
+            .is_none(),
+        "RemoveStandaloneHost must stop and clear the removed host's monitor task"
+    );
+    assert!(
+        controller
+            .shared
+            .observation
+            .lock()
+            .expect("observation")
+            .is_none(),
+        "RemoveStandaloneHost must abort and clear the removed host's observation task"
+    );
+    assert!(
+        !controller
+            .shared
+            .at_completion_cache
+            .lock()
+            .expect("at completion cache")
+            .keys()
+            .any(|(host_id, _)| host_id == "host-a"),
+        "RemoveStandaloneHost must evict the removed host from at_completion_cache"
+    );
+}
+
+#[tokio::test]
+async fn bug86_cold_at_completion_debounces_rapid_keystrokes_while_bare_at_opens_immediately() {
+    let mut backend = BarrierBackend::new();
+    backend.remote_fs_browse = true;
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>
+    ));
+    let session = SessionRef::new("host-local", "session-idle");
+    controller
+        .shared
+        .update(|state| state.conversation.open(&session));
+
+    // 1. Bare `@` must still open and search immediately (0ms debounce).
+    let bare_start = std::time::Instant::now();
+    controller
+        .dispatch(AppAction::UpdateComposerCursor {
+            text: "@".to_owned(),
+            cursor_utf16: 1,
+        })
+        .await
+        .expect("bare @ update");
+    assert!(
+        bare_start.elapsed() < Duration::from_millis(80),
+        "bare `@` must open immediately without waiting for the 120ms debounce"
+    );
+    assert_eq!(
+        backend
+            .search_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "bare `@` should issue 1 immediate workspace search"
+    );
+
+    // 2. With a cold `at_completion_cache`, 5 rapid non-empty `@` keystrokes
+    // within 20ms must debounce to a single `search_workspace_files` RPC.
+    controller
+        .shared
+        .at_completion_cache
+        .lock()
+        .expect("at completion cache")
+        .clear();
+    backend
+        .search_calls
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+
+    let mut handles = Vec::new();
+    for text in ["@z", "@ze", "@zer", "@zero", "@zeros"] {
+        let controller = Arc::clone(&controller);
+        let text = text.to_owned();
+        let cursor_utf16 = text.encode_utf16().count() as u32;
+        handles.push(tokio::spawn(async move {
+            controller
+                .dispatch(AppAction::UpdateComposerCursor { text, cursor_utf16 })
+                .await
+        }));
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+    for handle in handles {
+        handle.await.expect("join").expect("dispatch ok");
+    }
+
+    assert_eq!(
+        backend
+            .search_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "rapid cold-cache `@` keystrokes must debounce to 1 search_workspace_files RPC, not 5"
+    );
+}
+
+#[tokio::test]
+async fn final_rev_host_removal_invalidates_in_flight_open_remote_browser_probe() {
+    let caps_entered = Arc::new(tokio::sync::Notify::new());
+    let caps_release = Arc::new(tokio::sync::Notify::new());
+    let mut backend = BarrierBackend::new();
+    backend.remote_fs_browse = true;
+    backend.caps_entered = Some(Arc::clone(&caps_entered));
+    backend.caps_release = Some(Arc::clone(&caps_release));
+    backend.shell_first = Some(paired_host_shell("host-removed"));
+    let backend = Arc::new(backend);
+    let controller = Arc::new(AppController::new(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>
+    ));
+
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("refresh shell");
+
+    let controller_for_open = Arc::clone(&controller);
+    let open_task = tokio::spawn(async move {
+        controller_for_open
+            .dispatch(AppAction::RemoteBrowser {
+                action: crate::app_state::action::RemoteBrowserAction::Open {
+                    host_id: "host-removed".to_owned(),
+                    mode: crate::app_state::snapshot::AppRemoteBrowserMode::SingleDirectory,
+                    initial_path: Some("/work".to_owned()),
+                    workspace_path: Some("/work".to_owned()),
+                    initial_selected_paths: Vec::new(),
+                },
+            })
+            .await
+    });
+
+    // Wait until the capability probe is in flight.
+    caps_entered.notified().await;
+
+    // Remove the host while OpenRemoteBrowser is awaiting capabilities.
+    controller
+        .dispatch(AppAction::RemoveStandaloneHost {
+            host_id: "host-removed".to_owned(),
+        })
+        .await
+        .expect("remove standalone host");
+
+    // Release the in-flight capability probe and wait for OpenRemoteBrowser to finish.
+    caps_release.notify_one();
+    open_task.await.expect("join").expect("open ok");
+
+    assert!(
+        !controller
+            .shared
+            .state
+            .lock()
+            .expect("app state")
+            .remote_browser
+            .is_open(),
+        "in-flight OpenRemoteBrowser probe must not resurrect remote_browser for a removed host"
+    );
+}
+
+#[tokio::test]
+async fn final_rev_partial_host_removal_keeps_surviving_hosts_monitored() {
+    let mut backend = BarrierBackend::new();
+    backend.shell_first = Some(crate::app_state::backend::ShellStatus {
+        paired: true,
+        service: "standalone".to_owned(),
+        default_host: Some("host-local".to_owned()),
+        hosts: vec![
+            crate::api::HostInfo {
+                host_id: "host-cloud".to_owned(),
+                display_name: "Cloud Host".to_owned(),
+                online: true,
+                ..Default::default()
+            },
+            crate::api::HostInfo {
+                host_id: "host-local".to_owned(),
+                display_name: "Local Host".to_owned(),
+                online: true,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    backend.shell_after = Some(crate::app_state::backend::ShellStatus {
+        paired: true,
+        service: "standalone".to_owned(),
+        default_host: Some("host-local".to_owned()),
+        hosts: vec![crate::api::HostInfo {
+            host_id: "host-local".to_owned(),
+            display_name: "Local Host".to_owned(),
+            online: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let backend = Arc::new(backend);
+    let controller = AppController::new(Arc::clone(&backend) as Arc<dyn CoreBackend>);
+
+    controller
+        .dispatch(AppAction::RefreshShell)
+        .await
+        .expect("refresh shell");
+    controller
+        .dispatch(AppAction::StartHostMonitor {
+            host_ids: vec!["host-cloud".to_owned(), "host-local".to_owned()],
+        })
+        .await
+        .expect("start multi-host monitor");
+
+    // Remove only one of the two monitored hosts.
+    controller
+        .dispatch(AppAction::RemoveStandaloneHost {
+            host_id: "host-cloud".to_owned(),
+        })
+        .await
+        .expect("remove host-cloud");
+
+    assert!(
+        controller.shared.host_monitor_running_for("host-local"),
+        "removing host-cloud must keep host-local monitored"
+    );
+    assert!(
+        !controller.shared.host_monitor_running_for("host-cloud"),
+        "removed host-cloud must be pruned from host_monitor handle"
+    );
+
+    // A live connection update for the surviving host must still be processed.
+    if let Some(channels) = backend.host_monitor.lock().expect("host monitor").as_ref() {
+        channels
+            .connections
+            .try_send(crate::api::ConnectionSnapshot {
+                host_id: "host-local".to_owned(),
+                state: crate::api::ConnectionState::Connected,
+                code: None,
+                since_unix_ms: 12345,
+            })
+            .expect("send surviving host connection");
+    }
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    let after = shell(&controller);
+    let local = after
+        .hosts
+        .iter()
+        .find(|h| h.host_id == "host-local")
+        .expect("surviving host-local");
+    assert_eq!(
+        local.connection_state.as_deref(),
+        Some("connected"),
+        "surviving host-local must still receive live monitor updates after host-cloud removal"
     );
 }

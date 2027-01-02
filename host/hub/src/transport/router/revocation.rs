@@ -26,10 +26,9 @@ impl HostRouter {
             .record(&mut batch, ticket_epoch, notice.r#final, succeeded);
         drop(batch);
         // Only the last in-flight notice of a fully successful batch opens the
-        // gate. A failed apply keeps it closed for an authoritative replay.
-        if self.revocation_gate.leave() {
-            self.set_revocations_pending(false);
-        }
+        // gate atomically under the batch lock. A failed apply keeps it closed
+        // for an authoritative replay.
+        self.revocation_gate.leave();
         result
     }
 
@@ -228,7 +227,6 @@ impl HostRouter {
         // A replacement WebSocket connection must not accept a handshake until
         // Access replays the authoritative revocations for the new connection.
         self.revocation_gate.reset();
-        self.set_revocations_pending(true);
         self.pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

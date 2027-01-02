@@ -39,6 +39,9 @@ struct LiveActivityRecord: Equatable, Sendable {
     var hidesTitleOnLockScreen: Bool
     var isActive: Bool
     var contentState: SessionActivityContentState
+    /// True when the OS activity currently holds an APNs push token (created
+    /// with `pushType: .token`). False for tokenless local-only activities.
+    var hasPushToken: Bool = false
 }
 
 /// Everything the OS layer needs to request one Live Activity. It is a plain
@@ -274,7 +277,8 @@ final class ActivityKitLiveActivityProvider: LiveActivityProviding {
                 routeKey: activity.attributes.routeKey,
                 hidesTitleOnLockScreen: activity.attributes.hidesTitleOnLockScreen,
                 isActive: activity.activityState == .active || activity.activityState == .stale,
-                contentState: activity.content.state
+                contentState: activity.content.state,
+                hasPushToken: activity.pushToken != nil
             )
         }
     }

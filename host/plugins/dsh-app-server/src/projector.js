@@ -1314,6 +1314,7 @@ function processAssistantStream(state, frame, context, out) {
   const converted = liveFromNativeFrame(frame)
   if (converted === null) return
   rememberLiveRevision(state, attempt, revision)
+  if (asString(get(frame, 'type')) === 'start') turnBegin(state.turn)
   turnNoteAttempt(state.turn, attempt)
   out.push(liveNotification(context, attempt, converted.update))
 }
@@ -1356,6 +1357,7 @@ export function projectWatchSnapshot(state, snapshot, context) {
       state.liveRevisions.set(replay.attempt, replay.revision)
       if (state.attempts.size >= MAX_HOISTED_ATTEMPTS) state.attempts.clear()
       state.attempts.add(replay.attempt)
+      turnBegin(state.turn)
       turnNoteAttempt(state.turn, replay.attempt)
       for (const update of replay.updates) {
         out.push(liveNotification(resolved, replay.attempt, update))

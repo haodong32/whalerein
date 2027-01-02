@@ -180,11 +180,20 @@ func TestDeviceSessionStoreFencesQueuedForwardingAndPairing(t *testing.T) {
 			*v[2].(*string), *v[3].(*string), *v[4].(*int) = "host", "device", kind
 			*v[5].(*int64) = enrollment
 		}}
-	}, beginFn: func(context.Context) (pgx.Tx, error) { return tx, transactionErr }}
+	}, beginReadFn: func(context.Context) (pgx.Tx, error) {
+		tx.rolledBack = false
+		return tx, transactionErr
+	}}
 	s := newStore(db)
 	ctx := context.Background()
 	publishes := 0
-	publish := func() error { publishes++; return nil }
+	publish := func() error {
+		if session != nil && !tx.rolledBack {
+			t.Fatal("verification transaction was still open during publish callback")
+		}
+		publishes++
+		return nil
+	}
 	check := func(ctx context.Context, want error, count int) {
 		t.Helper()
 		if err := s.PublishDuringDeviceSession(ctx, "request", publish); !errors.Is(err, want) || publishes != count {

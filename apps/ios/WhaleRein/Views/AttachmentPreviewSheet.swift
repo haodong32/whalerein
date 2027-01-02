@@ -197,8 +197,18 @@ struct AttachmentPreviewSheet: View {
         .padding()
     }
 
+    /// Resolves the syntax-highlighting language hint from the logical filename
+    /// first (since local cached copies often use extensionless content-addressed
+    /// keys), then the file URL's extension, and finally the MIME media type.
+    static func resolvedLanguage(name: String, url: URL, mediaType: String) -> String? {
+        let nameExt = URL(fileURLWithPath: name).pathExtension
+        if !nameExt.isEmpty { return nameExt }
+        let urlExt = url.pathExtension
+        if !urlExt.isEmpty { return urlExt }
+        return mediaType.isEmpty ? nil : mediaType
+    }
+
     private var language: String? {
-        let ext = url.pathExtension
-        return ext.isEmpty ? mediaType : ext
+        Self.resolvedLanguage(name: name, url: url, mediaType: mediaType)
     }
 }

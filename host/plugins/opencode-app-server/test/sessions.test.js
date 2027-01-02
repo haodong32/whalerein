@@ -4,6 +4,7 @@ import { test } from 'node:test'
 import { ERROR } from '@whalerein/app-server-kit'
 
 import { createSessions } from '../src/sessions.js'
+import { createTransportClient } from './fake-opencode.js'
 import {
   addSession, assistantRow, createHarness, userRow,
 } from './harness.js'
@@ -737,5 +738,44 @@ test('session.send forwards staged_file as inline data URI and remote_ref as fil
       { code: ERROR.INVALID_PARAMS },
     )
   }
+  await server.close()
+})
+
+test('session.watch fails closed without leaking when the client disconnects while sessionContext is pending', async () => {
+  const { fake, server } = await createHarness()
+  addSession(fake, 'ses_1', [])
+
+  let enteredContext
+  let releaseContext
+  const contextEntered = new Promise(resolve => { enteredContext = resolve })
+  const contextGate = new Promise(resolve => { releaseContext = resolve })
+  const origContext = fake.ctx.session.context
+  fake.ctx.session.context = async params => {
+    enteredContext()
+    await contextGate
+    return origContext.call(fake.ctx.session, params)
+  }
+
+  const abort = new AbortController()
+  const transport = {
+    ...createTransportClient(),
+    signal: abort.signal,
+    cleanups: new Set(),
+  }
+
+  const watching = server.methods['session.watch']({ session_id: 'ses_1' }, transport)
+  await contextEntered
+  // Simulate transport disconnect while sessionContext is still pending.
+  abort.abort()
+  for (const cleanup of [...transport.cleanups]) cleanup()
+  transport.cleanups.clear()
+  releaseContext()
+
+  await assert.rejects(watching, { code: ERROR.UNAVAILABLE })
+  assert.equal(transport.cleanups.size, 0, 'no watch cleanup leaked onto disconnected client')
+  assert.equal(transport.notifications.length, 0, 'disconnected client receives no opening frames')
+  // Subsequent session events must not reach the disconnected client either.
+  await server.handleEvent({ type: 'session.execution.started', data: { sessionID: 'ses_1' } })
+  assert.equal(transport.notifications.length, 0, 'disconnected watch is not retained in bySession')
   await server.close()
 })

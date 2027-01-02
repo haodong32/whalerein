@@ -749,6 +749,19 @@ impl HostConnection {
         cancellation: &Cancellation,
         policy: QueryPolicy,
     ) -> CoreResult<HostResult> {
+        self.query_with_generation(request, cancellation, policy)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    /// Publish one query-lane request and return both its correlated reply and
+    /// the WebSocket connection generation (`> 0`) that carried it.
+    pub(crate) async fn query_with_generation(
+        &self,
+        request: &HostRequest,
+        cancellation: &Cancellation,
+        policy: QueryPolicy,
+    ) -> CoreResult<(HostResult, u64)> {
         if request.host_id != self.host_id || request.device_id != self.device_id {
             return Err(CoreError::InvalidInput(
                 "query identity does not match this host connection".into(),
@@ -773,11 +786,12 @@ impl HostConnection {
             == Ok(whalerein_proto::RequestKind::Query);
         if ordinary_query {
             if let Some(slot) = self.current_direct_path() {
+                let generation = self.generation();
                 match self
                     .query_via_direct(&slot, request, cancellation, policy)
                     .await
                 {
-                    DirectAttempt::Answered(result) => return *result,
+                    DirectAttempt::Answered(result) => return result.map(|r| (r, generation)),
                     DirectAttempt::Fallback => {}
                 }
             }
@@ -812,7 +826,7 @@ impl HostConnection {
         request: &HostRequest,
         cancellation: &Cancellation,
         policy: QueryPolicy,
-    ) -> CoreResult<HostResult> {
+    ) -> CoreResult<(HostResult, u64)> {
         let Some(remaining) = remaining_until(request.expires_at_unix_ms) else {
             return Err(CoreError::Timeout);
         };
@@ -877,7 +891,8 @@ impl HostConnection {
             Ok(_) if remaining_until(request.expires_at_unix_ms).is_none() => {
                 Err(CoreError::Timeout)
             }
-            other => other,
+            Ok(reply) => Ok((reply, generation)),
+            Err(error) => Err(error),
         }
     }
 
@@ -1427,6 +1442,11 @@ impl HostConnection {
     /// budget or failed on an already-acquired lane. Generation and state are
     /// checked under the same gate that advances generations, so a late fault
     /// report can never retire a newer session.
+    #[cfg(test)]
+    pub(crate) fn recycle_for_test(&self, generation: u64) {
+        self.recycle_for(generation, "test_recycle");
+    }
+
     fn recycle_for(&self, generation: u64, reason: &'static str) {
         let _gate = self.recycle_gate.lock().expect("recycle gate");
         if self.generation() != generation

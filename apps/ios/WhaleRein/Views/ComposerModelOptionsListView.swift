@@ -18,7 +18,8 @@ struct ComposerModelOptionsListView: View {
 
     @ViewBuilder
     var body: some View {
-        if isModelLoading && picker == nil {
+        let hasPickerContent = picker.map { !$0.groups.isEmpty || !$0.failures.isEmpty } ?? false
+        if isModelLoading && !hasPickerContent {
             Section {
                 HStack(spacing: 8) {
                     ProgressView()

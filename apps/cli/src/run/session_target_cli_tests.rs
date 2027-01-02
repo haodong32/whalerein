@@ -455,3 +455,101 @@ async fn session_list_cwd_filters_before_the_display_limit() {
         "session-cwd-new"
     );
 }
+
+#[tokio::test]
+async fn bug49_app_select_model_session_resolves_selectors_and_cancels_pre_dispatch() {
+    let f = Fixture::paired().await;
+    seed(&f, vec![session_row("session-alpha", "Alpha plan")]);
+    {
+        let mut host = f.access.host.lock().unwrap();
+        host.model_selection_available = true;
+    }
+
+    // `@latest` must resolve to `session-alpha` via one recent page read before
+    // `LoadSessionModelCatalog` runs, instead of forwarding the literal `@latest`.
+    reset_list_calls(&f);
+    let selected = f
+        .run(&[
+            "app",
+            "select-model",
+            "provider",
+            "model",
+            "--session",
+            "@latest",
+        ])
+        .await;
+    assert_eq!(
+        list_calls(&f),
+        1,
+        "`app select-model --session @latest` must resolve `@latest` via one recent page read: {selected:?}"
+    );
+    assert_ne!(
+        selected.to_json()["error"]["code"],
+        "not_found",
+        "`@latest` must resolve to `session-alpha`: {selected:?}"
+    );
+
+    // Unique prefix must also expand via one recent page read.
+    reset_list_calls(&f);
+    let from_prefix = f
+        .run(&[
+            "app",
+            "select-model",
+            "provider",
+            "model",
+            "--session",
+            "SESSION-ALP",
+        ])
+        .await;
+    assert_eq!(
+        list_calls(&f),
+        1,
+        "`app select-model --session <prefix>` must expand against one recent page: {from_prefix:?}"
+    );
+    assert_ne!(
+        from_prefix.to_json()["error"]["code"],
+        "not_found",
+        "prefix must resolve to `session-alpha`: {from_prefix:?}"
+    );
+
+    // `-` must read `WHALEREIN_SESSION` (missing env is a local invalid_argument, exit 2).
+    let environment = EnvironmentRestore::new();
+    let missing_env = f
+        .run(&["app", "select-model", "provider", "model", "--session", "-"])
+        .await;
+    assert_eq!(missing_env.exit, 2, "{missing_env:?}");
+    assert_eq!(
+        missing_env.to_json()["error"]["code"],
+        "invalid_argument",
+        "{missing_env:?}"
+    );
+    drop(environment);
+
+    // Pre-dispatch Ctrl-C during session resolution must report exit 2
+    // (`cancelled`), not exit 7 (`unknown`), because nothing was submitted.
+    let commands_before = f.access.host.lock().unwrap().commands_seen;
+    let interrupted = f
+        .run_with_interrupt(
+            &[
+                "app",
+                "select-model",
+                "provider",
+                "model",
+                "--session",
+                "@latest",
+            ],
+            std::future::ready(()),
+        )
+        .await;
+    assert_eq!(interrupted.exit, 2, "{interrupted:?}");
+    assert_eq!(
+        interrupted.to_json()["error"]["code"],
+        "cancelled",
+        "{interrupted:?}"
+    );
+    assert_eq!(
+        f.access.host.lock().unwrap().commands_seen,
+        commands_before,
+        "pre-dispatch cancellation must not submit any Host command"
+    );
+}

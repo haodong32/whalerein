@@ -276,6 +276,16 @@ impl Cache {
         Ok(changed > 0)
     }
 
+    /// Whether any index row still references `cache_key` (in any Host or session).
+    pub fn attachment_cache_has_key(&self, cache_key: &str) -> Result<bool, CacheError> {
+        let count: i64 = self.conn.lock().expect("cache mutex").query_row(
+            "SELECT COUNT(*) FROM attachment_cache WHERE cache_key=?1",
+            params![cache_key],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
     /// Drop one index row. Returns false when no row matched.
     ///
     /// Dropping a row is the caller's signal to delete the local file; this

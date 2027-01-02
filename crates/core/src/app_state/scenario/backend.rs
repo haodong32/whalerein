@@ -1036,6 +1036,14 @@ impl CoreBackend for ScenarioBackend {
         })
     }
 
+    fn cached_session_capabilities(
+        &self,
+        key: &SessionKey,
+    ) -> BoxFuture<'_, CoreResult<Option<SessionCapabilities>>> {
+        let value = self.scenario.capabilities.get(&key.session_id).cloned();
+        Box::pin(async move { Ok(value) })
+    }
+
     fn load_session_capabilities(
         &self,
         key: &SessionKey,

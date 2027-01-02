@@ -424,6 +424,76 @@ fn a_final_replay_cannot_open_the_gate_while_an_earlier_notice_applies() {
 }
 
 #[tokio::test]
+async fn stale_final_revocation_leave_cannot_clear_newer_connection_fence() {
+    let (_hub, router, _device) = fixture().await;
+    let router = Arc::new(router);
+    // Connection epoch 1 begins with revocations fenced.
+    router.note_transport_connected();
+    assert!(router.revocations_pending());
+
+    let ticket = router.revocation_gate.enter();
+    {
+        let mut batch = router.revocation_gate.lock();
+        router
+            .revocation_gate
+            .record(&mut batch, ticket, true, true);
+    }
+
+    // Interleaving 1: Task A calls leave() while the batch lock is held by a
+    // concurrent reconnect (epoch 2). Once epoch 2 resets the gate under the
+    // lock, Task A's leave() must see epoch 2 and leave revocations_pending
+    // armed.
+    let epoch2_started = Arc::new(std::sync::Barrier::new(2));
+    let router_a = Arc::clone(&router);
+    let epoch2_started_a = Arc::clone(&epoch2_started);
+    let batch_guard = router.revocation_gate.lock();
+    let task_a = std::thread::spawn(move || {
+        epoch2_started_a.wait();
+        router_a.revocation_gate.leave()
+    });
+    epoch2_started.wait();
+    // Drop the test guard right after Task A enters leave() and let epoch 2
+    // race with Task A; regardless of whether Task A or note_transport_connected
+    // acquires the batch lock first, calling note_transport_connected() must
+    // leave revocations_pending == true once both finish.
+    drop(batch_guard);
+    router.note_transport_connected();
+    let _opened = task_a.join().expect("task A joined");
+    assert!(
+        router.revocations_pending(),
+        "a stale epoch-1 final revocation must never clear epoch-2's revocations_pending fence"
+    );
+
+    // Interleaving 2: Repeated concurrent races between final revocation
+    // leave() and note_transport_connected() / fence_connection() must never
+    // leave the newer epoch unfenced.
+    for _ in 0..64 {
+        router.note_transport_connected();
+        let ticket = router.revocation_gate.enter();
+        {
+            let mut batch = router.revocation_gate.lock();
+            router
+                .revocation_gate
+                .record(&mut batch, ticket, true, true);
+        }
+        let go = Arc::new(std::sync::Barrier::new(2));
+        let router_a = Arc::clone(&router);
+        let go_a = Arc::clone(&go);
+        let task_a = std::thread::spawn(move || {
+            go_a.wait();
+            router_a.revocation_gate.leave()
+        });
+        go.wait();
+        router.note_transport_connected();
+        let _ = task_a.join().expect("task A joined");
+        assert!(
+            router.revocations_pending(),
+            "concurrent leave() + note_transport_connected() must keep epoch fenced"
+        );
+    }
+}
+
+#[tokio::test]
 async fn expired_session_authorities_are_reaped() {
     let (_hub, router, device) = fixture().await;
     let now = crate::util::now_unix_ms();

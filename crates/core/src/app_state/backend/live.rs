@@ -499,6 +499,19 @@ impl CoreBackend for LiveCoreBackend {
         Box::pin(async move { self.core.mark_session_seen(&key, seen_at_unix_ms) })
     }
 
+    fn cached_session_capabilities(
+        &self,
+        key: &SessionKey,
+    ) -> BoxFuture<'_, CoreResult<Option<SessionCapabilities>>> {
+        let key = key.clone();
+        Box::pin(async move {
+            Ok(self
+                .core
+                .cached_session(&key)?
+                .and_then(|summary| summary.source_capabilities))
+        })
+    }
+
     fn load_session_capabilities(
         &self,
         key: &SessionKey,

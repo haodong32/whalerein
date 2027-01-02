@@ -33,38 +33,6 @@ final class SessionLiveActivityCoordinator {
     /// no longer be trusted, so the UI asks the user to reopen the app.
     static let localStaleWindow: TimeInterval = 300
 
-    /// Push update capability for a tracked Live Activity activation.
-    ///
-    /// Transitions are one-way within an activation:
-    /// - `.localOnly`: started while remote push was not eligible; eligible for
-    ///   a one-time foreground upgrade to a `.token` activity once Cloud push
-    ///   registration is ready.
-    /// - `.remoteRequested`: started with `pushType: .token`, but the provider
-    ///   fell back to a tokenless local activity; stays local for the rest of
-    ///   this activation instead of restart-looping on every projection.
-    /// - `.remoteActive`: started with `pushType: .token` and accepted by the
-    ///   OS, so APNs updates keep the card fresh under the remote stale window.
-    private enum ActivityPushMode: Equatable {
-        case localOnly
-        case remoteRequested
-        case remoteActive
-
-        var usesRemoteStaleWindow: Bool {
-            self == .remoteActive
-        }
-
-        var canUpgradeToRemote: Bool {
-            self == .localOnly
-        }
-
-        var logValue: String {
-            switch self {
-            case .remoteActive: return "active"
-            case .localOnly, .remoteRequested: return "local"
-            }
-        }
-    }
-
     private struct Tracked {
         var activityId: String
         var hostId: String
@@ -74,7 +42,7 @@ final class SessionLiveActivityCoordinator {
         var activationKey: String
         var hidesTitle: Bool
         var contentState: SessionActivityContentState
-        var pushMode: ActivityPushMode
+        var pushMode: LiveActivityPushMode
     }
 
     /// One activation the user swiped away in the system UI. Kept per route so
@@ -87,6 +55,7 @@ final class SessionLiveActivityCoordinator {
     private let provider: any LiveActivityProviding
     private let preferences: NotificationPreferencesStore
     private let metadataStore: NotificationMetadataStore
+    private let pushModeStore: LiveActivityPushModeStore
     private let log: AppLog
     private let clock: () -> Date
     /// Called when the OS hands over an activity push token.
@@ -119,12 +88,14 @@ final class SessionLiveActivityCoordinator {
         metadataStore: NotificationMetadataStore,
         log: AppLog,
         clock: @escaping () -> Date,
+        pushModeStore: LiveActivityPushModeStore? = nil,
         onPushToken: ((LiveActivityPushToken) -> Void)? = nil,
         onPushToStartToken: ((String) -> Void)? = nil
     ) {
         self.provider = provider
         self.preferences = preferences
         self.metadataStore = metadataStore
+        self.pushModeStore = pushModeStore ?? LiveActivityPushModeStore()
         self.log = log
         self.clock = clock
         self.onPushToken = onPushToken
@@ -241,8 +212,10 @@ final class SessionLiveActivityCoordinator {
         defer { releaseApply() }
         guard let tracked else { return }
         let activeIds = await provider.activeActivityIds()
+        pushModeStore.prune(keeping: Set(activeIds))
         guard !activeIds.contains(tracked.activityId) else { return }
         provider.cancelPushTokenObservation(activityId: tracked.activityId)
+        pushModeStore.remove(activityId: tracked.activityId)
         rememberDismissed(routeKey: tracked.routeKey, activationKey: tracked.activationKey)
         self.tracked = nil
         notifyUnbound(tracked)
@@ -271,6 +244,7 @@ final class SessionLiveActivityCoordinator {
             provider.cancelPushTokenObservation(activityId: previous.activityId)
         }
         await provider.endAll(immediate: true, staleDate: staleDate(previous))
+        pushModeStore.removeAll()
         if let previous {
             notifyUnbound(previous)
         }
@@ -294,6 +268,7 @@ final class SessionLiveActivityCoordinator {
             provider.cancelPushTokenObservation(activityId: previous.activityId)
         }
         await provider.endAll(immediate: true, staleDate: staleDate(previous))
+        pushModeStore.removeAll()
         if notifyUnbound, let previous {
             self.notifyUnbound(previous)
         }
@@ -345,8 +320,10 @@ final class SessionLiveActivityCoordinator {
 
         if let tracked {
             let systemActivities = await provider.currentActivities()
+            pushModeStore.prune(keeping: Set(systemActivities.filter(\.isActive).map(\.id)))
             if !systemActivities.contains(where: { $0.id == tracked.activityId && $0.isActive }) {
                 provider.cancelPushTokenObservation(activityId: tracked.activityId)
+                pushModeStore.remove(activityId: tracked.activityId)
                 rememberDismissed(routeKey: tracked.routeKey, activationKey: tracked.activationKey)
                 self.tracked = nil
                 notifyUnbound(tracked)
@@ -412,6 +389,7 @@ final class SessionLiveActivityCoordinator {
         // an activity surviving relaunch or started via remote push-to-start is
         // adopted (or cleanly ended on terminal phase) instead of duplicated.
         let systemActivities = await provider.currentActivities()
+        pushModeStore.prune(keeping: Set(systemActivities.filter(\.isActive).map(\.id)))
         let activeMatching = systemActivities.filter {
             $0.isActive && $0.routeKey == projection.routeKey
         }
@@ -421,6 +399,7 @@ final class SessionLiveActivityCoordinator {
             if let existing = activeMatching.last(where: { $0.hidesTitleOnLockScreen == latest.hidesTitle }) {
                 let dismissAt = clock().addingTimeInterval(Self.terminalDismissalWindow)
                 provider.cancelPushTokenObservation(activityId: existing.id)
+                pushModeStore.remove(activityId: existing.id)
                 await provider.end(
                     activityId: existing.id,
                     state: state,
@@ -454,7 +433,15 @@ final class SessionLiveActivityCoordinator {
             $0.hidesTitleOnLockScreen == latest.hidesTitle
         }) {
             await endOtherSystemActivities(excluding: adopted.id)
-            let pushMode: ActivityPushMode = latest.remotePushEligible ? .remoteActive : .localOnly
+            let persistedMode = pushModeStore.mode(for: adopted.id)
+            let pushMode: LiveActivityPushMode = if adopted.hasPushToken || persistedMode == .remoteActive {
+                .remoteActive
+            } else if persistedMode == .remoteRequested {
+                .remoteRequested
+            } else {
+                .localOnly
+            }
+            pushModeStore.set(pushMode, for: adopted.id)
             tracked = Tracked(
                 activityId: adopted.id,
                 hostId: projection.session.hostId,
@@ -468,6 +455,11 @@ final class SessionLiveActivityCoordinator {
             )
             endedActivationKey = nil
             clearDismissed(routeKey: projection.routeKey)
+            if pushMode.canUpgradeToRemote, latest.remotePushEligible, isForeground {
+                await endTracked(immediate: true, state: state, outcome: "remote_upgrade")
+                await startActivity(projection: projection, state: state, activation: activation)
+                return
+            }
             observePushToken(activityId: adopted.id)
             if adopted.contentState != state {
                 await provider.update(
@@ -510,6 +502,7 @@ final class SessionLiveActivityCoordinator {
             let privacyMismatch = hidesTitleOnLockScreen.map { $0 != activity.hidesTitleOnLockScreen } ?? false
             if onlyNonTerminal, !activity.isActive, !privacyMismatch { continue }
             provider.cancelPushTokenObservation(activityId: activity.id)
+            pushModeStore.remove(activityId: activity.id)
             await provider.end(
                 activityId: activity.id,
                 state: nil,
@@ -555,13 +548,14 @@ final class SessionLiveActivityCoordinator {
                 )
                 return
             }
-            let pushMode: ActivityPushMode = if remoteUpdatesActive {
+            let pushMode: LiveActivityPushMode = if remoteUpdatesActive {
                 .remoteActive
             } else if remotePushEligible {
                 .remoteRequested
             } else {
                 .localOnly
             }
+            pushModeStore.set(pushMode, for: activityId)
             tracked = Tracked(
                 activityId: activityId,
                 hostId: projection.session.hostId,
@@ -618,6 +612,7 @@ final class SessionLiveActivityCoordinator {
             ? .immediate
             : .after(clock().addingTimeInterval(Self.terminalDismissalWindow))
         provider.cancelPushTokenObservation(activityId: tracked.activityId)
+        pushModeStore.remove(activityId: tracked.activityId)
         await provider.end(
             activityId: tracked.activityId,
             state: state,
@@ -641,6 +636,8 @@ final class SessionLiveActivityCoordinator {
 
     private func pushTokenDidArrive(activityId: String, tokenHex: String) {
         guard !tokenHex.isEmpty, let tracked, tracked.activityId == activityId else { return }
+        self.tracked?.pushMode = .remoteActive
+        pushModeStore.set(.remoteActive, for: activityId)
         onPushToken?(
             LiveActivityPushToken(
                 hostId: tracked.hostId,

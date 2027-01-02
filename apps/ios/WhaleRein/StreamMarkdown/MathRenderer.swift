@@ -14,30 +14,65 @@ import SwiftMath
 #endif
 
 protocol MathRenderer {
-    /// Block formula image. Returning nil means "render the LaTeX source text".
-    func image(for latex: String, fontSize: CGFloat) -> AnyView?
+    /// Block formula image rendered for an explicit SwiftUI color scheme.
+    /// Returning nil means "render the LaTeX source text".
+    func image(for latex: String, fontSize: CGFloat, colorScheme: ColorScheme) -> AnyView?
     /// Inline formula image, composited into a `Text` with a baseline offset.
     /// Renderers that only support block formulas inherit the nil default.
-    func inlineImage(for latex: String, fontSize: CGFloat) -> UIImage?
-    /// Inline formula image paired with its exact baseline descent in points.
-    func inlineFormula(for latex: String, fontSize: CGFloat) -> (image: UIImage, descent: CGFloat)?
+    func inlineImage(for latex: String, fontSize: CGFloat, colorScheme: ColorScheme) -> UIImage?
+    /// Inline formula image paired with its exact baseline descent for an explicit color scheme.
+    func inlineFormula(
+        for latex: String,
+        fontSize: CGFloat,
+        colorScheme: ColorScheme
+    ) -> (image: UIImage, descent: CGFloat)?
     /// VoiceOver text for a formula. The raw LaTeX is the required default.
     func accessibilityLabel(for latex: String) -> String
 }
 
 extension MathRenderer {
-    func inlineImage(for latex: String, fontSize: CGFloat) -> UIImage? { nil }
+    func inlineImage(for latex: String, fontSize: CGFloat, colorScheme _: ColorScheme) -> UIImage? {
+        nil
+    }
 
-    func inlineFormula(for latex: String, fontSize: CGFloat) -> (image: UIImage, descent: CGFloat)? {
-        guard let image = inlineImage(for: latex, fontSize: fontSize) else { return nil }
+    func inlineFormula(
+        for latex: String,
+        fontSize: CGFloat,
+        colorScheme: ColorScheme
+    ) -> (image: UIImage, descent: CGFloat)? {
+        guard let image = inlineImage(for: latex, fontSize: fontSize, colorScheme: colorScheme) else {
+            return nil
+        }
         return (image, image.size.height * 0.22)
+    }
+
+    func image(for latex: String, fontSize: CGFloat, colorScheme: ColorScheme) -> AnyView? {
+        guard let image = inlineImage(for: latex, fontSize: fontSize, colorScheme: colorScheme) else {
+            return nil
+        }
+        return AnyView(Image(uiImage: image))
     }
 
     func accessibilityLabel(for latex: String) -> String { latex }
 
     func image(for latex: String, fontSize: CGFloat) -> AnyView? {
-        guard let image = inlineImage(for: latex, fontSize: fontSize) else { return nil }
-        return AnyView(Image(uiImage: image))
+        image(for: latex, fontSize: fontSize, colorScheme: Self.defaultColorScheme)
+    }
+
+    func inlineImage(for latex: String, fontSize: CGFloat) -> UIImage? {
+        inlineImage(for: latex, fontSize: fontSize, colorScheme: Self.defaultColorScheme)
+    }
+
+    func inlineFormula(for latex: String, fontSize: CGFloat) -> (image: UIImage, descent: CGFloat)? {
+        inlineFormula(for: latex, fontSize: fontSize, colorScheme: Self.defaultColorScheme)
+    }
+
+    private static var defaultColorScheme: ColorScheme {
+        #if canImport(UIKit)
+        UITraitCollection.current.userInterfaceStyle == .dark ? .dark : .light
+        #else
+        .light
+        #endif
     }
 }
 
@@ -87,8 +122,13 @@ final class SwiftMathRenderer: MathRenderer {
 
     func accessibilityLabel(for latex: String) -> String { latex }
 
-    func image(for latex: String, fontSize: CGFloat) -> AnyView? {
-        guard let entry = renderedFormula(for: latex, fontSize: fontSize, mode: .block) else {
+    func image(for latex: String, fontSize: CGFloat, colorScheme: ColorScheme) -> AnyView? {
+        guard let entry = renderedFormula(
+            for: latex,
+            fontSize: fontSize,
+            mode: .block,
+            colorScheme: colorScheme
+        ) else {
             return nil
         }
         return AnyView(
@@ -97,15 +137,34 @@ final class SwiftMathRenderer: MathRenderer {
         )
     }
 
-    func inlineImage(for latex: String, fontSize: CGFloat) -> UIImage? {
-        renderedFormula(for: latex, fontSize: fontSize, mode: .inline)?.image
+    func inlineImage(for latex: String, fontSize: CGFloat, colorScheme: ColorScheme) -> UIImage? {
+        renderedFormula(for: latex, fontSize: fontSize, mode: .inline, colorScheme: colorScheme)?.image
     }
 
-    func inlineFormula(for latex: String, fontSize: CGFloat) -> (image: UIImage, descent: CGFloat)? {
-        guard let entry = renderedFormula(for: latex, fontSize: fontSize, mode: .inline) else {
+    func inlineFormula(
+        for latex: String,
+        fontSize: CGFloat,
+        colorScheme: ColorScheme
+    ) -> (image: UIImage, descent: CGFloat)? {
+        guard let entry = renderedFormula(
+            for: latex,
+            fontSize: fontSize,
+            mode: .inline,
+            colorScheme: colorScheme
+        ) else {
             return nil
         }
         return (entry.image, entry.descent)
+    }
+
+    /// Drops every cached formula bitmap. Called on identity reset, sign-out,
+    /// revocation and instance switch so previous-identity LaTeX cannot survive
+    /// in memory across accounts or instances.
+    func purgeAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        cache.removeAll()
+        order.removeAll()
     }
 
     /// Test/diagnostic hooks: how many entries are live and how often the
@@ -122,18 +181,24 @@ final class SwiftMathRenderer: MathRenderer {
         return renders
     }
 
-    private func renderedFormula(for latex: String, fontSize: CGFloat, mode: Mode) -> CachedFormula? {
+    private func renderedFormula(
+        for latex: String,
+        fontSize: CGFloat,
+        mode: Mode,
+        colorScheme: ColorScheme
+    ) -> CachedFormula? {
         let source = latex.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !source.isEmpty, fontSize > 0 else { return nil }
-        let key = cacheKey(source, fontSize: fontSize, mode: mode)
+        let key = cacheKey(source, fontSize: fontSize, mode: mode, colorScheme: colorScheme)
         if let cached = cachedEntry(for: key) {
             return cached
         }
         #if canImport(SwiftMath)
+        let textColor = resolvedLabelColor(for: colorScheme)
         var renderer = MathImage(
             latex: source,
             fontSize: fontSize,
-            textColor: .label,
+            textColor: textColor,
             labelMode: mode == .block ? .display : .text,
             textAlignment: mode == .block ? .center : .left
         )
@@ -179,14 +244,37 @@ final class SwiftMathRenderer: MathRenderer {
         renders += 1
     }
 
-    private func cacheKey(_ latex: String, fontSize: CGFloat, mode: Mode) -> NSString {
-        // The image rasterises the current label colour, so light and dark
-        // appearances must not share an entry.
+    private func cacheKey(
+        _ latex: String,
+        fontSize: CGFloat,
+        mode: Mode,
+        colorScheme: ColorScheme
+    ) -> NSString {
+        // The image rasterises the resolved label colour for the active
+        // SwiftUI color scheme, so light and dark appearances must not share
+        // an entry even when `UITraitCollection.current` has not changed.
+        let appearance: Int
         #if canImport(UIKit)
-        let appearance = UITraitCollection.current.userInterfaceStyle.rawValue
+        appearance = userInterfaceStyle(for: colorScheme).rawValue
         #else
-        let appearance = 0
+        appearance = colorScheme == .dark ? 2 : 1
         #endif
         return "\(mode.rawValue)|\(fontSize)|\(appearance)|\(latex)" as NSString
     }
+
+    #if canImport(UIKit)
+    private func userInterfaceStyle(for colorScheme: ColorScheme) -> UIUserInterfaceStyle {
+        switch colorScheme {
+        case .dark: return .dark
+        case .light: return .light
+        @unknown default: return .light
+        }
+    }
+
+    private func resolvedLabelColor(for colorScheme: ColorScheme) -> UIColor {
+        UIColor.label.resolvedColor(
+            with: UITraitCollection(userInterfaceStyle: userInterfaceStyle(for: colorScheme))
+        )
+    }
+    #endif
 }

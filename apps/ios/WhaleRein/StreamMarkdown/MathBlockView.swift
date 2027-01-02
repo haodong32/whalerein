@@ -17,7 +17,11 @@ struct StreamMarkdownMathBlockView: View {
     var body: some View {
         Group {
             if isClosed, !latex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               let rendered = configuration.mathRenderer?.image(for: latex, fontSize: mathFontSize) {
+               let rendered = configuration.mathRenderer?.image(
+                   for: latex,
+                   fontSize: mathFontSize,
+                   colorScheme: context.colorScheme
+               ) {
                 ViewThatFits(in: .horizontal) {
                     rendered
                         .padding(.vertical, 6)

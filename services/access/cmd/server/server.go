@@ -286,7 +286,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		if reporterErr != nil {
 			return fmt.Errorf("usage reporter: %w", reporterErr)
 		}
-		usageMeter, err = meter.New(meter.Config{}, db, usageReporter, metrics, logger)
+		usageMeter, err = meter.New(meter.Config{Epoch: wsServer.Epoch()}, db, usageReporter, metrics, logger)
 		if err != nil {
 			return fmt.Errorf("usage meter: %w", err)
 		}

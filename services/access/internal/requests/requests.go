@@ -16,6 +16,7 @@ import (
 	"math"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -98,6 +99,14 @@ type proofSessionReader interface {
 	DeviceSessionHasProof(context.Context, string) (bool, error)
 }
 
+type hostPresenceReader interface {
+	HostPresence(hostID string) (online, known bool)
+}
+
+type singleRequestClaimer interface {
+	ClaimRequest(ctx context.Context, requestID string, now time.Time, lease time.Duration) (store.Request, bool, error)
+}
+
 type Presence interface {
 	IsHostOnline(ctx context.Context, hostID string) bool
 	Available() bool
@@ -173,6 +182,8 @@ type Service struct {
 	logger      *slog.Logger
 	now         func() time.Time
 	observation *observation.Sink
+	forwardWake chan struct{}
+	runActive   atomic.Int32
 }
 
 const (
@@ -249,7 +260,28 @@ func New(deps Dependencies) (*Service, error) {
 		logger:      deps.Logger,
 		now:         deps.Now,
 		observation: deps.Observation,
+		forwardWake: make(chan struct{}, 1),
 	}, nil
+}
+
+func (s *Service) hostPresence(ctx context.Context, hostID string) (online, known bool) {
+	if !s.presence.Available() {
+		return false, false
+	}
+	if reader, ok := s.presence.(hostPresenceReader); ok {
+		return reader.HostPresence(hostID)
+	}
+	return s.presence.IsHostOnline(ctx, hostID), true
+}
+
+func (s *Service) wakeForwarder() {
+	if s.forwardWake == nil {
+		return
+	}
+	select {
+	case s.forwardWake <- struct{}{}:
+	default:
+	}
 }
 
 // Submit authenticates the request envelope, deduplicates commands, writes one
@@ -311,16 +343,17 @@ func (s *Service) Submit(ctx context.Context, input SubmitInput) (result store.R
 		s.metrics.ObserveHostRequest(s.now().Sub(startedAt), true)
 		return store.Request{}, false, sizeErr
 	}
+	online, known := s.hostPresence(ctx, input.HostID)
 	switch {
-	case !s.presence.Available():
-		// The presence source cannot report state (for example a custom or test
-		// transport). Queue the request as non-terminal; the forward loop will
-		// publish it once presence is available, or close it as host_offline if
-		// the Host is then genuinely offline.
+	case !known:
+		// Presence is unavailable or within startup/reconnect grace. Queue the
+		// request as non-terminal; the forward loop will publish it once the
+		// Host connects, or close it as host_offline if the Host is still
+		// offline after the grace window.
 		req.Status = whalereinv1.OnlineStatus_received
 		req.ForwardState = store.ForwardPending
 		req.ForwardAfter = s.now()
-	case !s.presence.IsHostOnline(ctx, input.HostID):
+	case !online:
 		req.Status = whalereinv1.OnlineStatus_host_offline
 		req.ForwardState = store.ForwardNone
 	default:
@@ -357,11 +390,21 @@ func (s *Service) Submit(ctx context.Context, input SubmitInput) (result store.R
 		return outcome.Request, false, nil
 	}
 
-	if outcome.Request.Status == whalereinv1.OnlineStatus_received {
-		forwardErr := s.ForwardDue(ctx)
-		if forwardErr != nil {
-			s.metrics.ObserveHostRequest(s.now().Sub(startedAt), true)
-			s.logger.Warn("forward due requests failed", "error", forwardErr.Error())
+	if outcome.Request.Status == whalereinv1.OnlineStatus_received && known {
+		if s.runActive.Load() > 0 {
+			// Production path: wake the background forward loop without
+			// blocking the Device's WebSocket readLoop on transport I/O or
+			// cross-tenant batch draining.
+			s.wakeForwarder()
+		} else {
+			// Single-shot path (e.g. unit tests without Service.Run): forward
+			// only this newly admitted request when supported by the store so
+			// unrelated Hosts' backlogs are never drained on Submit.
+			forwardErr := s.forwardSubmitted(ctx, outcome.Request.RequestID)
+			if forwardErr != nil {
+				s.metrics.ObserveHostRequest(s.now().Sub(startedAt), true)
+				s.logger.Warn("forward due requests failed", "error", forwardErr.Error())
+			}
 		}
 	}
 	s.metrics.ObserveHostRequest(s.now().Sub(startedAt), false)

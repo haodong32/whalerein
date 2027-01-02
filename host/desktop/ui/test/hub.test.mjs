@@ -4094,3 +4094,118 @@ test('BP-114 pairing auto-close recovers automatically after a transient close f
   await expect(page.getByText('This window is closed')).toBeVisible();
   assert.equal((await calls(page, 'close_window')).length, 2);
 });
+
+test('BUG-14 SettingsWindow disables row controls during confirm_native and surfaces confirm errors', async (t) => {
+  const readyControl = nativeSourceControl({
+    id: 'dsh_web',
+    product: 'dsh',
+    label: 'DSH · web',
+    status: 'ready',
+    remoteEnabled: true,
+    canToggle: true,
+    appServer: {
+      state: 'ready',
+      bundledVersion: '1.0.0',
+      installedVersion: '1.0.0',
+      runningVersion: '1.0.0',
+      detail: null,
+      repairable: false
+    }
+  });
+  const missingControl = {
+    ...readyControl,
+    remoteEnabled: false,
+    canToggle: false,
+    appServer: {
+      state: 'missing',
+      bundledVersion: '1.0.0',
+      installedVersion: null,
+      runningVersion: null,
+      detail: null,
+      repairable: true
+    }
+  };
+  const page = await nativeWindowTest(t, {
+    config: {
+      settings: {
+        ...NATIVE_SERVICE_FIELDS,
+        mode: 'cloud',
+        accountEmail: 'owner@example.test',
+        standalone: null,
+        error: null,
+        preventSleep: false
+      },
+      signIn: { state: 'signedIn', url: null, detail: null },
+      owner: {
+        runtime: nativeRuntime([nativeAttachedSource('dsh', 'DSH · web')]),
+        clients: [],
+        paired_devices: []
+      },
+      controls: [readyControl]
+    }
+  });
+
+  // Patch the native IPC double to support holding confirm_native and handling
+  // uninstall_app_server.
+  await page.evaluate((afterUninstall) => {
+    const state = window.__nativeIpc;
+    const origInvoke = window.__TAURI_INTERNALS__.invoke;
+    state.pendingConfirm = null;
+    state.afterUninstall = afterUninstall;
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      if (command === 'confirm_native') {
+        state.calls.push({ command, args });
+        return await new Promise((resolve, reject) => {
+          state.pendingConfirm = { resolve, reject };
+        });
+      }
+      if (command === 'uninstall_app_server') {
+        state.calls.push({ command, args });
+        state.controls = [state.afterUninstall];
+        return { sources: JSON.parse(JSON.stringify(state.controls)), restartRequired: false };
+      }
+      return origInvoke(command, args);
+    };
+  }, missingControl);
+
+  const row = page.locator('li.agent').filter({ hasText: 'DSH · web' });
+  await expect(row).toBeVisible();
+  await row.locator('button.agent-disclosure').click();
+  const reinstallBtn = row.getByRole('button', { name: /Reinstall DSH plugin/i });
+  const uninstallBtn = row.getByRole('button', { name: /Uninstall DSH plugin/i });
+  const rowSwitch = row.getByRole('switch');
+  await expect(reinstallBtn).toBeEnabled();
+  await expect(uninstallBtn).toBeEnabled();
+  await expect(rowSwitch).toBeEnabled();
+
+  // Trigger uninstall: confirm_native is held open. Row controls must all be
+  // disabled while the native confirmation dialog is pending.
+  await uninstallBtn.click();
+  await expect.poll(async () => (await nativeCalls(page, 'confirm_native')).length).toBe(1);
+  await expect(reinstallBtn).toBeDisabled();
+  await expect(uninstallBtn).toBeDisabled();
+  await expect(rowSwitch).toBeDisabled();
+
+  // If confirm_native rejects, the error must be surfaced inline on the row
+  // (not lost as an unhandled rejection) and controls must re-enable.
+  await page.evaluate(() => {
+    window.__nativeIpc.pendingConfirm.reject(new Error('Native dialog failed'));
+    window.__nativeIpc.pendingConfirm = null;
+  });
+  await expect(row.getByRole('alert')).toContainText('Native dialog failed');
+  await expect(reinstallBtn).toBeEnabled();
+  await expect(uninstallBtn).toBeEnabled();
+  await expect(rowSwitch).toBeEnabled();
+  assert.equal((await nativeCalls(page, 'uninstall_app_server')).length, 0);
+
+  // Confirming proceeds with uninstall and updates controls cleanly.
+  await uninstallBtn.click();
+  await expect.poll(async () => (await nativeCalls(page, 'confirm_native')).length).toBe(2);
+  await expect(reinstallBtn).toBeDisabled();
+  await page.evaluate(() => {
+    window.__nativeIpc.pendingConfirm.resolve(true);
+    window.__nativeIpc.pendingConfirm = null;
+  });
+  await expect.poll(async () => (await nativeCalls(page, 'uninstall_app_server')).length).toBe(1);
+  await expect(row.getByRole('button', { name: /Install DSH App Server/i })).toBeVisible();
+});

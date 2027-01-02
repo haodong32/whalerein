@@ -715,12 +715,21 @@ export function createSessions(ctx, {
         if (dropped < skip) throw new HistoryCursorError('forward continuation boundary changed')
         remaining = entries.slice(start)
       }
-      const pageEntries = remaining.slice(0, limit)
-      const hasMore = remaining.length > limit
+      const pageEntries = []
+      let serializedBytes = 2 // JSON array brackets `[]`
+      for (let index = 0; index < remaining.length && pageEntries.length < limit; index += 1) {
+        const entry = remaining[index]
+        const entryBytes = Buffer.byteLength(JSON.stringify(entry.message))
+          + (pageEntries.length > 0 ? 1 : 0)
+        if (pageEntries.length > 0 && serializedBytes + entryBytes > PAGE_BUDGET) break
+        pageEntries.push(entry)
+        serializedBytes += entryBytes
+      }
+      const hasMore = remaining.length > pageEntries.length
       let nextCursor = null
       if (hasMore) {
         const baseSeq = pageEntries.at(-1).lastSeq
-        if (remaining[limit].lastSeq === baseSeq) {
+        if (remaining[pageEntries.length].lastSeq === baseSeq) {
           let atBoundary = 0
           for (let index = pageEntries.length - 1; index >= 0 && pageEntries[index].lastSeq === baseSeq; index -= 1) {
             atBoundary += 1
@@ -800,11 +809,12 @@ export function createSessions(ctx, {
       throw rpcError(ERROR.GUARD_MISMATCH, 'projected history cut changed')
     }
     let batches = 1
+    const effectiveByteBudget = Math.min(byteBudgetFor(maxBytes), PAGE_BUDGET)
     while (hasMore) {
       const probe = createProjection()
       const aggregated = aggregateTurns(events, probe)
       const totalBytes = aggregated.reduce((sum, entry) => sum + estimatedMessageBytes(entry.message), 0)
-      const enough = aggregated.length >= limit || totalBytes >= byteBudgetFor(maxBytes)
+      const enough = aggregated.length >= limit || totalBytes >= effectiveByteBudget
       if (startsOnTurnBoundary(events)) {
         // Keep gathering older raw batches only while the page is short and the
         // normal batch budget is not exhausted.
@@ -847,6 +857,7 @@ export function createSessions(ctx, {
       projection,
       limit,
       maxBytes,
+      maxSerializedBytes: PAGE_BUDGET,
       headSeq,
       nextCursor,
       hasMore,

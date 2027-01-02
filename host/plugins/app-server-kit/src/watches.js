@@ -66,6 +66,7 @@ export function createWatchBook({ maxPerClient = DEFAULT_MAX_WATCHES, pageBudget
   }
 
   function open(client, { session_id, from_seq, questions = false, onClose: entryOnClose } = {}) {
+    if (client?.signal?.aborted) throw rpcError(ERROR.UNAVAILABLE, 'client disconnected')
     const sessionId = requiredString(session_id, 'session_id')
     let subscriptions = byClient.get(client)
     if (!subscriptions) byClient.set(client, subscriptions = new Map())
@@ -235,6 +236,7 @@ export function createActivityBook({
   }
 
   function subscribe(client) {
+    if (client?.signal?.aborted) throw rpcError(ERROR.UNAVAILABLE, 'client disconnected')
     if (count(client) >= maxPerClient) throw rpcError(ERROR.LIMIT_EXCEEDED, 'activity watch limit exceeded')
     if (!active) {
       active = true

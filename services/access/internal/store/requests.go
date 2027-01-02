@@ -554,6 +554,34 @@ func (s *Store) ClaimDueRequests(ctx context.Context, now time.Time, limit int, 
 	return out, nil
 }
 
+// ClaimRequest leases a single due pending request by request_id without
+// draining unrelated rows. Single-shot Submit callers (when the background
+// forward loop is not running) use this so one Host's submission never blocks
+// behind another Host's backlog.
+func (s *Store) ClaimRequest(ctx context.Context, requestID string, now time.Time, lease time.Duration) (Request, bool, error) {
+	if requestID == "" {
+		return Request{}, false, nil
+	}
+	query := `
+		UPDATE requests AS r
+		SET forward_after = ?3, forward_attempts = r.forward_attempts + 1, updated_at = ?1
+		WHERE r.request_id = ?2
+		  AND r.status = 'received'
+		  AND r.forward_state = 'pending'
+		  AND r.forward_after <= ?1
+		  AND r.expires_at > ?1
+		  AND ` + clientLeaseLivePredicate + `
+		RETURNING ` + requestColumns
+	req, err := scanRequest(s.db.QueryRow(ctx, query, now, requestID, now.Add(lease)))
+	if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, ErrNotFound) {
+		return Request{}, false, nil
+	}
+	if err != nil {
+		return Request{}, false, fmt.Errorf("claim request: %w", err)
+	}
+	return req, true, nil
+}
+
 // ReleaseForwardClaim returns a row claimed for forwarding that was never
 // attempted (for example the remaining rows of a batch when the submitting
 // request's context expired) to the pending queue immediately.

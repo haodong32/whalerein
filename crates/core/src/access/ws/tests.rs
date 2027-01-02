@@ -2430,3 +2430,422 @@ async fn happy_eyeballs_staggers_past_a_black_holed_first_address() {
 fn connectivity_probe_uses_a_tight_1500ms_budget() {
     assert_eq!(CONNECTIVITY_PROBE_TIMEOUT, Duration::from_millis(1_500));
 }
+
+#[tokio::test(start_paused = true)]
+async fn bug55_reauth_cadence_rearms_after_permit_renewal() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let reauth_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reauth_count_for_server = Arc::clone(&reauth_count);
+    let renewed = Arc::new(tokio::sync::Notify::new());
+    let renewed_for_server = Arc::clone(&renewed);
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        #[allow(clippy::result_large_err)]
+        let callback = |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                        mut response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+            if let Some(protocol) = request.headers().get("sec-websocket-protocol") {
+                if let Some(selected) = protocol
+                    .to_str()
+                    .ok()
+                    .and_then(|value| value.split(',').map(str::trim).find(|p| *p == WS_SUBPROTOCOL))
+                {
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        selected.parse().expect("header"),
+                    );
+                }
+            }
+            Ok(response)
+        };
+        let mut ws = tokio_tungstenite::accept_hdr_async(stream, callback)
+            .await
+            .expect("ws accept");
+        while let Some(Ok(message)) = ws.next().await {
+            match message {
+                WsMessage::Binary(bytes) => {
+                    let frame = Frame::decode(&bytes).expect("decode client frame");
+                    match frame.kind {
+                        Some(FrameType::Subscribe) => {
+                            let ack = Frame {
+                                kind: Some(FrameType::Ack),
+                                message_id: frame.message_id,
+                                ..Default::default()
+                            };
+                            let _ = ws
+                                .send(WsMessage::Binary(ack.encode().expect("encode").into()))
+                                .await;
+                        }
+                        Some(FrameType::Reauth) => {
+                            reauth_count_for_server.fetch_add(1, Ordering::SeqCst);
+                            let ack = Frame {
+                                kind: Some(FrameType::Ack),
+                                message_id: frame.message_id,
+                                ..Default::default()
+                            };
+                            let _ = ws
+                                .send(WsMessage::Binary(ack.encode().expect("encode").into()))
+                                .await;
+                            if frame.body == b"permit-2" {
+                                renewed_for_server.notify_one();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                WsMessage::Ping(payload) => {
+                    let _ = ws.send(WsMessage::Pong(payload)).await;
+                }
+                WsMessage::Close(_) => break,
+                _ => {}
+            }
+        }
+    });
+
+    let now = crate::util::now_unix_ms() as u64 / 1_000;
+    let mut settings = WsSettings::parse(&format!("ws://{addr}/v1/ws")).expect("settings");
+    settings.reauth_interval = Some(Duration::from_secs(120));
+    settings.ping_interval = Duration::from_secs(60);
+    let client = Arc::new(
+        DeviceWsClient::with_diagnostics(settings, "host", "device", "permit-1", Arc::default())
+            .with_permit_expiry(now + 2)
+            .with_permit_refresh(Arc::new(move || {
+                Box::pin(async move {
+                    PermitRefresh::Fresh {
+                        token: "permit-2".to_owned(),
+                        expires_at: now + 300,
+                    }
+                })
+            })),
+    );
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_for_run = Arc::clone(&stop);
+    let runner = tokio::spawn(async move {
+        client
+            .run(
+                || stop_for_run.load(Ordering::SeqCst),
+                |_| true,
+                |_| true,
+                |_| true,
+                |_| true,
+                |_| (),
+                None,
+            )
+            .await
+    });
+
+    // Wait for the initial renewal to complete (advancing virtual time so the 1s
+    // renewal timer fires while TCP I/O progresses).
+    let mut saw_renewal = false;
+    for _ in 0..5 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        if reauth_count.load(Ordering::SeqCst) > 0 {
+            saw_renewal = true;
+            break;
+        }
+    }
+    assert!(
+        saw_renewal,
+        "expected initial permit renewal to send Reauth"
+    );
+
+    // Advance virtual time 30s after renewal. With renewed expires_at = now + 300
+    // and reauth_interval = 120s, the reauth timer must be re-armed to 120s instead
+    // of remaining stuck at the initial 1s near-expiry cadence.
+    for _ in 0..30 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+    let total_reauths = reauth_count.load(Ordering::SeqCst);
+    stop.store(true, Ordering::SeqCst);
+    let _ = tokio::time::timeout(Duration::from_secs(5), runner).await;
+    server.abort();
+
+    assert!(
+        total_reauths <= 2,
+        "reauth cadence stayed locked to near-expiry 1s interval after renewal: received {total_reauths} Reauth frames in 30s"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug55_unchanged_permit_refresh_does_not_starve_periodic_reauth() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let reauth_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reauth_count_for_server = Arc::clone(&reauth_count);
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        #[allow(clippy::result_large_err)]
+        let callback = |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                        mut response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+            if let Some(protocol) = request.headers().get("sec-websocket-protocol") {
+                if let Some(selected) = protocol
+                    .to_str()
+                    .ok()
+                    .and_then(|value| value.split(',').map(str::trim).find(|p| *p == WS_SUBPROTOCOL))
+                {
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        selected.parse().expect("header"),
+                    );
+                }
+            }
+            Ok(response)
+        };
+        let mut ws = tokio_tungstenite::accept_hdr_async(stream, callback)
+            .await
+            .expect("ws accept");
+        while let Some(Ok(message)) = ws.next().await {
+            match message {
+                WsMessage::Binary(bytes) => {
+                    let frame = Frame::decode(&bytes).expect("decode client frame");
+                    match frame.kind {
+                        Some(FrameType::Subscribe) | Some(FrameType::Reauth) => {
+                            if frame.kind == Some(FrameType::Reauth) {
+                                reauth_count_for_server.fetch_add(1, Ordering::SeqCst);
+                            }
+                            let ack = Frame {
+                                kind: Some(FrameType::Ack),
+                                message_id: frame.message_id,
+                                ..Default::default()
+                            };
+                            let _ = ws
+                                .send(WsMessage::Binary(ack.encode().expect("encode").into()))
+                                .await;
+                        }
+                        _ => {}
+                    }
+                }
+                WsMessage::Ping(payload) => {
+                    let _ = ws.send(WsMessage::Pong(payload)).await;
+                }
+                WsMessage::Close(_) => break,
+                _ => {}
+            }
+        }
+    });
+
+    // Use fixed_expiry = now + 45: reauth_interval = min(25s, 22s) = 22s;
+    // renew_delay = 30s -> first reauth at 22s, renew at 30s, then every 10s
+    // (PERMIT_RENEW_RETRY at 40s, 50s, 60s, 70s). Between t=30s and t=75s,
+    // periodic REAUTH (every 22s) must still fire at t=44s and t=66s instead
+    // of being starved by the 10s unchanged-permit refresh loop.
+    let now = crate::util::now_unix_ms() as u64 / 1_000;
+    let fixed_expiry = now + 45;
+    let mut settings = WsSettings::parse(&format!("ws://{addr}/v1/ws")).expect("settings");
+    settings.reauth_interval = Some(Duration::from_secs(25));
+    settings.ping_interval = Duration::from_secs(60);
+    let client = Arc::new(
+        DeviceWsClient::with_diagnostics(settings, "host", "device", "permit-same", Arc::default())
+            .with_permit_expiry(fixed_expiry)
+            .with_permit_refresh(Arc::new(move || {
+                Box::pin(async move {
+                    PermitRefresh::Fresh {
+                        token: "permit-same".to_owned(),
+                        expires_at: fixed_expiry,
+                    }
+                })
+            })),
+    );
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_for_run = Arc::clone(&stop);
+    let runner = tokio::spawn(async move {
+        client
+            .run(
+                || stop_for_run.load(Ordering::SeqCst),
+                |_| true,
+                |_| true,
+                |_| true,
+                |_| true,
+                |_| (),
+                None,
+            )
+            .await
+    });
+
+    // Advance 75s in 1s increments so both renewal retries (at 30, 40, 50, 60, 70s)
+    // and periodic REAUTH (at 22, 44, 66s) get a chance to fire.
+    for _ in 0..75 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+    let total_reauths = reauth_count.load(Ordering::SeqCst);
+    stop.store(true, Ordering::SeqCst);
+    let _ = tokio::time::timeout(Duration::from_secs(5), runner).await;
+    server.abort();
+
+    assert!(
+        total_reauths >= 3,
+        "unchanged PermitRefresh::Fresh starved periodic REAUTH: expected >= 3 Reauth frames in 75s, got {total_reauths}"
+    );
+}
+
+#[test]
+fn bug55_reauth_interval_clamps_to_half_ttl_and_respects_bounds() {
+    assert_eq!(reauth_interval(None, Some(1_000), 900), None);
+    assert_eq!(
+        reauth_interval(Some(Duration::from_secs(120)), None, 900),
+        Some(Duration::from_secs(120))
+    );
+    // Already expired or 0-2s remaining clamps to minimum 1s.
+    assert_eq!(
+        reauth_interval(Some(Duration::from_secs(120)), Some(900), 900),
+        Some(Duration::from_secs(1))
+    );
+    assert_eq!(
+        reauth_interval(Some(Duration::from_secs(120)), Some(902), 900),
+        Some(Duration::from_secs(1))
+    );
+    // 60s remaining -> half TTL = 30s < 120s configured.
+    assert_eq!(
+        reauth_interval(Some(Duration::from_secs(120)), Some(960), 900),
+        Some(Duration::from_secs(30))
+    );
+    // 300s remaining -> half TTL = 150s > 120s configured -> configured 120s wins.
+    assert_eq!(
+        reauth_interval(Some(Duration::from_secs(120)), Some(1_200), 900),
+        Some(Duration::from_secs(120))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_rev_permit_refresh_with_zero_expires_at_does_not_lock_reauth_to_1s_loop() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let reauth_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reauth_count_for_server = Arc::clone(&reauth_count);
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        #[allow(clippy::result_large_err)]
+        let callback = |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                        mut response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+            if let Some(protocol) = request.headers().get("sec-websocket-protocol") {
+                if let Some(selected) = protocol
+                    .to_str()
+                    .ok()
+                    .and_then(|value| value.split(',').map(str::trim).find(|p| *p == WS_SUBPROTOCOL))
+                {
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        selected.parse().expect("header"),
+                    );
+                }
+            }
+            Ok(response)
+        };
+        let mut ws = tokio_tungstenite::accept_hdr_async(stream, callback)
+            .await
+            .expect("ws accept");
+        while let Some(Ok(message)) = ws.next().await {
+            match message {
+                WsMessage::Binary(bytes) => {
+                    let frame = Frame::decode(&bytes).expect("decode client frame");
+                    match frame.kind {
+                        Some(FrameType::Subscribe) | Some(FrameType::Reauth) => {
+                            if frame.kind == Some(FrameType::Reauth) {
+                                reauth_count_for_server.fetch_add(1, Ordering::SeqCst);
+                            }
+                            let ack = Frame {
+                                kind: Some(FrameType::Ack),
+                                message_id: frame.message_id,
+                                ..Default::default()
+                            };
+                            let _ = ws
+                                .send(WsMessage::Binary(ack.encode().expect("encode").into()))
+                                .await;
+                        }
+                        _ => {}
+                    }
+                }
+                WsMessage::Ping(payload) => {
+                    let _ = ws.send(WsMessage::Pong(payload)).await;
+                }
+                WsMessage::Close(_) => break,
+                _ => {}
+            }
+        }
+    });
+
+    let now = crate::util::now_unix_ms() as u64 / 1_000;
+    let mut settings = WsSettings::parse(&format!("ws://{addr}/v1/ws")).expect("settings");
+    settings.reauth_interval = Some(Duration::from_secs(120));
+    settings.ping_interval = Duration::from_secs(60);
+    // Initial permit expires in 2s; renewal returns a new token with expires_at = 0
+    // (unknown expiry). self.permit_expiry() normalizes 0 -> None, so reauth_interval
+    // must use configured 120s instead of clamping Some(0) to a 1s REAUTH storm.
+    let client = Arc::new(
+        DeviceWsClient::with_diagnostics(settings, "host", "device", "permit-1", Arc::default())
+            .with_permit_expiry(now + 2)
+            .with_permit_refresh(Arc::new(move || {
+                Box::pin(async move {
+                    PermitRefresh::Fresh {
+                        token: "permit-2".to_owned(),
+                        expires_at: 0,
+                    }
+                })
+            })),
+    );
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_for_run = Arc::clone(&stop);
+    let runner = tokio::spawn(async move {
+        client
+            .run(
+                || stop_for_run.load(Ordering::SeqCst),
+                |_| true,
+                |_| true,
+                |_| true,
+                |_| true,
+                |_| (),
+                None,
+            )
+            .await
+    });
+
+    let mut saw_renewal = false;
+    for _ in 0..5 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        if reauth_count.load(Ordering::SeqCst) > 0 {
+            saw_renewal = true;
+            break;
+        }
+    }
+    assert!(
+        saw_renewal,
+        "expected initial permit renewal to send Reauth"
+    );
+
+    for _ in 0..30 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+    let total_reauths = reauth_count.load(Ordering::SeqCst);
+    stop.store(true, Ordering::SeqCst);
+    let _ = tokio::time::timeout(Duration::from_secs(5), runner).await;
+    server.abort();
+
+    assert!(
+        total_reauths <= 2,
+        "PermitRefresh::Fresh with expires_at=0 locked REAUTH to a 1s loop: received {total_reauths} Reauth frames in 30s"
+    );
+}

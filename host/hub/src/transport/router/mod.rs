@@ -1235,12 +1235,10 @@ pub struct HostRouter {
     /// Monitor-owned retained session-alert buffer, shared with the monitor
     /// task so graceful WebSocket shutdown can close and count it.
     retained_session_alerts: Mutex<Option<session_alerts::PendingAlerts>>,
-    /// Set on every WebSocket connect and cleared only by the final authoritative
-    /// revocation replay. Handshake, pairing and watch are fenced meanwhile.
-    revocations_pending: AtomicBool,
-    /// Serializes revocation notice application and decides whether the final
-    /// replay may open the gate. Notices that arrived earlier but are still
-    /// applying keep it closed.
+    /// Serializes revocation notice application and owns the per-connection
+    /// `revocations_pending` fence. Handshake, pairing and watch are fenced
+    /// on every WebSocket connect until the last in-flight notice of a fully
+    /// successful final replay opens the gate under the batch lock.
     revocation_gate: RevocationGate,
     /// WebSocket link lifecycle. Only a live WS handshake can move this to ready.
     relay_link: AtomicU8,
@@ -1314,6 +1312,7 @@ impl HealthProbe for RouterHealthProbe {
 struct RevocationGate {
     epoch: AtomicU64,
     in_flight: AtomicUsize,
+    pending: AtomicBool,
     batch: Mutex<RevocationBatch>,
 }
 
@@ -1325,15 +1324,27 @@ struct RevocationBatch {
 }
 
 impl RevocationGate {
+    fn is_pending(&self) -> bool {
+        self.pending.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    fn set_pending(&self, pending: bool) {
+        let _batch = self.lock();
+        self.pending.store(pending, Ordering::SeqCst);
+    }
+
     /// Start a new authoritative replay epoch, discarding the previous
-    /// batch's verdict. Notices from the previous epoch keep running but can
-    /// no longer open the gate.
+    /// batch's verdict and arming the fence atomically under the batch lock.
+    /// Notices from the previous epoch keep running but can no longer open the
+    /// gate.
     fn reset(&self) {
-        let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         let mut batch = self.lock();
+        let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         batch.epoch = epoch;
         batch.final_applied = false;
         batch.failed = false;
+        self.pending.store(true, Ordering::SeqCst);
     }
 
     /// Register one notice as in flight before it waits for the apply lock.
@@ -1367,8 +1378,9 @@ impl RevocationGate {
         }
     }
 
-    /// End one notice's in-flight registration. `true` means this was the last
-    /// in-flight notice and the completed batch is safe to open.
+    /// End one notice's in-flight registration. If this was the last in-flight
+    /// notice of a fully successful final replay for the current epoch, opens
+    /// the fence atomically while holding the batch lock and returns `true`.
     fn leave(&self) -> bool {
         let remaining = self
             .in_flight
@@ -1378,7 +1390,13 @@ impl RevocationGate {
             return false;
         }
         let batch = self.lock();
-        batch.epoch == self.epoch.load(Ordering::SeqCst) && batch.final_applied && !batch.failed
+        let open = batch.epoch == self.epoch.load(Ordering::SeqCst)
+            && batch.final_applied
+            && !batch.failed;
+        if open {
+            self.pending.store(false, Ordering::SeqCst);
+        }
+        open
     }
 }
 

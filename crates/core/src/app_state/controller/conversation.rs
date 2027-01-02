@@ -480,9 +480,10 @@ impl AppController {
         let Some(detected) = detected else {
             return Ok(());
         };
-        // Debounce subsequent non-empty `@` queries when we already have
-        // locally filtered candidates to show, avoiding an RPC storm per key.
-        if !detected.query.is_empty() && !seed_at_items.is_empty() {
+        // Debounce every non-empty `@` query (whether or not the local cache
+        // has seeded candidates) so rapid typing does not trigger a Host BFS
+        // RPC storm per keystroke; bare `@` still opens immediately.
+        if !detected.query.is_empty() {
             tokio::time::sleep(Duration::from_millis(120)).await;
             if self
                 .shared
@@ -1044,10 +1045,10 @@ impl AppController {
                 self.claim_reopened_carried_stop(session, generation).await;
             }
         }
-        let capabilities = self
+        let cached_capabilities = self
             .shared
             .backend
-            .load_session_capabilities(&key)
+            .cached_session_capabilities(&key)
             .await
             .ok()
             .flatten();
@@ -1093,6 +1094,7 @@ impl AppController {
         } else {
             None
         };
+        let need_remote_capabilities = cached_capabilities.is_none();
         let still_open = self.shared.mutate_mut(|state| {
             if !state.conversation.is_current(generation, session) {
                 return false;
@@ -1100,7 +1102,9 @@ impl AppController {
             // The session list already knows whether this session is running.
             // Keep that guard until the live State event arrives so a running
             // session never briefly offers start-if-idle.
-            state.conversation.apply_capabilities(capabilities, running);
+            state
+                .conversation
+                .apply_capabilities(cached_capabilities, running);
             state
                 .session_management
                 .set_scope(&session.host_id, Some(&session.session_id));
@@ -1129,6 +1133,21 @@ impl AppController {
         });
         if !still_open {
             return Ok(());
+        }
+        if need_remote_capabilities {
+            let shared = Arc::clone(&self.shared);
+            let bg_session = session.clone();
+            let bg_key = key.clone();
+            tokio::spawn(async move {
+                let Ok(Some(capabilities)) =
+                    shared.backend.load_session_capabilities(&bg_key).await
+                else {
+                    return;
+                };
+                shared.update_conversation_quiet(generation, &bg_session, |conv| {
+                    conv.update_capabilities(Some(capabilities));
+                });
+            });
         }
         let last_session = crate::app_state::snapshot::LastSessionRef {
             host_id: session.host_id.clone(),
@@ -1790,6 +1809,7 @@ impl AppController {
                     &attachments,
                     now,
                     delivery,
+                    resend_item.as_deref(),
                 );
                 let sequence = state.conversation.send_sequence(&client_id);
                 state
@@ -2022,9 +2042,25 @@ impl AppController {
                     // session list accurate, and dispatch any armed stop.
                     if accepted {
                         if delivery == AppDeliveryChoice::Queue {
+                            let mut candidate_uploads = Vec::new();
                             if let Some(removed) = state.outbox.remove(&client_id) {
                                 outbox_delete.push(client_id.clone());
-                                extra_uploads_to_delete.extend(removed.attachments.local_uploads);
+                                candidate_uploads.extend(removed.attachments.local_uploads);
+                            }
+                            if let Some(item_id) = discard_after_accept {
+                                if let Some(removed) = state.outbox.remove(item_id) {
+                                    outbox_delete.push(item_id.to_owned());
+                                    candidate_uploads.extend(removed.attachments.local_uploads);
+                                }
+                            }
+                            for upload in candidate_uploads {
+                                if !state.outbox.references_staging_path(&upload.staging_path)
+                                    && !extra_uploads_to_delete
+                                        .iter()
+                                        .any(|u| u.staging_path == upload.staging_path)
+                                {
+                                    extra_uploads_to_delete.push(upload);
+                                }
                             }
                         } else {
                             let (updated, evicted) = state.outbox.mark_accepted(

@@ -164,6 +164,35 @@ final class AppStateBridge {
     }
     @ObservationIgnored private var defaultHostSelectionInFlight = false
     @ObservationIgnored private var pendingDefaultHostSelection: DefaultHostSelectionRequest?
+    /// Ordered serialization queues and monotonic epochs for composer
+    /// completion and remote-browser intents so rapid cursor/search updates
+    /// coalesce latest-wins, `open`/`apply` serialize with in-flight work, and
+    /// superseded `dismiss`/`close` intents are dropped.
+    enum ComposerCompletionOp {
+        case cursor(text: String, cursor: UInt32)
+        case apply(itemId: String)
+        case dismiss(epoch: UInt64)
+    }
+
+    enum RemoteBrowserOp {
+        case open(
+            hostId: String,
+            mode: AppRemoteBrowserMode,
+            initialPath: String?,
+            workspacePath: String?,
+            initialSelectedPaths: [String]
+        )
+        case search(query: String)
+        case applySelection(CheckedContinuation<Void, Never>)
+        case close(epoch: UInt64)
+    }
+
+    @ObservationIgnored var composerCompletionEpoch: UInt64 = 0
+    @ObservationIgnored var pendingComposerCompletionOps: [ComposerCompletionOp] = []
+    @ObservationIgnored var composerCompletionDrainTask: Task<Void, Never>?
+    @ObservationIgnored var remoteBrowserEpoch: UInt64 = 0
+    @ObservationIgnored var pendingRemoteBrowserOps: [RemoteBrowserOp] = []
+    @ObservationIgnored var remoteBrowserDrainTask: Task<Void, Never>?
     #if DEBUG
     /// Test seam: observe every action forwarded to Core, including the cold
     /// start's single `Bootstrap` and the absence of separate shell/session

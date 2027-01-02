@@ -28,10 +28,57 @@ func cloudAuthenticationWasCancelled(_ error: Error) -> Bool {
 }
 
 @MainActor
+protocol WebAuthenticationSessionControlling: AnyObject {
+    var presentationContextProvider: (any ASWebAuthenticationPresentationContextProviding)? { get set }
+    var prefersEphemeralWebBrowserSession: Bool { get set }
+    @discardableResult func start() -> Bool
+    func cancel()
+}
+
+extension ASWebAuthenticationSession: WebAuthenticationSessionControlling {}
+
+@MainActor
 final class WebAuthenticationSessionRunner: NSObject, CloudWebAuthenticator,
     ASWebAuthenticationPresentationContextProviding
 {
-    private var session: ASWebAuthenticationSession?
+    typealias SessionFactory = @MainActor (
+        _ url: URL,
+        _ callbackURLScheme: String,
+        _ completionHandler: @escaping ASWebAuthenticationSession.CompletionHandler
+    ) -> any WebAuthenticationSessionControlling
+
+    private let makeSession: SessionFactory
+    private var session: (any WebAuthenticationSessionControlling)?
+
+    init(
+        makeSession: @escaping SessionFactory = { url, callbackURLScheme, completionHandler in
+            ASWebAuthenticationSession(
+                url: url,
+                callbackURLScheme: callbackURLScheme,
+                completionHandler: completionHandler
+            )
+        }
+    ) {
+        self.makeSession = makeSession
+    }
+
+    @MainActor
+    private final class OneShotCompletion {
+        private var didComplete = false
+        private var completion: (@MainActor (URL?, Error?) -> Void)?
+
+        init(_ completion: @escaping @MainActor (URL?, Error?) -> Void) {
+            self.completion = completion
+        }
+
+        func complete(callbackURL: URL?, error: Error?) {
+            guard !didComplete else { return }
+            didComplete = true
+            let handler = completion
+            completion = nil
+            handler?(callbackURL, error)
+        }
+    }
 
     func authenticate(
         url: URL,
@@ -40,20 +87,30 @@ final class WebAuthenticationSessionRunner: NSObject, CloudWebAuthenticator,
         completion: @escaping @MainActor (URL?, Error?) -> Void
     ) {
         session?.cancel()
-        let session = ASWebAuthenticationSession(
-            url: url,
-            callbackURLScheme: callbackURLScheme
-        ) { callbackURL, error in
-            Task { @MainActor in
-                completion(callbackURL, error)
+        weak var createdSession: (any WebAuthenticationSessionControlling)?
+        let oneShot = OneShotCompletion(completion)
+        let session = makeSession(url, callbackURLScheme) { [weak self] callbackURL, error in
+            Task { @MainActor [weak self] in
+                if let self, self.session === createdSession {
+                    self.session = nil
+                }
+                oneShot.complete(callbackURL: callbackURL, error: error)
             }
         }
+        createdSession = session
         session.presentationContextProvider = self
         // The shared session resumes the provider's signed-in account. An
         // explicit "use another account" request starts from a clean sheet.
         session.prefersEphemeralWebBrowserSession = ephemeral
         self.session = session
-        session.start()
+        if !session.start() {
+            self.session = nil
+            let error = NSError(
+                domain: ASWebAuthenticationSessionErrorDomain,
+                code: ASWebAuthenticationSessionError.presentationContextNotProvided.rawValue
+            )
+            oneShot.complete(callbackURL: nil, error: error)
+        }
     }
 
     func cancel() {

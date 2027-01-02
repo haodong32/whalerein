@@ -30,8 +30,8 @@ class CoverageResult:
     def ok(self) -> bool:
         if self.error:
             return False
-        if self.percent is None:
-            return True
+        if self.percent is None or self.total <= 0:
+            return False
         return self.percent + 1e-09 >= self.threshold
 
     def as_dict(self) -> dict[str, Any]:
@@ -105,7 +105,9 @@ def parse_llvm_cov_json(data: Any) -> tuple[int, int, float]:
     lines = totals.get("lines", {})
     covered = int(lines.get("covered", 0))
     count = int(lines.get("count", 0))
+    if count <= 0:
+        raise ValueError("llvm-cov output has no measurable lines")
     percent = lines.get("percent")
     if percent is None:
-        percent = covered / count * 100.0 if count else 100.0
+        percent = covered / count * 100.0
     return (covered, count, float(percent))

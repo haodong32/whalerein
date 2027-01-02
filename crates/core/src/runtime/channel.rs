@@ -244,7 +244,6 @@ async fn ensure_channel_guarded(
     runtime.set_handshake_phase(host_id, HandshakePhase::Msg1Sent);
 
     let receive_generation = runtime.next_receive_generation();
-    let connection_generation = connection.map(|connection| connection.generation());
     match handshake(
         access,
         identity,
@@ -265,8 +264,9 @@ async fn ensure_channel_guarded(
                 runtime.set_handshake_phase(host_id, HandshakePhase::Failed);
                 return Err(CoreError::Revoked);
             }
-            if let (Some(connection), Some(expected)) = (connection, connection_generation) {
-                if connection.generation() != expected {
+            if let Some(connection) = connection {
+                let current = connection.generation();
+                if current == 0 || established.connection_generation != Some(current) {
                     runtime.set_handshake_phase(host_id, HandshakePhase::Failed);
                     return Err(CoreError::Unavailable(
                         "device connection was replaced during the handshake".into(),
@@ -305,6 +305,9 @@ struct Established {
     routing_version: u32,
     receive: crate::access::transport::TransportBudget,
     receive_generation: u64,
+    /// WebSocket connection generation that carried Msg 1 and Msg 3 when
+    /// negotiated over a shared `HostConnection`.
+    connection_generation: Option<u64>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -359,7 +362,7 @@ async fn handshake(
         &hello.encode_to_vec(),
         &EphemeralSeed::generate()?,
     )?;
-    let msg2 = send_handshake(
+    let (msg2, msg1_generation) = send_handshake(
         access,
         connection,
         host_id,
@@ -438,7 +441,7 @@ async fn handshake(
         None => Vec::new(),
     };
     let (session, msg3) = authenticated.finish(&pin, identity.signing(), &finish_payload)?;
-    let result = send_handshake(
+    let (result, msg3_generation) = send_handshake(
         access,
         connection,
         host_id,
@@ -447,6 +450,11 @@ async fn handshake(
         msg3,
     )
     .await?;
+    if connection.is_some() && (msg1_generation.is_none() || msg3_generation != msg1_generation) {
+        return Err(CoreError::Unavailable(
+            "device connection was replaced during the handshake".into(),
+        ));
+    }
     if !result.is_empty() {
         // WIRE: the Msg 3 reply is an empty successful result. A body here is
         // a peer shape mismatch (for example a newer completion variant that
@@ -464,6 +472,7 @@ async fn handshake(
         routing_version: ready.routing_version,
         receive: host_receive,
         receive_generation: host_receive_generation,
+        connection_generation: msg1_generation,
     })
 }
 
@@ -605,7 +614,7 @@ async fn send_handshake(
     device_id: &str,
     negotiation_id: &str,
     body: Vec<u8>,
-) -> CoreResult<Vec<u8>> {
+) -> CoreResult<(Vec<u8>, Option<u64>)> {
     let request = HostRequest {
         request_id: random_id(16),
         host_id: host_id.to_owned(),
@@ -630,7 +639,9 @@ async fn send_handshake(
     let Some(connection) = connection else {
         #[cfg(any(test, feature = "test-support"))]
         {
-            return send_handshake_http(access, request).await;
+            return send_handshake_http(access, request)
+                .await
+                .map(|body| (body, None));
         }
         #[cfg(not(any(test, feature = "test-support")))]
         {
@@ -639,8 +650,8 @@ async fn send_handshake(
             ));
         }
     };
-    let result = connection
-        .query(&request, &Cancellation::new(), QueryPolicy::CallerDeadline)
+    let (result, generation) = connection
+        .query_with_generation(&request, &Cancellation::new(), QueryPolicy::CallerDeadline)
         .await?;
     transport::validate_host_result_representation(&result).map_err(CoreError::from)?;
     if result.request_id != request.request_id
@@ -656,7 +667,7 @@ async fn send_handshake(
         return Err(CoreError::ProtocolIncompatible);
     }
     match OnlineStatus::from_proto(result.status) {
-        Some(OnlineStatus::Succeeded) => Ok(result.result_body),
+        Some(OnlineStatus::Succeeded) => Ok((result.result_body, Some(generation))),
         Some(OnlineStatus::HostOffline) => Err(CoreError::HostOffline),
         Some(OnlineStatus::Rejected) => Err(rejection_error(result.error_code)),
         Some(OnlineStatus::Failed)
@@ -1420,5 +1431,163 @@ mod fake_host_tests {
         assert_eq!(error.exit_code(), 9);
         assert_eq!(error.action(), "upgrade");
         assert!(runtime.host_receive("host-1").is_none());
+    }
+
+    #[tokio::test]
+    async fn bug78_ensure_channel_on_succeeds_when_started_during_connecting() {
+        let access = FakeAccess::start().await;
+        let (pin, grant_id) = fixture_authority(&access);
+        let gate = access.ws.gate_handshakes();
+        let client = AccessClient::new(access.url(), Some("device-token".into())).unwrap();
+        let settings = crate::access::WsSettings::parse(&access.ws_url()).unwrap();
+        let connection = crate::connection::test_connection(settings, "host-1", "d-1", "token");
+        assert_eq!(
+            connection.generation(),
+            0,
+            "connection must still be in Connecting (generation 0) before ensure_channel_on"
+        );
+
+        let identity = StaticIdentity::generate();
+        let runtime = Runtime::new();
+        let runtime_ref = &runtime;
+        let access_ref = &access;
+        let ensure_fut = ensure_channel_on(
+            runtime_ref,
+            &client,
+            &identity,
+            &connection,
+            "host-1",
+            "d-1",
+            false,
+            Some(&pin),
+            Some(&grant_id),
+            None,
+        );
+        let release_fut = async move {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while runtime_ref.handshake_phase("host-1") != HandshakePhase::Msg1Sent
+                || access_ref.ws.pending_handshakes() == 0
+            {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for handshake to enter Msg1Sent while WS is gated"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            gate.notify_waiters();
+        };
+
+        let (result, ()) = tokio::join!(ensure_fut, release_fut);
+        let channel = result.expect(
+            "SIGMA-I handshake started during Connecting must install on the new WS generation",
+        );
+        assert_eq!(connection.generation(), 1);
+        assert_eq!(runtime.handshake_phase("host-1"), HandshakePhase::Complete);
+        assert_eq!(
+            runtime.channel("host-1").map(|c| c.channel_id().to_owned()),
+            Some(channel.channel_id().to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn bug78_ensure_channel_on_succeeds_when_started_during_reconnecting() {
+        let access = FakeAccess::start().await;
+        let (pin, grant_id) = fixture_authority(&access);
+        let client = AccessClient::new(access.url(), Some("device-token".into())).unwrap();
+        let settings = crate::access::WsSettings::parse(&access.ws_url()).unwrap();
+        let connection = crate::connection::test_connection(settings, "host-1", "d-1", "token");
+        connection.wait_ready(&Cancellation::new()).await.unwrap();
+        assert_eq!(connection.generation(), 1);
+
+        // Gate the next WS upgrade and force a reconnect from gen 1 -> Reconnecting.
+        let gate = access.ws.gate_handshakes();
+        connection.recycle_for_test(1);
+        assert_eq!(
+            connection.snapshot().state,
+            crate::runtime::ConnectionState::Reconnecting
+        );
+        assert_eq!(connection.generation(), 1);
+
+        let identity = StaticIdentity::generate();
+        let runtime = Runtime::new();
+        let runtime_ref = &runtime;
+        let access_ref = &access;
+        let ensure_fut = ensure_channel_on(
+            runtime_ref,
+            &client,
+            &identity,
+            &connection,
+            "host-1",
+            "d-1",
+            false,
+            Some(&pin),
+            Some(&grant_id),
+            None,
+        );
+        let release_fut = async move {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while runtime_ref.handshake_phase("host-1") != HandshakePhase::Msg1Sent
+                || access_ref.ws.pending_handshakes() == 0
+            {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for handshake to enter Msg1Sent while WS reconnect is gated"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            gate.notify_waiters();
+        };
+
+        let (result, ()) = tokio::join!(ensure_fut, release_fut);
+        let channel = result.expect(
+            "SIGMA-I handshake started during Reconnecting must install on the replacement WS generation",
+        );
+        assert_eq!(connection.generation(), 2);
+        assert_eq!(runtime.handshake_phase("host-1"), HandshakePhase::Complete);
+        assert_eq!(
+            runtime.channel("host-1").map(|c| c.channel_id().to_owned()),
+            Some(channel.channel_id().to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn bug78_ensure_channel_on_rejects_replacement_between_msg1_and_msg3() {
+        let access = FakeAccess::start().await;
+        let (pin, grant_id) = fixture_authority(&access);
+        let client = AccessClient::new(access.url(), Some("device-token".into())).unwrap();
+        let settings = crate::access::WsSettings::parse(&access.ws_url()).unwrap();
+        let connection = crate::connection::test_connection(settings, "host-1", "d-1", "token");
+        connection.wait_ready(&Cancellation::new()).await.unwrap();
+        assert_eq!(connection.generation(), 1);
+
+        // Close the gen-1 WS immediately after delivering Msg 2 so the client
+        // reconnects to gen 2 before/during Msg 3.
+        access.host.lock().unwrap().close_ws_after_next_handshake = true;
+
+        let identity = StaticIdentity::generate();
+        let runtime = Runtime::new();
+        let error = ensure_channel_on(
+            &runtime,
+            &client,
+            &identity,
+            &connection,
+            "host-1",
+            "d-1",
+            false,
+            Some(&pin),
+            Some(&grant_id),
+            None,
+        )
+        .await
+        .expect_err("a WS replacement between Msg 1 and Msg 3 must refuse installation");
+        assert!(
+            matches!(error, CoreError::Unavailable(_)),
+            "expected Unavailable on mid-handshake WS replacement, got {error:?}"
+        );
+        assert_eq!(runtime.handshake_phase("host-1"), HandshakePhase::Failed);
+        assert!(
+            runtime.channel("host-1").is_none(),
+            "rejected handshake must not install a channel"
+        );
     }
 }
